@@ -1,4 +1,8 @@
-# Runs the test suites on every push and pull request, with the real post-quantum crypto.
+# Runs the test suites on every push and pull request, with the real post-quantum crypto,
+# on both supported Node versions:
+#   Node 22: the JavaScript implementation (noble), as the desktop app uses
+#   Node 24: the native one built into Node (OpenSSL 3.5), as validators should use,
+#            plus a check that the two accept each other's keys and signatures
 name: Tests
 
 on:
@@ -7,8 +11,13 @@ on:
 
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    name: Node ${{ matrix.node }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: app
@@ -16,8 +25,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
       - run: npm install --omit=dev
+      - name: Which crypto is in use
+        run: node -e "require('./src/core/crypto').init().then(p => console.log(p.name, '|', p.sigAlg, '|', p.kemAlg))"
+      - name: Native and JavaScript crypto are interchangeable
+        if: matrix.node == 24
+        run: node scripts/interoptest.js
       - name: Self-test (chain, consensus, wallet, VPN helper)
         run: node scripts/selftest.js
       - name: Network test (4 validators, light wallet, WebSocket entrance, VPN relay)
