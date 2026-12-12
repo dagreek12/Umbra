@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <title>Umbra</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- ============ gate: setup / unlock ============ -->
+  <section id="gate" class="gate" hidden>
+    <div class="gate-inner">
+      <img src="../assets/logo.svg" alt="" class="gate-logo">
+      <h1 class="wordmark">Umbra</h1>
+      <p class="gate-lede" id="gate-lede">Private by default. Signed with lattices.</p>
+      <form id="gate-form" class="gate-form" autocomplete="off">
+        <label for="pass" id="pass-label">Passphrase</label>
+        <input id="pass" type="password" minlength="10" required>
+        <div id="confirm-wrap" hidden>
+          <label for="pass2">Repeat passphrase</label>
+          <input id="pass2" type="password" minlength="10">
+        </div>
+        <p class="form-error" id="gate-error" role="alert"></p>
+        <button type="submit" class="btn btn-gold" id="gate-btn">Unlock</button>
+      </form>
+      <p class="gate-note" id="gate-note"></p>
+    </div>
+  </section>
+
+  <!-- ============ app shell ============ -->
+  <div id="app" class="shell" hidden>
+    <nav class="rail" aria-label="Main">
+      <div class="brand">
+        <img src="../assets/logo.svg" alt="">
+        <span class="wordmark small">Umbra</span>
+      </div>
+      <button class="nav on" data-view="overview">Overview</button>
+      <button class="nav" data-view="wallet">Wallet</button>
+      <button class="nav" data-view="mesh">Mesh</button>
+      <button class="nav" data-view="ledger">Ledger</button>
+      <button class="nav" data-view="security">Security</button>
+      <div class="rail-foot">
+        <span class="pulse" aria-hidden="true"></span>
+        <span id="rail-height">Block —</span>
+        <span id="rail-chain" class="muted"></span>
+        <span id="rail-preview" class="muted" hidden>Preview network, test UMB</span>
+      </div>
+    </nav>
+
+    <main>
+      <!-- Overview -->
+      <section class="view on" id="view-overview">
+        <div class="overview">
+          <figure class="orbit-wrap">
+            <canvas id="orbit" aria-label="Live map of cover nodes, webhosts and tunnels"></canvas>
+            <figcaption class="orbit-legend">
+              <span><i class="dot host"></i>Webhost</span>
+              <span><i class="dot cover"></i>Cover node</span>
+              <span><i class="line tunnel"></i>Open tunnel</span>
+              <span><i class="line contact"></i>Random contact</span>
+            </figcaption>
+          </figure>
+
+          <aside class="side">
+            <div class="balance-block">
+              <p class="kicker" id="ov-kicker">Founder wallet</p>
+              <p class="balance"><span id="ov-balance">—</span> <span class="unit">UMB</span></p>
+              <p class="muted" id="ov-staked"></p>
+            </div>
+
+            <div class="tunnel-state" id="ov-tunnel">
+              <p class="tunnel-head">Your tunnel</p>
+              <p class="tunnel-text" id="ov-tunnel-text">Waiting for your cover node to meet a webhost.</p>
+              <div class="meter"><div id="ov-tunnel-meter"></div></div>
+            </div>
+
+            <dl class="figures">
+              <div><dt>Decoy page loads</dt><dd id="st-loads">0</dd></div>
+              <div><dt>Encounters</dt><dd id="st-enc">0</dd></div>
+              <div><dt>Tunnels opened</dt><dd id="st-tun">0</dd></div>
+              <div><dt>Encrypted frames verified</dt><dd id="st-frames">0</dd></div>
+            </dl>
+
+            <div class="feed-wrap">
+              <p class="feed-head">Activity</p>
+              <ol class="feed" id="feed" aria-live="polite"></ol>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Wallet -->
+      <section class="view" id="view-wallet">
+        <header class="page-head">
+          <h2>Wallet</h2>
+          <p class="addr" id="w-address"></p>
+        </header>
+
+        <div class="wallet-grid">
+          <div class="holdings">
+            <div><p class="kicker">Available</p><p class="big" id="w-balance">—</p></div>
+            <div><p class="kicker">Staked</p><p class="big" id="w-staked">—</p></div>
+            <div><p class="kicker">Unbonding</p><p class="big" id="w-unbonding">—</p></div>
+            <div><p class="kicker">Blocks you proposed</p><p class="big" id="w-proposed">—</p></div>
+          </div>
+
+          <div class="alloc">
+            <p class="kicker">Genesis allocation of 1,000,000,000 UMB</p>
+            <div class="alloc-bar" id="alloc-bar"></div>
+            <ul class="alloc-key" id="alloc-key"></ul>
+          </div>
+
+          <form class="panel" data-action="send">
+            <h3>Send</h3>
+            <label>Recipient address<input name="to" placeholder="umb1…" required spellcheck="false"></label>
+            <label>Amount (UMB)<input name="amount" type="number" min="0" step="any" required></label>
+            <button class="btn btn-gold">Send UMB</button>
+            <p class="form-msg" role="status"></p>
+          </form>
+
+          <form class="panel" data-action="stake">
+            <h3>Stake</h3>
+            <p class="hint" id="stake-hint">Stake at least 100,000 UMB to become a validator and earn block rewards.</p>
+            <div class="jail" id="jail-box" hidden>
+              <p id="jail-text"></p>
+              <button class="btn btn-quiet" id="unjail-btn" type="button">Unjail my validator</button>
+            </div>
+            <label>Amount (UMB)<input name="amount" type="number" min="0" step="any" required></label>
+            <div class="btn-row">
+              <button class="btn btn-gold" value="stake">Stake</button>
+              <button class="btn btn-quiet" value="unstake">Unstake</button>
+            </div>
+            <p class="form-msg" role="status"></p>
+          </form>
+
+          <section class="panel earn" aria-labelledby="earn-title">
+            <h3 id="earn-title">How block rewards are shared</h3>
+            <div class="split" aria-hidden="true"><span id="split-stake"></span><span id="split-host"></span></div>
+            <p class="hint" id="split-text"></p>
+            <dl class="earn-figs">
+              <div><dt>Webhost pool this period</dt><dd id="e-pool">–</dd></div>
+              <div><dt>Customers counted</dt><dd id="e-cust">–</dd></div>
+              <div><dt>Your customers</dt><dd id="e-mine">–</dd></div>
+              <div><dt>Your last payout</dt><dd id="e-last">–</dd></div>
+            </dl>
+          </section>
+
+          <form class="panel" data-action="registerWebhost">
+            <h3>Run a webhost</h3>
+            <p class="hint">Webhosts curate the site list and carry customers' VPN tunnels, and are paid from the webhost pool for every customer they serve. Needs 100,000 UMB staked.</p>
+            <label>Public endpoint<input name="endpoint" placeholder="node.example.org:7447" required></label>
+            <button class="btn btn-gold" id="wh-btn">Register webhost</button>
+            <p class="form-msg" role="status"></p>
+          </form>
+
+          <form class="panel" data-action="requestFaucet" id="faucet-panel" hidden>
+            <h3>Get test UMB</h3>
+            <p class="hint">Asks the test network's faucet for test UMB, so you can try staking and sending. Each wallet can ask once. Test UMB has no value.</p>
+            <button class="btn btn-gold">Request test UMB</button>
+            <p class="form-msg" role="status"></p>
+          </form>
+
+          <form class="panel" data-action="addSite">
+            <h3>Add a site to the decoy list</h3>
+            <p class="hint">Only registered webhosts can add sites. Cover nodes load these at random.</p>
+            <label>Site URL<input name="url" type="url" placeholder="https://" required></label>
+            <button class="btn btn-gold">Add site</button>
+            <p class="form-msg" role="status"></p>
+          </form>
+        </div>
+      </section>
+
+      <!-- Mesh -->
+      <section class="view" id="view-mesh">
+        <header class="page-head">
+          <h2>Mesh</h2>
+          <label class="switch">
+            <input type="checkbox" id="live-cover">
+            <span class="track"><span class="knob"></span></span>
+            <span>Live cover traffic from this device</span>
+          </label>
+        </header>
+        <section class="vpn-panel" id="vpn-panel" aria-labelledby="vpn-title">
+          <div class="vpn-head">
+            <h3 id="vpn-title">System-wide VPN</h3>
+            <label class="switch">
+              <input type="checkbox" id="vpn-on">
+              <span class="track"><span class="knob"></span></span>
+              <span>Route all my traffic through tunnels</span>
+            </label>
+          </div>
+          <p class="vpn-state" id="vpn-state">Checking…</p>
+          <label class="check"><input type="checkbox" id="vpn-kill"> Block internet between tunnels (kill switch)</label>
+          <p class="hint" id="vpn-hint">When your node meets a webhost, all of this computer's traffic goes through it over WireGuard, with a pre-shared key from the ML-KEM handshake. Each tunnel lasts a random 2–6 minutes.</p>
+          <div class="btn-row"><button class="btn btn-gold" id="vpn-install" type="button" hidden>Install VPN helper</button></div>
+          <p class="form-msg" id="vpn-msg" role="status"></p>
+        </section>
+
+        <section class="vpn-panel isp" aria-labelledby="isp-title">
+          <div class="vpn-head">
+            <h3 id="isp-title">What your ISP can see</h3>
+            <label class="sel">Decoy intensity
+              <select id="cover-intensity"><option value="low">Low, about 30 visits an hour</option><option value="medium" selected>Medium, about 120 an hour</option><option value="high">High, about 360 an hour</option></select>
+            </label>
+          </div>
+          <div class="isp-inputs">
+            <label>Your own browsing<input id="isp-real" type="number" min="0" max="2000" step="5" value="30"> pages an hour</label>
+            <label>Target<select id="isp-target"><option value="0.8">80% hidden</option><option value="0.9" selected>90% hidden</option><option value="0.95">95% hidden</option><option value="0.99">99% hidden</option></select></label>
+          </div>
+          <dl class="earn-figs">
+            <div><dt>Visible visits that are decoys</dt><dd id="isp-hiding">–</dd></div>
+            <div><dt>Each real visit hides among</dt><dd id="isp-crowd">–</dd></div>
+            <div><dt>Time inside the system VPN</dt><dd id="isp-vpn">–</dd></div>
+            <div><dt>Decoy data so far</dt><dd id="isp-used">–</dd></div>
+          </dl>
+          <p class="vpn-state" id="isp-need"></p>
+          <p class="hint" id="isp-note">Decoys look like real page visits (the page plus its images, scripts and styles). A real visit made while the system VPN is connected doesn't show up as a site visit at all, only as HTTPS to a webhost's website. Not hidden by this model: that you use Umbra, your total traffic volume and timing, and anything you reveal by logging in to sites.</p>
+        </section>
+
+        <p class="hint wide" id="live-hint">Off: decoy loads are simulated. On: this device really loads one listed site every 15–45 seconds and discards the page.</p>
+
+        <div class="mesh-grid">
+          <div class="span2" id="peers-wrap" hidden>
+            <h3>Peers <span class="muted" id="peer-count"></span></h3>
+            <table class="tbl"><thead><tr><th>Node</th><th>Address</th><th class="num">Height</th><th>Role</th><th>Direction</th></tr></thead><tbody id="t-peers"></tbody></table>
+          </div>
+          <div>
+            <h3>Webhosts</h3>
+            <table class="tbl"><thead><tr><th>Host</th><th>Endpoint</th><th class="num">Peers known</th><th class="num">Encounters</th></tr></thead><tbody id="t-hosts"></tbody></table>
+          </div>
+          <div>
+            <h3>VPN clients</h3>
+            <table class="tbl"><thead><tr><th>Client</th><th>Cover node</th><th>Tunnel</th><th class="num">Sessions</th></tr></thead><tbody id="t-clients"></tbody></table>
+          </div>
+          <div class="span2">
+            <h3>Decoy site list <span class="muted" id="site-count"></span></h3>
+            <ul class="sites" id="sites"></ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- Ledger -->
+      <section class="view" id="view-ledger">
+        <header class="page-head"><h2>Ledger</h2><p class="muted" id="l-meta"></p></header>
+        <div class="ledger">
+          <table class="tbl blocks"><thead><tr><th class="num">Height</th><th>Hash</th><th>Proposer</th><th class="num">Txs</th><th class="num">Age</th></tr></thead><tbody id="t-blocks"></tbody></table>
+          <div class="block-detail" id="block-detail"><p class="muted">Select a block to see its transactions.</p></div>
+        </div>
+      </section>
+
+      <!-- Security -->
+      <section class="view" id="view-security">
+        <header class="page-head"><h2>Security</h2></header>
+        <div class="prose">
+          <p id="sec-warning" class="warn" hidden></p>
+          <dl class="suite" id="suite"></dl>
+          <h3>What protects what</h3>
+          <p>Every transaction and block is signed with ML-DSA, a lattice signature standardised by NIST in FIPS 204. Each VPN tunnel agrees its key with ML-KEM, the FIPS 203 lattice key exchange, so a recording of today's traffic can't be decrypted later by a quantum computer. Tunnel frames are sealed with AES-256-GCM and padded to 1,024 bytes so their size gives nothing away.</p>
+          <p>Your wallet key never touches disk unencrypted. It is sealed with a key stretched from your passphrase by scrypt, and only decrypted in memory while Umbra is open.</p>
+          <h3>Known limits of this build</h3>
+          <ul>
+            <li>On the devnet and preview, the other validators, webhosts and clients are simulated on this machine. On a network, they are real computers. The cryptography on every block and tunnel is real either way.</li>
+            <li>Blocks are final once validators holding more than two thirds of the stake sign them. A validator caught signing two conflicting votes loses 5% of its stake and is removed.</li>
+            <li>Tunnels carry padded test frames, not your system traffic. Routing the operating system through them needs a WireGuard adapter, which is the next step in LAUNCH.md.</li>
+            <li>The cryptography libraries are audited, but this protocol has not been. Get an independent review before holding real value on it.</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast" id="toast" role="status" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>

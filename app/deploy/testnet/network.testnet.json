@@ -1,0 +1,7 @@
+{
+  "mode": "network",
+  "light": true,
+  "genesis": "genesis.json",
+  "seeds": ["seed1.example.org:7447", "seed2.example.org:7447"],
+  "listen": false
+}

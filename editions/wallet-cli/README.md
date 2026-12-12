@@ -1,0 +1,120 @@
+# Umbra wallet (command line)
+
+This is a standalone light wallet for Umbra. It needs no display, no Electron and no app, so it works on servers and over SSH. It can:
+* check your balance,
+* send, stake, unstake and unjail,
+* run a webhost,
+* request test coins,
+* switch on the system-wide VPN.
+
+It verifies every block's validator signatures and checks your balance with a cryptographic proof, the same way the app does.
+
+## Install (once)
+
+You need Node.js 20 or newer (`node -v`).
+
+```bash
+cd umbra-wallet
+npm install
+```
+
+## Point it at your network
+
+Put your network's two files in this folder:
+* `genesis.json`, from your genesis ceremony,
+* `network.json`: copy `network.example.json`, then replace the seed names with your servers.
+
+```bash
+cp /path/to/genesis.json .
+cp network.example.json network.json
+nano network.json
+```
+
+For the local test network on your laptop, use this `network.json`:
+
+```json
+{ "mode": "network", "light": true, "genesis": "genesis.json", "seeds": ["127.0.0.1:7447"], "listen": false }
+```
+
+## Use it
+
+```bash
+./umbra-wallet create                  # new wallet (asks for a passphrase)
+./umbra-wallet balance
+./umbra-wallet faucet                  # test networks only
+./umbra-wallet send umb1... 25
+./umbra-wallet stake 100000
+./umbra-wallet help                    # every command and option
+```
+
+To run it from anywhere as just `umbra-wallet`:
+
+```bash
+npm link            # or: sudo npm link
+umbra-wallet balance
+```
+
+## Which wallet it opens
+
+By default it opens the same wallet as the Umbra app for that network: `~/.config/Umbra/network-<chain id>/founder.keystore.json` on Linux, `~/Library/Application Support/Umbra/…` on macOS.
+
+To use a different wallet, pass a folder:
+
+```bash
+./umbra-wallet balance --data ~/my-wallet
+```
+
+To open a key made with `keygen.js`, copy its `founder.keystore.json` into that folder first. This is how you open your founder wallet:
+
+```bash
+mkdir -p ~/founder-wallet
+cp /path/to/keys/founder/founder.keystore.json ~/founder-wallet/
+./umbra-wallet balance --data ~/founder-wallet
+```
+
+## In scripts
+
+* Set `UMBRA_PASSPHRASE` or pass `--passphrase-file <file>` to skip the prompt.
+* Add `--json` for output a script can read.
+* Add `--no-wait` to return as soon as a transaction is sent.
+
+```bash
+./umbra-wallet balance --json --passphrase-file ~/.umbra-pass
+```
+
+## System-wide VPN
+
+`./umbra-wallet vpn on --kill-switch` routes all traffic through chance tunnels until you press Ctrl+C. It works on Linux and macOS, and needs WireGuard tools plus the helper installed once:
+
+```bash
+sudo bash deploy/vpn/install-helper-linux.sh "$(command -v node)" "$PWD/scripts/vpn-helper.js" "$USER"
+```
+
+(On macOS use `deploy/vpn/install-helper-macos.sh`. If the helper is missing, `vpn on` prints the exact command for your folder.)
+
+### Through webhosts behind Apache2
+
+Webhosts set up with `setup-apache-webhost.sh` look like ordinary HTTPS websites. The wallet's tunnel to them is an HTTPS connection to that site on port 443, and WireGuard travels inside it. You don't need to set anything up for this: the wallet uses these webhosts whenever it meets them.
+
+```bash
+./umbra-wallet webhosts                                      # which webhosts offer a VPN, and which are behind HTTPS
+./umbra-wallet vpn on --kill-switch                          # any VPN webhost, met by chance
+./umbra-wallet vpn on --via wss://host1.example.com/assets/3f9c…   # only that webhost
+./umbra-wallet vpn on --seed wss://host2.example.com/assets/8d1e…  # add an entrance without editing network.json
+```
+
+- With the VPN on, the wallet also connects to webhosts at the address they registered on the chain, so it isn't limited to your seeds.
+- Your links to Umbra nodes (seeds, connected peers, the current webhost) stay outside the tunnel. With the kill switch on, the wallet can still reach the next webhost while everything else is blocked. To your provider those links look like HTTPS visits to the webhosts' websites. Addresses already looked up are remembered, because DNS is blocked between tunnels.
+- When the tunnel moves to another webhost, routes are updated before the old ones are removed, so nothing slips out unprotected during the switch.
+
+`vpn on` shows how each tunnel runs, for example: `connected via peer-3a9f01, inside HTTPS to 203.0.113.7 (looks like a website visit)`.
+
+### Running a webhost behind Apache2
+
+On the webhost server, after `setup-apache-webhost.sh` and starting the node with `--vpn-server 51820` and the `--ws-*` flags it printed, register from the node's own wallet folder:
+
+```bash
+./umbra-wallet register-webhost wss://host1.example.com/assets/3f9c… --vpn-port 51820 --data /path/to/node/data
+```
+
+Registering puts this address on the chain, where anyone can read it. Wallets then find your webhost on their own, but a prober can also learn your secret path. To keep the path private instead, register `host1.example.com:443` and hand out the `wss://` address only in `network.json` files or for `--via`.

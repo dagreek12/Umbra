@@ -1,0 +1,14 @@
+{
+  "name": "umbra-wallet",
+  "version": "0.3.0",
+  "description": "Umbra command-line light wallet: balance, send, stake, faucet and the system-wide VPN, no display needed.",
+  "license": "UNLICENSED",
+  "private": true,
+  "bin": { "umbra-wallet": "scripts/wallet.js" },
+  "scripts": { "start": "node scripts/wallet.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@noble/hashes": "^2.0.0",
+    "@noble/post-quantum": "^0.5.0"
+  }
+}

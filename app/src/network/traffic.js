@@ -1,0 +1,163 @@
+'use strict';
+/**
+ * Network traffic reports, for the website's live map.
+ *
+ * Once a minute each validator or webhost sends a small signed summary of its own
+ * traffic: bytes sent and received on its peer links, VPN tunnel bytes it relayed,
+ * and how many bytes it sent to peers in each country (as the peers declared it
+ * with --region). Nodes that set no region are counted but not placed on the map.
+ *
+ * Privacy: wallets never report, so customers never appear. Regions are
+ * self-declared and country-level. Reports carry no IP addresses.
+ *
+ * Trust: a report is signed by the node's key and tied to its staked wallet the same
+ * way the node proves it in its handshake; reports from wallets that are not staked
+ * validators or webhosts are ignored. Figures are still self-reported: a staked
+ * operator could exaggerate its own numbers, so the map is a picture, not a proof.
+ */
+const C = require('../core/crypto');
+const { canonical, verifySig, PARAMS } = require('../core/chain');
+
+const REPORT_EVERY_MS = 60_000;
+const KEEP_MS = 3 * 60_000; // a node that stops reporting drops off after this
+const MAX_NODES = 2000;
+const HISTORY_POINTS = 1440; // one per minute: 24 hours
+const REGION_RE = /^[A-Z]{2}$/;
+const MAX_BYTES = 1e13;
+
+const b64 = (u8) => Buffer.from(u8).toString('base64');
+const unb64 = (s) => new Uint8Array(Buffer.from(String(s), 'base64'));
+const bodyOf = (r) => ({ v: r.v, chainId: r.chainId, node: r.node, wallet: r.wallet, region: r.region, t: r.t, window: r.window, up: r.up, down: r.down, tunnel: r.tunnel, tunnels: r.tunnels, peers: r.peers, links: r.links });
+const msgOf = (body) => C.hash('umbra-netstat:' + canonical(body));
+
+/** Builds this node's report from the change in its peer-link counters since the last one. */
+class Reporter {
+  constructor({ chainId, p2p, wallet, region, tunnelsOpen = () => 0 }) {
+    Object.assign(this, { chainId, p2p, wallet, region: REGION_RE.test(region || '') ? region : null, tunnelsOpen });
+    this.prev = new Map(); // peer id -> counters at the last report
+    this.last = Date.now();
+    this.walletSig = null;
+  }
+
+  report(now = Date.now()) {
+    const window = Math.max(1, Math.round((now - this.last) / 1000));
+    this.last = now;
+    let up = 0;
+    let down = 0;
+    let tunnel = 0;
+    const links = {};
+    const seen = new Map();
+    for (const p of this.p2p.peers.values()) {
+      const was = this.prev.get(p.id) || { i: 0, o: 0, ti: 0, to: 0, sock: p };
+      const fresh = was.sock !== p; // reconnected: counters restarted
+      const d = { i: p.bytesIn - (fresh ? 0 : was.i), o: p.bytesOut - (fresh ? 0 : was.o), ti: p.tunnelIn - (fresh ? 0 : was.ti), to: p.tunnelOut - (fresh ? 0 : was.to) };
+      up += d.o; down += d.i; tunnel += d.ti + d.to;
+      const cc = p.region || '??';
+      links[cc] = (links[cc] || 0) + d.o;
+      seen.set(p.id, { i: p.bytesIn, o: p.bytesOut, ti: p.tunnelIn, to: p.tunnelOut, sock: p });
+    }
+    this.prev = seen;
+    const body = { v: 1, chainId: this.chainId, node: this.p2p.id, wallet: this.wallet.address, region: this.region, t: now, window, up, down, tunnel, tunnels: this.tunnelsOpen(), peers: this.p2p.peers.size, links };
+    if (!this.walletSig) this.walletSig = b64(C.provider().dsa.sign(this.wallet.secretKey, C.hash('umbra-node-wallet:' + this.p2p.id)));
+    return { ...body, dsaPub: b64(this.p2p.identity.publicKey), walletSig: this.walletSig, sig: b64(C.provider().dsa.sign(this.p2p.identity.secretKey, msgOf(body))) };
+  }
+}
+
+/** Checks a report: shape, both signatures, and that its wallet is a staked operator. */
+function checkReport(r, { chainId, state, now = Date.now() }) {
+  if (!r || typeof r !== 'object' || r.v !== 1 || r.chainId !== chainId) return false;
+  const num = (x) => Number.isFinite(x) && x >= 0 && x <= MAX_BYTES;
+  if (![r.up, r.down, r.tunnel].every(num) || !Number.isInteger(r.tunnels) || r.tunnels < 0 || r.tunnels > 1e6 || !Number.isInteger(r.peers) || r.peers < 0 || r.peers > 10_000) return false;
+  if (!Number.isInteger(r.window) || r.window < 1 || r.window > 900 || !Number.isInteger(r.t) || Math.abs(now - r.t) > 5 * 60_000) return false;
+  if (r.region !== null && !(typeof r.region === 'string' && REGION_RE.test(r.region))) return false;
+  if (!r.links || typeof r.links !== 'object' || Array.isArray(r.links)) return false;
+  const keys = Object.keys(r.links);
+  if (keys.length > 80 || !keys.every((k) => (k === '??' || REGION_RE.test(k)) && num(r.links[k]))) return false;
+  if (typeof r.dsaPub !== 'string' || typeof r.sig !== 'string' || typeof r.walletSig !== 'string' || r.dsaPub.length > 8000 || r.sig.length > 8000 || r.walletSig.length > 8000) return false;
+  // a staked validator or webhost, whose key the chain already knows
+  const walletKey = state.pubkeys.get(r.wallet);
+  if (!walletKey) return false;
+  if (state.stake(r.wallet) < PARAMS.MIN_VALIDATOR_STAKE && !state.webhosts.has(r.wallet)) return false;
+  try {
+    const dsaPub = unb64(r.dsaPub);
+    if (C.addressFromPub(dsaPub) !== r.node) return false;
+    if (!verifySig(C.fromHex(walletKey), C.hash('umbra-node-wallet:' + r.node), unb64(r.walletSig))) return false;
+    return verifySig(dsaPub, msgOf(bodyOf(r)), unb64(r.sig));
+  } catch (_) { return false; }
+}
+
+/** Latest report per node, plus a per-minute history of total throughput. */
+class TrafficBook {
+  constructor() {
+    this.latest = new Map(); // node -> report
+    this.history = []; // {t, bps, tunnelBps, nodes}
+  }
+
+  add(r) {
+    const old = this.latest.get(r.node);
+    if (old && old.t >= r.t) return false;
+    this.latest.set(r.node, bodyOf(r));
+    if (this.latest.size > MAX_NODES) {
+      const oldest = [...this.latest.values()].sort((a, b) => a.t - b.t)[0];
+      this.latest.delete(oldest.node);
+    }
+    return true;
+  }
+
+  _fresh(now) {
+    for (const [k, r] of this.latest) if (now - r.t > KEEP_MS) this.latest.delete(k);
+    return [...this.latest.values()];
+  }
+
+  /** Called once a minute: one point of history. */
+  tick(now = Date.now()) {
+    const rs = this._fresh(now);
+    const bps = rs.reduce((t, r) => t + r.up / r.window, 0);
+    const tunnelBps = rs.reduce((t, r) => t + r.tunnel / 2 / r.window, 0);
+    this.history.push({ t: now, bps: Math.round(bps), tunnelBps: Math.round(tunnelBps), nodes: rs.length });
+    if (this.history.length > HISTORY_POINTS) this.history.splice(0, this.history.length - HISTORY_POINTS);
+  }
+
+  /** What the website's map shows. Bytes are per second, averaged over each node's last minute. */
+  snapshot(now = Date.now()) {
+    const rs = this._fresh(now);
+    const regions = new Map();
+    const links = new Map();
+    let unplaced = 0;
+    let tunnels = 0;
+    for (const r of rs) {
+      tunnels += r.tunnels;
+      if (!r.region) { unplaced++; } else {
+        const g = regions.get(r.region) || { cc: r.region, nodes: 0, upBps: 0, downBps: 0, tunnelBps: 0 };
+        g.nodes++; g.upBps += r.up / r.window; g.downBps += r.down / r.window; g.tunnelBps += r.tunnel / 2 / r.window;
+        regions.set(r.region, g);
+        for (const [cc, bytes] of Object.entries(r.links)) {
+          if (cc === '??' || !bytes) continue;
+          const key = r.region < cc ? r.region + '-' + cc : cc + '-' + r.region; // both directions on one line
+          links.set(key, (links.get(key) || 0) + bytes / r.window);
+        }
+      }
+    }
+    const round = (x) => Math.round(x);
+    const day = this.history.filter((h) => now - h.t <= 24 * 3600_000);
+    return {
+      updated: now,
+      window: 60,
+      totals: {
+        bps: round(rs.reduce((t, r) => t + r.up / r.window, 0)),
+        tunnelBps: round(rs.reduce((t, r) => t + r.tunnel / 2 / r.window, 0)),
+        bytes24h: round(day.reduce((t, h) => t + h.bps * 60, 0)),
+        nodes: rs.length,
+        placed: rs.length - unplaced,
+        unplaced,
+        tunnels,
+      },
+      regions: [...regions.values()].map((g) => ({ ...g, upBps: round(g.upBps), downBps: round(g.downBps), tunnelBps: round(g.tunnelBps) })).sort((a, b) => b.upBps - a.upBps),
+      links: [...links.entries()].map(([k, bps]) => { const [a, b] = k.split('-'); return { a, b, bps: round(bps) }; }).filter((l) => l.bps > 0).sort((x, y) => y.bps - x.bps).slice(0, 300),
+      history: this.history.slice(-120),
+      note: 'Self-reported once a minute by staked validators and webhosts. Wallets never report. Countries are declared by node operators.',
+    };
+  }
+}
+
+module.exports = { Reporter, checkReport, TrafficBook, REPORT_EVERY_MS, REGION_RE };

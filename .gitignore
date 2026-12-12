@@ -1,0 +1,33 @@
+# installed packages and build output
+node_modules/
+dist/
+website/downloads/*.zip
+website/downloads/SHA256SUMS.txt
+website/downloads/Umbra.dmg
+website/downloads/Umbra-Setup.exe
+website/downloads/Umbra.deb
+website/downloads/Umbra.AppImage
+
+# never commit keys, passphrases or chain data
+*.keystore.json
+.v*pass
+.valpass
+*.pass
+keys/
+umbra-data/
+umbra-logs/
+light-node-key.json
+node-key.json
+db/
+
+# a real network's files belong to its operators, not this repository
+/genesis.json
+/network.json
+app/genesis.json
+app/network.json
+
+# editors and systems
+.DS_Store
+*.swp
+.vscode/
+.idea/

@@ -1,0 +1,8 @@
+# HTTPS in front of a node's public API, with an automatic certificate.
+# 1. Point a DNS name (e.g. api.yourdomain.org) at the server.
+# 2. Start the node with:  --api-port 8080 --api-host 127.0.0.1
+# 3. Install Caddy (https://caddyserver.com/docs/install), put this file at /etc/caddy/Caddyfile, then:  sudo systemctl reload caddy
+api.yourdomain.org {
+	reverse_proxy 127.0.0.1:8080
+	header Access-Control-Allow-Origin *
+}

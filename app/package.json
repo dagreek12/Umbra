@@ -1,0 +1,66 @@
+{
+  "name": "umbra",
+  "productName": "Umbra",
+  "version": "0.3.0",
+  "description": "Privacy-first proof-of-stake chain with post-quantum cryptography, cover traffic and encounter-triggered VPN tunnels.",
+  "main": "main.js",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node scripts/selftest.js",
+    "test:network": "node scripts/nettest.js",
+    "test:vpn": "node scripts/vpntest.js",
+    "keygen": "node scripts/keygen.js",
+    "genesis": "node scripts/make-genesis.js",
+    "node": "node scripts/node.js",
+    "dist": "electron-builder",
+    "verify-genesis": "node scripts/verify-genesis.js",
+    "vpn-helper": "node scripts/vpn-helper.js",
+    "wallet": "node scripts/wallet.js"
+  },
+  "dependencies": {
+    "@noble/hashes": "^2.0.0",
+    "@noble/post-quantum": "^0.5.0"
+  },
+  "devDependencies": {
+    "electron": "^39.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "org.umbra.wallet",
+    "productName": "Umbra",
+    "files": [
+      "main.js",
+      "preload.js",
+      "edition.json",
+      "network.json",
+      "genesis.json",
+      "src/**",
+      "renderer/**",
+      "assets/**",
+      "package.json"
+    ],
+    "icon": "assets/icon.png",
+    "mac": {
+      "category": "public.app-category.finance"
+    },
+    "win": {
+      "target": "nsis"
+    },
+    "linux": {
+      "target": "AppImage",
+      "category": "Network"
+    },
+    "extraResources": [
+      {
+        "from": "deploy/vpn",
+        "to": "vpn"
+      },
+      {
+        "from": "scripts/vpn-helper.js",
+        "to": "vpn/vpn-helper.js"
+      }
+    ]
+  }
+}

@@ -1,0 +1,116 @@
+# Umbra (customer app)
+
+This is the app your users download. It differs from your founder app in three ways:
+
+| | Founder app | Customer app (this folder) |
+|---|---|---|
+| Wallet | Your 100,000,000 UMB founder allocation | A new personal wallet for each user |
+| Network | Your devnet (`umbra-devnet-1`) | A preview network on the user's own computer (`umbra-preview-1`) |
+| Coins | Real allocation | 150,000 **test UMB** from a preview faucet, so users can try staking (100k) and running a webhost |
+
+The only file that makes this the customer app is `edition.json` (`{"edition": "customer"}`). Everything else is the same code as the founder app. The customer app keeps its data in a separate folder (`umbra-wallet`), so both apps can be installed on the same computer without clashing.
+
+**Why a preview network?** Computers can't talk to each other on Umbra until the peer-to-peer layer is built. Until then, each customer runs the whole network locally: the chain, staking, webhosts and real post-quantum tunnels, using test coins. The founder allocation on each preview network belongs to a throwaway local faucet key, so your real 100M is never involved.
+
+## Switching customers to the real network
+
+Without network files, the app runs the preview network described above. Once your testnet is running (see [LAUNCH.md](LAUNCH.md)):
+
+1. Put two files in this folder:
+   * `genesis.json`: from the genesis ceremony.
+   * `network.json`: copy `deploy/testnet/network.testnet.json` (or `deploy/mainnet/network.mainnet.json` at launch) and put in your seed servers. It runs the app as a **light wallet** (`"light": true`), which stores only verified headers.
+2. Rebuild the installers with `npm run dist`, or push a new version tag so GitHub builds them.
+
+The new installers:
+* create a wallet,
+* connect to your seed servers,
+* check every header's validator signatures and the wallet balance by Merkle proof.
+
+On the testnet, customers press **Request test UMB** to get coins.
+
+On Linux (.deb) and macOS, the Mesh page has the **System-wide VPN** switch. The first time it's turned on, it installs a small helper with the administrator password, which needs WireGuard tools.
+
+Existing preview wallets aren't affected. Network data is kept in its own folder.
+
+## Command-line wallet
+
+Users without a desktop, such as on servers or over SSH, can use the wallet from a terminal inside this folder:
+
+```bash
+node scripts/wallet.js create              # new wallet
+node scripts/wallet.js balance
+node scripts/wallet.js faucet              # test networks only
+node scripts/wallet.js send umb1… 25
+node scripts/wallet.js stake 100000
+node scripts/wallet.js vpn on --kill-switch   # system VPN until Ctrl+C (Linux/macOS, helper installed)
+```
+
+It reads `network.json` from the current folder and shares the app's wallet folder. Add `--json` for output scripts can read, or `--data <folder>` to use another wallet.
+
+## Webhost pay
+
+Customers sign a receipt automatically each time a tunnel closes. Webhosts are paid from the webhost pool (40% of every block reward) by those receipts. Customer wallets need at least 100 UMB for their receipts to count, a rule set in the genesis.
+
+## Run it from source
+
+```bash
+npm install
+npm test     # 13 checks, including the customer edition
+npm start
+```
+
+**Linux sandbox error:** if `npm start` stops with "chrome-sandbox … owned by root and has mode 4755", run:
+
+```bash
+sudo chown root:root node_modules/electron/dist/chrome-sandbox
+sudo chmod 4755 node_modules/electron/dist/chrome-sandbox
+```
+
+The `.deb` installer sets this up by itself, so your users won't see this error.
+
+## Build the installers
+
+The website's download buttons point at these exact file names:
+
+| Platform | File | Build where |
+|---|---|---|
+| macOS (Apple silicon + Intel) | `Umbra.dmg` | a Mac: `npm run dist:mac` |
+| Windows | `Umbra-Setup.exe` | Windows: `npm run dist:win` |
+| Linux (Ubuntu/Debian) | `Umbra.deb` | Linux: `npm run dist:linux` |
+| Linux (other) | `Umbra.AppImage` | built with the `.deb` |
+
+The installers appear in `dist/`. Each platform has to be built on that platform, so for macOS you need a Mac.
+
+### Easiest: let GitHub build all three
+
+1. Before you set this up, edit `package.json`:
+   * Set `repository` to your repository's address.
+   * Replace `CHANGE-ME@example.com` with your email in both `author` and `linux.maintainer`.
+   * Replace the `homepage` placeholder with your website's address.
+2. Create a GitHub repository and push this folder to it.
+3. Push a version tag:
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+4. GitHub's machines then:
+   * run the tests,
+   * build `Umbra.dmg`, `Umbra-Setup.exe`, `Umbra.deb` and `Umbra.AppImage`,
+   * attach them to a release.
+
+Once that's done, each file is always at
+`https://github.com/OWNER/umbra-app/releases/latest/download/<file>`.
+The website README explains how to point the download buttons there.
+
+### Code signing
+
+These installers are unsigned. Users will see warnings when they open them:
+
+* **macOS:** "Apple could not verify…". The user right-clicks the app and chooses **Open**.
+* **Windows:** SmartScreen shows "Windows protected your PC". The user clicks **More info**, then **Run anyway**.
+
+To remove the warnings, buy a code-signing certificate: an Apple Developer ID ($99 a year) and a Windows code-signing certificate. Then add them as GitHub secrets. electron-builder picks them up automatically.
+
+## Project layout
+
+Same as the founder app. See the code comments in `src/` for the chain, wallet, mesh and crypto.

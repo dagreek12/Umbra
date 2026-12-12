@@ -1,0 +1,96 @@
+'use strict';
+/**
+ * Incremental state tree (genesis.params.stateTree = 2).
+ *
+ * The state is split into 65,536 buckets by the first 16 bits of SHA3-256(key).
+ * Each bucket is a small Merkle tree of its leaves (sorted by key); the bucket roots
+ * are the leaves of a fixed, full 16-level tree whose top is the state root.
+ *
+ * A block only changes a few thousand keys, so only those buckets and their 16-step
+ * paths are rehashed: the cost of a new state root depends on the size of the
+ * block, not on how many accounts exist. The legacy tree rehashed every account.
+ *
+ * Proofs keep the same shape as before: a list of [side, siblingHash] steps from the
+ * leaf (inside its bucket) up to the state root, checked by merkle.verify unchanged.
+ */
+const C = require('./crypto');
+const M = require('./merkle');
+
+const BITS = 16;
+let EMPTY_AT = null; // hash of an empty subtree at each level (computed once crypto is ready)
+function emptyAt(d) {
+  if (!EMPTY_AT) { EMPTY_AT = [M.EMPTY]; for (let i = 1; i <= BITS; i++) EMPTY_AT[i] = M.nodeHash(EMPTY_AT[i - 1], EMPTY_AT[i - 1]); }
+  return EMPTY_AT[d];
+}
+
+const bucketOf = (key) => { const h = C.hash(key); return (h[0] << 8) | h[1]; };
+const nodeKey = (d, i) => d * 65536 + i;
+
+class Tree {
+  /** Copy-on-write: a new tree shares bucket objects with `from` until they change. */
+  constructor(from) {
+    this.buckets = from ? new Map(from.buckets) : new Map(); // bucket -> {keys: sorted [], hashes: Map key->leafHash}
+    this.nodes = from ? new Map(from.nodes) : new Map(); // level*65536+index -> hash (missing = empty)
+  }
+  node(d, i) { const h = this.nodes.get(nodeKey(d, i)); return h === undefined ? emptyAt(d) : h; }
+  get root() { return this.node(BITS, 0); }
+
+  /** changes: Map key -> leafHash, or null to remove. */
+  apply(changes) {
+    const touched = new Map(); // bucket -> new bucket object
+    for (const [key, h] of changes) {
+      const b = bucketOf(key);
+      let nb = touched.get(b);
+      if (!nb) {
+        const old = this.buckets.get(b);
+        nb = old ? { keys: old.keys.slice(), hashes: new Map(old.hashes) } : { keys: [], hashes: new Map() };
+        touched.set(b, nb);
+      }
+      const had = nb.hashes.has(key);
+      if (h === null) {
+        if (had) { nb.hashes.delete(key); nb.keys.splice(sortedIndex(nb.keys, key), 1); }
+      } else {
+        if (!had) nb.keys.splice(sortedIndex(nb.keys, key), 0, key);
+        nb.hashes.set(key, h);
+      }
+    }
+    let dirty = new Set();
+    for (const [b, nb] of touched) {
+      if (nb.keys.length) this.buckets.set(b, nb); else this.buckets.delete(b);
+      const r = nb.keys.length ? M.root(nb.keys.map((k) => nb.hashes.get(k))) : M.EMPTY;
+      if (r === M.EMPTY) this.nodes.delete(nodeKey(0, b)); else this.nodes.set(nodeKey(0, b), r);
+      dirty.add(b);
+    }
+    for (let d = 1; d <= BITS; d++) {
+      const up = new Set();
+      for (const i of dirty) up.add(i >> 1);
+      for (const i of up) {
+        const h = M.nodeHash(this.node(d - 1, 2 * i), this.node(d - 1, 2 * i + 1));
+        if (h === emptyAt(d)) this.nodes.delete(nodeKey(d, i)); else this.nodes.set(nodeKey(d, i), h);
+      }
+      dirty = up;
+    }
+  }
+
+  proof(key) {
+    const b = bucketOf(key);
+    const bk = this.buckets.get(b);
+    if (!bk || !bk.hashes.has(key)) return null;
+    const i = sortedIndex(bk.keys, key);
+    const path = M.proofAt(M.levels(bk.keys.map((k) => bk.hashes.get(k))), i);
+    let idx = b;
+    for (let d = 0; d < BITS; d++) {
+      path.push([idx % 2 ? 'L' : 'R', this.node(d, idx ^ 1)]);
+      idx >>= 1;
+    }
+    return path;
+  }
+}
+
+function sortedIndex(arr, key) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid] < key) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
+module.exports = { Tree, bucketOf, emptyAt };

@@ -1,0 +1,27 @@
+{
+  "chainId": "umbra-testnet-1",
+  "startTime": "2027-01-15T17:00:00Z",
+  "founder": "keys/founder/public.json",
+  "validators": [
+    {
+      "public": "keys/founder/public.json",
+      "webhost": "seed1.example.org:7447"
+    },
+    {
+      "public": "keys/operator2/public.json",
+      "webhost": "seed2.example.org:7447"
+    },
+    {
+      "public": "keys/operator3/public.json"
+    },
+    {
+      "public": "keys/operator4/public.json"
+    }
+  ],
+  "params": {
+    "stakingRewardPercent": 60,
+    "serviceEpoch": 900,
+    "serviceGrace": 90,
+    "receiptMinBalanceUmb": 100
+  }
+}

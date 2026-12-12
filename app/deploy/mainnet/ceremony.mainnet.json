@@ -1,0 +1,41 @@
+{
+  "chainId": "umbra-1",
+  "startTime": "2027-06-01T16:00:00Z",
+  "founder": "keys/founder/public.json",
+  "founderLock": {
+    "amountUmb": 60000000,
+    "vestingBlocks": 7884000
+  },
+  "validators": [
+    {
+      "public": "keys/validator-1/public.json",
+      "webhost": "seed1.yourdomain.org:7447"
+    },
+    {
+      "public": "keys/validator-2/public.json",
+      "webhost": "seed2.yourdomain.org:7447"
+    },
+    {
+      "public": "keys/validator-3/public.json",
+      "webhost": "seed3.yourdomain.org:7447"
+    },
+    {
+      "public": "keys/validator-4/public.json"
+    },
+    {
+      "public": "keys/validator-5/public.json"
+    },
+    {
+      "public": "keys/validator-6/public.json"
+    },
+    {
+      "public": "keys/validator-7/public.json"
+    }
+  ],
+  "params": {
+    "stakingRewardPercent": 60,
+    "serviceEpoch": 900,
+    "serviceGrace": 90,
+    "receiptMinBalanceUmb": 100
+  }
+}

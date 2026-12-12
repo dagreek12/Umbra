@@ -1,0 +1,31 @@
+# Runs the test suites on every push and pull request, with the real post-quantum crypto.
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --omit=dev
+      - name: Self-test (chain, consensus, wallet, VPN helper)
+        run: node scripts/selftest.js
+      - name: Network test (4 validators, light wallet, WebSocket entrance, VPN relay)
+        run: node scripts/nettest.js
+      - name: Apache2 VPN test (CLI wallet through HTTPS webhosts)
+        run: node scripts/vpntest.js
+      - name: Traffic reports for the website map
+        run: node scripts/traffictest.js
+      - name: Build the download packages
+        working-directory: .
+        run: bash scripts/build.sh

@@ -1,0 +1,44 @@
+'use strict';
+/**
+ * IPv4 lookups that remember their answers.
+ *
+ * With the VPN kill switch on, DNS is unreachable between tunnels, but the wallet
+ * still has to reconnect to wss://some-site/... entrances to find the next tunnel.
+ * When a fresh lookup fails, the last good answer for that name is used.
+ * IPv4 only: the VPN keeps Umbra's own links outside the tunnel by IPv4 address, and
+ * all IPv6 goes into the tunnel, so an IPv6 link to a webhost would loop.
+ */
+const dns = require('dns');
+const net = require('net');
+
+const cache = new Map(); // hostname -> address
+const MAX = 1000;
+
+function lookup(hostname, options, cb) {
+  if (typeof options === 'function') { cb = options; options = {}; }
+  const all = !!(options && typeof options === 'object' && options.all);
+  const reply = (err, address) => (all ? cb(err, err ? undefined : [{ address, family: 4 }]) : cb(err, address, 4));
+  if (net.isIPv4(hostname)) return process.nextTick(reply, null, hostname);
+  dns.lookup(hostname, { family: 4 }, (err, address) => {
+    if (!err) {
+      cache.delete(hostname);
+      cache.set(hostname, address);
+      if (cache.size > MAX) cache.delete(cache.keys().next().value);
+      return reply(null, address);
+    }
+    const old = cache.get(hostname);
+    return old ? reply(null, old) : reply(err);
+  });
+}
+
+/** Promise form: hostname or IPv4 -> IPv4. */
+const resolve4 = (host) => new Promise((resolve, reject) => lookup(host, {}, (e, a) => (e ? reject(e) : resolve(a))));
+
+/** Host part of "host:port", "wss://host/path" or a bare host. */
+function hostOf(addr) {
+  if (typeof addr !== 'string' || !addr) return null;
+  if (/^wss?:\/\//.test(addr)) { try { return new URL(addr).hostname; } catch (_) { return null; } }
+  return addr.split(/:(?=\d+$)/)[0] || null;
+}
+
+module.exports = { lookup, resolve4, hostOf };

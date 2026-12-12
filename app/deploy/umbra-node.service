@@ -1,0 +1,30 @@
+# systemd unit for a headless Umbra node.
+# Install:
+#   sudo useradd --system --home /var/lib/umbra --create-home umbra
+#   sudo cp -r <umbra folder> /opt/umbra && cd /opt/umbra && sudo npm install --omit=dev
+#   sudo cp genesis.json /etc/umbra/genesis.json
+#   sudo cp founder.keystore.json /var/lib/umbra/      (your node's wallet, from keygen.js)
+#   echo 'your passphrase' | sudo tee /etc/umbra/passphrase && sudo chmod 600 /etc/umbra/passphrase
+#   sudo chown -R umbra:umbra /var/lib/umbra /etc/umbra
+#   sudo cp deploy/umbra-node.service /etc/systemd/system/ && sudo systemctl enable --now umbra-node
+#   journalctl -u umbra-node -f
+[Unit]
+Description=Umbra node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=umbra
+Group=umbra
+WorkingDirectory=/opt/umbra
+ExecStart=/usr/bin/node scripts/node.js --data /var/lib/umbra --genesis /etc/umbra/genesis.json --port 7447 --passphrase-file /etc/umbra/passphrase --seeds SEED1_HOST:7447,SEED2_HOST:7447
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/umbra
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

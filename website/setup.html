@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set up Umbra</title>
+<meta name="description" content="Install the Umbra desktop app, the command-line wallet, or a validator and webhost, step by step.">
+<meta name="theme-color" content="#ffffff">
+<link rel="icon" type="image/svg+xml" href="assets/logo.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;1,500&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#1b1830;--soft:#45405f;--muted:#6b6588;--line:#e3deef;--tint:#f7f5fb;--tint2:#f1eef8;--gold:#e8b85c;--link:#8a5a00;--violet:#5b4a9e;--code:#1b1830;--serif:"Cormorant Garamond",Georgia,serif;--mono:ui-monospace,"SF Mono",Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html{scroll-behavior:smooth;scroll-padding-top:150px}
+body{margin:0;background:#fff;color:var(--ink);font:17px/1.65 "Instrument Sans",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+h1,h2,h3{font-family:var(--serif);font-weight:500;margin:0;line-height:1.08}
+h1{font-size:clamp(44px,6vw,64px)}
+h2{font-size:clamp(34px,4.4vw,44px)}
+h3{font-size:26px}
+p{margin:0}
+a{color:var(--link)}a:hover{color:var(--ink)}
+:focus-visible{outline:2px solid var(--violet);outline-offset:3px}
+.wrap{max-width:1120px;margin:0 auto;padding:0 24px}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 20px;border-radius:999px;font:600 15px/1 "Instrument Sans",system-ui,sans-serif;text-decoration:none;border:0;cursor:pointer;background:var(--gold);color:#231a05}
+.btn:hover{background:#f0c46c;color:#231a05}
+header{position:sticky;top:0;z-index:10;background:rgba(255,255,255,.92);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+header .wrap{display:flex;align-items:center;justify-content:space-between;gap:20px;height:72px}
+.brand{display:flex;align-items:center;gap:12px;text-decoration:none;color:var(--ink);font:600 30px/1 var(--serif)}
+header nav{display:flex;gap:28px;font-size:15px}
+header nav a{color:var(--soft);text-decoration:none}header nav a:hover,header nav a[aria-current]{color:var(--ink)}
+header nav a[aria-current]{box-shadow:inset 0 -2px 0 var(--gold)}
+@media (max-width:760px){header nav{display:none}}
+
+.intro{padding:72px 0 40px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:48px;align-items:end}
+.intro p{color:var(--soft);font-size:19px;max-width:32em}
+@media (max-width:860px){.intro{grid-template-columns:minmax(0,1fr)}}
+
+/* the three paths: what kind of user you are */
+.paths{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-bottom:12px}
+@media (max-width:860px){.paths{grid-template-columns:minmax(0,1fr)}}
+.path{display:flex;flex-direction:column;gap:8px;padding:24px;border-radius:16px;background:var(--tint);text-decoration:none;color:var(--ink);box-shadow:inset 0 0 0 1px var(--line)}
+.path:hover{box-shadow:inset 0 0 0 1px var(--violet);color:var(--ink)}
+.path b{font:500 26px/1.1 var(--serif)}
+.path span{color:var(--soft);font-size:15px}
+.path em{font-style:normal;font-size:14px;color:var(--link);margin-top:auto;padding-top:6px}
+
+/* OS switcher */
+.ospick{position:sticky;top:72px;z-index:5;background:#fff;border-bottom:1px solid var(--line);padding:12px 0}
+.ospick .wrap{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:15px;color:var(--muted)}
+.seg{display:inline-flex;background:var(--tint2);border-radius:999px;padding:4px}
+.seg button{all:unset;cursor:pointer;padding:8px 16px;border-radius:999px;font-size:15px;color:var(--soft)}
+.seg button[aria-pressed=true]{background:#fff;color:var(--ink);box-shadow:0 0 0 1px var(--line)}
+.seg button:focus-visible{outline:2px solid var(--violet)}
+
+section{padding:72px 0;border-bottom:1px solid var(--line)}
+section .lead{color:var(--soft);max-width:44em;margin:14px 0 8px}
+.meta{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:14px;color:var(--muted);margin-top:6px}
+.meta a{font-weight:600}
+
+/* steps are a real sequence, so they are numbered */
+ol.steps{list-style:none;counter-reset:s;margin:36px 0 0;padding:0;display:flex;flex-direction:column;gap:34px;max-width:860px}
+ol.steps>li{counter-increment:s;position:relative;padding-left:62px}
+ol.steps>li::before{content:counter(s);position:absolute;left:0;top:0;font:500 30px/1 var(--serif);color:var(--violet)}
+@media (max-width:560px){ol.steps>li{padding-left:40px}}
+ol.steps h3{font-size:24px;margin-bottom:6px}
+ol.steps p{color:var(--soft)}
+ol.steps p+p{margin-top:8px}
+.cmd+p,.cmd+.note,.note+p,.cmd+.cmd{margin-top:14px}
+
+.cmd{position:relative;margin:12px 0 0}
+.cmd pre{margin:0;background:var(--code);color:#ece6f5;border-radius:12px;padding:16px 64px 16px 18px;font:14px/1.6 var(--mono);overflow-x:auto;white-space:pre}
+.cmd pre .c{color:#a69fc2}
+.copy{all:unset;position:absolute;top:8px;right:8px;cursor:pointer;font:600 13px/1 "Instrument Sans",system-ui,sans-serif;color:#1b1830;background:#e8b85c;border-radius:999px;padding:8px 12px}
+.copy:hover{background:#f0c46c}
+.copy:focus-visible{outline:2px solid #fff;outline-offset:2px}
+code{font:0.9em var(--mono);background:var(--tint2);padding:1px 6px;border-radius:6px}
+pre code{background:none;padding:0}
+.note{margin-top:12px;padding:14px 18px;border-radius:12px;background:var(--tint);box-shadow:inset 3px 0 0 var(--gold);color:var(--soft);font-size:15px}
+.note.warn{box-shadow:inset 3px 0 0 #c2412d;background:#fdf3f1}
+.note b{color:var(--ink)}
+
+/* troubleshooting */
+.faults{margin-top:28px;display:flex;flex-direction:column;max-width:900px}
+.faults details{border-top:1px solid var(--line)}
+.faults details:last-child{border-bottom:1px solid var(--line)}
+.faults summary{cursor:pointer;list-style:none;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:center;min-height:60px;padding:12px 0}
+.faults summary::-webkit-details-marker{display:none}
+.faults summary::after{content:"+";font-size:24px;color:var(--link)}
+.faults details[open] summary::after{content:"−"}
+.faults summary span{font-size:16px;color:var(--ink)}
+.faults summary code{background:var(--tint2);padding:1px 6px;font-size:14px;color:var(--ink);overflow-wrap:anywhere}
+.faults .fix{padding:0 0 22px;color:var(--soft)}
+.faults .fix p+p,.faults .fix p+.cmd,.faults .fix .cmd+p{margin-top:8px}
+
+footer{background:var(--tint);padding:36px 0;font-size:15px;color:var(--muted)}
+footer .wrap{display:flex;flex-wrap:wrap;gap:16px 28px;justify-content:space-between}
+footer a{color:var(--soft);text-decoration:none}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+@media (max-width:700px){.ospick{position:static}html{scroll-padding-top:84px}}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <a class="brand" href="index.html"><svg width="36" height="36" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="30" fill="#e8b85c" opacity=".22"/><circle cx="32" cy="32" r="21" fill="none" stroke="#e0a73a" stroke-width="2.4"/><circle cx="34" cy="30" r="19" fill="#1f1a3c"/><circle cx="17" cy="47" r="2.6" fill="#e0a73a"/></svg>Umbra</a>
+    <nav aria-label="Main"><a href="index.html">Home</a><a href="index.html#live">Explorer</a><a href="setup.html" aria-current="page">Setup</a><a href="#trouble">Troubleshooting</a></nav>
+    <a class="btn" href="index.html#download">Downloads</a>
+  </div>
+</header>
+
+<main>
+  <div class="wrap intro">
+    <div>
+      <h1>Set up Umbra</h1>
+    </div>
+    <p>Pick what you want to run. Each guide starts from a fresh computer and takes about five minutes. Commands show for your system; switch it below if you're setting up another machine.</p>
+  </div>
+
+  <div class="wrap">
+    <nav class="paths" aria-label="Guides">
+      <a class="path" href="#app"><b>Desktop app</b><span>Wallet, decoy traffic and the system-wide VPN, in a window.</span><em>umbra-app.zip</em></a>
+      <a class="path" href="#cli"><b>Command-line wallet</b><span>The same wallet and VPN over a terminal or SSH, no display needed.</span><em>umbra-wallet.zip</em></a>
+      <a class="path" href="#node"><b>Validator or webhost</b><span>Run the network on a server, optionally hidden behind an Apache2 website.</span><em>umbra-node.zip</em></a>
+    </nav>
+  </div>
+
+  <div class="ospick" role="group" aria-label="Your system">
+    <div class="wrap">Commands for
+      <span class="seg">
+        <button type="button" data-os="linux" aria-pressed="true">Linux</button>
+        <button type="button" data-os="mac" aria-pressed="false">macOS</button>
+        <button type="button" data-os="win" aria-pressed="false">Windows</button>
+      </span>
+      <span id="os-hint"></span>
+    </div>
+  </div>
+
+  <section id="node-js" aria-labelledby="t0">
+    <div class="wrap">
+      <h2 id="t0">First: Node.js</h2>
+      <p class="lead">All three need Node.js 22 or newer. Check what you have with <code>node -v</code>; if it prints v22 or higher, skip this.</p>
+      <div class="cmd" data-os="linux"><pre><code><span class="c"># Ubuntu or Debian</span>
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs unzip
+node -v</code></pre></div>
+      <div class="cmd" data-os="mac"><pre><code><span class="c"># with Homebrew (https://brew.sh); or use the installer from nodejs.org</span>
+brew install node@22
+brew link --overwrite node@22
+node -v</code></pre></div>
+      <div class="cmd" data-os="win"><pre><code><span class="c"># in PowerShell; or use the installer from nodejs.org</span>
+winget install OpenJS.NodeJS.LTS
+node -v</code></pre></div>
+    </div>
+  </section>
+
+  <section id="app" aria-labelledby="t1">
+    <div class="wrap">
+      <h2 id="t1">Desktop app</h2>
+      <p class="lead">A light wallet with decoy traffic, the explorer and the system-wide VPN. It checks blocks itself and stores only a few hundred kilobytes.</p>
+      <div class="meta"><a href="downloads/umbra-app.zip" download>Download umbra-app.zip</a><span>macOS, Windows, Linux</span><span>the system-wide VPN works on Linux and macOS</span></div>
+      <ol class="steps">
+        <li>
+          <h3>Unzip it to a simple folder</h3>
+          <p>Use a folder name without spaces or brackets. Electron can't start from a path like <code>Umbra (2)</code>, and browsers love adding those to repeat downloads.</p>
+          <div class="cmd" data-os="linux mac"><pre><code>cd ~/Downloads
+unzip umbra-app.zip
+cd umbra-app</code></pre></div>
+          <div class="cmd" data-os="win"><pre><code>cd $HOME\Downloads
+Expand-Archive umbra-app.zip -DestinationPath .
+cd umbra-app</code></pre></div>
+        </li>
+        <li>
+          <h3>Install its packages</h3>
+          <p>This downloads Electron and the post-quantum crypto libraries, about 100 MB, once.</p>
+          <div class="cmd"><pre><code>npm install</code></pre></div>
+          <div class="note warn" data-os="linux"><b>Linux only, every time you run npm install:</b> Electron's sandbox helper must belong to root, or the app stops with "The SUID sandbox helper binary was found, but is not configured correctly".
+            <div class="cmd"><pre><code>sudo chown root:root node_modules/electron/dist/chrome-sandbox
+sudo chmod 4755 node_modules/electron/dist/chrome-sandbox</code></pre></div>
+          </div>
+        </li>
+        <li>
+          <h3>Start Umbra</h3>
+          <div class="cmd"><pre><code>npm start</code></pre></div>
+          <p>Choose a passphrase of at least 10 characters. Your wallet is created and encrypted on this computer; nobody can recover it if you forget the passphrase, so write it down.</p>
+        </li>
+        <li>
+          <h3>Join a network</h3>
+          <p>Without network settings the app runs a private preview network with 150,000 test UMB, so you can try everything. To join the testnet, put the network's <code>network.json</code> and <code>genesis.json</code> in Umbra's settings folder, then restart the app.</p>
+          <div class="cmd" data-os="linux"><pre><code>mkdir -p ~/.config/Umbra
+cp network.json genesis.json ~/.config/Umbra/</code></pre></div>
+          <div class="cmd" data-os="mac"><pre><code>mkdir -p ~/Library/Application\ Support/Umbra
+cp network.json genesis.json ~/Library/Application\ Support/Umbra/</code></pre></div>
+          <div class="cmd" data-os="win"><pre><code>mkdir $env:APPDATA\Umbra -Force
+copy network.json, genesis.json $env:APPDATA\Umbra\</code></pre></div>
+          <p>The two files come from whoever runs the network. A minimal <code>network.json</code> looks like this:</p>
+          <div class="cmd"><pre><code>{
+  "mode": "network",
+  "light": true,
+  "genesis": "genesis.json",
+  "seeds": ["wss://host1.example.org/assets/3f9c…", "seed2.example.org:7447"]
+}</code></pre></div>
+        </li>
+        <li>
+          <h3>Turn on the system-wide VPN (Linux and macOS)</h3>
+          <p>On the Mesh page, switch on the VPN. The first time, Umbra asks for your administrator password to install a small helper, the only part that runs as administrator. It also needs WireGuard's tools:</p>
+          <div class="cmd" data-os="linux"><pre><code>sudo apt install -y wireguard-tools</code></pre></div>
+          <div class="cmd" data-os="mac"><pre><code>brew install wireguard-tools</code></pre></div>
+          <p data-os="win">The system-wide VPN isn't available on Windows yet; the wallet, decoy traffic and tunnels all work.</p>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="cli" aria-labelledby="t2">
+    <div class="wrap">
+      <h2 id="t2">Command-line wallet</h2>
+      <p class="lead">Everything the app's wallet does, in a terminal: balance, send, stake, webhost registration and the VPN, including through webhosts hidden behind Apache2.</p>
+      <div class="meta"><a href="downloads/umbra-wallet.zip" download>Download umbra-wallet.zip</a><span>Linux, macOS, servers over SSH</span><span>Windows: run <code>node scripts/wallet.js</code> instead of <code>./umbra-wallet</code></span></div>
+      <ol class="steps">
+        <li>
+          <h3>Unzip and install</h3>
+          <div class="cmd" data-os="linux mac"><pre><code>unzip umbra-wallet.zip
+cd umbra-wallet
+npm install
+chmod +x umbra-wallet       <span class="c"># if it says "Permission denied"</span>
+./umbra-wallet help</code></pre></div>
+          <div class="cmd" data-os="win"><pre><code>Expand-Archive umbra-wallet.zip -DestinationPath .
+cd umbra-wallet
+npm install
+node scripts/wallet.js help</code></pre></div>
+          <p>Don't run the wallet with <code>sudo</code>: it would look for your wallet in root's home folder.</p>
+        </li>
+        <li>
+          <h3>Point it at the network</h3>
+          <p>Put <code>network.json</code> and <code>genesis.json</code> in the <code>umbra-wallet</code> folder (start from <code>network.example.json</code>). On the same server as your validators, the seeds are local:</p>
+          <div class="cmd"><pre><code>{
+  "mode": "network",
+  "light": true,
+  "genesis": "genesis.json",
+  "seeds": ["127.0.0.1:7447", "127.0.0.1:7448"]
+}</code></pre></div>
+        </li>
+        <li>
+          <h3>Create or open a wallet</h3>
+          <div class="cmd"><pre><code>./umbra-wallet create
+./umbra-wallet balance</code></pre></div>
+          <p>To use a keystore you already have, point at the folder that holds its <code>founder.keystore.json</code>:</p>
+          <div class="cmd"><pre><code>./umbra-wallet balance --data /path/to/that/folder</code></pre></div>
+        </li>
+        <li>
+          <h3>Send and check</h3>
+          <div class="cmd"><pre><code>./umbra-wallet send umb1… 250
+./umbra-wallet webhosts          <span class="c"># who offers a VPN, and who hides behind HTTPS</span>
+./umbra-wallet watch             <span class="c"># live blocks; Ctrl+C to stop</span></code></pre></div>
+        </li>
+        <li>
+          <h3>Use the VPN (Linux and macOS)</h3>
+          <p>Install WireGuard's tools and the helper once. <code>vpn on</code> prints the exact helper command for your folder if it's missing.</p>
+          <div class="cmd" data-os="linux"><pre><code>sudo apt install -y wireguard-tools
+sudo bash deploy/vpn/install-helper-linux.sh "$(command -v node)" "$PWD/scripts/vpn-helper.js" "$USER"</code></pre></div>
+          <div class="cmd" data-os="mac"><pre><code>brew install wireguard-tools
+sudo bash deploy/vpn/install-helper-macos.sh "$(command -v node)" "$PWD/scripts/vpn-helper.js" "$USER"</code></pre></div>
+          <div class="cmd" data-os="linux mac"><pre><code>./umbra-wallet vpn on --kill-switch
+./umbra-wallet vpn on --via wss://host1.example.org/assets/3f9c…   <span class="c"># only that webhost</span></code></pre></div>
+          <p>Through a webhost behind Apache2, the tunnel is an HTTPS connection to its website, with WireGuard inside. With the kill switch on, everything is blocked between tunnels except the wallet's links to Umbra nodes.</p>
+          <p data-os="win">The system-wide VPN isn't available on Windows yet.</p>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="node" aria-labelledby="t3">
+    <div class="wrap">
+      <h2 id="t3">Validator or webhost</h2>
+      <p class="lead">For servers: Ubuntu 22.04 or newer, 2 CPU cores and 2 GB of memory per validator (4 cores for headroom), and a fixed IP. Validators need 100,000 UMB staked; webhosts are validators that also carry tunnels.</p>
+      <div class="meta"><a href="downloads/umbra-node.zip" download>Download umbra-node.zip</a><span>runs headless, no display</span><span>full guide: <code>LAUNCH.md</code> in the kit</span></div>
+      <ol class="steps">
+        <li>
+          <h3>Unzip and install on the server</h3>
+          <div class="cmd" data-os="linux mac"><pre><code>scp umbra-node.zip you@your-server:~/     <span class="c"># from your computer</span>
+ssh you@your-server
+unzip umbra-node.zip &amp;&amp; cd umbra-node
+npm install --omit=dev                     <span class="c"># skips Electron; servers don't need it</span></code></pre></div>
+          <div class="cmd" data-os="win"><pre><code><span class="c"># from PowerShell on your computer</span>
+scp umbra-node.zip you@your-server:~/
+ssh you@your-server
+<span class="c"># then on the server:</span>
+unzip umbra-node.zip &amp;&amp; cd umbra-node
+npm install --omit=dev</code></pre></div>
+        </li>
+        <li>
+          <h3>Make the validator's key</h3>
+          <p>Each operator makes their own key and sends only <code>public.json</code> to whoever builds the genesis. The keystore stays on the server; never share it.</p>
+          <div class="cmd"><pre><code>node scripts/keygen.js --out ~/umbra-data/validator-1</code></pre></div>
+        </li>
+        <li>
+          <h3>Start it</h3>
+          <p>With the network's <code>genesis.json</code> in place:</p>
+          <div class="cmd"><pre><code>node scripts/node.js --data ~/umbra-data/validator-1 --genesis genesis.json \
+     --port 7447 --seeds seed1.example.org:7447,seed2.example.org:7447</code></pre></div>
+          <p>Add <code>--region DE</code> (your server's two-letter country code) to place this node on the website's traffic map. It's optional, and only the country is shown.</p>
+          <p>For a small testnet with several validators on one server, <code>deploy/testnet/start-validators.sh</code> finds the keys, genesis and passphrase files (<code>~/.v1pass</code> … <code>~/.v4pass</code>) and runs them all: <code>start</code>, <code>stop</code>, <code>restart</code>, <code>status</code>, <code>find</code>. For a production server, use the systemd unit in <code>deploy/umbra-node.service</code>.</p>
+        </li>
+        <li>
+          <h3>Hide a webhost behind Apache2 (recommended)</h3>
+          <p>You need a domain pointing at the server. The script installs Apache2 and a free certificate, serves a normal website, and forwards only a secret path to Umbra:</p>
+          <div class="cmd"><pre><code>sudo apt install -y wireguard-tools
+sudo bash deploy/apache/setup-apache-webhost.sh host1.example.org you@example.org</code></pre></div>
+          <p>Add the flags it prints to the node, plus <code>--vpn-server 51820</code>, then register from the node's wallet folder:</p>
+          <div class="cmd"><pre><code>./umbra-wallet register-webhost wss://host1.example.org/assets/3f9c… --vpn-port 51820 --data ~/umbra-data/validator-1</code></pre></div>
+          <div class="note">A registered address is public on the chain: wallets find your webhost by themselves, but so can a prober. To keep the secret path private, register <code>host1.example.org:443</code> and share the <code>wss://</code> address only in <code>network.json</code> or for <code>--via</code>.</div>
+        </li>
+        <li>
+          <h3>Feed this website's explorer (optional)</h3>
+          <p>Add <code>--api-port 8080 --api-host 127.0.0.1</code> to one node, put it behind HTTPS with the included <code>deploy/Caddyfile</code>, and set <code>API_URL</code> near the bottom of this site's <code>index.html</code> to that address. A website served over HTTPS can only read an HTTPS API.</p>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section id="trouble" aria-labelledby="t4" style="border-bottom:0">
+    <div class="wrap">
+      <h2 id="t4">If something goes wrong</h2>
+      <p class="lead">The error messages people meet most, and what fixes them.</p>
+      <div class="faults">
+        <details><summary><span><code>The SUID sandbox helper binary was found, but is not configured correctly</code></span></summary>
+          <div class="fix"><p>Linux, desktop app. Run these in the app's folder after every <code>npm install</code>:</p>
+            <div class="cmd"><pre><code>sudo chown root:root node_modules/electron/dist/chrome-sandbox
+sudo chmod 4755 node_modules/electron/dist/chrome-sandbox</code></pre></div></div></details>
+        <details><summary><span><code>execvp</code> fails, or the app won't start from a folder like <code>Umbra (3)</code></span></summary>
+          <div class="fix"><p>Rename the folder so its path has no spaces or brackets, for example <code>mv "Umbra (3)" umbra3</code>. Installed packages keep working after a rename.</p></div></details>
+        <details><summary><span><code>-bash: ./umbra-wallet: Permission denied</code></span></summary>
+          <div class="fix"><p>The unzip tool dropped the "executable" setting. Run <code>chmod +x umbra-wallet</code> once, or use <code>node scripts/wallet.js</code>. Don't use <code>sudo</code>.</p></div></details>
+        <details><summary><span><code>secretKey expected length 4032</code> or <code>EBADENGINE</code></span></summary>
+          <div class="fix"><p>Node.js is too old. Install Node.js 22 (see the first step on this page), then run <code>npm install</code> again.</p></div></details>
+        <details><summary><span><code>timed out connecting to any node</code></span></summary>
+          <div class="fix"><p>No seed in <code>network.json</code> answered. Check the validators are running (<code>start-validators.sh status</code> on a testnet server), that the seed addresses and ports are right, and that the server's firewall allows the port, for example <code>sudo ufw allow 7447/tcp</code>.</p></div></details>
+        <details><summary><span><code>no wallet in …/network-umbra-…</code></span></summary>
+          <div class="fix"><p>The wallet looks in its default folder. Make one with <code>create</code>, or point <code>--data</code> at the folder that holds your <code>founder.keystore.json</code>.</p></div></details>
+        <details><summary><span><code>stored chain belongs to a different genesis</code></span></summary>
+          <div class="fix"><p>The folder holds a chain from another <code>genesis.json</code>. Use the genesis the network actually runs (operators compare its hash), or a fresh data folder.</p></div></details>
+        <details><summary><span>The passphrase doesn't unlock the wallet</span></summary>
+          <div class="fix"><p>Each keystore has its own passphrase: a founder key and a validator key usually differ. Check which file you're opening with <code>./umbra-wallet address --data &lt;folder&gt;</code>. A lost passphrase can't be recovered; make a new key.</p></div></details>
+        <details><summary><span>The app shows 150,000 UMB, or 0</span></summary>
+          <div class="fix"><p>150,000 test UMB means no <code>network.json</code> was found, so the app is on its private preview network (step 4 of the app guide). 0 on a real network means this wallet isn't the one holding coins: compare its address with the one you expected.</p></div></details>
+        <details><summary><span><code>the VPN helper is not installed</code></span></summary>
+          <div class="fix"><p>Install WireGuard's tools and the helper once (step 5 of the wallet guide). After updating Umbra, run the install command again so the helper is updated too.</p></div></details>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap"><span>Umbra · preview release</span><span><a href="index.html">Home</a> &nbsp; <a href="index.html#download">Downloads</a> &nbsp; <a href="downloads/SHA256SUMS.txt">Checksums</a></span></div>
+</footer>
+
+<script>
+(() => {
+  const plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
+  const guess = /Mac/i.test(plat) ? 'mac' : /Win/i.test(plat) ? 'win' : 'linux';
+  let saved = null;
+  try { saved = localStorage.getItem('umbra-os'); } catch (_) { /* no storage */ }
+  const show = (os) => {
+    document.querySelectorAll('[data-os]').forEach((el) => {
+      if (el.tagName === 'BUTTON') el.setAttribute('aria-pressed', String(el.dataset.os === os));
+      else el.hidden = !el.dataset.os.split(' ').includes(os);
+    });
+    document.getElementById('os-hint').textContent = os === guess ? '' : '(not this computer)';
+    try { localStorage.setItem('umbra-os', os); } catch (_) { /* fine */ }
+  };
+  document.querySelectorAll('.seg button').forEach((b) => b.addEventListener('click', () => show(b.dataset.os)));
+  show(saved || guess);
+
+  // copy buttons on every command block (comments are left out of what's copied)
+  document.querySelectorAll('.cmd pre').forEach((pre) => {
+    const b = document.createElement('button');
+    b.className = 'copy'; b.type = 'button'; b.textContent = 'Copy';
+    b.setAttribute('aria-label', 'Copy these commands');
+    b.addEventListener('click', async () => {
+      const clone = pre.cloneNode(true);
+      clone.querySelectorAll('.c').forEach((c) => c.remove());
+      const text = clone.textContent.split('\n').map((l) => l.replace(/\s+$/, '')).join('\n').trim();
+      try { await navigator.clipboard.writeText(text); b.textContent = 'Copied'; } catch (_) { b.textContent = 'Select and copy'; }
+      setTimeout(() => { b.textContent = 'Copy'; }, 1600);
+    });
+    pre.parentNode.appendChild(b);
+  });
+})();
+</script>
+</body>
+</html>

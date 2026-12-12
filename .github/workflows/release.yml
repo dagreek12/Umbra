@@ -1,0 +1,40 @@
+# Builds the macOS, Windows and Linux installers on GitHub's machines and
+# attaches them to a GitHub Release (Umbra.dmg, Umbra-Setup.exe, Umbra.deb, Umbra.AppImage:
+# the names the website looks for in downloads/). Trigger it by pushing a version tag:
+#   git tag v0.1.0 && git push origin v0.1.0
+name: Release installers
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Assemble the desktop app from app/ and editions/customer/
+        run: bash scripts/build.sh --no-zip
+        shell: bash
+      - run: npm install
+        working-directory: dist/umbra-app
+      - run: npm test
+        working-directory: dist/umbra-app
+      - name: Build and publish installers
+        working-directory: dist/umbra-app
+        run: npx electron-builder --publish always
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # No code-signing certificate yet: build unsigned installers.
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"

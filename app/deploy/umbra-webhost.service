@@ -1,0 +1,18 @@
+# systemd unit for a WEBHOST node that also offers the system-wide VPN.
+# Differences from umbra-node.service: runs as root (WireGuard + NAT need it) and adds --vpn-server.
+# Server needs:  sudo apt install wireguard-tools iptables
+# Disguised (recommended): run deploy/apache/setup-apache-webhost.sh first, then keep the --ws-* flags below
+# with the values it prints. VPN traffic then rides inside HTTPS on 443 and UDP 51820 can stay closed.
+[Unit]
+Description=Umbra webhost node (with system VPN)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/umbra
+ExecStart=/usr/bin/node scripts/node.js --data /var/lib/umbra --genesis /etc/umbra/genesis.json --port 7447 --passphrase-file /etc/umbra/passphrase --vpn-server 51820 --ws-listen 127.0.0.1:7443 --ws-path /assets/YOUR_SECRET --public-url wss://YOUR_DOMAIN/assets/YOUR_SECRET --seeds SEED1_HOST:7447,SEED2_HOST:7447
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

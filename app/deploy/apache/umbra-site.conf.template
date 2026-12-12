@@ -1,0 +1,27 @@
+# Apache2 site for an Umbra webhost: a normal website, plus one hidden entrance.
+# Placeholders are filled in by setup-apache-webhost.sh: @DOMAIN@, @SECRET@, @WSPORT@, @WEBROOT@
+<VirtualHost *:80>
+    ServerName @DOMAIN@
+    DocumentRoot @WEBROOT@
+
+    <Directory @WEBROOT@>
+        Options -Indexes
+        AllowOverride None
+        Require all granted
+    </Directory>
+
+    # Umbra: only WebSocket upgrades on the secret path go to the local node.
+    # Anything else on that path (a plain visit, a probe) gets the site's normal 404.
+    RewriteEngine On
+    RewriteCond %{HTTP:Upgrade} =websocket [NC]
+    RewriteRule ^/@SECRET@(/.*)?$ ws://127.0.0.1:@WSPORT@/@SECRET@$1 [P,L]
+    ProxyPreserveHost On
+    ProxyTimeout 3600
+
+    # No logs of Umbra users: requests to the secret path are not written to the access log.
+    SetEnvIf Request_URI "^/@SECRET@" umbra_nolog
+    ErrorLog ${APACHE_LOG_DIR}/@DOMAIN@-error.log
+    CustomLog ${APACHE_LOG_DIR}/@DOMAIN@-access.log combined env=!umbra_nolog
+
+    Header always set X-Content-Type-Options "nosniff"
+</VirtualHost>

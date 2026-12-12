@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Umbra">
+  <defs>
+    <radialGradient id="corona" cx="50%" cy="50%" r="50%">
+      <stop offset="62%" stop-color="#E8B85C" stop-opacity="0"/>
+      <stop offset="74%" stop-color="#F5D48C" stop-opacity="0.95"/>
+      <stop offset="82%" stop-color="#E8B85C" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#E8B85C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="disk" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2E2852"/>
+      <stop offset="1" stop-color="#110F22"/>
+    </linearGradient>
+    <clipPath id="moon"><circle cx="136" cy="120" r="74"/></clipPath>
+  </defs>
+  <!-- corona -->
+  <circle cx="128" cy="128" r="116" fill="url(#corona)"/>
+  <!-- sun limb -->
+  <circle cx="128" cy="128" r="82" fill="none" stroke="#F5D48C" stroke-width="5"/>
+  <!-- occluding disk (the umbra), offset to leave a diamond-ring crescent -->
+  <circle cx="136" cy="120" r="74" fill="url(#disk)"/>
+  <!-- lattice: hint of the lattice-based cryptography inside the shadow -->
+  <g clip-path="url(#moon)" fill="#A99BD6" opacity="0.42">
+    <g id="row">
+      <circle cx="80" cy="0" r="3"/><circle cx="104" cy="0" r="3"/><circle cx="128" cy="0" r="3"/>
+      <circle cx="152" cy="0" r="3"/><circle cx="176" cy="0" r="3"/><circle cx="200" cy="0" r="3"/>
+    </g>
+    <use href="#row" y="72"/><use href="#row" x="12" y="93"/><use href="#row" y="114"/>
+    <use href="#row" x="12" y="135"/><use href="#row" y="156"/><use href="#row" x="12" y="177"/>
+  </g>
+  <g clip-path="url(#moon)" stroke="#A99BD6" stroke-width="1.2" opacity="0.28" fill="none">
+    <path d="M80 114 L92 135 L104 114 L116 135 L128 114 L140 135 L152 114 L164 135 L176 114 L188 135 L200 114"/>
+    <path d="M80 156 L92 135 M104 156 L116 135 M128 156 L140 135 M152 156 L164 135 M176 156 L188 135"/>
+  </g>
+  <!-- diamond-ring flare where the light escapes -->
+  <circle cx="70" cy="186" r="7" fill="#FFF1C9"/>
+  <circle cx="70" cy="186" r="15" fill="#F5D48C" opacity="0.25"/>
+</svg>
