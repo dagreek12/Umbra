@@ -95,9 +95,15 @@ function cpuOf(pid) { // user+system seconds of a process and its threads
   // offer the load in waves, one nonce level at a time, so senders' order is kept
   // each sender talks to one node, as a wallet would; the network spreads it from there
   const entry = [...client.peers.values()];
+  // --rate <tx/s>: offer the load at a steady rate, as many wallets would (0 = all at once)
+  const RATE = +(args.rate || 0);
   for (let n = 0; n < PER; n++) {
-    load.slice(n * SENDERS, (n + 1) * SENDERS).forEach((tx, i) => entry[i % entry.length].send('gossip', { kind: 'tx', body: tx }));
-    await sleep(50);
+    const wave = load.slice(n * SENDERS, (n + 1) * SENDERS);
+    for (let j = 0; j < wave.length; j += 100) {
+      wave.slice(j, j + 100).forEach((tx, i) => entry[(j + i) % entry.length].send('gossip', { kind: 'tx', body: tx }));
+      if (RATE) { const due = start + ((n * SENDERS + j + 100) / RATE) * 1000; if (due > Date.now()) await sleep(due - Date.now()); }
+    }
+    if (!RATE) await sleep(50);
   }
   let included = 0; let firstAt = null; let lastAt = null; let h = h0;
   const target = load.length;
@@ -109,13 +115,23 @@ function cpuOf(pid) { // user+system seconds of a process and its threads
       for (const b of blocks) { if (b.txCount) { included += b.txCount; if (!firstAt) firstAt = b.timestamp - BLOCK_MS; lastAt = b.timestamp; } h = Math.max(h, b.height); }
     }
   }
+  if (args.verbose) {
+    const bl = (await api(0, '/api/blocks?limit=50')).filter((b) => b.height > h0).sort((x, y) => x.height - y.height);
+    console.log('blocks: ' + bl.map((b, i) => `#${b.height} ${b.txCount} tx${i ? ` +${((b.timestamp - bl[i - 1].timestamp) / 1000).toFixed(1)}s` : ''}`).join(', '));
+    console.log('load generator CPU: ' + (process.cpuUsage().user / 1e6).toFixed(1) + ' s user');
+  }
   const after = await Promise.all(ops.map((_, i) => status(i)));
   const cpu1 = procs.map((p) => cpuOf(p.pid));
   const secs = Math.max(0.001, (lastAt - firstAt) / 1000);
   const rx = after.map((s, i) => (s.node.bytesIn - before[i].node.bytesIn) / included);
   const cpu = cpu1.map((c, i) => ((c - cpu0[i]) * 1000) / included);
+  // steady state: the full blocks in the middle of the run (the first and last are partly empty)
+  const bl = (await api(0, '/api/blocks?limit=50')).filter((b) => b.height > h0 && b.txCount).sort((x, y) => x.height - y.height);
+  const mid = bl.slice(1, -1);
+  const steadyTps = mid.length ? Math.round(mid.reduce((t, b) => t + b.txCount, 0) / ((mid[mid.length - 1].timestamp - bl[0].timestamp) / 1000)) : null;
   const result = {
-    crypto: P.name, validators: V, transfers: target, included, seconds: +secs.toFixed(1), tps: Math.round(included / secs),
+    crypto: P.name, validators: V, transfers: target, included, seconds: +secs.toFixed(1), tps: Math.round(included / secs), steadyTps,
+    avgBlockSec: mid.length ? +(((mid[mid.length - 1].timestamp - bl[0].timestamp) / mid.length) / 1000).toFixed(2) : null,
     bytesReceivedPerTxPerNode: Math.round(rx.reduce((a, b) => a + b, 0) / V), txJsonBytes: Math.round(bytesPerTx),
     cpuMsPerTxPerNode: +(cpu.reduce((a, b) => a + b, 0) / V).toFixed(2), blocks: after[0].height - h0,
   };

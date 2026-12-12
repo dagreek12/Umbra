@@ -26,6 +26,7 @@ const nodeCrypto = require('crypto');
 const C = require('./crypto');
 const M = require('./merkle');
 const { Tree } = require('./state-tree');
+const { encodeTx } = require('./txcodec');
 
 const DECIMALS = 1_000_000; // 1 UMB = 1,000,000 micro-UMB (integers stay < 2^53)
 const UMB = (n) => Math.round(n * DECIMALS);
@@ -63,7 +64,8 @@ const DEFAULT_LIVENESS = Object.freeze({
   maxReceiptsPerClaim: 20,
 });
 const DEFAULT_PARAMS = DEFAULT_LIVENESS;
-// About 3,400 transfers: ~850/s at one block every 4 s, ~3 MB/s per validator.
+// Measured in binary transaction size: about 4,900 transfers, ~1,200/s at one block every
+// 4 s, ~4 MB/s per validator.
 const MAX_BLOCK_TX_BYTES = 16 * 1024 * 1024;
 const EARLY_MAX = 5000; // txs held because an earlier nonce from the same sender hasn't arrived yet
 const EARLY_TTL_MS = 60_000;
@@ -447,13 +449,19 @@ function checkEvidence(state, chainId, ev, height) {
 
 const WG_KEY_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$/; // 32-byte base64 WireGuard public key
 
-function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS) {
+/**
+ * allowPruned: the transaction comes from a finalized block whose commit has already been
+ * checked, and its signature may have been removed to save space (see storage/blockstore).
+ * Never set for new proposals or the mempool.
+ */
+function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = false) {
   // Every check comes before any change to `state`: a tx that throws leaves it untouched.
   const id = txId(tx);
   if (tx.id && tx.id !== id) throw new Error('tx id mismatch');
   if (tx.v !== undefined && tx.v !== TX_VERSION) throw new Error('unknown tx version');
   const v2 = tx.v === TX_VERSION;
-  if (typeof tx.sig !== 'string' || (!v2 && typeof tx.pubKey !== 'string')) throw new Error('unsigned tx');
+  const pruned = tx.sig === undefined && allowPruned;
+  if ((!pruned && typeof tx.sig !== 'string') || (!v2 && typeof tx.pubKey !== 'string')) throw new Error('unsigned tx');
   if (tx.chainId !== chainId) throw new Error('tx for another chain');
   if (!ADDR_RE.test(tx.from)) throw new Error('bad sender');
   // room for post-quantum keys and signatures carried in data: a webhost's ML-KEM key is
@@ -473,7 +481,7 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS) {
     pub = C.fromHex(pubHex);
   }
   const ok = TX_SIG_OK.get(tx);
-  if (!(ok && ok.id === id && ok.sig === tx.sig && ok.pubHex === pubHex)) {
+  if (!pruned && !(ok && ok.id === id && ok.sig === tx.sig && ok.pubHex === pubHex)) {
     if (!verifySig(pub, C.fromHex(id), decodeBin(tx.sig, v2))) throw new Error('bad signature');
     TX_SIG_OK.set(tx, { id, sig: tx.sig, pubHex }); // same contents, signature and key: skip next time
   }
@@ -585,8 +593,14 @@ function signTx(unsigned, keypair, chainId, { withPubKey = true } = {}) {
   tx.id = id;
   return tx;
 }
+// A transaction's size for the block limit: its binary size, the bytes that actually travel
+// between nodes (txcodec), or its JSON size if it has no binary form (older formats).
 const TX_SIZE = new WeakMap();
-const txBytes = (tx) => { let n = TX_SIZE.get(tx); if (n === undefined) { n = JSON.stringify(tx).length; TX_SIZE.set(tx, n); } return n; };
+const txBytes = (tx) => {
+  let n = TX_SIZE.get(tx);
+  if (n === undefined) { const b = encodeTx(tx); n = b ? b.length : JSON.stringify(tx).length; TX_SIZE.set(tx, n); }
+  return n;
+};
 
 /* ------------------------------------------------------------------ PoS */
 function selectProposer(state, prevHash, height, round = 0) {
@@ -702,7 +716,7 @@ class Chain {
   validatorPub(addr) { return this.state.pubkeys.get(addr); }
 
   /** Run a block against a copy of state. */
-  _execute(block, base) {
+  _execute(block, base, allowPruned = false) {
     const s = base.clone();
     const h = block.height;
     const P = this.params;
@@ -716,7 +730,7 @@ class Chain {
       for (const a of this.prevVals.stakes.keys()) if (!signed.has(a) && !s.jailed.has(a)) s.missed.set(a, (s.missed.get(a) || 0) + 1);
     }
     let fees = 0;
-    for (const tx of block.txs) fees += applyTx(s, tx, h, this.chainId, this.params);
+    for (const tx of block.txs) fees += applyTx(s, tx, h, this.chainId, this.params, allowPruned);
     const reward = Math.min(PARAMS.BLOCK_REWARD, s.bal(RESERVE_ADDRESS));
     const toStaking = Math.floor(reward * P.stakingRewardPercent / 100);
     const toPool = reward - toStaking;
@@ -804,7 +818,7 @@ class Chain {
     return block;
   }
 
-  validateProposal(block, { now = Date.now(), checkClock = true } = {}) {
+  validateProposal(block, { now = Date.now(), checkClock = true, allowPruned = false } = {}) {
     // The same block is usually validated twice (when it is proposed and when it is
     // committed). Executing it again on the same base state gives the same result.
     const memo = this._validated;
@@ -817,7 +831,9 @@ class Chain {
     if (block.chainId !== this.chainId) throw new Error('wrong chain');
     if (!Number.isInteger(block.round) || block.round < 0) throw new Error('bad round');
     if (!Array.isArray(block.txs) || block.txs.length > PARAMS.MAX_TXS_PER_BLOCK) throw new Error('bad tx list');
-    if (JSON.stringify(block.txs).length > MAX_BLOCK_TX_BYTES + 4096) throw new Error('block too large');
+    let size = 0;
+    for (const t of block.txs) { if (!t || typeof t !== 'object') throw new Error('bad tx list'); size += txBytes(t); }
+    if (size > MAX_BLOCK_TX_BYTES) throw new Error('block too large'); // same measure the proposer used
     if (blockHash(block) !== block.hash) throw new Error('block hash mismatch');
     if (txRootOf(block.txs) !== block.txRoot || block.txCount !== block.txs.length) throw new Error('txRoot mismatch');
     if (block.proposer !== this.expectedProposer(block.round)) throw new Error('wrong proposer for slot');
@@ -830,7 +846,7 @@ class Chain {
       if (!this.prevVals) throw new Error('previous validator set unknown');
       checkCommit(this.prevVals, this.chainId, block.height - 1, this.state.lastHash, block.lastCommit);
     } else if (block.lastCommit) throw new Error('first block has no previous commit');
-    const res = this._execute(block, this.state);
+    const res = this._execute(block, this.state, allowPruned === true);
     if (res.state.root() !== block.stateRoot) throw new Error('stateRoot mismatch');
     if (res.state.valHash() !== block.valHash) throw new Error('valHash mismatch');
     if (res.state.totalSupply() !== PARAMS.TOTAL_SUPPLY) throw new Error('supply invariant broken');
@@ -842,8 +858,14 @@ class Chain {
 
   /** Validate + commit a block. `persist:false` is used when replaying blocks already in the store. */
   addBlock(block, opts = {}) {
-    const res = this.validateProposal(block, { checkClock: false, ...opts });
-    this.verifyCommit(block);
+    // A finalized block whose transaction signatures were removed (old blocks, see
+    // storage/blockstore) is accepted on the strength of its commit: more than 2/3 of stake
+    // signed this exact block, after checking every signature. So the commit is checked
+    // first, and only then are the transactions run without their signatures.
+    const pruned = Array.isArray(block.txs) && block.txs.some((t) => t && t.sig === undefined);
+    if (pruned) this.verifyCommit(block);
+    const res = this.validateProposal(block, { checkClock: false, ...opts, allowPruned: pruned });
+    if (!pruned) this.verifyCommit(block);
     if (res.state.valHash() !== this.state.valHash()) block.vals = res.state.validators().map(([a, st]) => [a, st, res.state.pubkeys.get(a)]);
     else delete block.vals;
     if (opts.persist !== false) this.store.append(block);
@@ -974,4 +996,5 @@ module.exports = {
   Chain, State, MemoryStore, PARAMS, DEFAULT_LIVENESS, DEFAULT_PARAMS, signReceipt, verifyReceipt, epochOf, DECIMALS, UMB, RESERVE_ADDRESS, ADDR_RE, WG_KEY_RE,
   signTx, txId, txBytes, verifySig, markVerified, txSigInputs, TX_VERSION, MAX_BLOCK_TX_BYTES, blockHash, headerOf, txRootOf, canonical, selectProposer, validateUrl,
   voteBytes, signVote, verifyVote, checkEvidence, checkCommit, isQuorum, valHashOf, valSetFromList, verifyStateProof,
+  __applyTx: applyTx, // for benchmarks
 };

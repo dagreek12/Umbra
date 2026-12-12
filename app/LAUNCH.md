@@ -146,27 +146,40 @@ Each validator and webhost sends a signed traffic summary once a minute: bytes s
 
 ## Throughput
 
-Measured with `tools/loadtest.js`: 4 validators as separate processes, real ML-DSA-65 and ML-KEM-768, each transfer entering the network at one node like a wallet's would. All four validators and the load generator shared one 2-core machine, so these are lower bounds for real servers.
+Measured with `tools/loadtest.js`, using real ML-DSA-65 and ML-KEM-768 with each transfer entering the network at one node, as a wallet's would. Everything ran on one 2-core test machine, load generator included.
 
 | | Before the rework | Now |
 |---|---|---|
-| Transfers per second (2-core test machine) | 141 | **574** |
-| Bytes each validator receives per transfer | 18,818 | **5,457** |
-| CPU per transfer per validator | 1.32 ms | **0.67 ms** |
+| One validator, full blocks (steady state) | 141 | **1,238 transfers/s** |
+| One validator, 30,000 transfers start to finish | — | **1,071 transfers/s** |
+| Four validators sharing the 2 cores | 141 | **598 transfers/s** (CPU-bound on the test machine) |
+| CPU per transfer per validator | 1.32 ms | **0.59–0.74 ms** |
+| Bytes each validator receives per transfer | 18,818 | **~4,900–5,700** |
 | Block limit | 4 MB, 2,000 transactions | **16 MB, 10,000 transactions** |
-| Ceiling set by the block limit (4 s blocks) | ~220/s | **~850/s** |
+
+The four-validator number is limited by the test machine: four validators at 0.74 ms per transfer plus the load generator need about 2.8 cores, and there were 2. On real servers each validator has its own CPU, and 0.74 ms per transfer is about 1,350 transfers/s per core. Above that the block size sets the limit: a full block is 4,954 transfers every 4 seconds, about **1,240/s**. To go higher, all validators can agree on shorter blocks (`--block-ms 2000`), at the cost of more bandwidth.
 
 What changed:
-- **Native post-quantum crypto.** On Node.js 24 or newer, ML-DSA and ML-KEM come from OpenSSL 3.5 built into Node: about 178 µs to verify a signature, roughly 15× faster than the JavaScript library. The JavaScript library is still used where native isn't available (the desktop app) and for keys made before this change. Both produce and accept the same keys and signatures. **Run servers on Node.js 24.**
+- **Native post-quantum crypto.** On Node.js 24 or newer, ML-DSA and ML-KEM come from OpenSSL 3.5 built into Node, which uses the CPU's vector instructions: about 178 µs to verify a signature, roughly 15× faster than the JavaScript library. Signature checks run on worker threads across all cores (`--verify-threads`). The JavaScript library is still used where native isn't available (the desktop app) and for keys made before this change. Both make and accept the same keys and signatures. **Run servers on Node.js 24.**
 - **Announce-then-fetch relay.** Nodes announce transaction IDs and peers fetch only what they lack, so each node downloads each transaction about once instead of once per peer. Older nodes keep getting floods, so old and new nodes work together.
-- **Binary transactions between nodes.** About 28% smaller than JSON. Transactions on the chain are unchanged; this is only how they travel.
+- **Binary transactions between nodes.** About 28% smaller than JSON, and the block limit is counted in this size. Transactions on the chain are unchanged; this is only how they travel.
 - **Wallets no longer receive every transaction.** Light wallets announce themselves and get blocks only.
 - **Less repeated work.** Each transaction's ID and signature result are worked out once and reused, and a pattern check that cost a quarter of a node's CPU was redundant and is gone.
-- **Bigger blocks.** 16 MB holds about 3,400 transfers, ~850/s at 4-second blocks. At that rate each validator moves about 3 MB/s (~25 Mbit/s) and stores about 250 GB a day: ML-DSA signatures are 3.3 KB each. Storage is the next limit to plan for, by pruning signatures from old blocks.
+- **Consensus fixes.** A validator could re-propose an already-decided block and then wait with no timeout. A single-validator network stalled at block 1, and larger networks lost rounds. Blocks are now also paced from the previous block's time, so a busy validator still makes one every 4 seconds instead of 4 seconds plus processing time.
+- **Per-peer message limit raised** from 20,000 to 60,000 per 10 seconds, so a gateway can pass on several thousand wallet transactions a second.
 
-On a real server (2+ cores per validator, own network link), the limit is the block size, not the CPU: about 850 transfers/s. To go higher, all validators can agree on shorter blocks (`--block-ms 2000` doubles it), at the cost of more bandwidth and storage per validator.
+### Signatures removed from old blocks
 
-Upgrading: the larger block limit is a consensus rule. Upgrade every validator before blocks get anywhere near the old limit of 2,000 transactions; validators still on the old version would reject bigger blocks. Wallets and apps keep working with either.
+An ML-DSA signature is 95% of a transfer: 4,634 bytes with it, 213 without. At 1,000 transfers/s that is 400 GB a day with signatures and 18 GB without.
+
+Once a block is final, its transactions' signatures aren't needed to trust it. More than 2/3 of stake signed the block's commit after checking every signature, and a transaction's ID doesn't include its signature, so changing anything in it still breaks the block. So each node keeps signatures only for the newest blocks and removes them from older ones in the background:
+
+- `--keep-signatures <n>`: keep them for the newest n blocks (default 10,000, about 11 hours; minimum 1,000).
+- `--archive`: never remove them. Run one or two archive nodes for explorers and audits.
+
+Blocks are stored in segments of 1,000 (`db/blocks/`). A whole segment is rewritten without signatures into a temporary file, then swapped in, so a crash at any point leaves either the old segment or the finished new one. Existing databases (`blocks.log`) are converted to segments the first time the new version opens them; this is crash-safe too. Pruned blocks are accepted, from your own disk or from peers, only when their commit verifies first, and never as new proposals. The app shows how far signatures have been removed, and the website's explorer says so on old transactions.
+
+Upgrading: the larger block limit is a consensus rule, and so is accepting old blocks without signatures. Upgrade every validator before blocks get anywhere near the old limit of 2,000 transactions; validators still on the old version would reject bigger blocks and couldn't sync from pruned peers. Wallets and apps keep working with either.
 
 ## 5. Point the apps at the testnet
 

@@ -18,12 +18,15 @@
 #   CHAIN=umbra-o-1 UMBRA_APP=~/Umbra/founder-app GENESIS=~/testnet/genesis.json ./start-validators.sh
 # Optional:  API_PORT=8080 (explorer and map API on validator 1)   REGION=US (country, for the map)
 #            BASE_PORT=7447   THREADS=1
+#            KEEP_SIGNATURES=10000 (newest blocks that keep transaction signatures)   ARCHIVE=1 (keep them all)
 set -euo pipefail
 
 CHAIN="${CHAIN:-umbra-o-1}"
 BASE_PORT="${BASE_PORT:-7447}"
 THREADS="${THREADS:-1}"            # signature threads per validator; 4 validators share this server
 API_PORT="${API_PORT:-}"
+KEEP_SIGNATURES="${KEEP_SIGNATURES:-}"
+ARCHIVE="${ARCHIVE:-}"
 REGION="${REGION:-}"                # two-letter country code, shown on the website's traffic map
 LOGS="$HOME/umbra-logs"
 STATE="$LOGS/validators.tsv"       # index, address, data folder, passphrase file, port, pid
@@ -158,6 +161,8 @@ while IFS=$'\t' read -r i addr dir pass note; do
   extra=()
   if [ "$i" = "1" ] && [ -n "$API_PORT" ]; then extra+=(--api-port "$API_PORT"); fi
   if [ -n "$REGION" ]; then extra+=(--region "$REGION"); fi
+  if [ -n "$KEEP_SIGNATURES" ]; then extra+=(--keep-signatures "$KEEP_SIGNATURES"); fi
+  if [ "$ARCHIVE" = "1" ]; then extra+=(--archive); fi
   log="$LOGS/validator-$i.log"
   echo "=== start $(date) ===" >> "$log"
   nohup node "$APP/scripts/node.js" --data "$dir" --genesis "$GEN" --port "$port" --seeds "$seeds" \

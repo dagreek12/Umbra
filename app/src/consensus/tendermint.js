@@ -62,7 +62,13 @@ class Tendermint extends EventEmitter {
   }
 
   /* ---------------------------------------------------------- state machine */
-  _newHeight(delay = this.commitDelayMs) {
+  _newHeight(delay) {
+    // Aim for one block every commitDelayMs, counted from the previous block's own time, so
+    // the time spent building, voting and storing a block doesn't stretch the interval.
+    if (delay === undefined) {
+      const tip = this.chain.tip;
+      delay = tip && Number.isFinite(tip.timestamp) ? Math.min(this.commitDelayMs, Math.max(0, tip.timestamp + this.commitDelayMs - Date.now())) : this.commitDelayMs;
+    }
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
     this.h = this.chain.height + 1;
@@ -96,8 +102,14 @@ class Tendermint extends EventEmitter {
     this.round = r;
     this.step = 'propose';
     this.emit('round', { height: this.h, round: r });
+    const h = this.h;
+    // Everyone, the proposer included, moves on if the round stalls in "propose". (The
+    // proposer used to have no timeout: if its own proposal went nowhere it waited forever.)
+    this._later(this.t.propose + r * this.t.delta, () => {
+      if (this.h === h && this.round === r && this.step === 'propose') this._prevote(null);
+    });
     if (this._isValidator() && this._proposer(r) === this.signer.address) {
-      let block = this.validValue;
+      let block = this.validValue && this.validValue.height === this.h ? this.validValue : null;
       if (!block) {
         try { block = this.chain.buildProposal(this.signer, r); } catch (e) { this.emit('log', `could not build proposal: ${e.message}`); }
       }
@@ -106,13 +118,8 @@ class Tendermint extends EventEmitter {
         const sig = C.toHex(C.provider().dsa.sign(this.signer.secretKey, proposalBytes(this.chain.chainId, this.h, r, vr, block.hash)));
         this._broadcast({ kind: 'proposal', height: this.h, round: r, validRound: vr, block, proposer: this.signer.address, sig });
       }
-    } else {
-      const h = this.h;
-      this._later(this.t.propose + r * this.t.delta, () => {
-        if (this.h === h && this.round === r && this.step === 'propose') this._prevote(null);
-      });
     }
-    this._check();
+    if (this.h === h) this._check();
   }
 
   _broadcast(msg) { this.mine.push(msg); this.send(msg); this.handle(msg); }
@@ -198,6 +205,8 @@ class Tendermint extends EventEmitter {
   _rules() {
     const r = this.round;
     if (r < 0) return;
+    const h = this.h;
+    const moved = () => this.h !== h; // our own vote can complete a quorum and decide the block
     const p = this.proposals.get(r);
 
     // L22: fresh proposal
@@ -219,15 +228,18 @@ class Tendermint extends EventEmitter {
     }
     // L36: polka for the proposal -> lock and precommit
     if (p && (this.step === 'prevote' || this.step === 'precommit') && this._q(r, 'prevote', p.block.hash) && this._isValid(p.block) && this._once(`L36:${r}`)) {
+      // record the valid value before voting: the precommit may decide the block and move
+      // to the next height, and this height's block must not leak into it
+      this.validValue = p.block; this.validRound = r;
       if (this.step === 'prevote') {
         this.lockedValue = p.block; this.lockedRound = r;
         this._precommit(p.block.hash);
       }
-      this.validValue = p.block; this.validRound = r;
       return;
     }
     // L44: polka for nil
     if (this.step === 'prevote' && this._q(r, 'prevote', null)) { this._precommit(null); return; }
+    if (moved()) return;
     // L47: any 2/3 precommits -> start precommit timeout
     if (this._q(r, 'precommit') && this._once(`L47:${r}`)) {
       const h = this.h;
@@ -237,6 +249,7 @@ class Tendermint extends EventEmitter {
     for (const [pr, prop] of this.proposals) {
       if (this._q(pr, 'precommit', prop.block.hash) && this._isValid(prop.block)) { this._decide(pr, prop.block); return; }
     }
+    if (moved()) return;
     // L55: f+1 of stake is already in a later round -> skip ahead
     const later = new Map();
     for (const [key, box] of this.votes) {

@@ -146,7 +146,8 @@ class UmbraEngine extends EventEmitter {
   }
 
   _openChain(genesis) {
-    const store = new BlockStore(this.dbDir);
+    const n = this.opts.network || {};
+    const store = new BlockStore(this.dbDir, { keepSignatures: n.keepSignatures ?? this.opts.keepSignatures ?? 10_000, archive: !!(n.archive || this.opts.archive) });
     const snap = store.count() ? store.latestSnapshot(store.count() - 1) : null;
     try {
       const chain = new Chain(genesis, { store, snapshot: snap });
@@ -286,6 +287,11 @@ class UmbraEngine extends EventEmitter {
   }
 
   start() {
+    // remove transaction signatures from old blocks, a little at a time (see storage/blockstore)
+    this.pruneTimer = setInterval(() => {
+      try { if (this.chain.store.pruneStep && this.chain.store.pruneStep(this.chain.height)) this._prunedNote = true; else if (this._prunedNote) { this._prunedNote = false; this._log('chain', `Removed signatures from blocks below #${this.chain.store.prunedBelow()} (${(this.chain.store.stats.bytesFreed / 1e6).toFixed(1)} MB freed so far)`); } } catch (e) { this._log('error', `Pruning old signatures: ${e.message}`); }
+    }, 2000);
+    this.pruneTimer.unref?.();
     this.mesh.start();
     if (this.mode === 'devnet') {
       this.blockTimer = setInterval(() => this.tryProduce(), this.opts.blockMs);
@@ -331,6 +337,7 @@ class UmbraEngine extends EventEmitter {
   publicTraffic() { return this.traffic ? this.traffic.snapshot() : null; }
 
   stop() {
+    clearInterval(this.pruneTimer);
     clearInterval(this.trafficTimer);
     if (this.relay) this.relay.stop();
     if (this.verifyPool) { this.verifyPool.close(); this.verifyPool = null; }
@@ -671,7 +678,7 @@ class UmbraEngine extends EventEmitter {
       webhosts: [...s.webhosts.entries()].map(([a, w]) => ({ address: a, endpoint: w.endpoint, since: w.since, you: a === f, vpn: !!w.wg })),
       sites: [...s.sites.entries()].map(([url, m]) => ({ url, addedBy: m.addedBy, height: m.height })),
       mempool: this.chain.mempool.size,
-      storage: { bytes: this.chain.store.sizeBytes ? this.chain.store.sizeBytes() : 0 },
+      storage: { bytes: this.chain.store.sizeBytes ? this.chain.store.sizeBytes() : 0, signaturesRemovedBelow: this.chain.store.prunedBelow ? this.chain.store.prunedBelow() : 0, archive: !!this.chain.store.archive },
       blockTimes: recent.slice(1).map((b, i) => ({ h: b.height, ms: b.timestamp - recent[i].timestamp, txs: b.txs.length })),
       liveCover: this.cover.enabled,
       coverStats: this.cover.stats,

@@ -98,7 +98,8 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
   const tipHeight = e.chain.height;
   e.stop();
   assert.ok(new BlockStore(path.join(dir, 'db')).latestSnapshot(), 'snapshot written');
-  fs.appendFileSync(path.join(dir, 'db', 'blocks.log'), Buffer.from([0, 0, 9, 9, 1, 2, 3])); // simulate a torn write
+  const segs = fs.readdirSync(path.join(dir, 'db', 'blocks')).filter((f) => /^seg-\d+\.log$/.test(f)).sort();
+  fs.appendFileSync(path.join(dir, 'db', 'blocks', segs[segs.length - 1]), Buffer.from([0, 0, 9, 9, 1, 2, 3])); // simulate a torn write
   const e2 = new UmbraEngine(dir, { autostart: false });
   await e2.init();
   assert.throws(() => e2.unlock('wrong passphrase!!'), /wrong passphrase/);
@@ -116,6 +117,70 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
   t2[3].sig = t2[4].sig;
   assert.throws(() => Chain.fromBlocks(t2));
   ok('tampered transaction or swapped block signature is detected');
+
+  // signature pruning: old blocks lose their transaction signatures, the chain stays verifiable
+  {
+    const pdir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-prune-'));
+    const st = new BlockStore(pdir, { segmentSize: 20, keepSignatures: 50 });
+    for (const b of all) st.append(JSON.parse(JSON.stringify(b)));
+    const before = st.sizeBytes();
+    while (st.pruneStep(e2.chain.height, 64 * 1024)) { /* a little at a time, as the node does */ }
+    const cut = Math.floor((e2.chain.height - 50 + 1) / 20) * 20;
+    assert.equal(st.prunedBelow(), cut);
+    const txsAt = (h) => st.get(h).txs || [];
+    const signedOld = all.slice(1, cut).some((b) => b.txs && b.txs.length);
+    assert.ok(signedOld, 'test needs transactions in old blocks');
+    for (let h = 1; h < cut; h++) assert.ok(txsAt(h).every((t) => t.sig === undefined), `block ${h} still has signatures`);
+    for (let h = cut; h <= e2.chain.height; h++) assert.ok(txsAt(h).every((t) => typeof t.sig === 'string'), `block ${h} lost signatures too early`);
+    assert.ok(st.sizeBytes() < before, 'pruning freed space');
+    const pruned = []; for (let h = 0; h <= e2.chain.height; h++) pruned.push(st.get(h));
+    st.close();
+    // a node syncing from scratch, or replaying its own store, reaches the same state
+    assert.equal(Chain.fromBlocks(JSON.parse(JSON.stringify(pruned))).state.root(), e2.chain.state.root());
+    const reopened = new BlockStore(pdir, { segmentSize: 20, keepSignatures: 50 });
+    assert.equal(reopened.count(), all.length);
+    const re = new Chain(all[0], { store: reopened });
+    re.replayStored();
+    assert.equal(re.state.root(), e2.chain.state.root());
+    reopened.close();
+    // tampering with a pruned transaction, or a pruned block without its commit, is refused
+    const ph = pruned.findIndex((b, h) => h > 0 && h < cut && b.txs && b.txs.some((x) => x.type === 'transfer'));
+    const t3 = JSON.parse(JSON.stringify(pruned));
+    t3[ph].txs.find((x) => x.type === 'transfer').amount = 999_999 * DECIMALS;
+    assert.throws(() => Chain.fromBlocks(t3));
+    const t4 = JSON.parse(JSON.stringify(pruned)); delete t4[ph].commit;
+    assert.throws(() => Chain.fromBlocks(t4));
+    // a new proposal can't carry a transaction without its signature
+    const upto = Chain.fromBlocks(JSON.parse(JSON.stringify(pruned.slice(0, ph))));
+    assert.throws(() => upto.validateProposal(JSON.parse(JSON.stringify(pruned[ph])), { checkClock: false }), /unsigned tx/);
+    // a crash half way through pruning leaves a working store
+    const cdir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-prune-crash-'));
+    const cs = new BlockStore(cdir, { segmentSize: 20, keepSignatures: 50 });
+    for (const b of all) cs.append(JSON.parse(JSON.stringify(b)));
+    cs.pruneStep(e2.chain.height, 1); // starts a segment, writes one block, stops
+    assert.ok(fs.readdirSync(path.join(cdir, 'blocks')).some((f) => f.endsWith('.tmp')));
+    cs.close(); // the "crash"
+    const cs2 = new BlockStore(cdir, { segmentSize: 20, keepSignatures: 50 });
+    assert.equal(cs2.count(), all.length);
+    assert.ok(!fs.readdirSync(path.join(cdir, 'blocks')).some((f) => f.endsWith('.tmp')));
+    assert.equal(cs2.get(5).hash, all[5].hash);
+    cs2.close();
+    // a database in the older single-file layout is converted on first open
+    const ldir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-legacy-'));
+    const lf = fs.openSync(path.join(ldir, 'blocks.log'), 'w'); const xf = fs.openSync(path.join(ldir, 'blocks.idx'), 'w');
+    let off = 0;
+    for (const b of all) {
+      const d = Buffer.from(JSON.stringify(b)); const r = Buffer.alloc(4 + d.length); r.writeUInt32BE(d.length, 0); d.copy(r, 4);
+      fs.writeSync(lf, r); const ib = Buffer.alloc(8); ib.writeBigUInt64BE(BigInt(off), 0); fs.writeSync(xf, ib); off += r.length;
+    }
+    fs.closeSync(lf); fs.closeSync(xf);
+    const ls = new BlockStore(ldir, { segmentSize: 20 });
+    assert.equal(ls.count(), all.length);
+    assert.equal(ls.get(all.length - 1).hash, all[all.length - 1].hash);
+    assert.ok(!fs.existsSync(path.join(ldir, 'blocks.log')));
+    ls.close();
+    ok(`signature pruning: blocks below #${cut} kept without transaction signatures (${before - st.sizeBytes()} bytes freed); replay and sync from them reach the same state; tampering, a missing commit and unsigned proposals refused; crash mid-way and old layout handled`);
+  }
 
   // Merkle proofs + light client
   const st2 = e2.chain.state;

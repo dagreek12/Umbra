@@ -31,7 +31,7 @@ const BIN_TXS = 2;
 const MAX_FRAME = 32 * 1024 * 1024; // one full block (16 MB of transactions) plus its commit, for catch-up
 const HANDSHAKE_MS = 10_000;
 const RATE_WINDOW_MS = 10_000;
-const RATE_MAX = 20_000; // messages per peer per window; sized for a few hundred tx/s of gossip
+const RATE_MAX = 60_000; // messages per peer per window: room for a gateway passing on several thousand wallet tx/s
 const BINARY_RATE_MAX = 200_000; // tunnelled VPN packets get their own, larger budget
 const SEEN_MAX = 50_000;
 

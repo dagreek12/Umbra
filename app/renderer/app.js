@@ -391,7 +391,7 @@ async function renderLedger(freshHeight) {
   const now = Date.now();
   $('#l-meta').textContent = S.overview && S.overview.light
     ? `Light wallet: ${nf0.format(S.overview.height)} headers verified · ${(S.overview.storage.bytes / 1024).toFixed(0)} KB stored`
-    : `${S.overview ? nf0.format(S.overview.height + 1) : ''} blocks · one every ${S.overview ? S.overview.blockMs / 1000 : 4} s · ${S.overview ? S.overview.mempool : 0} waiting · ${S.overview ? (S.overview.storage.bytes / 1048576).toFixed(1) : 0} MB database`;
+    : `${S.overview ? nf0.format(S.overview.height + 1) : ''} blocks · one every ${S.overview ? S.overview.blockMs / 1000 : 4} s · ${S.overview ? S.overview.mempool : 0} waiting · ${S.overview ? (S.overview.storage.bytes / 1048576).toFixed(1) : 0} MB database${S.overview && S.overview.storage.signaturesRemovedBelow ? ` · signatures removed below #${nf0.format(S.overview.storage.signaturesRemovedBelow)}` : ''}`;
   $('#t-blocks').innerHTML = blocks.map((b) => {
     const you = S.overview && b.proposer === S.overview.founder.address;
     return `<tr data-h="${b.height}" class="${b.height === S.selectedBlock ? 'sel' : ''} ${b.height === freshHeight ? 'fresh' : ''} ${you ? 'me' : ''}">

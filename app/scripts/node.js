@@ -17,6 +17,8 @@
  *   --verify-threads <n>    worker threads that check signatures (default: CPU cores - 1; 0 = none)
  *   --host <ip>             address to listen on for peers (default 0.0.0.0)
  *   --block-ms <n>          time between blocks (default 4000); every validator must use the same
+ *   --keep-signatures <n>   keep transaction signatures in the newest n blocks (default 10,000, about 11 hours)
+ *   --archive               never remove signatures from old blocks (for explorers and audits)
  *   --region <CC>           this server's country (ISO code, e.g. DE) for the website's traffic map; optional
  *   --api-host <ip>         address for the API (default 0.0.0.0; use 127.0.0.1 behind Caddy)
  *   --vpn-server <udpPort>  webhosts: offer the system-wide VPN (needs root + wireguard-tools)
@@ -51,6 +53,8 @@ const { args, passphrase, die } = require('./lib/cli');
       publicUrl: a['public-url'] || undefined,
       verifyThreads: a['verify-threads'] !== undefined ? Math.max(0, Math.min(64, +a['verify-threads'] | 0)) : undefined,
       region: a.region ? String(a.region).toUpperCase() : undefined,
+      keepSignatures: a['keep-signatures'] !== undefined ? Math.max(1000, +a['keep-signatures'] | 0) : undefined,
+      archive: !!a.archive,
     },
   });
   const st = await engine.init();

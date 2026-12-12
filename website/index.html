@@ -826,7 +826,7 @@ async function showTx(id) {
       <h3 style="font-size:26px;margin:4px 0 0">${esc(txName(t.type))}</h3>
       <dl><dt>Status</dt><dd>Final, ${nf.format(t.confirmations)} block${t.confirmations === 1 ? '' : 's'} deep</dd><dt>When</dt><dd>${esc(new Date(t.time).toLocaleString())}</dd>
       <dt>From</dt><dd>${q(t.from)}</dd>${t.to ? `<dt>To</dt><dd>${q(t.to)}</dd>` : ''}${+t.amount ? `<dt>Amount</dt><dd>${num(t.amount)} UMB</dd>` : ''}
-      <dt>Fee</dt><dd>${num(t.fee)} UMB</dd><dt>Nonce</dt><dd>${+t.nonce}</dd>${extra}<dt>ID</dt><dd>${esc(t.id)}</dd><dt>Signature</dt><dd>ML-DSA-65, ${nf.format(t.sigBytes)} bytes</dd></dl>`);
+      <dt>Fee</dt><dd>${num(t.fee)} UMB</dd><dt>Nonce</dt><dd>${+t.nonce}</dd>${extra}<dt>ID</dt><dd>${esc(t.id)}</dd><dt>Signature</dt><dd>${t.sigBytes ? `ML-DSA-65, ${nf.format(t.sigBytes)} bytes` : 'Removed to save space. This block is old, and its validators’ commit still proves the transaction.'}</dd></dl>`);
   } catch (_) { panel(`<p class="small">That transaction isn't in this node's index. It may be older than the indexed range or not yet in a block.</p>`); }
 }
 
