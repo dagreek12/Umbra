@@ -34,11 +34,12 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
   ok('genesis: 1,000,000,000 supply, 100,000,000 in founder wallet, 860M reserve, 4x10M bootstrap stake');
 
   const ks = JSON.parse(fs.readFileSync(path.join(dir, 'founder.keystore.json'), 'utf8'));
-  // ML-DSA secret keys begin with the public seed (rho), which is also in the public key,
-  // so probe the secret seed K (bytes 32-64) and the tail of the key instead.
+  // No 16-byte piece of the secret key may appear in the file. (An expanded ML-DSA key
+  // starts with rho, which is public, so for those the first 32 bytes are skipped.)
   const skHex = Buffer.from(e.founder.secretKey).toString('hex');
   const ksText = JSON.stringify(ks);
-  assert.ok(!ksText.includes(skHex.slice(64, 128)) && !ksText.includes(skHex.slice(-64)));
+  const from = skHex.length > 128 ? 64 : 0;
+  for (let i = from; i + 32 <= skHex.length; i += 32) assert.ok(!ksText.includes(skHex.slice(i, i + 32)), 'secret key bytes found in the keystore');
   ok('founder secret key is only stored encrypted (scrypt + AES-256-GCM)');
 
   const produce = (k) => { for (let i = 0; i < k; i++) e.tryProduce(); };
@@ -240,6 +241,13 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
     assert.throws(() => ch.submitTx({ ...t2, amount: 2 * DECIMALS, id: txId({ ...t2, amount: 2 * DECIMALS }) }), /bad signature/);
     assert.throws(() => ch.submitTx({ ...t2, sig: t2.sig.replace(/=+$/, '') + 'A' }), /unsigned tx|non-canonical|bad signature/);
     assert.throws(() => ch.submitTx({ ...t2, v: 3 }), /tx id mismatch|unknown tx version/);
+    // editing a transaction in place after its ID was worked out must not slip past the checks
+    const edited = signTx({ type: 'transfer', to, amount: DECIMALS, nonce: 3, fee: PARAMS.MIN_FEE }, ks[0], g.chainId, { withPubKey: false });
+    assert.equal(txId(edited), edited.id);
+    edited.amount = 40 * DECIMALS;
+    assert.throws(() => ch.submitTx(edited), /tx id mismatch/);
+    const resigned = signTx({ type: 'transfer', to, amount: DECIMALS, nonce: 3, fee: PARAMS.MIN_FEE }, ks[0], g.chainId, { withPubKey: false });
+    assert.throws(() => ch.submitTx({ ...resigned, sig: t2.sig }), /bad signature/); // another tx's signature
     ch.submitTx(t2);
     const signers = ks;
     const b = ch.buildProposal(signers.find((k) => k.address === ch.expectedProposer(0)), 0);

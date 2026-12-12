@@ -146,23 +146,27 @@ Each validator and webhost sends a signed traffic summary once a minute: bytes s
 
 ## Throughput
 
-**About 220 transactions per second** at the default 4-second blocks, up from about 97.
+Measured with `tools/loadtest.js`: 4 validators as separate processes, real ML-DSA-65 and ML-KEM-768, each transfer entering the network at one node like a wallet's would. All four validators and the load generator shared one 2-core machine, so these are lower bounds for real servers.
 
-What sets the limit, in order:
+| | Before the rework | Now |
+|---|---|---|
+| Transfers per second (2-core test machine) | 141 | **574** |
+| Bytes each validator receives per transfer | 18,818 | **5,457** |
+| CPU per transfer per validator | 1.32 ms | **0.67 ms** |
+| Block limit | 4 MB, 2,000 transactions | **16 MB, 10,000 transactions** |
+| Ceiling set by the block limit (4 s blocks) | ~220/s | **~850/s** |
 
-1. **Block space.** A block holds up to 4 MB and 2,000 transactions. A transfer is about 4.7 KB: the 3,309-byte ML-DSA-65 signature in base64, and no public key once the chain knows the sender's key. A wallet's very first transaction carries its key and is about 7.3 KB. 4 MB ÷ 4.7 KB ≈ 890 transfers a block ≈ 223 a second.
-2. **Signature checks.** Each transaction's signature is checked once per node (it used to be about 6 times). Gossiped transactions are checked on worker threads, one per spare CPU core (`--verify-threads <n>`, default cores − 1). The JavaScript ML-DSA-65 library verifies roughly 370 signatures a second per core on a fast laptop, less on a typical VPS core. A 2-core VPS is roughly at the block-space limit; use 4 cores for headroom.
-3. **Everything else** is now about 0.4 ms per transaction at 50,000 accounts and 0.8 ms at 200,000, measured with `bench.js`. It used to be about 44 ms at 50,000 accounts. Most of that was copying the whole state for every transaction and rehashing every account each block.
-4. **Bandwidth.** Transaction gossip at full load is about 1 MB/s per peer link. Proposals and committed blocks now travel as lists of transaction IDs, about 60 KB instead of up to 4 MB, re-sent every 2 seconds. Peers fetch only the transactions they're missing.
+What changed:
+- **Native post-quantum crypto.** On Node.js 24 or newer, ML-DSA and ML-KEM come from OpenSSL 3.5 built into Node: about 178 µs to verify a signature, roughly 15× faster than the JavaScript library. The JavaScript library is still used where native isn't available (the desktop app) and for keys made before this change. Both produce and accept the same keys and signatures. **Run servers on Node.js 24.**
+- **Announce-then-fetch relay.** Nodes announce transaction IDs and peers fetch only what they lack, so each node downloads each transaction about once instead of once per peer. Older nodes keep getting floods, so old and new nodes work together.
+- **Binary transactions between nodes.** About 28% smaller than JSON. Transactions on the chain are unchanged; this is only how they travel.
+- **Wallets no longer receive every transaction.** Light wallets announce themselves and get blocks only.
+- **Less repeated work.** Each transaction's ID and signature result are worked out once and reused, and a pattern check that cost a quarter of a node's CPU was redundant and is gone.
+- **Bigger blocks.** 16 MB holds about 3,400 transfers, ~850/s at 4-second blocks. At that rate each validator moves about 3 MB/s (~25 Mbit/s) and stores about 250 GB a day: ML-DSA signatures are 3.3 KB each. Storage is the next limit to plan for, by pruning signatures from old blocks.
 
-Changes that affect consensus (all validators must run the same version):
-- New transaction format (`"v": 2`): base64, key only on first use. Old hex transactions are still accepted, so existing blocks replay.
-- Up to 2,000 transactions per block (was 500).
-- New networks use an incremental state tree (`"stateTree": 2` in genesis params, added automatically by `make-genesis`). It splits accounts into 65,536 buckets, so a block only rehashes what it changed. Proofs keep the same format. A genesis without this setting, such as an existing testnet, keeps the old tree and still works. To switch a testnet to the new tree, make a new genesis.
+On a real server (2+ cores per validator, own network link), the limit is the block size, not the CPU: about 850 transfers/s. To go higher, all validators can agree on shorter blocks (`--block-ms 2000` doubles it), at the cost of more bandwidth and storage per validator.
 
-Upgrading a running testnet: stop all validators, update them all, then start them all. An old node rejects new-format transactions and blocks with more than 500 transactions. Update the CLI wallets and apps at the same time.
-
-Further levers, not on by default: shorter blocks (2 s roughly doubles throughput if validators are close together and have the bandwidth; epoch lengths in blocks would then cover half the time), and a bigger block-size limit.
+Upgrading: the larger block limit is a consensus rule. Upgrade every validator before blocks get anywhere near the old limit of 2,000 transactions; validators still on the old version would reject bigger blocks. Wallets and apps keep working with either.
 
 ## 5. Point the apps at the testnet
 

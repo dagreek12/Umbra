@@ -8,9 +8,18 @@
  *  KDF        : HKDF-SHA256
  *  Symmetric  : AES-256-GCM (256-bit keys keep ~128-bit security against Grover)
  *
- * Implementations come from @noble/post-quantum and @noble/hashes (audited,
- * pure JS, run in both Node and Electron). The noble packages are ESM-only, so
- * they are loaded with dynamic import() from this CommonJS module.
+ * Two implementations, used interchangeably:
+ *  - native: Node 24+ with OpenSSL 3.5 has ML-DSA and ML-KEM built in. About 15x
+ *    faster to verify than the JavaScript version; used on servers when available.
+ *  - noble: @noble/post-quantum and @noble/hashes (audited, pure JS). Works
+ *    everywhere, including Electron. ESM-only, so loaded with dynamic import().
+ * Both use the standards' raw key and signature encodings, so either one verifies the
+ * other's signatures and opens the other's key exchanges.
+ *
+ * Secret keys: new keys are stored as their seed (32 bytes for ML-DSA, 64 for ML-KEM),
+ * which both implementations expand into the same key (FIPS 204 KeyGen from xi, FIPS 203
+ * KeyGen from d||z). Keys made before this were stored expanded (4032 / 2400 bytes);
+ * those still work, signed through noble.
  *
  * A "test" provider (Ed25519/X25519 stand-ins) exists ONLY so the core logic can
  * be unit-tested where the noble packages are not installed. It is NOT quantum
@@ -24,6 +33,10 @@ if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== 'function
 }
 
 let P = null; // active provider
+let N = null; // noble, when installed (also needed by native for keys stored expanded)
+
+const DSA_SEED = 32;
+const KEM_SEED = 64;
 
 const utf8 = (s) => new TextEncoder().encode(s);
 const toHex = (u8) => Buffer.from(u8).toString('hex');
@@ -56,13 +69,82 @@ function adaptDsa(alg) {
 
 function safe(fn) { try { return !!fn(); } catch (_) { return false; } }
 
+/* Small bounded cache, for key objects that are reused (validators' and senders' keys). */
+function lru(max) {
+  const m = new Map();
+  return (k, make) => {
+    let v = m.get(k);
+    if (v !== undefined) { m.delete(k); m.set(k, v); return v; }
+    v = make();
+    m.set(k, v);
+    if (m.size > max) m.delete(m.keys().next().value);
+    return v;
+  };
+}
+
+/** Native ML-DSA-65 / ML-KEM-768 (Node 24+ built on OpenSSL 3.5). Throws if unavailable. */
+function loadNative() {
+  const c = nodeCrypto;
+  const B = (u8) => (Buffer.isBuffer(u8) ? u8 : Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength));
+  const pubKeys = lru(20_000);
+  const secKeys = lru(256);
+  const kemPub = lru(1_000);
+  const dsaPub = (pk) => pubKeys(B(pk).toString('base64'), () => c.createPublicKey({ key: B(pk), format: 'raw-public', asymmetricKeyType: 'ml-dsa-65' }));
+  const dsaSec = (seed) => secKeys('d' + B(seed).toString('base64'), () => c.createPrivateKey({ key: B(seed), format: 'raw-seed', asymmetricKeyType: 'ml-dsa-65' }));
+  const kemSec = (seed) => secKeys('k' + B(seed).toString('base64'), () => c.createPrivateKey({ key: B(seed), format: 'raw-seed', asymmetricKeyType: 'ml-kem-768' }));
+  const needNoble = (what) => { if (!N) throw new Error(`this ${what} was stored in the older expanded format; run "npm install" so the noble library can use it`); return N; };
+  const dsa = {
+    keygen: () => { const seed = c.randomBytes(DSA_SEED); return { publicKey: new Uint8Array(c.createPublicKey(dsaSec(seed)).export({ format: 'raw-public' })), secretKey: new Uint8Array(seed) }; },
+    sign: (sk, msg) => (sk.length === DSA_SEED ? new Uint8Array(c.sign(null, B(msg), dsaSec(sk))) : needNoble('signing key').dsa.sign(sk, msg)),
+    verify: (pk, msg, sig) => safe(() => pk.length === 1952 && c.verify(null, B(msg), dsaPub(pk), B(sig))),
+    publicOf: (sk) => (sk.length === DSA_SEED ? new Uint8Array(c.createPublicKey(dsaSec(sk)).export({ format: 'raw-public' })) : null),
+  };
+  const kem = {
+    keygen: () => { const seed = c.randomBytes(KEM_SEED); return { publicKey: new Uint8Array(c.createPublicKey(kemSec(seed)).export({ format: 'raw-public' })), secretKey: new Uint8Array(seed) }; },
+    encapsulate: (pk) => {
+      const k = kemPub(B(pk).toString('base64'), () => c.createPublicKey({ key: B(pk), format: 'raw-public', asymmetricKeyType: 'ml-kem-768' }));
+      const r = c.encapsulate(k);
+      return { cipherText: new Uint8Array(r.ciphertext), sharedSecret: new Uint8Array(r.sharedKey) };
+    },
+    decapsulate: (ct, sk) => (sk.length === KEM_SEED ? new Uint8Array(c.decapsulate(kemSec(sk), B(ct))) : needNoble('key-exchange key').kem.decapsulate(ct, sk)),
+  };
+  // self-test: sign/verify, a tampered message must fail, KEM round trip
+  const kp = dsa.keygen();
+  const m = utf8('umbra-native-selftest');
+  const sig = dsa.sign(kp.secretKey, m);
+  if (sig.length !== 3309 || kp.publicKey.length !== 1952 || !dsa.verify(kp.publicKey, m, sig) || dsa.verify(kp.publicKey, utf8('other'), sig)) throw new Error('native ML-DSA self-test failed');
+  const kk = kem.keygen();
+  const e = kem.encapsulate(kk.publicKey);
+  if (kk.publicKey.length !== 1184 || e.cipherText.length !== 1088 || toHex(kem.decapsulate(e.cipherText, kk.secretKey)) !== toHex(e.sharedSecret)) throw new Error('native ML-KEM self-test failed');
+  return {
+    name: 'native',
+    quantumSafe: true,
+    sigAlg: 'ML-DSA-65 (FIPS 204, OpenSSL ' + process.versions.openssl + ')',
+    kemAlg: 'ML-KEM-768 (FIPS 203, OpenSSL ' + process.versions.openssl + ')',
+    hash: (data) => new Uint8Array(c.createHash('sha3-256').update(typeof data === 'string' ? Buffer.from(data, 'utf8') : B(data)).digest()),
+    hkdf: (ikm, salt, info, len) => new Uint8Array(c.hkdfSync('sha256', B(ikm), B(salt), info, len)),
+    dsa,
+    kem,
+  };
+}
+
 async function loadNoble() {
   const { ml_dsa65 } = await import('@noble/post-quantum/ml-dsa.js');
   const { ml_kem768 } = await import('@noble/post-quantum/ml-kem.js');
   const { sha3_256 } = await import('@noble/hashes/sha3.js');
   const { sha256 } = await import('@noble/hashes/sha2.js');
   const { hkdf } = await import('@noble/hashes/hkdf.js');
-  const dsa = adaptDsa(ml_dsa65);
+  const raw = adaptDsa(ml_dsa65);
+  const dsaExpand = lru(256);
+  const kemExpand = lru(256);
+  const dsaSk = (sk) => (sk.length === DSA_SEED ? dsaExpand(toHex(sk), () => ml_dsa65.keygen(sk).secretKey) : sk);
+  const kemSk = (sk) => (sk.length === KEM_SEED ? kemExpand(toHex(sk), () => ml_kem768.keygen(sk).secretKey) : sk);
+  const dsa = {
+    keygen: () => { const seed = new Uint8Array(nodeCrypto.randomBytes(DSA_SEED)); return { publicKey: ml_dsa65.keygen(seed).publicKey, secretKey: seed }; },
+    sign: (sk, msg) => raw.sign(dsaSk(sk), msg),
+    verify: raw.verify,
+    publicOf: (sk) => (sk.length === DSA_SEED ? ml_dsa65.keygen(sk).publicKey : null),
+  };
 
   // KEM self-test
   const kk = ml_kem768.keygen(nodeCrypto.randomBytes(64));
@@ -79,9 +161,9 @@ async function loadNoble() {
     hkdf: (ikm, salt, info, len) => hkdf(sha256, ikm, salt, utf8(info), len),
     dsa,
     kem: {
-      keygen: () => { const kp = ml_kem768.keygen(nodeCrypto.randomBytes(64)); return { publicKey: kp.publicKey, secretKey: kp.secretKey }; },
+      keygen: () => { const seed = new Uint8Array(nodeCrypto.randomBytes(KEM_SEED)); return { publicKey: ml_kem768.keygen(seed).publicKey, secretKey: seed }; },
       encapsulate: (pk) => { const r = ml_kem768.encapsulate(pk); return { cipherText: r.cipherText, sharedSecret: r.sharedSecret }; },
-      decapsulate: (ct, sk) => ml_kem768.decapsulate(ct, sk),
+      decapsulate: (ct, sk) => ml_kem768.decapsulate(ct, kemSk(sk)),
     },
   };
 }
@@ -115,16 +197,24 @@ function loadTestProvider() {
   };
 }
 
+/**
+ * Picks the implementation: native when this Node has it (UMBRA_CRYPTO=noble forces
+ * the JavaScript one), otherwise noble. noble is loaded alongside native when installed,
+ * for keys stored in the older expanded format.
+ */
 async function init() {
   if (P) return P;
-  try {
-    P = await loadNoble();
-  } catch (err) {
+  let nobleErr = null;
+  try { N = await loadNoble(); } catch (e) { nobleErr = e; }
+  if (process.env.UMBRA_TEST_CRYPTO === '1' && process.env.UMBRA_TEST_CRYPTO_FORCE === '1') P = loadTestProvider();
+  if (!P && process.env.UMBRA_CRYPTO !== 'noble') { try { P = loadNative(); } catch (_) { /* this Node has no native ML-DSA */ } }
+  if (!P && N) P = N;
+  if (!P) {
     if (process.env.UMBRA_TEST_CRYPTO === '1') {
-      console.warn('[umbra] @noble/post-quantum unavailable - using TEST classical crypto. NOT QUANTUM SAFE.');
+      console.warn('[umbra] no post-quantum crypto available - using TEST classical crypto. NOT QUANTUM SAFE.');
       P = loadTestProvider();
     } else {
-      throw new Error('Post-quantum crypto unavailable. Run `npm install` first. (' + err.message + ')');
+      throw new Error('Post-quantum crypto unavailable. Use Node.js 24 or newer, or run `npm install`. (' + (nobleErr && nobleErr.message) + ')');
     }
   }
   setupFastHash();
@@ -188,7 +278,10 @@ function decryptWithPassword(password, box) {
   return aeadOpen(key, box, 'umbra-keystore');
 }
 
+/** For tests: both implementations, when present. */
+const implementations = () => ({ active: P, noble: N, native: (() => { try { return loadNative(); } catch (_) { return null; } })() });
+
 module.exports = {
-  init, provider, hash, hashHex, addressFromPub, utf8, toHex, fromHex,
+  init, provider, implementations, hash, hashHex, addressFromPub, utf8, toHex, fromHex,
   aeadSeal, aeadOpen, encryptWithPassword, decryptWithPassword,
 };

@@ -77,7 +77,7 @@ class LightEngine extends EventEmitter {
     const nodeKey = this.opts.ephemeralNodeKey ? newKeypair() : fs.existsSync(this.nodeKeyFile) ? deserializePlain(JSON.parse(fs.readFileSync(this.nodeKeyFile, 'utf8'))) : (() => { const k = newKeypair(); fs.writeFileSync(this.nodeKeyFile, JSON.stringify(serializePlain(k)), { mode: 0o600 }); return k; })();
     const via = this.opts.via || null; // a chosen webhost entrance (wss://… or host:port) for the VPN
     const seeds = [...new Set([...(this.net.seeds || []), ...(this.opts.extraSeeds || []), ...(via ? [via] : [])])];
-    this.p2p = new P2PNode({ chainId: this.chainId, genesisHash: this.genesis.hash, identity: nodeKey, wallet: this.wallet, listen: false, seeds, maxPeers: this.net.maxPeers || 8, getHeight: () => 0, ws: null });
+    this.p2p = new P2PNode({ chainId: this.chainId, genesisHash: this.genesis.hash, identity: nodeKey, wallet: this.wallet, listen: false, seeds, maxPeers: this.net.maxPeers || 8, getHeight: () => 0, ws: null, caps: ['light'] });
     this.cover = new CoverTraffic(() => this.sites);
     this.cover.on('event', (e) => this._log(e.kind, e.text));
     this.vpn = this.opts.vpnController || new VpnController({ helper: this.opts.vpnHelper });

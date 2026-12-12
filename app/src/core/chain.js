@@ -39,10 +39,10 @@ const PARAMS = Object.freeze({
   MIN_VALIDATOR_STAKE: UMB(100_000),
   MIN_WEBHOST_STAKE: UMB(100_000),
   UNBONDING_BLOCKS: 30,
-  MAX_TXS_PER_BLOCK: 2000,
+  MAX_TXS_PER_BLOCK: 10_000,
   MAX_SITES: 5000,
   MAX_TX_DATA_BYTES: 1024,
-  MAX_MEMPOOL: 20_000,
+  MAX_MEMPOOL: 50_000,
   MAX_PENDING_PER_SENDER: 64,
   SLASH_PERCENT: 5,
   EVIDENCE_MAX_AGE: 10_000,
@@ -63,14 +63,14 @@ const DEFAULT_LIVENESS = Object.freeze({
   maxReceiptsPerClaim: 20,
 });
 const DEFAULT_PARAMS = DEFAULT_LIVENESS;
-const MAX_BLOCK_TX_BYTES = 4 * 1024 * 1024;
+// About 3,400 transfers: ~850/s at one block every 4 s, ~3 MB/s per validator.
+const MAX_BLOCK_TX_BYTES = 16 * 1024 * 1024;
 const EARLY_MAX = 5000; // txs held because an earlier nonce from the same sender hasn't arrived yet
 const EARLY_TTL_MS = 60_000;
 
 const RESERVE_ADDRESS = 'umb1' + '0'.repeat(36) + 'fee5'; // unspendable: no key hashes to it
 const ADDR_RE = /^umb1[0-9a-f]{40}$/;
 const HEX_RE = /^[0-9a-f]+$/;
-const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 /* ------------------------------------------------------------------ signature cache
  * A signature is checked when a tx reaches the mempool and then again while building,
@@ -101,7 +101,8 @@ const TX_VERSION = 2;
 function decodeBin(str, b64) {
   if (typeof str !== 'string' || !str.length) throw new Error('unsigned tx');
   if (b64) {
-    if (!B64_RE.test(str)) throw new Error('unsigned tx');
+    // decoding then re-encoding must give back the same text: that alone proves it is
+    // canonical base64 (a pattern check on top cost a quarter of the node's CPU time)
     const b = Buffer.from(str, 'base64');
     if (b.toString('base64') !== str) throw new Error('non-canonical base64');
     return new Uint8Array(b);
@@ -145,7 +146,29 @@ function canonical(v) {
 }
 
 const stripSig = (o) => { const { sig, hash, id, ...rest } = o; return rest; };
-const txId = (tx) => C.hashHex(canonical(stripSig(tx)));
+// Each transaction object remembers its ID and whether its signature checked out, so the
+// several checks a transaction goes through don't redo the work. Every cached answer is
+// tied to a fingerprint of the fields it depends on: if anything in the object were
+// changed afterwards, the fingerprint differs and the work is simply done again.
+const TX_ID = new WeakMap(); // tx -> { fp, id }
+const TX_SIG_OK = new WeakMap(); // tx -> { id, sig, pubHex }
+const fpOf = (tx) => {
+  let fp = '';
+  for (const k of Object.keys(tx).sort()) {
+    if (k === 'sig' || k === 'id') continue;
+    const v = tx[k];
+    fp += k + '\u0000' + (v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v)) + '\u0001' + typeof v + '\u0002';
+  }
+  return fp;
+};
+const txId = (tx) => {
+  const fp = fpOf(tx);
+  const c = TX_ID.get(tx);
+  if (c && c.fp === fp) return c.id;
+  const id = C.hashHex(canonical(stripSig(tx)));
+  TX_ID.set(tx, { fp, id });
+  return id;
+};
 /** The header is the block without txs, signatures and its own commit. */
 const headerOf = (b) => { const { txs, txIds, sig, hash, id, commit, vals, ...h } = b; return h; };
 const blockHash = (b) => C.hashHex(canonical(b.height === 0 ? stripSig({ ...b, commit: undefined }) : headerOf(b)));
@@ -433,7 +456,9 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS) {
   if (typeof tx.sig !== 'string' || (!v2 && typeof tx.pubKey !== 'string')) throw new Error('unsigned tx');
   if (tx.chainId !== chainId) throw new Error('tx for another chain');
   if (!ADDR_RE.test(tx.from)) throw new Error('bad sender');
-  const extra = tx.type === 'evidence' ? 16384 : tx.type === 'service_claim' ? 320 * 1024 : 0;
+  // room for post-quantum keys and signatures carried in data: a webhost's ML-KEM key is
+  // 2,368 hex characters, an ML-DSA signature 6,618
+  const extra = tx.type === 'evidence' ? 16384 : tx.type === 'service_claim' ? 320 * 1024 : tx.type === 'register_webhost' ? 4096 : 0;
   if (tx.data !== undefined && JSON.stringify(tx.data).length > PARAMS.MAX_TX_DATA_BYTES + extra) throw new Error('tx data too large');
   if (tx.nonce !== state.nonce(tx.from) + 1) throw new Error(`bad nonce (expected ${state.nonce(tx.from) + 1})`);
   let pub;
@@ -447,7 +472,11 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS) {
     if (!pubHex) throw new Error('the first transaction from an address must include its public key');
     pub = C.fromHex(pubHex);
   }
-  if (!verifySig(pub, C.fromHex(id), decodeBin(tx.sig, v2))) throw new Error('bad signature');
+  const ok = TX_SIG_OK.get(tx);
+  if (!(ok && ok.id === id && ok.sig === tx.sig && ok.pubHex === pubHex)) {
+    if (!verifySig(pub, C.fromHex(id), decodeBin(tx.sig, v2))) throw new Error('bad signature');
+    TX_SIG_OK.set(tx, { id, sig: tx.sig, pubHex }); // same contents, signature and key: skip next time
+  }
   if (!Number.isSafeInteger(tx.fee) || tx.fee < PARAMS.MIN_FEE) throw new Error('fee too low');
   const amt = tx.amount || 0;
   if (!Number.isSafeInteger(amt) || amt < 0) throw new Error('bad amount');
@@ -894,6 +923,7 @@ class Chain {
     }
     p.counts.set(tx.from, (p.counts.get(tx.from) || 0) + 1);
     this.mempool.set(tx.id, tx);
+    if (this.onAccept) this.onAccept(tx); // e.g. announce it to peers
     this._releaseEarly(tx.from);
     return tx.id;
   }

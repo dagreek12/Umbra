@@ -15,6 +15,8 @@
  *   --faucet <UMB>          give this many test UMB once per new wallet (testnets only)
  *   --api-port <n>          serve the read-only public API (for the website explorer)
  *   --verify-threads <n>    worker threads that check signatures (default: CPU cores - 1; 0 = none)
+ *   --host <ip>             address to listen on for peers (default 0.0.0.0)
+ *   --block-ms <n>          time between blocks (default 4000); every validator must use the same
  *   --region <CC>           this server's country (ISO code, e.g. DE) for the website's traffic map; optional
  *   --api-host <ip>         address for the API (default 0.0.0.0; use 127.0.0.1 behind Caddy)
  *   --vpn-server <udpPort>  webhosts: offer the system-wide VPN (needs root + wireguard-tools)
@@ -38,6 +40,8 @@ const { args, passphrase, die } = require('./lib/cli');
     network: {
       genesis: path.resolve(a.genesis),
       port: a.port ? +a.port : 7447,
+      host: a.host ? String(a.host) : undefined,
+      blockMs: a['block-ms'] ? Math.max(250, +a['block-ms']) : undefined,
       listen: !a['no-listen'],
       seeds: a.seeds ? String(a.seeds).split(',').map((s) => s.trim()).filter(Boolean) : [],
       faucet: a.faucet ? { amountUmb: +a.faucet } : undefined,

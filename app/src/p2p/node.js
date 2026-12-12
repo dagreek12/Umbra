@@ -23,7 +23,12 @@ const { canonical } = require('../core/chain');
 const { createWsServer, connectWs, isWsUrl } = require('./ws');
 
 const PROTOCOL = 1;
-const MAX_FRAME = 16 * 1024 * 1024;
+// Abilities a node announces in its handshake. Peers without them get the old behaviour.
+const CAPS = ['txrelay2', 'light']; // txrelay2: announce-then-fetch tx relay with binary batches; light: wallet, wants no tx traffic
+const floodsTo = (x) => !x.caps || !(x.caps.has('txrelay2') || x.caps.has('light')); // who still gets transaction floods
+const BIN_VPN = 1; // binary frame kinds (first plaintext byte); anything else is JSON
+const BIN_TXS = 2;
+const MAX_FRAME = 32 * 1024 * 1024; // one full block (16 MB of transactions) plus its commit, for catch-up
 const HANDSHAKE_MS = 10_000;
 const RATE_WINDOW_MS = 10_000;
 const RATE_MAX = 20_000; // messages per peer per window; sized for a few hundred tx/s of gossip
@@ -39,6 +44,7 @@ class Peer extends EventEmitter {
     super();
     this.node = node;
     this.socket = socket;
+    this.caps = new Set();
     this.initiator = initiator;
     this.dialAddr = dialAddr || null;
     this.buf = Buffer.alloc(0);
@@ -92,10 +98,15 @@ class Peer extends EventEmitter {
     const d = nodeCrypto.createDecipheriv('aes-256-gcm', this.recvKey, iv);
     d.setAuthTag(frame.subarray(frame.length - 16));
     const pt = Buffer.concat([d.update(frame.subarray(0, frame.length - 16)), d.final()]);
-    if (pt[0] === 1) { // binary channel (VPN packets): no JSON
+    if (pt[0] === BIN_VPN) { // binary channel (VPN packets): no JSON
       if (++this.rate.bin > BINARY_RATE_MAX) throw new Error('binary rate limit');
       this.tunnelIn += frame.length + 4;
       return this.node.emit('binary', this, pt.subarray(1));
+    }
+    if (pt[0] === BIN_TXS) { // a batch of transactions, binary encoded
+      if (!this.caps.has('txrelay2')) throw new Error('unexpected binary frame');
+      this.rate.n++;
+      return this.node.emit('txbatch', this, pt.subarray(1));
     }
     this.rate.n++;
     const msg = JSON.parse(pt.toString());
@@ -115,6 +126,7 @@ class Peer extends EventEmitter {
     this.listenPort = Number.isInteger(h.port) && h.port > 0 && h.port < 65536 ? h.port : null;
     this.url = isWsUrl(h.url) ? h.url : null; // disguised (HTTPS/WebSocket) entrance, if it has one
     this.region = typeof h.region === 'string' && REGION_RE.test(h.region) ? h.region : null; // self-declared country, optional
+    this.caps = new Set(Array.isArray(h.caps) ? h.caps.filter((x) => typeof x === 'string' && CAPS.includes(x)) : []);
     this.height = h.height || 0;
     // wallet binding (optional): proves which on-chain address runs this node
     this.wallet = null;
@@ -149,6 +161,14 @@ class Peer extends EventEmitter {
   }
 
   /** Raw bytes on the encrypted link (used for VPN packets). */
+  /** Send a binary-encoded transaction batch (only to peers with the txrelay2 ability). */
+  sendTxBatch(buf) {
+    if (!this.ready || this.closed) return;
+    const iv = Buffer.alloc(12); iv.writeBigUInt64BE(this.sendCtr++, 4);
+    const c = nodeCrypto.createCipheriv('aes-256-gcm', this.sendKey, iv);
+    this._writeRaw(Buffer.concat([c.update(Buffer.from([BIN_TXS])), c.update(buf), c.final(), c.getAuthTag()]));
+  }
+
   sendBinary(buf) {
     if (!this.ready || this.closed) return;
     const iv = Buffer.alloc(12); iv.writeBigUInt64BE(this.sendCtr++, 4);
@@ -185,11 +205,14 @@ class P2PNode extends EventEmitter {
    * publicUrl : optional "wss://site/secret-path" - the disguised entrance others should use
    * seeds     : "host:port" or "wss://..." entries
    */
-  constructor({ chainId, genesisHash, identity, wallet = null, port = 7447, host = '0.0.0.0', seeds = [], maxPeers = 24, getHeight = () => 0, listen = true, ws = null, publicUrl = null, region = null }) {
+  constructor({ chainId, genesisHash, identity, wallet = null, port = 7447, host = '0.0.0.0', seeds = [], maxPeers = 24, getHeight = () => 0, listen = true, ws = null, publicUrl = null, region = null, caps = ['txrelay2'] }) {
     super();
     Object.assign(this, { chainId, genesisHash, identity, wallet, port, host, seeds, maxPeers, getHeight, listenEnabled: listen, ws, publicUrl: isWsUrl(publicUrl) ? publicUrl : null, region: typeof region === 'string' && REGION_RE.test(region) ? region : null });
     this.id = identity.address;
     this.peers = new Map(); // nodeId -> Peer
+    this.noFlood = new Set(); // gossip kinds relayed by announcement instead (set by the engine)
+    this.caps = caps.filter((x) => CAPS.includes(x));
+    this.closedIn = 0; this.closedOut = 0; // bytes on links that have since closed
     this.pending = new Set();
     this.book = new Set(seeds); // "host:port"
     this.seen = new Map();
@@ -203,6 +226,7 @@ class P2PNode extends EventEmitter {
     };
     if (this.publicUrl) h.url = this.publicUrl;
     if (this.region) h.region = this.region;
+    h.caps = this.caps;
     if (this.wallet) {
       h.wallet = this.wallet.address;
       h.walletPub = C.toHex(this.wallet.publicKey);
@@ -272,7 +296,7 @@ class P2PNode extends EventEmitter {
 
   _onClose(p, reason) {
     this.pending.delete(p);
-    if (p.id && this.peers.get(p.id) === p) { this.peers.delete(p.id); this.emit('peer-gone', p, reason); }
+    if (p.id && this.peers.get(p.id) === p) { this.peers.delete(p.id); this.closedIn += p.bytesIn; this.closedOut += p.bytesOut; this.emit('peer-gone', p, reason); }
   }
 
   _onMessage(p, msg) {
@@ -288,7 +312,8 @@ class P2PNode extends EventEmitter {
       const d = msg.d || {};
       const id = C.hashHex(canonical(d));
       if (this._seen(id)) return;
-      this._relay(d, p);
+      if (!this.noFlood.has(d.kind)) this._relay(d, p);
+      else this._relay(d, p, floodsTo); // old peers still get floods; light wallets get none
       return this.emit('gossip', d.kind, d.body, p);
     }
     this.emit('direct', msg.t, msg.d, p);
@@ -301,20 +326,27 @@ class P2PNode extends EventEmitter {
     return false;
   }
 
-  _relay(d, except) { for (const p of this.peers.values()) if (p !== except) p.send('gossip', d); }
+  _relay(d, except, only = null) { for (const p of this.peers.values()) if (p !== except && (!only || only(p))) p.send('gossip', d); }
 
   /** Flood a message to the whole network (deduplicated by content). */
   gossip(kind, body) {
     const d = { kind, body };
     this._seen(C.hashHex(canonical(d)));
-    this._relay(d, null);
+    this._relay(d, null, this.noFlood.has(kind) ? floodsTo : null);
   }
 
   sendTo(id, t, d) { const p = this.peers.get(id); if (p) p.send(t, d); return !!p; }
   sendRandom(t, d) { const list = [...this.peers.values()]; if (list.length) list[(Math.random() * list.length) | 0].send(t, d); }
+  /** Bytes received and sent on all peer links since start. */
+  byteTotals() {
+    let i = this.closedIn; let o = this.closedOut;
+    for (const p of this.peers.values()) { i += p.bytesIn; o += p.bytesOut; }
+    return { bytesIn: i, bytesOut: o };
+  }
+
   peerList() {
     return [...this.peers.values()].map((p) => ({ id: p.id, host: p.remoteHost, port: p.listenPort, url: p.url, height: p.height, wallet: p.wallet, region: p.region, bytesIn: p.bytesIn, bytesOut: p.bytesOut, inbound: !p.initiator, disguised: !!(p.dialAddr && isWsUrl(p.dialAddr)) || p.socket.constructor.name === 'WsSocket' }));
   }
 }
 
-module.exports = { P2PNode, PROTOCOL };
+module.exports = { CAPS, P2PNode, PROTOCOL };

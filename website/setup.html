@@ -141,14 +141,14 @@ footer a{color:var(--soft);text-decoration:none}
   <section id="node-js" aria-labelledby="t0">
     <div class="wrap">
       <h2 id="t0">First: Node.js</h2>
-      <p class="lead">All three need Node.js 22 or newer. Check what you have with <code>node -v</code>; if it prints v22 or higher, skip this.</p>
+      <p class="lead">Use Node.js 24 or newer. It has the post-quantum algorithms built in, which makes validators and webhosts several times faster; 22 still works with the JavaScript versions. Check with <code>node -v</code>; if it prints v24 or higher, skip this.</p>
       <div class="cmd" data-os="linux"><pre><code><span class="c"># Ubuntu or Debian</span>
-curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
 sudo apt install -y nodejs unzip
 node -v</code></pre></div>
       <div class="cmd" data-os="mac"><pre><code><span class="c"># with Homebrew (https://brew.sh); or use the installer from nodejs.org</span>
-brew install node@22
-brew link --overwrite node@22
+brew install node@24
+brew link --overwrite node@24
 node -v</code></pre></div>
       <div class="cmd" data-os="win"><pre><code><span class="c"># in PowerShell; or use the installer from nodejs.org</span>
 winget install OpenJS.NodeJS.LTS
@@ -335,7 +335,7 @@ sudo chmod 4755 node_modules/electron/dist/chrome-sandbox</code></pre></div></di
         <details><summary><span><code>-bash: ./umbra-wallet: Permission denied</code></span></summary>
           <div class="fix"><p>The unzip tool dropped the "executable" setting. Run <code>chmod +x umbra-wallet</code> once, or use <code>node scripts/wallet.js</code>. Don't use <code>sudo</code>.</p></div></details>
         <details><summary><span><code>secretKey expected length 4032</code> or <code>EBADENGINE</code></span></summary>
-          <div class="fix"><p>Node.js is too old. Install Node.js 22 (see the first step on this page), then run <code>npm install</code> again.</p></div></details>
+          <div class="fix"><p>Node.js is too old. Install Node.js 24 (see the first step on this page), then run <code>npm install</code> again.</p></div></details>
         <details><summary><span><code>timed out connecting to any node</code></span></summary>
           <div class="fix"><p>No seed in <code>network.json</code> answered. Check the validators are running (<code>start-validators.sh status</code> on a testnet server), that the seed addresses and ports are right, and that the server's firewall allows the port, for example <code>sudo ufw allow 7447/tcp</code>.</p></div></details>
         <details><summary><span><code>no wallet in …/network-umbra-…</code></span></summary>

@@ -16,6 +16,7 @@ const { EventEmitter } = require('events');
 const C = require('./crypto');
 const { Chain, PARAMS, DECIMALS, RESERVE_ADDRESS, ADDR_RE, signTx, headerOf, epochOf, verifyReceipt, txId, markVerified, txSigInputs } = require('./chain');
 const { VerifyPool } = require('./verify-pool');
+const { TxRelay } = require('../network/txrelay');
 const { Reporter, checkReport, TrafficBook, REPORT_EVERY_MS } = require('../network/traffic');
 const { hostOf } = require('../p2p/dns-cache');
 const { Keystore, newKeypair, serializePlain, deserializePlain } = require('./wallet');
@@ -240,6 +241,17 @@ class UmbraEngine extends EventEmitter {
       getHeight: () => this.chain.height,
     });
     this.traffic = new TrafficBook();
+    // transactions spread by announce-then-fetch, not floods (older peers still get floods)
+    this.p2p.noFlood.add('tx');
+    this.relay = new TxRelay({
+      p2p: this.p2p, chainId: this.chainId, txId,
+      find: (id) => this._findTx(id) || null,
+      have: (id) => !!this._findTx(id),
+      receive: (tx, peer) => { this._remember([tx]); this._admit(tx); },
+      batchDone: () => this._fillWaiting(),
+    });
+    this.p2p.on('txbatch', (peer, buf) => this.relay.onBatch(peer, buf));
+    this.chain.onAccept = (tx) => this.relay.announce(tx.id);
     this.consensus = new Tendermint({
       chain: this.chain, signer: this.wallet, send: (msg) => this.p2p.gossip('cons', this._compact(msg)),
       timeouts: n.timeouts, commitDelayMs: n.blockMs ?? this.opts.blockMs,
@@ -320,6 +332,7 @@ class UmbraEngine extends EventEmitter {
 
   stop() {
     clearInterval(this.trafficTimer);
+    if (this.relay) this.relay.stop();
     if (this.verifyPool) { this.verifyPool.close(); this.verifyPool = null; }
     clearInterval(this.blockTimer);
     clearInterval(this.statusTimer);
@@ -457,13 +470,19 @@ class UmbraEngine extends EventEmitter {
     if (this.waitingTx.has(key)) return;
     const missing = ids.filter((id) => !this._findTx(id));
     this.waitingTx.set(key, { build, done, until: Date.now() + 8000 });
-    for (let i = 0; i < missing.length; i += 1000) if (from) from.send('gettxs', { ids: missing.slice(i, i + 1000) });
+    if (!(this.relay && this.relay.request(missing, from))) for (let i = 0; i < missing.length; i += 1000) if (from) from.send('gettxs', { ids: missing.slice(i, i + 1000) });
     setTimeout(() => this.waitingTx.delete(key), 8000).unref?.();
   }
   _gotTxs(list) {
     if (!Array.isArray(list)) return;
     const ok = list.slice(0, PARAMS.MAX_TXS_PER_BLOCK).filter((t) => t && typeof t === 'object' && typeof t.id === 'string' && txId(t) === t.id);
     this._remember(ok);
+    for (const t of ok) this._admit(t);
+    this._fillWaiting();
+  }
+
+  /** Retry blocks that were waiting for transactions. */
+  _fillWaiting() {
     if (!this.waitingTx) return;
     for (const [key, w] of this.waitingTx) {
       const full = w.build();
@@ -499,6 +518,7 @@ class UmbraEngine extends EventEmitter {
   }
 
   _direct(t, d, p) {
+    if (this.relay && this.relay.onDirect(t, d, p)) return;
     d = d || {};
     if (t === 'getstatus') p.send('status', { height: this.chain.height });
     else if (t === 'gettxs') {
@@ -706,6 +726,7 @@ class UmbraEngine extends EventEmitter {
       totalStaked: fmt(vals.reduce((t, [, v]) => t + v, 0)), reserve: fmt(s.bal(RESERVE_ADDRESS)), supply: fmt(s.totalSupply()),
       webhosts: s.webhosts.size, vpnWebhosts: [...s.webhosts.values()].filter((w) => w.wg).length, sites: s.sites.size,
       peers: this.p2p ? this.p2p.peers.size : 0,
+      node: this.p2p ? { ...this.p2p.byteTotals(), mempool: this.chain.mempool.size } : null,
       service: (() => { const v = this._serviceView(); return { stakingPercent: v.stakingPercent, webhostPercent: v.webhostPercent, epoch: v.epoch, epochBlocks: v.epochBlocks, blocksLeft: v.blocksLeft, pool: v.pool, customers: v.customers }; })(),
       params: { blockReward: fmt(PARAMS.BLOCK_REWARD), minStake: fmt(PARAMS.MIN_VALIDATOR_STAKE), unbondingBlocks: PARAMS.UNBONDING_BLOCKS, minFee: fmt(PARAMS.MIN_FEE), ...this.chain.params },
     };

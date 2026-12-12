@@ -16,7 +16,7 @@ The code lives once, in `app/`; the editions only add their own `package.json`, 
 
 ## Run it
 
-Needs Node.js 22 or newer.
+Needs Node.js 22 or newer; use **Node.js 24** for validators and webhosts, where ML-DSA and ML-KEM are built in and about 15× faster to verify.
 
 ```bash
 cd app

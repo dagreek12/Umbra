@@ -76,7 +76,9 @@ fi
 
 command -v node >/dev/null || { echo "node is not installed"; exit 1; }
 major=$(node -p 'process.versions.node.split(".")[0]')
-[ "$major" -ge 20 ] || { echo "Node $(node -v) is too old; install Node 22 (see LAUNCH.md)"; exit 1; }
+[ "$major" -ge 20 ] || { echo "Node $(node -v) is too old; install Node 24 (see LAUNCH.md)"; exit 1; }
+[ "$major" -ge 24 ] || echo "Note: Node $(node -v) works, but Node 24 has post-quantum crypto built in and runs validators several times faster."
+
 [ -d "$APP/node_modules/@noble/post-quantum" ] || { echo "Installing packages in $APP …"; (cd "$APP" && npm install --omit=dev --no-audit --no-fund >/dev/null); }
 
 echo "App:    $APP"
