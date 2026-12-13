@@ -28,6 +28,7 @@ const M = require('./merkle');
 const { encodeTx, sigBytesOf } = require('./txcodec');
 const U = require('./upgrades');
 const SH = require('./shielded');
+const { snapshot, unchanged } = require('./snap');
 const { applyShared } = require('./shared');
 
 const { DECIMALS, UMB, PARAMS, DEFAULT_LIVENESS, DEFAULT_PARAMS, MAX_BLOCK_TX_BYTES } = require('./params');
@@ -161,7 +162,8 @@ function txCanonical(tx) {
 // checked out, so the several checks a transaction goes through don't redo the work.
 // Every cached answer remembers the exact field values it was computed from (compared by
 // identity, so the check costs a few pointer comparisons): if anything in the object were
-// changed afterwards, the values differ and the work is simply done again.
+// changed afterwards, the values differ and the work is simply done again. A field that is
+// an object (tx.data) is remembered by its shape and its leaves (core/snap.js).
 const TX_ID = new WeakMap(); // tx -> { ks: [keys], vs: [values], id }
 const TX_SIG_OK = new WeakMap(); // tx -> { id, sig, pubHex }
 const TX_KEY = new WeakMap(); // tx -> { b, from, pubHex }: tx.pubKey hashes to tx.from
@@ -174,7 +176,7 @@ const fieldSnap = (tx) => {
     if (SKIP_IN_ID(k)) continue;
     const v = tx[k];
     ks.push(k);
-    vs.push(v !== null && typeof v === 'object' ? { j: JSON.stringify(v) } : v); // objects compared by content
+    vs.push(v !== null && typeof v === 'object' ? { s: snapshot(v) } : v); // objects compared by their content
   }
   return { ks, vs };
 };
@@ -187,7 +189,7 @@ const sameFields = (tx, c) => {
     const v = tx[k];
     const w = vs[i];
     if (v !== null && typeof v === 'object') {
-      if (w === null || typeof w !== 'object' || JSON.stringify(v) !== w.j) return false;
+      if (w === null || typeof w !== 'object' || !unchanged(v, w.s)) return false;
     } else if (v !== w) return false;
     i++;
   }
@@ -621,20 +623,26 @@ function signTx(unsigned, keypair, chainId, { withPubKey = true } = {}) {
 // between nodes (txcodec), or its JSON size if it has no binary form (older formats).
 const TX_SIZE = new WeakMap();
 /**
- * A transaction's weight towards the block limit: one per payment it makes. A private
- * payment that spends up to two notes weighs `shielded` (SH.WEIGHT unless the chain's blocks
- * are small), one that spends more weighs more in step: a proof takes a thousand times a
- * signature's work to check, or several thousand.
+ * A transaction's weight towards the block limit: one per payment it makes (a batch payment
+ * counts once per recipient). A private payment weighs nothing here: a block has separate
+ * room for those, counted by the size of their proofs (shieldedUnits), so neither kind of
+ * payment can take the other's place however full its own side is.
  */
-const txWeight = (tx, shielded = SH.WEIGHT) =>
+const txWeight = (tx) =>
   tx && tx.type === 'multi_transfer' && tx.data && Array.isArray(tx.data.outputs)
     ? Math.max(1, tx.data.outputs.length)
     : tx && tx.type === 'shielded'
-      ? SH.weightOf(
-          tx.data && Array.isArray(tx.data.nf) && SH.SHAPES.includes(tx.data.nf.length) ? tx.data.nf.length : 2,
-          shielded,
-        )
+      ? 0
       : 1;
+/**
+ * What a transaction takes of a block's room for private payments: nothing unless it is
+ * one, then 8, 14 or 26 by the notes it can spend (a malformed one counts as the smallest;
+ * the chain refuses it for its own reason).
+ */
+const shieldedUnits = (tx) =>
+  tx && tx.type === 'shielded'
+    ? SH.unitsOf(tx.data && Array.isArray(tx.data.nf) && SH.SHAPES.includes(tx.data.nf.length) ? tx.data.nf.length : 2)
+    : 0;
 const txBytes = (tx) => {
   let n = TX_SIZE.get(tx);
   if (n === undefined) {
@@ -654,12 +662,15 @@ class SenderHeap {
   static of(txs) {
     const by = new Map();
     let seq = 0;
+    let shielded = 0;
     for (const tx of txs) {
       let e = by.get(tx.from);
       if (!e) by.set(tx.from, (e = { q: [], i: 0, seq: seq++ }));
       e.q.push(tx);
+      if (tx.type === 'shielded') shielded++;
     }
     const h = new SenderHeap();
+    h.shielded = shielded; // private payments among them (they have their own room in a block)
     for (const e of by.values()) {
       if (e.q.length > 1) e.q.sort((a, b) => a.nonce - b.nonce || b.fee - a.fee);
       h.a.push(e);
@@ -805,8 +816,18 @@ class Chain {
     if (!Number.isInteger(this.maxTxsPerBlock) || this.maxTxsPerBlock < 100 || this.maxTxsPerBlock > 50_000)
       throw new Error('maxTxsPerBlock must be 100-50,000');
     this.maxMempool = Math.max(PARAMS.MAX_MEMPOOL, 2 * this.maxTxsPerBlock); // room for two full blocks
-    // six private payments fill a default block; on a chain with small blocks, two do
-    this.shieldedWeight = Math.min(SH.WEIGHT, this.maxTxsPerBlock >> 1);
+    // Private payments have their own room in a block, counted in the smallest of them: each
+    // takes a validator about 0.08 s of one core to check, whatever else the block holds, so
+    // they are limited by that work and take none of the room for ordinary payments. 32 a
+    // block suits validators with four cores; see core/shielded.js.
+    this.maxShieldedPerBlock = P.maxShieldedPerBlock ?? SH.PER_BLOCK;
+    // (at least 4, so that the largest private payment fits a block)
+    if (!Number.isInteger(this.maxShieldedPerBlock) || this.maxShieldedPerBlock < 4 || this.maxShieldedPerBlock > 256)
+      throw new Error('maxShieldedPerBlock must be 4-256');
+    this.shieldedRoom = SH.UNIT * this.maxShieldedPerBlock;
+    this.maxBlockTxs = this.maxTxsPerBlock + this.maxShieldedPerBlock; // the most transactions a block can hold
+    // waiting private payments a node holds (200 to 600 KB each): three blocks' worth, at least 64
+    this.maxShieldedPending = Math.max(64, 3 * this.maxShieldedPerBlock);
     const treeV2 = P.stateTree === 2;
     this.store = store;
     this.mempool = new Map();
@@ -1086,20 +1107,27 @@ class Chain {
     let bytes = 0;
     let fees = 0;
     let weight = 0;
+    let units = 0; // of the room for private payments
     const maxWeight = this.maxTxsPerBlock;
     const maxBytes = this.maxBlockTxBytes;
-    while (heap.size && weight < maxWeight) {
+    const maxUnits = this.shieldedRoom;
+    let privLeft = heap.shielded; // private payments not looked at yet
+    // until the block is full: of ordinary payments, and of private ones if any are waiting
+    while (heap.size && (weight < maxWeight || (privLeft > 0 && units < maxUnits))) {
       const e = heap.top();
       const tx = e.q[e.i];
+      if (tx.type === 'shielded') privLeft--;
       if (tx.nonce === s.nonce(tx.from) + 1) {
         const n = txBytes(tx);
-        const w = txWeight(tx, this.shieldedWeight);
-        if (bytes + n <= maxBytes && weight + w <= maxWeight) {
+        const w = txWeight(tx);
+        const u = shieldedUnits(tx);
+        if (bytes + n <= maxBytes && weight + w <= maxWeight && units + u <= maxUnits) {
           try {
             fees += applyTx(s, tx, height, this.chainId, this.params);
             txs.push(tx);
             bytes += n;
             weight += w;
+            units += u;
           } catch (_) {
             /* not valid now */
           }
@@ -1159,16 +1187,19 @@ class Chain {
     if (block.prevHash !== this.state.lastHash) throw new Error('prevHash mismatch');
     if (block.chainId !== this.chainId) throw new Error('wrong chain');
     if (!Number.isInteger(block.round) || block.round < 0) throw new Error('bad round');
-    if (!Array.isArray(block.txs) || block.txs.length > this.maxTxsPerBlock) throw new Error('bad tx list');
+    if (!Array.isArray(block.txs) || block.txs.length > this.maxBlockTxs) throw new Error('bad tx list');
     let size = 0;
     let weight = 0;
+    let units = 0;
     for (const t of block.txs) {
       if (!t || typeof t !== 'object') throw new Error('bad tx list');
       size += txBytes(t);
-      weight += txWeight(t, this.shieldedWeight);
+      weight += txWeight(t);
+      units += shieldedUnits(t);
     }
     if (size > this.maxBlockTxBytes) throw new Error('block too large'); // same measure the proposer used
     if (weight > this.maxTxsPerBlock) throw new Error('block has too many payments');
+    if (units > this.shieldedRoom) throw new Error('block has too many private payments'); // (before any proof is looked at)
     if (blockHash(block) !== block.hash) throw new Error('block hash mismatch');
     if (txRootOf(block.txs) !== block.txRoot || block.txCount !== block.txs.length) throw new Error('txRoot mismatch');
     if (block.proposer !== this.expectedProposer(block.round)) throw new Error('wrong proposer for slot');
@@ -1308,7 +1339,7 @@ class Chain {
     const p = this._pending();
     if ((p.counts.get(tx.from) || 0) >= PARAMS.MAX_PENDING_PER_SENDER)
       throw new Error('too many pending transactions from this sender');
-    if (tx.type === 'shielded' && p.shielded >= SH.MAX_PENDING)
+    if (tx.type === 'shielded' && p.shielded >= this.maxShieldedPending)
       throw new Error('too many private payments are waiting already, try again in a few blocks');
     try {
       applyTx(p.state, tx, p.height, this.chainId, this.params);
@@ -1436,6 +1467,7 @@ module.exports = {
   txId,
   txBytes,
   txWeight,
+  shieldedUnits,
   verifySig,
   markVerified,
   markTxVerified,

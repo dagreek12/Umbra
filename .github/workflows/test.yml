@@ -56,6 +56,11 @@ jobs:
         run: node scripts/featuretest.js
       - name: Private payments (zero-knowledge proofs, chain rules, wallets, light wallets)
         run: node scripts/zktest.js
+      - name: Private payments without the WebAssembly kernels (the JavaScript reference path)
+        if: matrix.node == 24
+        run: node scripts/zktest.js --quick
+        env:
+          UMBRA_ZK_KERNEL: 'off'
       - name: Fuzz the decoders and rules (30 s)
         run: node tools/fuzz.js --seconds 30
       - name: Network test (4 validators, private payments, light wallet, command-line wallet, WebSocket entrance, VPN relay)

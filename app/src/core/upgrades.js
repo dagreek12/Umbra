@@ -53,8 +53,11 @@ const FEATURES = Object.freeze({
     title: 'Private notes on payments',
     about: 'Room on a payment for a note that only the recipient can read (ML-KEM-768 and AES-256-GCM).',
   }),
+  // Bit 3 was private payments as 0.6.0 had them, where they shared a block's room with
+  // ordinary payments. The rules are different now, so they signal on a bit of their own
+  // and a 0.6.0 validator's signal never counts towards them. Bit 3 stays retired.
   shielded: Object.freeze({
-    bit: 3,
+    bit: 4,
     title: 'Private payments',
     about:
       'Payments that hide who paid whom and how much, proved correct with a zero-knowledge proof built from hash functions only (PRIVACY-DESIGN.md). Experimental until it has had an outside audit: validators signal for it only when their operator asks them to.',

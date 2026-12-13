@@ -246,8 +246,54 @@ for (const c of [
     /* not in this runtime: try the next */
   }
 }
+/*
+ * The WebAssembly SIMD kernel (kernel.js) for the proof system's long SHAKE128 strings:
+ * built on first use, and only handed out once it has reproduced the JavaScript sponge.
+ * UMBRA_ZK_KERNEL = off never uses it; = on fails loudly where it can't be used.
+ */
+let kern; // undefined until tried; null when this runtime can't run it
+function kernel() {
+  if (kern !== undefined) return kern;
+  kern = null;
+  const pref = process.env.UMBRA_ZK_KERNEL || '';
+  if (pref === 'off') return kern;
+  try {
+    kern = require('./kernel').makeKernel(RHO, PI, rcBig(), spongeJs);
+  } catch (_) {
+    kern = null;
+  }
+  if (!kern && pref === 'on') throw new Error('the WebAssembly proof kernel cannot run here');
+  return kern;
+}
+/* The same for the field arithmetic (field-wasm.js): Keccak rounds on field elements, and the ring lookup. */
+let fkern;
+function fieldKernel() {
+  if (fkern !== undefined) return fkern;
+  fkern = null;
+  const pref = process.env.UMBRA_ZK_KERNEL || '';
+  if (pref === 'off') return fkern;
+  try {
+    fkern = require('./field-wasm').makeFieldKernel(SRC0, SRC1, SRC2, RC_BITS, G, roundsField);
+  } catch (_) {
+    fkern = null;
+  }
+  if (!fkern && pref === 'on') throw new Error('the WebAssembly field kernel cannot run here');
+  return fkern;
+}
 /** SHAKE128 (bits = 128) or SHAKE256 over the concatenation of `parts`. */
 const xof = (bits, parts, outLen) => sponge(bits === 128 ? 168 : 136, 0x1f, parts, outLen);
 const sha3 = (parts) => sponge(136, 6, parts, 32);
 
-module.exports = { roundsBits, roundsField, keccakF, spongeJs, xof, sha3, hashMode: () => mode, RC_BITS };
+module.exports = {
+  roundsBits,
+  roundsField,
+  keccakF,
+  spongeJs,
+  xof,
+  sha3,
+  hashMode: () => mode,
+  kernel,
+  fieldKernel,
+  kernelMode: () => (kernel() ? (fieldKernel() ? 'simd' : 'simd, hashing only') : fieldKernel() ? 'field only' : 'off'),
+  RC_BITS,
+};

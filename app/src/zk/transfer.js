@@ -84,9 +84,10 @@ class Transfer {
   /**
    * seg: Keccak rounds between committed states (a divisor of 24). ringBits: log2 of the
    * ring size. nIn: notes a payment can spend (2 to 8). The network's parameters are seg 4,
-   * ringBits 14, and nIn 2, 4 or 8.
+   * ringBits 14, and nIn 2, 4 or 8. noKernel: evaluate the rules in JavaScript even where
+   * the WebAssembly field kernel is available (the results are the same; the tests compare).
    */
-  constructor({ seg = 4, ringBits = 14, nIn = 2 } = {}) {
+  constructor({ seg = 4, ringBits = 14, nIn = 2, noKernel = false } = {}) {
     if (24 % seg !== 0 || seg < 1 || seg > 8) throw new Error('seg must divide 24 and be at most 8');
     if (!Number.isInteger(ringBits) || ringBits < 1 || ringBits > 20) throw new Error('ringBits must be 1-20');
     if (!Number.isInteger(nIn) || nIn < 2 || nIn > 8) throw new Error('nIn must be 2-8');
@@ -166,10 +167,11 @@ class Transfer {
     this.L = n;
     // the two-note statement keeps the name it had before other shapes existed
     this.id = Buffer.from(`umbra-zk1/transfer/seg=${seg}/ring=${ringBits}${nIn === 2 ? '' : `/in=${nIn}`}`);
-    // scratch
-    this._A = new Int32Array(6400);
-    this._B = new Int32Array(6400);
-    this._F = new Int32Array(this.ringSize * 2);
+    // scratch: in the WebAssembly field kernel's memory where there is one (zk/field-wasm.js)
+    this._fk = noKernel ? null : K.fieldKernel();
+    this._A = this._fk ? null : new Int32Array(6400);
+    this._B = this._fk ? null : new Int32Array(6400);
+    this._F = this._fk ? null : new Int32Array(this.ringSize * 2);
     this._x = new Int32Array(16);
     this._sum = [new Int32Array((VALUE_BITS + nIn + 1) * 4), new Int32Array((VALUE_BITS + nIn + 1) * 4)];
   }
@@ -270,14 +272,17 @@ class Transfer {
   }
 
   _hash(g, N, pb, b) {
-    const A = this._A,
+    const fk = this._fk;
+    const A = fk ? fk.A : this._A, // (the kernel's views are read here each time: they change when its memory grows)
       B = this._B,
       x = this._x;
     for (let i = 0; i < 1600; i++) this._wire(g.inw[i], N, pb, A, 4 * i);
     const nseg = 24 / this.seg;
     for (let k = 0; k < nseg; k++) {
       const last = k === nseg - 1;
-      const R = K.roundsField(A, B, k * this.seg, (k + 1) * this.seg, last ? 256 : 0);
+      const from = k * this.seg,
+        only = last ? 256 : 0;
+      const R = fk ? fk.rounds(from, from + this.seg, only) : K.roundsField(A, B, from, from + this.seg, only);
       if (last) {
         for (let t = 0; t < 256; t++) {
           this._wire(g.out[t], N, pb, x, 0);
@@ -358,8 +363,10 @@ class Transfer {
   /** Feed every constraint, evaluated on the values N (4 words per committed bit), to the batch. */
   eval(N, prep, b) {
     const { pb, gam, Y } = prep;
+    const fk = this._fk;
+    if (fk) fk.rings(this.ringSize);
     const x = this._x,
-      F = this._F,
+      F = fk ? fk.F : this._F,
       m = this.ringBits,
       n = this.ringSize;
     for (let i = 0; i < this.nIn; i++) {
@@ -375,7 +382,11 @@ class Transfer {
         b.bit(x, 0);
       }
       // the ring's entry at the committed position: fold the table by one position bit at a time
-      for (let k = 0, len = n >> 1, src = Y[i]; k < m; k++, len >>= 1, src = F) {
+      if (fk) {
+        fk.Y[0].set(Y[i]);
+        for (let k = 0, len = n >> 1; k < m; k++, len >>= 1) fk.foldRing(0, k === 0, len, N, 4 * (o.idx + k));
+      }
+      for (let k = fk ? m : 0, len = n >> 1, src = Y[i]; k < m; k++, len >>= 1, src = F) {
         const nk = 4 * (o.idx + k);
         for (let j = 0; j < len; j++) {
           const e = 8 * j,
@@ -426,6 +437,18 @@ class Transfer {
         b.bit(x, 0);
       } else b.bit(su, o);
     }
+  }
+
+  /** Forget the values of the last evaluation (the prover's are secret). */
+  wipe() {
+    if (this._fk) this._fk.wipe();
+    else {
+      this._A.fill(0);
+      this._B.fill(0);
+      this._F.fill(0);
+    }
+    this._x.fill(0);
+    for (const a of this._sum) a.fill(0);
   }
 
   /**
@@ -545,16 +568,19 @@ function planTransfer({ inputs = [], outputs = [], nIn = 2 }) {
  *   pin, pout: public amounts entering and leaving;   message: what the proof is bound to
  * Returns { proof, nf: [one per input], cm: [2], notes: [the two output notes] }.
  */
-function proveTransfer(stmt, { inputs, outputs, rings, pin = 0, pout = 0, message, entropy, unsafe }) {
+function proveTransfer(
+  stmt,
+  { inputs, outputs, rings, pin = 0, pout = 0, message, entropy, unsafe, noKernel = false },
+) {
   const { ins, outs, nf, cm, notes } = planTransfer({ inputs, outputs, nIn: stmt.nIn });
   const pub = { rings, nf, cm, pin, pout };
   const w = stmt.witness({ ins, outs }, pub);
-  return { proof: prove(stmt, pub, w, message, { entropy, unsafe }), nf, cm, notes };
+  return { proof: prove(stmt, pub, w, message, { entropy, unsafe, noKernel }), nf, cm, notes };
 }
 
 /** Check a private payment's proof against its public parts. */
-const verifyTransfer = (stmt, { rings, nf, cm, pin, pout, message, proof }) =>
-  verify(stmt, { rings, nf, cm, pin, pout }, proof, message);
+const verifyTransfer = (stmt, { rings, nf, cm, pin, pout, message, proof, noKernel = false }) =>
+  verify(stmt, { rings, nf, cm, pin, pout }, proof, message, { noKernel });
 
 module.exports = {
   Transfer,

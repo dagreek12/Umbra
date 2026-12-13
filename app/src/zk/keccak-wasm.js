@@ -158,4 +158,4 @@ function makeSponge(RHO, PI, rcBig) {
   };
 }
 
-module.exports = { makeSponge };
+module.exports = { makeSponge, uleb, sleb, section, name };

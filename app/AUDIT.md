@@ -1,6 +1,6 @@
 # Umbra security review guide
 
-This is the starting point for an outside security review of Umbra 0.6.0. It covers what
+This is the starting point for an outside security review of Umbra 0.6.1. It covers what
 to review, what each part must guarantee, where the risk is concentrated, and what is
 already known. Everything here can be checked against the code and the tests.
 
@@ -32,17 +32,17 @@ inside HTTPS with cover traffic.
 
 ## Scope, by priority
 
-Line counts are for 0.6.0. Paths are relative to the app folder.
+Line counts are for 0.6.1. Paths are relative to the app folder.
 
 ### 1. Consensus and ledger rules (a bug here can lose or create money, or split the network)
 
 | File | Lines | What it does |
 |---|---|---|
-| `src/core/chain.js` | 1,470 | Transaction rules (`applyTx`), blocks, proposer choice, commits, slashing, downtime, rewards, webhost pay pool |
+| `src/core/chain.js` | 1,498 | Transaction rules (`applyTx`), blocks and what fits in one (ordinary payments and private payments have separate room), proposer choice, commits, slashing, downtime, rewards, webhost pay pool |
 | `src/core/state.js`, `params.js`, `canonical.js` | 450 | The ledger state and its tree leaves, protocol numbers, canonical JSON |
 | `src/core/upgrades.js` | 250 | Feature signalling, lock-in and activation (new in 0.6.0) |
 | `src/core/shared.js` | 182 | Shared (m-of-n) accounts (new in 0.6.0) |
-| `src/core/shielded.js` | 374 | Private payments: the rules around the proof (the three payment sizes, rings, nullifiers, the pool's turnstile, what the proof is bound to) and the running hash over payment records that light wallets check against, new in 0.6.0 and experimental |
+| `src/core/shielded.js` | 432 | Private payments: the rules around the proof (the three payment sizes and the block room each takes, rings, nullifiers, the pool's turnstile, what the proof is bound to) and the running hash over payment records that light wallets check against, new in 0.6.0 and experimental |
 | `src/consensus/tendermint.js` | 399 | Rounds, votes, locking, timeouts |
 | `src/core/state-tree.js`, `merkle.js`, `layer-map.js` | 344 | State Merkle tree, proofs, copy-on-write state layers |
 
@@ -58,16 +58,18 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 |---|---|---|
 | `src/core/crypto.js` | 574 | Three providers: native OpenSSL 3.5, noble (pure JavaScript), and a test-only stand-in refused unless `UMBRA_TEST_CRYPTO=1`. Seeds, keystore encryption (scrypt + GCM) |
 | `src/core/sig-check.js`, `verify-pool.js` | 415 | Signature checks off the main thread, result caching and ordering |
+| `src/core/snap.js` | 78 | How a transaction's remembered ID and encoding tell that `tx.data` is still what they were computed from (by its shape and leaves, where 0.6.0 compared its JSON) |
 | `src/core/hd.js`, `phrase.js`, `memo.js` | ~250 | Key derivation (HKDF-SHA256), BIP-39 recovery phrase, private notes (ML-KEM + GCM) |
 | `src/p2p/node.js` | 718 | Link handshake (ML-KEM + ML-DSA), per-direction AES-GCM keys, counters, framing, rate limits |
 | `src/network/mesh.js`, `net-mesh.js` | 762 | Tunnel key exchange and the derived WireGuard pre-shared key |
-| `src/zk/proof.js` | 564 | The proof system: GGM tree commitments, the consistency check, the QuickSilver check, the Fiat-Shamir transcript |
-| `src/zk/transfer.js` | 571 | The statement of a private payment as constraints, for 2, 4 or 8 notes spent: 8 to 26 SHA3-256 calls, ring membership, amounts |
-| `src/zk/gf128.js`, `keccak.js`, `keccak-wasm.js` | 630 | GF(2^128) arithmetic; Keccak on lanes, on bits and on field elements; a WebAssembly Keccak assembled at start-up for runtimes without SHA-3 |
-| `src/zk/pool.js`, `worker.js` | 209 | Proofs made and checked on worker threads |
-| `src/core/shielded-wallet.js` | 709 | Private addresses, note encryption (ML-KEM + HKDF + GCM), finding and spending the wallet's notes, choosing notes and combining them; shared by full nodes and light wallets |
-| `src/light/shielded.js` | 570 | Private payments in a light wallet: what it asks nodes for and what it accepts (records checked against the state tree, encrypted notes against the records, rings built only from verified commitments) |
-| `src/core/shielded-node.js`, `src/storage/notelog.js` | 520 | A full node's store of payment records, how it is rebuilt from blocks, and what it sends light wallets |
+| `src/zk/proof.js` | 698 | The proof system: GGM tree commitments, the consistency check, the QuickSilver check, the Fiat-Shamir transcript |
+| `src/zk/transfer.js` | 597 | The statement of a private payment as constraints, for 2, 4 or 8 notes spent: 8 to 26 SHA3-256 calls, ring membership, amounts |
+| `src/zk/gf128.js`, `keccak.js`, `keccak-wasm.js` | 668 | GF(2^128) arithmetic; Keccak on lanes, on bits and on field elements; a WebAssembly Keccak assembled at start-up for runtimes without SHA-3 |
+| `src/zk/kernel.js`, `field-wasm.js` | 753 | The proof system's inner loops a second time, in WebAssembly assembled at start-up: two SHAKE128 streams per SIMD vector and the row sums; Keccak rounds on field elements, GF(2^128) multiplication on 64-bit words and the ring lookup. Used after reproducing the JavaScript results on test inputs; verification depends on them wherever they run |
+| `src/zk/pool.js`, `worker.js` | 263 | Proofs made and checked on worker threads: one check per payment, a waiting block's proofs first |
+| `src/core/shielded-wallet.js` | 734 | Private addresses, note encryption (ML-KEM + HKDF + GCM), finding and spending the wallet's notes, choosing notes and combining them; shared by full nodes and light wallets |
+| `src/light/shielded.js` | 606 | Private payments in a light wallet: what it asks nodes for and what it accepts (records checked against the state tree, encrypted notes against the records, rings built only from verified commitments) |
+| `src/core/shielded-node.js`, `src/storage/notelog.js` | 519 | A full node's store of payment records, how it is rebuilt from blocks, and what it sends light wallets |
 
 ### 3. Parsing of untrusted bytes
 
@@ -144,8 +146,12 @@ Umbra where a specialist's time is best spent, and it is switched off by default
       or reused afterwards;
     - the coins counted in the pool never go below zero and are part of the total supply
       (invariant 1 holds even if the proof system fails);
-    - verification gives the same answer on every platform and hashing back end, takes
-      bounded time, and never throws;
+    - verification gives the same answer on every platform and hashing back end, with the
+      WebAssembly kernels and without them, takes bounded time, and never throws;
+    - a block holds no more private payments than its room for them (in units of proof
+      size) and no more ordinary payments than its room for those; neither kind can use
+      the other's room, and a block over either limit is refused before any proof is
+      checked;
     - a light wallet takes a payment record, an encrypted note or a ring commitment only
       if it hashes to a leaf of the state tree under a header it has verified. A node can
       delay it; a node cannot make it credit a note that isn't on the chain, miss one that
@@ -158,7 +164,9 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 - **Caches tied to object identity.** Signature results (`TX_SIG_OK`, `VERIFIED`), the
   encoding memo (`txcodec`), validated proposals (`_rememberValid` / `_validResult`) and
   copy-on-write layers. If any of these can be fooled into reuse after a change, a check
-  is skipped.
+  is skipped. The ID and encoding memos remember `tx.data` by its shape and leaves
+  (`snap.js`); the claim to test is that this never passes for unchanged a value whose
+  JSON differs.
 - **Compact blocks and catch-up sync (engine.js).** A block is rebuilt from mempool
   transactions, and a proposer signature is checked before rebuilding. Look for ways to
   make a node do unbounded work, or to accept a block with different transactions.
@@ -172,7 +180,15 @@ Umbra where a specialist's time is best spent, and it is switched off by default
   consistency check in `proof.js`; the proof cache (`state._zkc`), which is keyed by
   transaction ID and relies on a ring's contents never changing once its notes are in a
   finalized block; and the one-time sender that leaves no account (replay must be stopped by
-  the nullifiers alone). For light wallets (`light/shielded.js`): that nothing unverified
+  the nullifiers alone). The WebAssembly kernels (`kernel.js`, `field-wasm.js`) are a
+  second implementation of the loops that decide whether a proof verifies: any input on
+  which they and the JavaScript disagree would split nodes that run them from nodes that
+  don't, so compare them hard (the tests do it for whole proofs, for each step and on
+  random states; `UMBRA_ZK_KERNEL=off` runs everything on the JavaScript). In the node
+  (`engine.js`): proofs of a block are checked on worker threads before the chain looks at
+  it, only after the proposer's signature or the commit and the block's own hash were
+  checked, and never for more payments than a block may hold; look for a way to make a node
+  spend worker time on proofs nobody signed for. For light wallets (`light/shielded.js`): that nothing unverified
   reaches a ring (a ring that holds only some of the true notes would let a node learn
   which note a wallet spends from whether its payment goes through), that the cache of
   commitments is re-checked on every use, and where a new wallet begins reading the pool
@@ -209,10 +225,10 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 
 | Area | What exists |
 |---|---|
-| Unit and integration tests | `scripts/selftest.js` (25 checks), `scripts/featuretest.js` (13), `scripts/nettest.js` (23: four networked validators, private payments between them, a light wallet that makes and receives private payments and is lied to by nodes, the command-line wallet, a disguised entrance, the VPN), `scripts/vpntest.js` (10), `scripts/traffictest.js`. All run in CI on Node 24 (native crypto) and Node 22 (JavaScript crypto) |
-| Private payments | `scripts/zktest.js` (25 checks): field arithmetic against a bit-by-bit reference; Keccak in three forms against OpenSSL; the tag correlation; honest proofs verify; a prover that skips its own check and breaks any single rule is refused (coins from nothing, a note outside the ring, a note without its key, single changed wires); no committed wire is unconstrained (any one flipped bit breaks a rule); every field of a proof and of its public input is bound; a known-answer proof pins the format across platforms and hashing back ends; the same for the four-note and eight-note sizes; the chain rules (double spends, replays, rings, the turnstile, fees and block room by size, snapshots, replay from genesis); the wallet (choosing notes, combining more than eight by itself); the node's store of records (rebuilt when lost, cut short, damaged or interrupted); and a light wallet on a made-up pool of 8,492 payments: what it reads, and that it refuses a changed, missing or reordered record, a false encrypted note, an unproven pool size, and drops the node that sent it |
+| Unit and integration tests | `scripts/selftest.js` (25 checks), `scripts/featuretest.js` (13), `scripts/nettest.js` (24: four networked validators, private payments between them, a light wallet that makes and receives private payments and is lied to by nodes, a full node that catches up on those blocks with its worker threads, the command-line wallet, a disguised entrance, the VPN), `scripts/vpntest.js` (10), `scripts/traffictest.js`. All run in CI on Node 24 (native crypto) and Node 22 (JavaScript crypto) |
+| Private payments | `scripts/zktest.js` (27 checks): field arithmetic against a bit-by-bit reference; Keccak in three forms against OpenSSL; the tag correlation; honest proofs verify; a prover that skips its own check and breaks any single rule is refused (coins from nothing, a note outside the ring, a note without its key, single changed wires); no committed wire is unconstrained (any one flipped bit breaks a rule); every field of a proof and of its public input is bound; a known-answer proof pins the format across platforms and hashing back ends; the same for the four-note and eight-note sizes; the WebAssembly kernels against the JavaScript (each step, whole proofs byte for byte, the same verdict on changed proofs); the chain rules (double spends, replays, rings, the turnstile, fees, the separate block room of private and ordinary payments, snapshots, replay from genesis); proofs of a block checked on worker threads before the chain looks at it, and only for a block whose signed hash matches its body; the wallet (choosing notes, combining more than eight by itself); the node's store of records (rebuilt when lost, cut short, damaged or interrupted); and a light wallet on a made-up pool of 8,492 payments: what it reads, and that it refuses a changed, missing or reordered record, a false encrypted note, an unproven pool size, and drops the node that sent it |
 | Interoperability | `scripts/interoptest.js`: native and JavaScript implementations verify and decrypt each other's output, both parameter sets |
-| Fuzzing | `tools/fuzz.js` (30 s in CI): mutated input to the transaction and block codecs, `applyTx` (all types), the link before and after the handshake, WebSocket framing, a node's request handlers, payment requests, recovery phrases, notes and upgrade signals, private payments with real proofs, private addresses and encrypted notes, and the answers a light wallet is sent about private payments (it must never throw, and never keep anything that isn't true of the chain). Invariants: refusals leave state untouched, accepted transactions move only their fee, decoded data re-encodes exactly, no input takes over a second, nothing throws past the link. Run it longer with `node tools/fuzz.js --seconds 3600`; replay a failure with `--seed` |
+| Fuzzing | `tools/fuzz.js` (30 s in CI): mutated input to the transaction and block codecs, `applyTx` (all types), the link before and after the handshake, WebSocket framing, a node's request handlers, payment requests, recovery phrases, notes and upgrade signals, private payments with real proofs, private addresses and encrypted notes, and the answers a light wallet is sent about private payments (it must never throw, and never keep anything that isn't true of the chain); and the memo check for `tx.data` (a changed value must never pass for the unchanged one). Invariants: refusals leave state untouched, accepted transactions move only their fee, decoded data re-encodes exactly, no input takes over a second, nothing throws past the link. Run it longer with `node tools/fuzz.js --seconds 3600`; replay a failure with `--seed` |
 | QR codes | `tools/qr-check.py`: every version (1-40) and error-correction level decoded exactly by an independent reader (ZXing via OpenCV) |
 | Internal reviews | Two code reviews (0.5.0 and 0.6.0). Fixes are listed in LAUNCH.md. In 0.6.0 the review found that the transaction codec looked type names up on an object with a prototype (`'constructor' in CODE`), so a transaction with such a type could encode as a different type. It would still have been refused by signature, but the codec now uses a prototype-free table |
 
@@ -225,6 +241,8 @@ node scripts/zktest.js             # private payments; --full also changes every
 node scripts/nettest.js && node scripts/vpntest.js && node scripts/traffictest.js
 node scripts/interoptest.js        # needs Node 24+ and the noble packages
 node tools/fuzz.js --seconds 600
+node tools/loadtest-private.js     # throughput of private payments on a local network
+UMBRA_ZK_KERNEL=off node scripts/zktest.js   # the same checks without the WebAssembly kernels
 node tools/qr-dump.js | python3 tools/qr-check.py   # needs python3 with opencv-contrib
 ```
 

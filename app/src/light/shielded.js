@@ -35,7 +35,6 @@ const fs = require('fs');
 const path = require('path');
 const C = require('../core/crypto');
 const SH = require('../core/shielded');
-const { PARAMS } = require('../core/chain');
 const { encodeTx, encodeBatch } = require('../core/txcodec');
 const { IDX, ENC, ENC_ONE, unpackIdx } = require('../storage/notelog');
 
@@ -519,12 +518,11 @@ const methods = {
   },
   _shxView() {
     const v = this._ls && this._ls.view;
-    const room = (this.genesis.params || {}).maxTxsPerBlock ?? PARAMS.MAX_TXS_PER_BLOCK;
     return {
       notes: v ? v.total * 2 : 0,
       pool: v ? v.pool : null,
       height: this.lc ? this.lc.height : 0,
-      perBlock: Math.floor(room / Math.min(SH.WEIGHT, room >> 1)),
+      perBlock: (this.genesis.params || {}).maxShieldedPerBlock ?? SH.PER_BLOCK,
     };
   },
   /** More for the overview: where the wallet is with the network. */

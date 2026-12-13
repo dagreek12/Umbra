@@ -38,7 +38,7 @@ When the app creates a wallet, the user can tick **Smaller, faster signatures (M
 
 ## Private payments (experimental)
 
-On the preview network the Wallet page has **Private payments**: make coins private, pay a private address (`uz1…`) so that the ledger shows no sender, recipient or amount, and make coins public again. Each one carries a zero-knowledge proof built from SHA-3 only. Making it takes the app one to four seconds and costs 0.1 UMB (0.175 or 0.325 UMB when it spends more than two, or more than four, of the wallet's notes at once).
+On the preview network the Wallet page has **Private payments**: make coins private, pay a private address (`uz1…`) so that the ledger shows no sender, recipient or amount, and make coins public again. Each one carries a zero-knowledge proof built from SHA-3 only. Making it takes the app about a second or less and costs 0.1 UMB (0.175 or 0.325 UMB when it spends more than two, or more than four, of the wallet's notes at once).
 
 Two things to know before offering it on a real network:
 

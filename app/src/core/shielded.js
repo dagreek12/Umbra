@@ -27,7 +27,9 @@
  *   tx.data.proof    the proof, bound to every other field of the transaction
  *
  * A payment that spends more notes carries a longer proof (about 51 KB a note), and its
- * fee and its weight in a block grow in step with the work of checking it.
+ * fee and the room it takes in a block grow in step with the work of checking it. Blocks
+ * have their own room for private payments (core/chain.js), apart from the room for
+ * ordinary ones.
  *
  * A payment between notes moves no public coins, so its sender can be an address made for
  * that one transaction; such an address leaves nothing behind in the state.
@@ -58,17 +60,25 @@ const CHUNK = STEP >> 1; // payments per record chunk: the 8,192 notes between t
 const SHAPES = Object.freeze([2, 4, 8]); // notes one payment may spend
 /*
  * A payment's cost follows the hashes its proof covers: three per note spent, one per note
- * made. The smallest payment (8 hashes) pays MIN_FEE and weighs WEIGHT.
+ * made. The smallest payment (8 hashes) pays MIN_FEE and takes UNIT of a block's room for
+ * private payments; a block has room for PER_BLOCK of the smallest unless its genesis says
+ * otherwise (maxShieldedPerBlock).
+ *
+ * PER_BLOCK follows what a validator with four cores can do, with room to spare for slower
+ * processors than the one this was measured on: checking the smallest payment's proof takes
+ * about 0.08 s of one core, so a full block's proofs take two cores about 1.3 of the block's
+ * 4 seconds, and a node that is catching up checks them three times as fast as the chain can
+ * add them. A network of validators with a single core should start with a lower number.
  */
-const MIN_FEE = DECIMALS / 10; // 0.1 UMB: a proof takes about a thousand times a signature's work to check
-const WEIGHT = 4000; // of the block's 25,000: at most 6 of the smallest private payments a block
-const MAX_PENDING = 64; // waiting private payments a node holds (200 to 600 KB each)
+const MIN_FEE = DECIMALS / 10; // 0.1 UMB: a proof takes about 500 times a signature's work to check
+const PER_BLOCK = 32; // of the smallest private payments: 8 a second at 4 s blocks
 const NOTE_PAGE = 256; // payments whose encrypted notes a node sends a light wallet per reply (650 KB)
 const hashesOf = (nIn) => 3 * nIn + 2;
+const UNIT = hashesOf(2);
 /** The least fee for a payment that can spend nIn notes: 0.1, 0.175 or 0.325 UMB. */
-const minFee = (nIn) => (MIN_FEE * hashesOf(nIn)) / 8;
-/** Its weight in a block, given what the smallest one weighs on this chain. */
-const weightOf = (nIn, base = WEIGHT) => Math.ceil((base * hashesOf(nIn)) / 8);
+const minFee = (nIn) => (MIN_FEE * hashesOf(nIn)) / UNIT;
+/** What it takes of a block's room for private payments: 8, 14 or 26 (the smallest is one UNIT). */
+const unitsOf = (nIn) => hashesOf(nIn);
 const KEM_ROOM = 1088; // an ML-KEM-768 ciphertext
 const NOTE_BODY = 160; // value, blinding, a short message
 const ENC_BYTES = 2 + KEM_ROOM + 12 + 16 + NOTE_BODY;
@@ -77,7 +87,6 @@ const MAX_VALUE = 2 ** Z.VALUE_BITS;
 const b64Len = (n) => 4 * Math.ceil(n / 3);
 const HEX64 = /^[0-9a-f]{64}$/;
 const ADDR_RE = /^umb1[0-9a-f]{40}$/;
-const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const DATA_KEYS = new Set(['cm', 'enc', 'nf', 'out', 'proof', 'rings']);
 
 const _stmts = new Map();
@@ -94,7 +103,9 @@ const DATA_ROOM = 640 * 1024;
 const amountOk = (x) => Number.isSafeInteger(x) && x >= 0 && x < MAX_VALUE;
 const pair = (a, test) => Array.isArray(a) && a.length === 2 && test(a[0]) && test(a[1]);
 const canonB64 = (s, bytes) => {
-  if (typeof s !== 'string' || s.length !== b64Len(bytes) || !B64_RE.test(s)) return null;
+  if (typeof s !== 'string' || s.length !== b64Len(bytes)) return null;
+  // exactly the standard encoding of `bytes` bytes: decoding and encoding again must give the
+  // same text (which no other alphabet, padding or stray character survives)
   const b = Buffer.from(s, 'base64');
   return b.length === bytes && b.toString('base64') === s ? b : null;
 };
@@ -170,18 +181,36 @@ function bindingOf(tx, chainId) {
   );
 }
 
-/** Ring k with its first n notes, as RING commitments of 32 bytes (unused places are zero). */
+/**
+ * Ring k with its first n notes, as RING commitments of 32 bytes (unused places are zero).
+ * Payments made a block apart name the same ring with a few more notes each time, so the
+ * longest version made so far is kept per ring: a shorter one is a copy of its start, a
+ * longer one reads only the notes after it. (Notes below `sealed` never change.)
+ */
 function ringOf(state, k, n) {
-  const cache = state._zkc.rings;
+  const zc = state._zkc;
   const key = k + ':' + n;
-  let r = cache.get(key);
+  let r = zc.rings.get(key);
   if (r) return r;
   if (k * STEP + n > state.zk.sealed) throw new Error('a ring reaches past the notes that existed before this block');
-  r = Buffer.alloc(RING * 32);
+  // in shared memory where there is such a thing, so the worker threads that check proofs
+  // read it where it is (a ring is 524 KB, and a payment names up to eight)
+  r = typeof SharedArrayBuffer === 'function' ? Buffer.from(new SharedArrayBuffer(RING * 32)) : Buffer.alloc(RING * 32);
   const base = k * STEP;
-  for (let j = 0; j < n; j++) r.write(state.notes.get(String(base + j)), 32 * j, 'hex');
-  cache.set(key, r);
-  if (cache.size > 8) cache.delete(cache.keys().next().value);
+  const have = zc.full.get(k);
+  let from = 0;
+  if (have) {
+    from = Math.min(have.n, n);
+    have.buf.copy(r, 0, 0, 32 * from);
+  }
+  for (let j = from; j < n; j++) r.write(state.notes.get(String(base + j)), 32 * j, 'hex');
+  if (!have || n > have.n) {
+    zc.full.delete(k);
+    zc.full.set(k, { n, buf: r });
+    if (zc.full.size > 4) zc.full.delete(zc.full.keys().next().value);
+  }
+  zc.rings.set(key, r);
+  if (zc.rings.size > 8) zc.rings.delete(zc.rings.keys().next().value);
   return r;
 }
 
@@ -199,18 +228,19 @@ function publicOf(state, tx, chainId) {
 }
 
 const remember = (m, id, max) => {
+  m.delete(id); // (again at the end: the entries used last are the ones kept)
   m.set(id, true);
   if (m.size > max) m.delete(m.keys().next().value);
 };
 /** Record a proof checked elsewhere (a worker thread) for this chain. */
 function markProof(state, id, ok) {
-  remember(ok ? state._zkc.ok : state._zkc.bad, id, ok ? 4096 : 1024);
+  remember(ok ? state._zkc.ok : state._zkc.bad, id, ok ? 16384 : 1024);
 }
 const proofKnown = (state, id) => (state._zkc.ok.has(id) ? true : state._zkc.bad.has(id) ? false : null);
 
 /**
  * Every rule for a private payment except its proof: cheap, so it runs first, and a node
- * runs it before spending a fifth of a second on the proof of a payment it has just been
+ * runs it before a worker spends 0.08 s or more on the proof of a payment it has just been
  * sent. `unlocked(address)` is the sender's balance that isn't vesting. Throws, or returns
  * the proof's bytes and what the private pool would hold afterwards.
  */
@@ -277,7 +307,9 @@ function applyShielded(state, tx, id, height, chainId, unlocked) {
   const out = d.out || 0;
   const known = proofKnown(state, id);
   if (known === false) throw new Error('invalid proof');
-  if (known === null) {
+  if (known === true)
+    markProof(state, id, true); // still in use: a payment that waits long isn't checked a second time
+  else {
     const pub = publicOf(state, tx, chainId);
     const ok = Z.verifyTransfer(stmt(d.nf.length), { ...pub, proof });
     markProof(state, id, ok);
@@ -380,7 +412,9 @@ module.exports = {
   chunkStart,
   chunkNext,
   minFee,
-  weightOf,
+  unitsOf,
+  UNIT,
+  PER_BLOCK,
   SHAPES,
   CHUNK,
   NOTE_PAGE,
@@ -389,8 +423,6 @@ module.exports = {
   RING,
   STEP,
   MIN_FEE,
-  WEIGHT,
-  MAX_PENDING,
   KEM_ROOM,
   NOTE_BODY,
   ENC_BYTES,

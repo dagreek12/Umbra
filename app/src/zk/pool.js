@@ -3,38 +3,49 @@
 /**
  * Private-payment proofs on worker threads.
  *
- * Checking a proof takes about 0.2 s and making one about 1 s: too long for the thread
- * that runs the network and consensus. Gossiped private payments are checked here first;
- * a good result is recorded with the chain (core/shielded.js markProof), so the chain's own
- * check that follows is free. Nothing about validity changes: without workers, or when
- * they are busy, the chain checks the proof itself.
+ * Checking a proof takes about 0.08 s (0.26 s for the largest payment) and making one 0.3
+ * to 1 s: too long for the thread that runs the network and consensus. Proofs are checked here; a good result is
+ * recorded with the chain (core/shielded.js markProof), so the chain's own check that
+ * follows is free. Nothing about validity changes: without workers, or when they are
+ * busy, the chain checks the proof itself.
  *
- * Workers start with the first job (most nodes never see a private payment) and are few:
- * each job holds 1 to 5 MB (a ring per note spent, and a proof).
+ * Three kinds of work, in this order: a proof the wallet is making; proofs of a block
+ * that is waiting to be checked (urgent: a proposal has a few seconds); proofs of payments
+ * that have just arrived (those are refused when too many wait, and the sender's wallet
+ * sends again). A proof is checked once: a second request for the same payment gets the
+ * first one's answer, and moves it forward if it is now urgent.
+ *
+ * Workers start with the first job (most nodes never see a private payment). Each holds
+ * 3 to 11 MB while it works.
  */
 const os = require('os');
 const path = require('path');
 
-const MAX_WAITING = 48; // proofs to check that may wait; more are refused (the sender's wallet resends)
+const MAX_WAITING = 96; // arriving proofs that may wait unless the node says otherwise; more are refused
 
 class ZkPool {
   /**
-   * threads: workers to use (default: 2, or 1 on a machine with one or two cores); seg and
-   * ringBits name the statement (core/shielded.js).
-   * @param {{ threads?: number, seg?: number, ringBits?: number }} [o]
+   * threads: workers to use (default: half the cores, at least 1, at most 8); seg and
+   * ringBits name the statement (core/shielded.js); waiting: how many arriving proofs may
+   * wait for a worker (a node sets it to the private payments it is willing to hold).
+   * @param {{ threads?: number, seg?: number, ringBits?: number, waiting?: number }} [o]
    */
-  constructor({ threads, seg, ringBits } = {}) {
+  constructor({ threads, seg, ringBits, waiting } = {}) {
     const cores = os.availableParallelism ? os.availableParallelism() : os.cpus().length;
-    this.size = Math.max(1, Math.min(8, threads ?? (cores > 2 ? 2 : 1)));
+    this.size = Math.max(1, Math.min(8, Math.floor(threads ?? cores / 2)));
+    this.maxWaiting = Number.isInteger(waiting) && waiting > 0 ? waiting : MAX_WAITING;
     this.seg = seg;
     this.ringBits = ringBits;
     this.workers = [];
     this.jobs = new Map(); // worker -> the job it has ('starting' until it reports ready)
-    this.queue = [];
+    this.urgent = []; // jobs that go first
+    this.queue = []; // arriving proofs
     this.waiting = new Map(); // job id -> { resolve, reject }
+    this.byKey = new Map(); // payment -> { job, promise } while its proof is being checked
     this.nextId = 1;
     this.failed = false;
     this.started = false;
+    this.checked = 0; // proofs checked so far (for metrics)
   }
 
   _start() {
@@ -66,48 +77,88 @@ class ZkPool {
   }
   /** Proofs waiting to be checked. */
   get backlog() {
-    return this.queue.length;
+    return this.queue.length + this.urgent.length;
+  }
+  /** Whether a payment's proof is being checked or waiting to be. */
+  has(key) {
+    return this.byKey.has(key);
   }
 
-  /** Check a proof: resolves true or false, or null when there are no workers or they are too busy. */
-  verify(args) {
-    if (this.queue.length >= MAX_WAITING) return Promise.resolve(null);
-    return this._run('verify', args).then(
-      (m) => (m ? m.ok === true : null),
-      () => null,
+  /**
+   * Check a proof: resolves true or false, or null when there are no workers or they are
+   * too busy. key: the payment's ID, so the same proof is never checked twice at once (for
+   * a key that is already here, `args` is not looked at and may be left out). urgent: go
+   * ahead of arriving proofs, and never be refused for a full queue.
+   * @param {object | null} args
+   * @param {{ key?: string, urgent?: boolean }} [o]
+   */
+  verify(args, { key, urgent = false } = {}) {
+    const held = key === undefined ? undefined : this.byKey.get(key);
+    if (held) {
+      if (urgent && !held.job.urgent) {
+        held.job.urgent = true;
+        const i = this.queue.indexOf(held.job); // (not there if a worker has it already)
+        if (i >= 0) {
+          this.queue.splice(i, 1);
+          this.urgent.push(held.job);
+        }
+      }
+      return held.promise;
+    }
+    if (!args || (!urgent && this.queue.length >= this.maxWaiting)) return Promise.resolve(null);
+    const run = this._run('verify', args, urgent);
+    if (!run) return Promise.resolve(null);
+    const forget = () => {
+      if (key !== undefined) this.byKey.delete(key);
+    };
+    const promise = run.promise.then(
+      (m) => {
+        forget();
+        if (m) this.checked++;
+        return m ? m.ok === true : null;
+      },
+      () => {
+        forget();
+        return null;
+      },
     );
+    if (key !== undefined) this.byKey.set(key, { job: run.job, promise });
+    return promise;
   }
 
   /** Make a proof: resolves the proof bytes, or null when there are no workers (the caller proves inline). */
   prove(args) {
-    return this._run('prove', args, true).then((m) =>
-      m ? Buffer.from(m.proof.buffer, m.proof.byteOffset, m.proof.length) : null,
-    );
+    const run = this._run('prove', args, true, true);
+    if (!run) return Promise.resolve(null);
+    return run.promise.then((m) => (m ? Buffer.from(m.proof.buffer, m.proof.byteOffset, m.proof.length) : null));
   }
 
-  _run(op, args, first = false) {
+  /** Queue a job: { job, promise }, or null when there are no workers. */
+  _run(op, args, urgent = false, first = false) {
     if (!this.started) this._start();
-    if (this.failed) return Promise.resolve(null);
-    return new Promise((resolve, reject) => {
-      // the statement follows the number of notes the payment can spend
-      const nIn = (args.nf || args.inputs || []).length || 2;
-      const job = { id: this.nextId++, op, seg: this.seg, ringBits: this.ringBits, nIn, args };
+    if (this.failed) return null;
+    // the statement follows the number of notes the payment can spend
+    const nIn = (args.nf || args.inputs || []).length || 2;
+    const job = { id: this.nextId++, op, seg: this.seg, ringBits: this.ringBits, nIn, args, urgent };
+    const promise = new Promise((resolve, reject) => {
       this.waiting.set(job.id, { resolve, reject });
-      if (first)
-        this.queue.unshift(job); // the wallet's own proof goes ahead of proofs to check
-      else this.queue.push(job);
-      this._hold();
-      this._pump();
     });
+    if (first)
+      this.urgent.unshift(job); // the wallet's own proof goes ahead of proofs to check
+    else (urgent ? this.urgent : this.queue).push(job);
+    this._hold();
+    this._pump();
+    return { job, promise };
   }
 
   _pump() {
     for (const w of this.workers) {
-      if (!this.queue.length) return;
+      if (!this.urgent.length && !this.queue.length) return;
       if (this.jobs.get(w)) continue;
-      const job = this.queue.shift();
+      const job = this.urgent.length ? this.urgent.shift() : this.queue.shift();
       this.jobs.set(w, job);
-      w.postMessage(job);
+      w.postMessage({ id: job.id, op: job.op, seg: job.seg, ringBits: job.ringBits, nIn: job.nIn, args: job.args });
+      job.args = null; // the worker has its own copy now
     }
   }
 
@@ -148,6 +199,7 @@ class ZkPool {
     this.jobs.delete(w);
     if (!this.workers.length) {
       this.failed = true;
+      for (const job of this.urgent.splice(0)) settle(job);
       for (const job of this.queue.splice(0)) settle(job);
     }
     this._pump();
@@ -159,8 +211,10 @@ class ZkPool {
     for (const w of this.workers.splice(0)) w.terminate().catch(() => {});
     for (const r of this.waiting.values()) r.resolve(null);
     this.waiting.clear();
+    this.byKey.clear();
+    this.urgent = [];
     this.queue = [];
   }
 }
 
-module.exports = { ZkPool };
+module.exports = { ZkPool, MAX_WAITING };

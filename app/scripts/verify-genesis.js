@@ -73,6 +73,9 @@ const { args, die } = require('./lib/cli');
   console.log(
     `downtime      sign ${P.minSignedPercent}% of each ${P.livenessWindow} blocks, else -${(P.downtimeSlashBps / 100).toFixed(2)}% and ${P.jailBlocks} blocks jailed`,
   );
+  console.log(
+    `block limits  ${chain.maxTxsPerBlock.toLocaleString('en-US')} payments, ${(chain.maxBlockTxBytes / 1048576).toLocaleString('en-US')} MB of transactions, ${chain.maxShieldedPerBlock} private payments (if they are switched on)`,
+  );
   console.log(`sites         ${g.sites.length} decoy sites`);
   for (const w of warn) console.log(`WARNING  ${w}`);
   if (problems.length) {

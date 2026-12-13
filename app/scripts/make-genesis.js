@@ -31,6 +31,7 @@ const fs = require('fs');
 const path = require('path');
 const C = require('../src/core/crypto');
 const { Chain, DECIMALS, PARAMS, MAX_BLOCK_TX_BYTES } = require('../src/core/chain');
+const { PER_BLOCK } = require('../src/core/shielded');
 const { DEFAULT_SITES } = require('../src/core/engine');
 const { args, die } = require('./lib/cli');
 
@@ -76,6 +77,7 @@ const { args, die } = require('./lib/cli');
     params: {
       maxBlockTxBytes: MAX_BLOCK_TX_BYTES,
       maxTxsPerBlock: PARAMS.MAX_TXS_PER_BLOCK,
+      maxShieldedPerBlock: PER_BLOCK, // room for private payments, should the network switch them on
       // a new network starts with every upgrade on, except experimental ones
       features: require('../src/core/upgrades').standardFeatures(),
       ...(cfg.params || {}),
@@ -103,7 +105,7 @@ const { args, die } = require('./lib/cli');
     `upgrades on from block 0: ${(genesis.params.features || []).join(', ') || 'none (they switch on by validator signalling)'}`,
   );
   console.log(
-    `block limits: ${genesis.params.maxTxsPerBlock.toLocaleString('en-US')} payments, ${(genesis.params.maxBlockTxBytes / 1048576).toLocaleString('en-US')} MB of transactions`,
+    `block limits: ${genesis.params.maxTxsPerBlock.toLocaleString('en-US')} payments, ${(genesis.params.maxBlockTxBytes / 1048576).toLocaleString('en-US')} MB of transactions, ${genesis.params.maxShieldedPerBlock} private payments (if they are switched on)`,
   );
   console.log(`genesis hash: ${genesis.hash}`);
   console.log('\nEvery operator must see this same hash before starting their node.');

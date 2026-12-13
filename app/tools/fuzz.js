@@ -21,6 +21,8 @@
  *                getnotes, getnoteenc...)
  *   wallet       payment requests, recovery phrases, private notes, upgrade signals,
  *                private addresses and the encrypted notes of private payments
+ *   snap         what a transaction's ID and encoding are remembered by (core/snap.js): a
+ *                changed tx.data must never pass for the unchanged one
  *   records      a light wallet taking a node's answers about private payments: true
  *                answers, changed. It must never throw, and whatever it keeps must be true
  *                of the chain (its running hash one the chain had, its notes real ones)
@@ -286,7 +288,43 @@ function timed(target, fn, input, limit = SLOW_MS) {
   const sampleNote = SW.sealNote(zkKeys.kem.publicKey, bytes(32), { value: 5, r: bytes(32), memo: 'fuzz' });
   const sampleAddress = SW.encodeAddress(zkKeys.owner, zkKeys.kem.publicKey);
 
+  // what the transaction memos remember tx.data by (core/snap.js)
+  const { snapshot, unchanged } = require('../src/core/snap');
+  const snapSamples = [
+    ...samples.filter((t) => t.data !== undefined).map((t) => t.data),
+    // (a private payment's data with its proof cut short: the shape matters here, not 200 KB of text)
+    ...privateSamples.map((p) => ({ ...p.tx.data, proof: p.tx.data.proof.slice(0, 64) })),
+    { a: [1, 2, { b: 'c' }], d: null, e: [[0, 5]], f: 1.5 },
+    [],
+    'text',
+    7,
+  ];
+
   const targets = {
+    snap() {
+      // A value is the same as its own snapshot; and nothing whose JSON differs is ever taken
+      // for the value a snapshot was made from (the memos would then answer for another
+      // transaction). The other way round is allowed: to be told "changed" costs only time.
+      const a = JSON.parse(JSON.stringify(pick(snapSamples)));
+      const s = snapshot(a);
+      if (!unchanged(a, s)) fail('snap', 'a value does not match its own snapshot', a);
+      const b = rnd() < 0.25 ? JSON.parse(JSON.stringify(a)) : mutateValue(a);
+      const same = unchanged(b, s);
+      if (same && JSON.stringify(a) !== JSON.stringify(b))
+        fail('snap', 'a changed value was taken for the one the snapshot was made from', [a, b]);
+      // and editing in place is noticed just the same
+      if (a && typeof a === 'object') {
+        const keys = Object.keys(a);
+        if (keys.length) {
+          const k = pick(keys);
+          const before = JSON.stringify(a);
+          a[k] = mutateValue(a[k]);
+          if (unchanged(a, s) && JSON.stringify(a) !== before)
+            fail('snap', 'an edit in place went unnoticed', [JSON.parse(before), a]);
+        }
+      }
+      tally('snap', same ? 'ok' : 'refused');
+    },
     txcodec() {
       const src = rnd() < 0.01 ? pick(privateEncoded) : pick(encoded); // 200 KB each: now and then
       const input = rnd() < 0.1 ? bytes(ri(400)) : mutate(src);

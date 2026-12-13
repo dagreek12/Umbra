@@ -136,6 +136,135 @@ function commit(iv, rootSeed, W) {
   return { cols, us, trees, coms, hcom: K.xof(256, [T_HCOM, ...hs], COM) };
 }
 
+/*
+ * The same two steps on the WebAssembly kernel (kernel.js): every seed is stretched, two at
+ * a time, straight into the rows it is folded from. Same bytes as commit() and reconstruct()
+ * above; the tests make every proof both ways.
+ */
+const KN = require('./kernel');
+/** Expand tree nodes level by level: every known node of a level, two at a time. */
+function nodesK(kn, known) {
+  const todo = [];
+  for (let lo = 1; lo < NLEAF; lo <<= 1) {
+    todo.length = 0;
+    for (let i = lo; i < 2 * lo; i++) if (!known || known[i]) todo.push(i);
+    for (let k = 0; k < todo.length; k += 2) {
+      const a = todo[k],
+        b = todo[k + 1];
+      if (b === undefined) kn.one(a, KN.NODES + a * SEED, KN.NODES + 2 * a * SEED, 4);
+      else kn.pair(a, KN.NODES + a * SEED, KN.NODES + 2 * a * SEED, b, KN.NODES + b * SEED, KN.NODES + 2 * b * SEED, 4);
+      if (known) known[2 * a] = known[2 * a + 1] = 1;
+      if (known && b !== undefined) known[2 * b] = known[2 * b + 1] = 1;
+    }
+  }
+}
+/** Leaves `js` of a tree: seed and commitment from each leaf's node, then each seed's long string into its row. */
+function leavesK(kn, prefix, js, rowOf, lanes) {
+  const m = kn.m,
+    nbytes = kn.nbytes;
+  const node = (j) => KN.NODES + (NLEAF + j) * SEED,
+    leaf = (j) => KN.LEAF + j * (SEED + COM);
+  kn.template(T_LEAF, prefix);
+  for (let k = 0; k < js.length; k += 2) {
+    const a = js[k],
+      b = js[k + 1];
+    if (b === undefined) kn.one(a, node(a), leaf(a), 6);
+    else kn.pair(a, node(a), leaf(a), b, node(b), leaf(b), 6);
+  }
+  for (const j of js) m.copyWithin(KN.COM + j * COM, leaf(j) + SEED, leaf(j) + SEED + COM);
+  kn.template(T_PRG, prefix);
+  for (let k = 0; k < js.length; k += 2) {
+    const a = js[k],
+      b = js[k + 1];
+    if (b === undefined) kn.one(a, leaf(a), kn.BUF + rowOf(a) * nbytes, lanes);
+    else kn.pair(a, leaf(a), kn.BUF + rowOf(a) * nbytes, b, leaf(b), kn.BUF + rowOf(b) * nbytes, lanes);
+  }
+}
+const ALL_LEAVES = Array.from({ length: NLEAF }, (_, j) => j);
+
+/**
+ * The kernel with room for rows of W words, or null when the JavaScript path is to be used:
+ * no kernel in this runtime, rows it wasn't made for, or no memory for them right now. (A
+ * proof is never refused because the kernel couldn't be used.)
+ */
+function kernelFor(W, opts) {
+  if (opts && opts.noKernel) return null;
+  const kn = K.kernel();
+  if (!kn || W % 4 !== 0 || W < 4 || W > 1 << 18) return null;
+  try {
+    kn.layout(W * 4);
+    return kn;
+  } catch (_) {
+    return null;
+  }
+}
+
+function commitK(kn, iv, rootSeed, W) {
+  const nbytes = W * 4;
+  const m = kn.m;
+  m.fill(0, kn.COLS, kn.COLS + 128 * nbytes);
+  const us = [],
+    trees = [],
+    coms = [],
+    hs = [];
+  for (let t = 0; t < TAU; t++) {
+    const prefix = Buffer.concat([iv, Buffer.from([t])]);
+    m.set(K.xof(128, [T_ROOT, prefix, rootSeed], SEED), KN.NODES + SEED);
+    kn.template(T_NODE, prefix);
+    nodesK(kn, null);
+    leavesK(kn, prefix, ALL_LEAVES, (j) => j, nbytes >> 3);
+    const com = Buffer.from(m.subarray(KN.COM, KN.COM + NLEAF * COM)); // (a copy)
+    hs.push(K.xof(256, [T_TREE, com], COM));
+    kn.fold(kn.BUF, nbytes, kn.COLS + t * 8 * nbytes);
+    us.push(new Int32Array(m.buffer.slice(kn.BUF, kn.BUF + nbytes)));
+    trees.push(Buffer.from(m.subarray(KN.NODES, KN.NODES + 2 * NLEAF * SEED)));
+    coms.push(com);
+  }
+  return { cols: new Int32Array(m.buffer, kn.COLS, 128 * W), us, trees, coms, hcom: K.xof(256, [T_HCOM, ...hs], COM) };
+}
+
+function reconstructK(kn, iv, deltas, proof, pdOff, corr, W) {
+  const nbytes = W * 4;
+  const m = kn.m;
+  m.fill(0, kn.COLS, kn.COLS + 128 * nbytes);
+  const cols = new Int32Array(m.buffer, kn.COLS, 128 * W);
+  const known = new Uint8Array(2 * NLEAF);
+  const hs = [];
+  const js = [];
+  for (let t = 0; t < TAU; t++) {
+    const prefix = Buffer.concat([iv, Buffer.from([t])]);
+    const delta = deltas[t],
+      pd = pdOff + t * PDECOM;
+    known.fill(0);
+    for (let i = 0; i < 8; i++) {
+      const p = ((NLEAF + delta) >> i) ^ 1;
+      m.set(proof.subarray(pd + i * SEED, pd + (i + 1) * SEED), KN.NODES + p * SEED);
+      known[p] = 1;
+    }
+    kn.template(T_NODE, prefix);
+    nodesK(kn, known);
+    js.length = 0;
+    for (let j = 0; j < NLEAF; j++) {
+      if (j === delta) continue;
+      if (!known[NLEAF + j]) throw new Error('opening does not cover a leaf');
+      js.push(j);
+    }
+    m.fill(0, kn.BUF, kn.BUF + nbytes); // the hidden leaf lands on row 0: unknown, counted as zero
+    leavesK(kn, prefix, js, (j) => j ^ delta, nbytes >> 3);
+    m.set(proof.subarray(pd + 8 * SEED, pd + PDECOM), KN.COM + delta * COM);
+    hs.push(K.xof(256, [T_TREE, m.subarray(KN.COM, KN.COM + NLEAF * COM)], COM));
+    kn.fold(kn.BUF, nbytes, kn.COLS + t * 8 * nbytes);
+    if (t > 0)
+      for (let b = 0; b < 8; b++)
+        if ((delta >> b) & 1) {
+          const col = (t * 8 + b) * W,
+            c = (t - 1) * W;
+          for (let w = 0; w < W; w++) cols[col + w] ^= corr[c + w];
+        }
+  }
+  return { cols, hcom: K.xof(256, [T_HCOM, ...hs], COM) };
+}
+
 /** The opening of tree t for hidden leaf delta: the 8 sibling seeds on its path, and its commitment. */
 function open(c, t, delta) {
   const out = Buffer.alloc(PDECOM);
@@ -382,9 +511,20 @@ const muOf = (stmt, pub, msg) => {
 /**
  * Prove that `wbits` (a Uint8Array of 0/1, stmt.L long) satisfies the statement for public
  * input `pub`, bound to `msg`. Returns the proof bytes. Throws if the witness doesn't
- * satisfy the statement (opts.unsafe skips that, for tests of the verifier).
+ * satisfy the statement (opts.unsafe skips that, for tests of the verifier; opts.noKernel
+ * makes the proof without the WebAssembly kernel, which gives the same bytes).
  */
 function prove(stmt, pub, wbits, msg, opts = {}) {
+  try {
+    return proveInner(stmt, pub, wbits, msg, opts);
+  } finally {
+    // whatever happened: nothing of the witness stays in the kernels' memory or the statement's scratch
+    const kn = opts.noKernel ? null : K.kernel();
+    if (kn) kn.wipe();
+    if (typeof stmt.wipe === 'function') stmt.wipe();
+  }
+}
+function proveInner(stmt, pub, wbits, msg, opts) {
   const { d, Lpad, rowsN, W, size } = shape(stmt);
   const wW = new Int32Array(Lpad >> 5);
   for (let i = 0; i < stmt.L; i++) if (wbits[i]) wW[i >> 5] |= 1 << (i & 31);
@@ -393,7 +533,8 @@ function prove(stmt, pub, wbits, msg, opts = {}) {
   // proofs apart even if the random source repeats
   const rnd = K.xof(256, [T_RND, opts.entropy || nodeCrypto.randomBytes(32), mu, bytesOf(wW)], 2 * SEED);
   const iv = rnd.subarray(0, SEED);
-  const c = commit(iv, rnd.subarray(SEED), W);
+  const kn = kernelFor(W, opts);
+  const c = kn ? commitK(kn, iv, rnd.subarray(SEED), W) : commit(iv, rnd.subarray(SEED), W);
   const u = c.us[0];
   const corr = new Int32Array((TAU - 1) * W); // every other tree's mask, as a difference from tree 0's
   for (let t = 1; t < TAU; t++) for (let w = 0; w < W; w++) corr[(t - 1) * W + w] = u[w] ^ c.us[t][w];
@@ -410,6 +551,7 @@ function prove(stmt, pub, wbits, msg, opts = {}) {
   const chall2 = K.xof(256, [T_C2, chall1, bytesOf(ut), hv, bytesOf(dW)], 32);
 
   const rows = rowsFromCols(c.cols, W, rowsN); // v_i
+  if (kn) kn.wipe(); // the seeds and masks are in rows, us and trees now: nothing secret stays in the kernel's memory
   const coef = coefStream(chall2);
   const keys = [coef(), coef(), coef(), coef()];
   const prep = stmt.prepare(pub, coef);
@@ -488,7 +630,7 @@ function lagrangeAt(S, d, x) {
   return out;
 }
 
-function verifyInner(stmt, pub, proof, msg) {
+function verifyInner(stmt, pub, proof, msg, opts = {}) {
   const { d, Lpad, rowsN, W, size } = shape(stmt);
   if (!Buffer.isBuffer(proof) || proof.length !== size || !proof.subarray(0, 4).equals(MAGIC)) return false;
   let o = 4;
@@ -504,7 +646,8 @@ function verifyInner(stmt, pub, proof, msg) {
   if (G.isZero(Delta, 0)) return false;
   const corr = wordsOf(corrB, 0, (TAU - 1) * W);
   const mu = muOf(stmt, pub, msg);
-  const r = reconstruct(iv, chall3, proof, pdOff, corr, W);
+  const kn = kernelFor(W, opts);
+  const r = kn ? reconstructK(kn, iv, chall3, proof, pdOff, corr, W) : reconstruct(iv, chall3, proof, pdOff, corr, W);
   // the same hashes the prover made, from what the verifier can compute
   const chall1 = K.xof(256, [T_C1, mu, r.hcom, corrB, iv], 32);
   const tr = G.makeTable(G.fromBytes(chall1, 0), 0),
@@ -544,10 +687,10 @@ function verifyInner(stmt, pub, proof, msg) {
   return G.eq(lagrangeAt(wordsOf(SB, 0, d * 4), d, eps), 0, want, 0);
 }
 
-/** Whether `proof` shows the statement for `pub`, bound to `msg`. Never throws. */
-function verify(stmt, pub, proof, msg) {
+/** Whether `proof` shows the statement for `pub`, bound to `msg`. Never throws. (opts.noKernel: check it in JavaScript alone.) */
+function verify(stmt, pub, proof, msg, opts) {
   try {
-    return verifyInner(stmt, pub, proof, msg);
+    return verifyInner(stmt, pub, proof, msg, opts);
   } catch (_) {
     return false;
   }
@@ -560,5 +703,5 @@ module.exports = {
   Batch,
   TAU,
   NLEAF,
-  _internals: { commit, reconstruct, rowsFromCols, transpose32, uhash, open, PDECOM },
+  _internals: { commit, reconstruct, commitK, reconstructK, rowsFromCols, transpose32, uhash, open, PDECOM },
 };

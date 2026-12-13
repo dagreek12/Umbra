@@ -559,7 +559,7 @@ async function renderPrivate() {
   if ($('#p-address').value !== v.address) $('#p-address').value = v.address;
   const list = (xs) => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}` : xs.join(''));
   $('#p-fee').textContent =
-    `A private payment costs ${list(v.fees.map((f, i) => `${f.fee} UMB${i ? '' : ' when it spends'} up to ${f.notes}${i ? '' : ' of your notes'}`))}. Its proof is ${list(v.fees.map((f) => nf0.format(Math.round(f.proofBytes / 1000))))} KB and takes validators far longer to check than a signature, so a block has room for ${v.perBlock} of the smallest. A payment that needs more than ${v.maxNotes} notes combines them first, by itself, a block at a time. Making a proof takes this computer one to four seconds. Moving coins in or out of private notes is visible on the ledger with its amount; what happens between notes is not.` +
+    `A private payment costs ${list(v.fees.map((f, i) => `${f.fee} UMB${i ? '' : ' when it spends'} up to ${f.notes}${i ? '' : ' of your notes'}`))}. Its proof is ${list(v.fees.map((f) => nf0.format(Math.round(f.proofBytes / 1000))))} KB and takes validators far longer to check than a signature, so a block has room for ${v.perBlock} of the smallest, beside its ordinary payments. A payment that needs more than ${v.maxNotes} notes combines them first, by itself, a block at a time. Making a proof takes this computer about a second, often less. Moving coins in or out of private notes is visible on the ledger with its amount; what happens between notes is not.` +
     (v.light
       ? ' This wallet keeps no blocks: it reads each private payment from a node and checks it against the state the validators signed.'
       : '') +
@@ -600,7 +600,7 @@ async function privatePay(method, args, done) {
   if (privateBusy) return;
   privateBusy = true;
   $$('#private-panel button').forEach((b) => (b.disabled = true));
-  say(msg, 'Making the proof. This takes a few seconds…');
+  say(msg, 'Making the proof. This takes a moment…');
   // a payment that needs many notes combines some first, a block at a time: show where it is
   const watch = setInterval(async () => {
     try {

@@ -73,7 +73,7 @@ A private payment shows no sender, no recipient and no amount on the ledger. Coi
 What to expect:
 
 * **Each command reads the private payments made since last time first**, about 3 KB each, and checks every one against the state the validators signed. A node can keep the wallet waiting, but can't show it a payment that isn't on the chain or a false set of notes to hide in. A new wallet starts at the pool as it finds it, so use it once (any command that connects) soon after `create`; a wallet restored from its 24 words reads everything, which takes a while on a busy network.
-* **Making the proof takes 1 to 4 seconds**, then the command waits for the block (`--no-wait` returns as soon as the payment is sent).
+* **Making the proof takes about a second or less** (0.3 s for the usual payment on a recent computer), then the command waits for the block (`--no-wait` returns as soon as the payment is sent). A block has room for 32 private payments of the usual size beside its ordinary ones.
 * **Fees:** 0.1 UMB for a payment that spends up to 2 of your notes, 0.175 up to 4, 0.325 up to 8. The wallet picks the smallest that fits. A payment that needs more than 8 notes first combines them, a block at a time, and says so.
 * **What stays visible:** `shield` and `unshield` are public, with their amounts and your public address. Payments between private addresses are not. Putting an amount in and taking the same amount out soon after links the two.
 * **It is experimental.** The design follows published cryptography, but this implementation has had no outside audit. Keep amounts small. [PRIVACY-DESIGN.md](https://github.com/dagreek12/Umbra/blob/main/app/PRIVACY-DESIGN.md) has the details.

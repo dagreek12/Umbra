@@ -34,6 +34,7 @@ const {
   signTx,
   signVote,
   txWeight,
+  shieldedUnits,
   verifyStateProof,
   verifyAbsence,
 } = require('../src/core/chain');
@@ -260,6 +261,129 @@ class Toy {
     for (let i = 0; i < 32; i++) for (let j = 0; j < 32; j++) assert.equal((B[i] >>> j) & 1, (A[j] >>> i) & 1);
     ok(
       'commitment trees: opening all but one leaf per tree gives the verifier exactly q = v + u * Delta for every bit, and a changed opening no longer matches',
+    );
+  }
+
+  /* the WebAssembly kernel (two SHAKE128 streams side by side, and the row sums) against the JavaScript path */
+  {
+    const I = P._internals;
+    const kn = K.kernel();
+    const same = (a, b) =>
+      Buffer.from(a.buffer, a.byteOffset, a.byteLength).equals(Buffer.from(b.buffer, b.byteOffset, b.byteLength));
+    let trees = 0;
+    if (kn) {
+      // rows shorter than a SHAKE block, of a block and a half, and of several blocks
+      for (const W of [4, 16, 44, 64, 212]) {
+        const iv = rnd(16),
+          root = rnd(16);
+        const a = I.commit(iv, root, W);
+        kn.layout(W * 4);
+        const b = I.commitK(kn, iv, root, W);
+        assert.ok(same(a.cols, b.cols) && a.hcom.equals(b.hcom), `commit, ${W} words`);
+        for (let t = 0; t < P.TAU; t++)
+          assert.ok(
+            same(a.us[t], b.us[t]) && a.trees[t].equals(b.trees[t]) && a.coms[t].equals(b.coms[t]),
+            `tree ${t}`,
+          );
+        const corr = new Int32Array((P.TAU - 1) * W);
+        for (let t = 1; t < P.TAU; t++) for (let w = 0; w < W; w++) corr[(t - 1) * W + w] = a.us[0][w] ^ a.us[t][w];
+        // the hidden leaf first, last and anywhere
+        for (const delta of [
+          Buffer.alloc(16),
+          Buffer.alloc(16, 255),
+          rnd(16),
+          Buffer.from(Array.from({ length: 16 }, (_, t) => 1 << (t % 8))),
+        ]) {
+          const proof = Buffer.concat(Array.from({ length: P.TAU }, (_, t) => I.open(a, t, delta[t])));
+          const r1 = I.reconstruct(iv, delta, proof, 0, corr, W);
+          kn.layout(W * 4);
+          const r2 = I.reconstructK(kn, iv, delta, proof, 0, corr, W);
+          assert.ok(
+            same(r1.cols, r2.cols) && r1.hcom.equals(r2.hcom) && r1.hcom.equals(a.hcom),
+            `reconstruct, ${W} words`,
+          );
+          proof[5 + 16 * 3] ^= 1; // a wrong opening is a wrong opening on both paths
+          kn.layout(W * 4);
+          const bad = I.reconstructK(kn, iv, delta, proof, 0, corr, W);
+          assert.ok(bad.hcom.equals(I.reconstruct(iv, delta, proof, 0, corr, W).hcom) && !bad.hcom.equals(a.hcom));
+          trees += P.TAU;
+        }
+        kn.wipe();
+        assert.ok(
+          kn.m.subarray(512, kn.end).every((x) => x === 0),
+          'nothing of a proof stays in the kernel memory',
+        );
+      }
+    }
+    // the field kernel: Keccak rounds on field elements, single multiplications, the ring lookup
+    const fk = K.fieldKernel();
+    let fieldRounds = 0;
+    if (fk) {
+      const ri = () => nodeCrypto.randomInt(0, 2 ** 32) | 0;
+      for (const [from, to, only] of [
+        [0, 4, 0],
+        [8, 12, 0],
+        [20, 24, 256],
+        [0, 24, 0],
+        [3, 4, 0],
+        [22, 24, 1],
+        [5, 10, 1600],
+      ]) {
+        const S0 = new Int32Array(6400).map(ri);
+        fk.A.set(S0);
+        const got = fk.rounds(from, to, only);
+        const want = K.roundsField(S0.slice(), new Int32Array(6400), from, to, only);
+        const n = only ? only * 4 : 6400;
+        assert.ok(same(got.subarray(0, n), want.subarray(0, n)), `field rounds ${from}-${to}`);
+        fieldRounds += to - from;
+      }
+      // elements that are 0 or 1 stay 0 or 1: the field rounds compute the bit rounds
+      const bits = Uint8Array.from({ length: 1600 }, () => nodeCrypto.randomInt(2));
+      fk.A.fill(0);
+      for (let i = 0; i < 1600; i++) fk.A[4 * i] = bits[i];
+      const outF = fk.rounds(0, 24);
+      K.roundsBits(bits, 0, 24);
+      for (let i = 0; i < 1600; i++)
+        assert.ok(outF[4 * i] === bits[i] && !outF[4 * i + 1] && !outF[4 * i + 2] && !outF[4 * i + 3], 'bits');
+      // the ring lookup: the entry at a position, found by folding the table with the position's bits
+      const size = 256;
+      fk.rings(size);
+      const table = new Int32Array(size * 4).map(ri);
+      for (const pos of [0, 1, 77, 255]) {
+        fk.Y[0].set(table);
+        const bit = new Int32Array(4);
+        for (let b = 0, len = size >> 1; b < 8; b++, len >>= 1) {
+          bit[0] = (pos >> b) & 1;
+          fk.foldRing(0, b === 0, len, bit, 0);
+        }
+        assert.ok(same(fk.F.subarray(0, 4), table.subarray(4 * pos, 4 * pos + 4)), `ring entry ${pos}`);
+        assert.ok(same(fk.Y[0], table), 'the table is left as it was');
+      }
+      fk.rings(1 << 14);
+      fk.wipe();
+    }
+    // whole proofs: the same bytes and the same verdicts with and without it
+    const toy = new Toy();
+    const pub = { head: rnd(2), tail: rnd(8) };
+    const msg = Buffer.from('kernel');
+    const w = toy.witness(pub, rnd(64));
+    const e = rnd(32);
+    const p1 = P.prove(toy, pub, w, msg, { entropy: e }),
+      p2 = P.prove(toy, pub, w, msg, { entropy: e, noKernel: true });
+    assert.ok(p1.equals(p2), 'the kernel changes no byte of a proof');
+    assert.ok(P.verify(toy, pub, p1, msg) && P.verify(toy, pub, p1, msg, { noKernel: true }));
+    for (let i = 0; i < p1.length; i += 53) {
+      const bad = Buffer.from(p1);
+      bad[i] ^= 1 << (i % 8);
+      assert.ok(
+        !P.verify(toy, pub, bad, msg) && !P.verify(toy, pub, bad, msg, { noKernel: true }),
+        `changed byte ${i}`,
+      );
+    }
+    ok(
+      kn && fk
+        ? `the WebAssembly kernels give the JavaScript path's results exactly: two SHAKE128 streams at once and the row sums (${trees} trees rebuilt both ways for five row lengths), Keccak on field elements (${fieldRounds} rounds on random states, and the bit rounds), the ring lookup; whole proofs byte for byte, the same verdict on changed proofs; nothing of a proof stays in their memory`
+        : `this runtime runs ${kn ? 'only the hashing kernel' : fk ? 'only the field kernel' : 'neither WebAssembly kernel'}: the rest is JavaScript (the same proofs, slower)`,
     );
   }
 
@@ -716,7 +840,7 @@ class Toy {
     const fixed = { sk, value: 1000, rho: Buffer.alloc(32, 2), r: Buffer.alloc(32, 3) };
     fixed.cm = T.commitmentOf(fixed.value, T.ownerOf(sk), fixed.rho, fixed.r);
     const ring = T.ringOf(stmt, [Buffer.alloc(32, 9), fixed.cm]);
-    const res = T.proveTransfer(stmt, {
+    const katArgs = {
       inputs: [
         { ...fixed, index: 1 },
         { sk: Buffer.alloc(32, 4), rho: Buffer.alloc(32, 5), r: Buffer.alloc(32, 6), value: 0, enable: 0, index: 0 },
@@ -729,7 +853,16 @@ class Toy {
       pout: 50,
       message: Buffer.from('known answer'),
       entropy: Buffer.alloc(32, 12),
-    });
+    };
+    const res = T.proveTransfer(stmt, katArgs);
+    // the JavaScript path makes the very same proof as the WebAssembly kernel
+    const stmtJs = new T.Transfer({ seg: 4, ringBits: 14, noKernel: true });
+    assert.ok(T.proveTransfer(stmtJs, { ...katArgs, noKernel: true }).proof.equals(res.proof));
+    const fk = K.fieldKernel();
+    if (fk) {
+      // (and nothing of the proof's secret values is left in the field kernel's memory)
+      assert.ok(fk.A.every((x) => x === 0) && fk.B.every((x) => x === 0) && fk.F.every((x) => x === 0));
+    }
     const digest = K.sha3([res.proof]).toString('hex');
     if (process.env.UMBRA_ZK_KAT === 'print') console.log('    known-answer digest:', digest);
     else
@@ -738,18 +871,28 @@ class Toy {
         KNOWN_ANSWER,
         'the proof format changed: proofs made by other versions would no longer verify',
       );
-    assert.ok(
-      T.verifyTransfer(stmt, {
-        rings: [ring, ring],
-        nf: res.nf,
-        cm: res.cm,
-        pin: 0,
-        pout: 50,
-        message: Buffer.from('known answer'),
-        proof: res.proof,
-      }),
-    );
-    ok('known answer: fixed inputs and randomness give the recorded proof, byte for byte');
+    const checkArgs = {
+      rings: [ring, ring],
+      nf: res.nf,
+      cm: res.cm,
+      pin: 0,
+      pout: 50,
+      message: Buffer.from('known answer'),
+      proof: res.proof,
+    };
+    // (checked with and without the WebAssembly kernel)
+    assert.ok(T.verifyTransfer(stmt, checkArgs) && T.verifyTransfer(stmtJs, { ...checkArgs, noKernel: true }));
+    // a changed proof is refused on both paths alike
+    for (const at of [0, 20, 4000, 100000, res.proof.length - 1]) {
+      const bad = Buffer.from(res.proof);
+      bad[at] ^= 4;
+      assert.ok(
+        !T.verifyTransfer(stmt, { ...checkArgs, proof: bad }) &&
+          !T.verifyTransfer(stmtJs, { ...checkArgs, proof: bad, noKernel: true }),
+        `changed byte ${at}`,
+      );
+    }
+    ok(`known answer: fixed inputs and randomness give the recorded proof, byte for byte (kernel: ${K.kernelMode()})`);
   }
   const avg = (a) => (a.reduce((x, y) => x + y, 0) / a.length).toFixed(0);
   const shapes = [];
@@ -954,10 +1097,13 @@ class Toy {
         entropy: Buffer.alloc(32, 12),
       };
       const res = T.proveTransfer(st, args);
+      const stJs = new T.Transfer({ seg: 4, ringBits: 14, nIn: k, noKernel: true });
+      assert.ok(T.proveTransfer(stJs, { ...args, noKernel: true }).proof.equals(res.proof), `${tag}: both paths`);
       const digest = K.sha3([res.proof]).toString('hex');
       if (process.env.UMBRA_ZK_KAT === 'print') console.log(`    known-answer digest (${tag}):`, digest);
       else assert.equal(digest, want, `the proof format for ${tag} changed`);
-      assert.ok(T.verifyTransfer(st, { ...args, nf: res.nf, cm: res.cm, pin: 0, proof: res.proof }));
+      const pubArgs = { ...args, nf: res.nf, cm: res.cm, pin: 0, proof: res.proof };
+      assert.ok(T.verifyTransfer(st, pubArgs) && T.verifyTransfer(stJs, { ...pubArgs, noKernel: true }));
     };
     kat(s4, KNOWN_ANSWER_4, 'four notes');
     kat(s8, KNOWN_ANSWER_8, 'eight notes');
@@ -1102,10 +1248,12 @@ class Toy {
     );
     // experimental: validators don't vote for it unless their operator says so
     assert.equal(U.signalFor(off.ch.state.upgrades, new Set()), 0b0111);
-    assert.equal(U.signalFor(off.ch.state.upgrades, new Set(), U.alsoSet('shielded')), 0b1111);
+    assert.equal(U.signalFor(off.ch.state.upgrades, new Set(), U.alsoSet('shielded')), 0b10111);
     assert.ok(!U.standardFeatures().includes('shielded') && U.FEATURES.shielded.experimental);
+    // (bit 3 was this feature in 0.6.0, under other block rules: no feature may use it again)
+    assert.ok(!Object.values(U.FEATURES).some((f) => f.bit === 3));
     off.ch.setSignal('none', 'shielded');
-    assert.equal(off.step().signal, 0b1111);
+    assert.equal(off.step().signal, 0b10111);
     assert.throws(() => off.ch.setSignal('none', 'nonsense'), /unknown feature/);
 
     // public coins become a private note
@@ -1249,6 +1397,33 @@ class Toy {
     T.verifyTransfer = realVerify;
     assert.equal(checks, 1, 'the second refusal should not check the proof again');
     assert.equal(SH.proofKnown(t.ch.state, junk.id), false);
+    // a payment edited in place after its ID and encoding were worked out: both are worked out
+    // again (they are remembered by the data's shape and leaves, not by reading 200 KB each time)
+    {
+      const { encodeTx, sigBytesOf } = require('../src/core/txcodec');
+      const { txId } = require('../src/core/chain');
+      for (const edit of [
+        (x) => (x.data.nf[0] = x.data.nf[0].replace(/^./, (c) => (c === '0' ? '1' : '0'))),
+        (x) => (x.data.cm = [x.data.cm[1], x.data.cm[0]]),
+        (x) => (x.data.rings[1] = [x.data.rings[1][0], x.data.rings[1][1] - 1]),
+        (x) => (x.data.enc[1] = x.data.enc[0]),
+        (x) => (x.data.proof = x.data.proof.slice(0, -4) + 'AAA='),
+        (x) => (x.data.out = 5),
+      ]) {
+        const x = JSON.parse(JSON.stringify(p.tx));
+        const wire = Buffer.from(encodeTx(x));
+        assert.equal(txId(x), p.tx.id);
+        assert.ok(sigBytesOf(x));
+        edit(x);
+        assert.notEqual(txId(x), p.tx.id, 'the ID follows the change');
+        assert.equal(sigBytesOf(x), null);
+        const now = encodeTx(x);
+        assert.ok(!now || !now.equals(wire));
+        refused(t, x, /tx id mismatch/);
+      }
+      const same = JSON.parse(JSON.stringify(p.tx)); // (an untouched copy is still the same payment)
+      assert.equal(txId(same), p.tx.id);
+    }
     // the untouched payment goes through: coins arrive at a public address
     t.step([p.tx]);
     assert.equal(t.ch.state.bal(thief.address), UMB(100) - SH.MIN_FEE);
@@ -1395,7 +1570,7 @@ class Toy {
     const p4 = pay(t, { nIn: 4, ins: three, outs: [{ w: bob, value: UMB(60) - SH.minFee(4) }] });
     assert.deepEqual([p4.tx.data.nf.length, p4.tx.data.rings.length, p4.tx.fee], [4, 4, UMB(0.175)]);
     assert.equal(Buffer.from(p4.tx.data.proof, 'base64').length, SH.PROOF_BYTES(4));
-    assert.deepEqual([txWeight(p4.tx), txWeight(p4.tx, 50)], [7000, 88]);
+    assert.deepEqual([txWeight(p4.tx), shieldedUnits(p4.tx)], [0, 14]);
     // the same payment cannot pay the two-note fee
     refused(
       t,
@@ -1415,7 +1590,7 @@ class Toy {
     const five = [...made.slice(3), p4.made[0], changeNote];
     const sum = five.reduce((x, y) => x + y.value, 0);
     const p8 = pay(t, { nIn: 8, ins: five, out: sum - SH.minFee(8), to: f.address });
-    assert.deepEqual([p8.tx.data.nf.length, p8.tx.fee, txWeight(p8.tx)], [8, UMB(0.325), 13000]);
+    assert.deepEqual([p8.tx.data.nf.length, p8.tx.fee, shieldedUnits(p8.tx)], [8, UMB(0.325), 26]);
     assert.ok(JSON.stringify(p8.tx).length < 640 * 1024 + 4096, 'the largest payment fits the room a transaction has');
     const pub0 = t.ch.state.bal(f.address);
     const b8 = t.step([p8.tx]);
@@ -1427,29 +1602,134 @@ class Toy {
     supplyOk(t);
     changeNote = null; // spent
     ok(
-      `larger payments on the chain: three notes spent in a four-place payment (${Math.round(JSON.stringify(p4.tx).length / 1024)} KB, fee 0.175 UMB, weight 7,000) and five in an eight-place one (${Math.round(JSON.stringify(p8.tx).length / 1024)} KB, fee 0.325 UMB, weight 13,000); every nullifier is recorded; the smaller fee is refused`,
+      `larger payments on the chain: three notes spent in a four-place payment (${Math.round(JSON.stringify(p4.tx).length / 1024)} KB, fee 0.175 UMB, 14 of a block's 256 units) and five in an eight-place one (${Math.round(JSON.stringify(p8.tx).length / 1024)} KB, fee 0.325 UMB, 26 units); every nullifier is recorded; the smaller fee is refused`,
     );
   }
   {
-    // room in a block: a private payment weighs as much as thousands of plain ones
-    assert.equal(txWeight({ type: 'shielded' }), SH.WEIGHT);
-    assert.deepEqual([SH.weightOf(2), SH.weightOf(4), SH.weightOf(8)], [4000, 7000, 13000]);
+    // room in a block: private payments have their own, counted by the size of their proofs
+    assert.deepEqual(
+      [
+        txWeight({ type: 'shielded' }),
+        txWeight({ type: 'transfer' }),
+        shieldedUnits({ type: 'shielded' }),
+        shieldedUnits({ type: 'transfer' }),
+      ],
+      [0, 1, 8, 0],
+    );
+    assert.deepEqual([SH.unitsOf(2), SH.unitsOf(4), SH.unitsOf(8)], [8, 14, 26]);
     assert.deepEqual([SH.minFee(2), SH.minFee(4), SH.minFee(8)], [UMB(0.1), UMB(0.175), UMB(0.325)]);
-    assert.equal(Math.floor(PARAMS.MAX_TXS_PER_BLOCK / t.ch.shieldedWeight), 6);
-    const small = testChain({ features: ['shielded'], maxTxsPerBlock: 100 });
-    assert.equal(small.ch.shieldedWeight, 50);
-    const three = [];
-    for (let i = 0; i < 3; i++) {
+    assert.deepEqual([t.ch.maxShieldedPerBlock, t.ch.shieldedRoom, t.ch.maxShieldedPending], [32, 256, 96]);
+    {
+      // a ring is built from the longest version of it made so far: the same bytes as built from nothing
+      const st = t.ch.state;
+      const fresh = (n) => {
+        const r = Buffer.alloc(SH.RING * 32);
+        for (let j = 0; j < n; j++) r.write(st.notes.get(String(j)), 32 * j, 'hex');
+        return r;
+      };
+      const sealed = st.zk.sealed;
+      assert.ok(sealed >= 8);
+      st._zkc.rings.clear();
+      st._zkc.full.clear();
+      for (const n of [3, 1, sealed, 2, sealed - 1, 0, sealed])
+        assert.ok(SH.ringOf(st, 0, n).equals(fresh(n)), `ring of the first ${n} notes`);
+      assert.throws(() => SH.ringOf(st, 0, sealed + 1), /reaches past the notes/);
+    }
+    for (const bad of [0, 3, 257, 4.5, '8'])
+      assert.throws(
+        () => testChain({ features: ['shielded'], maxShieldedPerBlock: bad }),
+        /maxShieldedPerBlock must be/,
+      );
+    // a chain whose blocks hold four of the smallest, and 100 ordinary payments
+    const small = testChain({ features: ['shielded'], maxShieldedPerBlock: 4, maxTxsPerBlock: 100 });
+    assert.deepEqual([small.ch.shieldedRoom, small.ch.maxShieldedPending], [32, 64]);
+    const other = newKeypair();
+    small.step([
+      signTx(
+        {
+          type: 'transfer',
+          to: other.address,
+          amount: UMB(60),
+          nonce: small.ch.nextNonce(small.ks[0].address),
+          fee: PARAMS.MIN_FEE,
+        },
+        small.ks[0],
+        small.g.chainId,
+        { withPubKey: !small.ch.knowsKey(small.ks[0].address) },
+      ),
+    ]);
+    const five = [];
+    for (let i = 0; i < 5; i++) {
       const p = pay(small, { signer: small.ks[0], amount: UMB(5), outs: [{ w: alice, value: UMB(5) - SH.MIN_FEE }] });
       small.ch.submitTx(p.tx);
-      three.push(p);
+      five.push(p);
     }
-    assert.equal(small.step().txs.length, 2, 'two fit');
-    assert.equal(small.step().txs.length, 1, 'the third goes into the next block');
-    assert.equal(small.ch.state.zk.count, 6);
+    // ordinary payments from someone else that fill the block's other room to the last place,
+    // and pay twice the fee of a private payment, so the block takes them first
+    const plain = [];
+    for (let n = 1; n <= 101; n++) {
+      const tx = signTx(
+        { type: 'transfer', to: small.ks[1].address, amount: 1, nonce: n, fee: 2 * SH.MIN_FEE },
+        other,
+        small.g.chainId,
+        { withPubKey: n === 1 },
+      );
+      small.ch.submitTx(tx);
+      plain.push(tx.id);
+    }
+    const b1 = small.step();
+    assert.deepEqual(
+      [
+        b1.txs.length,
+        b1.txs.filter((x) => x.type === 'shielded').length,
+        plain.filter((id) => b1.txs.some((x) => x.id === id)).length,
+      ],
+      [104, 4, 100],
+      'a block full of ordinary payments still takes its four private ones, and the other way round',
+    );
+    assert.equal(small.ch.maxBlockTxs, 104);
+    // a block with one private payment too many is refused before any proof is looked at
+    const calls = { n: 0 };
+    const realVerify = T.verifyTransfer;
+    T.verifyTransfer = (...a) => {
+      calls.n++;
+      return realVerify(...a);
+    };
+    try {
+      const over = small.ch.buildProposal(
+        small.ks.find((k) => k.address === small.ch.expectedProposer(0)),
+        0,
+        Date.now(),
+      );
+      assert.deepEqual(
+        [over.txs.length, over.txs.filter((x) => x.type === 'shielded').length],
+        [2, 1],
+        'the fifth private payment and the 101st ordinary one go into the next block',
+      );
+      const shieldedOf = (b) => b.txs.filter((x) => x.type === 'shielded');
+      const tooMany = { ...over, txs: [...shieldedOf(b1), ...over.txs] };
+      assert.throws(() => small.ch.validateProposal(tooMany), /block has too many private payments/);
+      assert.equal(calls.n, 0, 'no proof was checked for a block that holds too many');
+      // nor can ordinary payments use the room of private ones: 101 of them are one too many
+      const plainOf = (b) => b.txs.filter((x) => x.type !== 'shielded');
+      const tooManyPlain = { ...over, txs: [...plainOf(b1), ...plainOf(over)] };
+      assert.throws(() => small.ch.validateProposal(tooManyPlain), /block has too many payments/);
+      assert.throws(
+        () => small.ch.validateProposal({ ...over, txs: [...b1.txs, ...over.txs] }),
+        /bad tx list/,
+        'more transactions than both rooms together hold',
+      );
+    } finally {
+      T.verifyTransfer = realVerify;
+    }
+    assert.equal(small.step().txs.filter((x) => x.type === 'shielded').length, 1);
+    assert.equal(small.ch.state.zk.count, 10);
+    assert.equal(small.ch.state.nonce(other.address), 101);
+    // an eight-place payment takes more room than three of the smallest
+    assert.ok(SH.unitsOf(8) > 3 * SH.UNIT && SH.unitsOf(8) <= small.ch.shieldedRoom);
     // a node holds only so many waiting private payments
     const pend = small.ch._pending();
-    pend.shielded = SH.MAX_PENDING;
+    pend.shielded = small.ch.maxShieldedPending;
     refused(
       small,
       pay(small, {
@@ -1462,7 +1742,7 @@ class Toy {
     );
     small.ch._rebuildPending();
     ok(
-      'block room: a private payment weighs 4,000 plain ones (six per block; two on a chain with 100-payment blocks), the rest wait for the next block; a node holds at most 64 waiting ones',
+      "block room: private payments have their own (32 of the smallest a block by default, set in genesis; 8, 14 or 26 units each): a block full of ordinary payments that pay more still takes its private ones, and a block full of private ones still takes every ordinary one; one too many of either is refused, the private kind before a proof is checked; a node holds three blocks' worth of waiting ones",
     );
   }
   {
@@ -1566,7 +1846,7 @@ class Toy {
     const micro = (x) => Math.round(x * 1e6);
     let v = e.shieldedOverview();
     assert.ok(v.on && v.available && v.experimental && v.address.startsWith('uz1'));
-    assert.deepEqual([v.balance, v.pool.notes, v.perBlock, v.ringSize, v.maxNotes], [0, 0, 6, 16384, 8]);
+    assert.deepEqual([v.balance, v.pool.notes, v.perBlock, v.ringSize, v.maxNotes], [0, 0, 32, 16384, 8]);
     assert.deepEqual(
       v.fees.map((f) => [f.notes, f.fee]),
       [
@@ -1632,7 +1912,7 @@ class Toy {
     // many small notes: a payment takes as many as it needs, up to eight in one transaction...
     for (let i = 0; i < 9; i++) {
       await e.shield({ amount: 2 });
-      if (i % 5 === 4) e.tryProduce(); // six private payments fit a block
+      if (i % 5 === 4) e.tryProduce(); // (a block now and then, as on a live network)
     }
     e.tryProduce();
     v = e.shieldedOverview();
@@ -1715,6 +1995,115 @@ class Toy {
     ok(
       'the wallet: coins made private, a private address paid with a message only the recipient reads, coins made public again; a payment takes along as many notes as its shape has places; one that needs ten notes combines eight first, waits for the block and then pays, by itself; notes being spent are set aside until their payment is in a block, and each payment shows the block it arrived in',
     );
+
+    {
+      // a block whose private payments this node has not seen yet: the workers check their
+      // proofs, all at once, and the chain's own look at the block is then quick
+      const tc = { ch: e.chain, g: { chainId: e.chainId } };
+      const n0 = e.chain.nextNonce(e.wallet.address);
+      const mk = (i, garbage) =>
+        pay(tc, {
+          signer: e.wallet,
+          amount: UMB(3),
+          nonce: n0 + i,
+          outs: [{ w: alice, value: UMB(3) - SH.MIN_FEE }],
+          garbage,
+        }).tx;
+      const good = [mk(0), mk(1), mk(2)];
+      const bad = mk(3, true);
+      // The next block as its proposer would send it, holding the three. (This node checked
+      // their proofs when it took them; forget that, to stand in for a node that never saw them.)
+      const { blockHash, txRootOf } = require('../src/core/chain');
+      for (const x of good) e.chain.submitTx(x);
+      const proposer = e.signers().find((k) => k && k.address === e.chain.expectedProposer());
+      const block = e.chain.buildProposal(proposer, 0, Date.now());
+      const privateIn = (b) => b.txs.filter((x) => x.type === 'shielded').length;
+      assert.equal(privateIn(block), 3);
+      const forget = () => good.forEach((x) => e.chain.state._zkc.ok.delete(x.id));
+      forget();
+      const rehash = (b) => {
+        const out = { ...b, txRoot: txRootOf(b.txs), txCount: b.txs.length };
+        out.hash = blockHash(out);
+        out.sig = C.toHex(C.provider().dsa.sign(proposer.secretKey, C.fromHex(out.hash))); // (as its proposer would sign it)
+        return out;
+      };
+      assert.equal(e._blockProofs({ ...block, height: block.height + 1 }), null, 'only for the next block');
+      // a body that is not the one the hash names (the hash is what was signed): no proof is looked at
+      assert.equal(e._blockProofs({ ...block, txs: [...block.txs, bad] }), null);
+      assert.equal(e._blockProofs({ ...block, txs: [bad], txCount: 1 }), null);
+      assert.equal(e._blockProofs({ ...block, txs: block.txs.slice(1), txCount: block.txs.length - 1 }), null);
+      // more private payments than a block may hold: refused by the chain, so no proof is looked at
+      const many = Array.from({ length: e.chain.maxShieldedPerBlock + 1 }, () => ({ ...good[0], id: hex(rnd(32)) }));
+      assert.equal(e._blockProofs(rehash({ ...block, txs: many })), null);
+      assert.equal(e.zkPool.backlog, 0);
+      const calls = { n: 0 };
+      const realVerify = T.verifyTransfer;
+      T.verifyTransfer = (...a) => {
+        calls.n++;
+        return realVerify(...a);
+      };
+      try {
+        const checked0 = e.zkPool.checked;
+        const wait = e._blockProofs(block);
+        const again = e._blockProofs(block); // the same proposal sent again: no second check
+        assert.ok(wait && again);
+        await Promise.all([wait, again]);
+        assert.deepEqual(
+          good.map((x) => SH.proofKnown(e.chain.state, x.id)),
+          [true, true, true],
+        );
+        assert.equal(e.zkPool.checked - checked0, 3, 'each proof was checked once');
+        assert.equal(e._blockProofs(block), null, 'nothing is left to check');
+        // a block that does hold a payment with a bad proof: the workers find it, the chain refuses it
+        const withBad = rehash({ ...block, txs: [...block.txs, bad] });
+        await e._blockProofs(withBad);
+        assert.equal(SH.proofKnown(e.chain.state, bad.id), false);
+        assert.equal(e.zkPool.checked - checked0, 4);
+        assert.throws(() => e.chain.validateProposal(withBad), /invalid proof/);
+        assert.throws(() => e.chain.submitTx(bad), /invalid proof/);
+        const b = e.tryProduce();
+        assert.equal(e.chain.height, block.height);
+        assert.equal(privateIn(b), 3);
+        assert.equal(calls.n, 0, 'the thread that runs the chain checked no proof itself');
+      } finally {
+        T.verifyTransfer = realVerify;
+      }
+      // the order of work in the pool, on one that never starts a worker (so everything stays where it is put)
+      const { ZkPool } = require('../src/zk/pool');
+      const q = new ZkPool({ threads: 1, seg: SH.SEG, ringBits: SH.RING_BITS });
+      q.started = true;
+      const job = (i) => ({ nf: [0, 0], i });
+      const pa = q.verify(job(1), { key: 'a' });
+      const pb = q.verify(job(2), { key: 'b' });
+      q.verify(job(3), { key: 'c', urgent: true });
+      assert.strictEqual(q.verify(job(2), { key: 'b' }), pb, 'one check per payment');
+      assert.strictEqual(
+        q.verify(null, { key: 'b', urgent: true }),
+        pb,
+        'and it moves ahead once a block waits for it',
+      );
+      q.prove({ inputs: [0, 0], i: 9 }); // the wallet's own proof goes first
+      assert.deepEqual([q.urgent.map((j) => j.args.i), q.queue.map((j) => j.args.i)], [[9, 3, 2], [1]]);
+      assert.deepEqual([q.backlog, q.has('a'), q.has('nobody')], [4, true, false]);
+      assert.deepEqual([q.maxWaiting, e.zkPool.maxWaiting], [96, e.chain.maxShieldedPending]);
+      for (let i = q.queue.length; i < q.maxWaiting; i++) q.verify(job(100 + i), { key: 'k' + i });
+      assert.equal(await q.verify(job(0), { key: 'late' }), null, 'arriving proofs are refused when too many wait');
+      assert.equal(
+        await q.verify(null, { key: 'late', urgent: true }),
+        null,
+        '(and nothing to check is nothing to check)',
+      );
+      q.verify(job(0), { key: 'late', urgent: true });
+      assert.ok(q.has('late') && q.urgent.length === 4, "a waiting block's proofs never are");
+      q.close();
+      assert.deepEqual([await pa, await pb, q.backlog], [null, null, 0]);
+      assert.ok(
+        new ZkPool({ threads: 3 }).size === 3 && new ZkPool({ threads: 99 }).size === 8 && new ZkPool({}).size >= 1,
+      );
+      ok(
+        "proofs of a block this node hasn't seen are checked on the workers, each once, before the chain looks at the block: the thread that runs consensus checks none itself; a bad proof is known as bad and the block refused; a body that isn't the one the signed hash names, or that holds more private payments than a block may, costs no proof check at all; a waiting block's proofs go ahead of arriving payments and are never refused for a full queue",
+      );
+    }
 
     // the node's store of records: what its own wallet and light wallets read
     const { IDX, ENC, unpackIdx } = require('../src/storage/notelog');

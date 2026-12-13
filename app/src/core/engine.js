@@ -26,6 +26,9 @@ const {
   verifyReceipt,
   txId,
   txBytes,
+  shieldedUnits,
+  blockHash,
+  txRootOf,
   markTxVerified,
   txSigJob,
   TX_VERSION,
@@ -352,7 +355,12 @@ class UmbraEngine extends EventEmitter {
     this._shLogOpen(); // the records of private payments, for this wallet and for light wallets (core/shielded-node.js)
     const n = this.opts.network || {};
     // proofs of private payments are made and checked on worker threads (started on first use)
-    this.zkPool = new ZkPool({ seg: SH.SEG, ringBits: SH.RING_BITS, threads: n.zkThreads ?? this.opts.zkThreads });
+    this.zkPool = new ZkPool({
+      seg: SH.SEG,
+      ringBits: SH.RING_BITS,
+      threads: n.zkThreads ?? this.opts.zkThreads,
+      waiting: this.chain.maxShieldedPending, // as many as this node holds for the next blocks
+    });
     const noSignal = n.noSignal ?? this.opts.noSignal;
     const signal = n.signal ?? this.opts.signal; // experimental upgrades this validator does vote for
     if (noSignal || signal) this.chain.setSignal(noSignal || 'none', signal || ''); // see core/upgrades.js
@@ -514,7 +522,17 @@ class UmbraEngine extends EventEmitter {
           // rebuilding a compact proposal costs a lookup per transaction (25,000 of them in a
           // full block) and may fetch what's missing: first check it is the expected proposer's
           if (this._worthExpanding(body))
-            this._expand(body.block, from, (block) => this.consensus.handle({ ...body, block }));
+            this._expand(body.block, from, (block) => this._handleProposal({ ...body, block }));
+        } else if (
+          body &&
+          body.kind === 'proposal' &&
+          body.block &&
+          Array.isArray(body.block.txs) &&
+          body.block.txs.some((t) => t && t.type === 'shielded')
+        ) {
+          // a proposal sent whole, with private payments: the same check of who sent it
+          // before a worker spends time on its proofs
+          if (this._worthExpanding(body)) this._handleProposal(body);
         } else this.consensus.handle(body);
       } else if (kind === 'tx') this._admit(body, from);
       else if (kind === 'block') {
@@ -526,7 +544,7 @@ class UmbraEngine extends EventEmitter {
             } catch (_) {
               return;
             }
-            this._expand(body, from, (b) => this._onNetworkBlock(b, from));
+            this._expand(body, from, (b) => this._onNetworkBlock(b, from, true));
           } else if (Number.isInteger(body.height) && body.height > this.chain.height + 1) {
             if (from) from.height = Math.max(from.height || 0, body.height);
             this._askSync();
@@ -836,11 +854,11 @@ class UmbraEngine extends EventEmitter {
   }
 
   /**
-   * A gossiped private payment whose signature is good. Checking its proof takes about a
-   * fifth of a second, so: first every cheap rule, against the mempool's view (a payment
-   * that can't go in anyway is dropped without looking at the proof); then the proof on a
-   * worker thread; and a peer that sends a bad proof is cut off, because an honest node
-   * never passes one on.
+   * A gossiped private payment whose signature is good. Checking its proof takes a worker
+   * about a tenth of a second, so: first every cheap rule, against the mempool's view (a
+   * payment that can't go in anyway is dropped without looking at the proof); then the
+   * proof on a worker thread; and a peer that sends a bad proof is cut off, because an
+   * honest node never passes one on.
    */
   _admitShielded(tx, peer, add) {
     const ch = this.chain;
@@ -848,35 +866,44 @@ class UmbraEngine extends EventEmitter {
     if (!this.running || !ch.featureOn('shielded')) return;
     if (host && this.zkBanned && this.zkBanned.get(host) > Date.now()) return;
     if (SH.proofKnown(ch.state, tx.id) !== null) return add(); // checked before: the chain knows the answer
+    // look at it again shortly, a few times at most (peers that already have it won't send it again)
+    const later = (ms, most, room = 256) => {
+      if (!this.zkLater) this.zkLater = new Map();
+      const tries = (this.zkLater.get(tx.id) || 0) + 1;
+      if (tries > most || this.zkLater.size > room) return void this.zkLater.delete(tx.id);
+      this.zkLater.set(tx.id, tries);
+      const timer = setTimeout(() => this.running && this._admitShielded(tx, peer, add), ms * tries);
+      timer.unref?.();
+    };
     const p = ch._pending();
     try {
-      if (tx.nonce !== p.state.nonce(tx.from) + 1 || p.shielded >= SH.MAX_PENDING) return;
+      const next = p.state.nonce(tx.from) + 1;
+      if (tx.nonce !== next) {
+        // The one before it from the same account may be with a worker right now: a wallet
+        // that moves coins in several times in a row sends the next payment before the last
+        // one's proof is checked here. Then this one's turn comes in a moment.
+        // (few are held for this: each is 200 to 600 KB)
+        if (tx.nonce > next && this.zkSenders && this.zkSenders.get(tx.from) > 0) later(200, 8, 64);
+        return;
+      }
+      if (p.shielded >= ch.maxShieldedPending) return;
       SH.precheck(p.state, tx, tx.id, (a) => p.state.bal(a) - p.state.locked(a, p.height));
     } catch (_) {
       return;
     }
-    const job = SH.proofJob(ch.state, tx, tx.id, this.chainId);
-    if (!job) return add();
     if (!this.zkPool || !this.zkPool.usable) return add(); // no worker threads here: the chain checks it inline
-    if (!this.zkChecking) this.zkChecking = new Set();
-    if (this.zkChecking.has(tx.id)) return;
-    this.zkChecking.add(tx.id);
-    this.zkPool.verify(job).then((ok) => {
-      this.zkChecking.delete(tx.id);
+    const check = this._proofCheck(tx, false);
+    if (!check) return add(); // can't be checked against this chain as it is: the chain gives the exact reason
+    if (!this.zkSenders) this.zkSenders = new Map(); // account -> its payments whose proofs are being checked
+    const from = tx.from;
+    this.zkSenders.set(from, (this.zkSenders.get(from) || 0) + 1);
+    check.then((ok) => {
+      const left = (this.zkSenders.get(from) || 1) - 1;
+      if (left > 0) this.zkSenders.set(from, left);
+      else this.zkSenders.delete(from);
       if (!this.running) return;
-      if (ok === null) {
-        // the workers are busy: look at it again shortly, three times at most (peers that
-        // already have it won't send it again)
-        if (!this.zkLater) this.zkLater = new Map();
-        const tries = (this.zkLater.get(tx.id) || 0) + 1;
-        if (tries > 3 || this.zkLater.size > 256) return void this.zkLater.delete(tx.id);
-        this.zkLater.set(tx.id, tries);
-        const timer = setTimeout(() => this.running && this._admitShielded(tx, peer, add), 2500 * tries);
-        timer.unref?.();
-        return;
-      }
+      if (ok === null) return later(2500, 3); // the workers are busy
       if (this.zkLater) this.zkLater.delete(tx.id);
-      SH.markProof(this.chain.state, tx.id, ok);
       if (ok) return add();
       if (!this.zkBanned) this.zkBanned = new Map();
       if (host) {
@@ -889,6 +916,80 @@ class UmbraEngine extends EventEmitter {
       );
       if (peer && typeof peer.close === 'function') peer.close('sent a private payment with an invalid proof');
     });
+  }
+
+  /**
+   * Have a worker check a private payment's proof against this chain, once: a second
+   * request for the same payment waits for the first. Resolves true or false after the
+   * answer is recorded with the chain (so the chain's own check is free), or null when no
+   * worker took it. Returns null straight away when there is nothing a worker can do: no
+   * workers, or a payment that can't be valid on this chain right now. urgent: the payment
+   * is in a block that is waiting, so it goes ahead of payments that have just arrived.
+   */
+  _proofCheck(tx, urgent) {
+    const pool = this.zkPool;
+    if (!pool || !pool.usable) return null;
+    const record = (ok) => {
+      if (ok !== null && this.running) SH.markProof(this.chain.state, tx.id, ok);
+      return ok;
+    };
+    if (pool.has(tx.id)) return pool.verify(null, { key: tx.id, urgent }).then(record);
+    const job = SH.proofJob(this.chain.state, tx, tx.id, this.chainId);
+    return job ? pool.verify(job, { key: tx.id, urgent }).then(record) : null;
+  }
+
+  /**
+   * The private payments of a block whose proofs are worth a worker's time, or null: it must
+   * be the next block, hold no more of them than a block may (the chain refuses that
+   * without looking at a proof), and be the block its hash names. The hash is what a
+   * proposer or a commit signed, and the callers have checked that signature: without this,
+   * anyone could hang a body full of proofs on someone else's signature and keep the
+   * workers busy.
+   */
+  _proofsToCheck(block) {
+    const ch = this.chain;
+    if (!this.zkPool || !this.zkPool.usable || !block || !Array.isArray(block.txs)) return null;
+    if (block.height !== ch.height + 1 || block.txs.length > ch.maxBlockTxs || !ch.featureOn('shielded')) return null;
+    let units = 0;
+    const todo = [];
+    for (const t of block.txs) {
+      if (!t || t.type !== 'shielded' || typeof t.id !== 'string') continue;
+      units += shieldedUnits(t);
+      if (SH.proofKnown(ch.state, t.id) === null) todo.push(t);
+    }
+    if (!todo.length || units > ch.shieldedRoom) return null;
+    try {
+      if (blockHash(block) !== block.hash || block.txCount !== block.txs.length || txRootOf(block.txs) !== block.txRoot)
+        return null;
+    } catch (_) {
+      return null;
+    }
+    return todo;
+  }
+  /**
+   * Before the chain looks at the next block: its private payments' proofs, on all workers
+   * at once. A full block's proofs take one core about 2.7 s; the thread that runs consensus
+   * must not stop for that, and several workers finish in a fraction of it. Resolves when
+   * every answer is recorded with the chain, whose own check of the block is then quick (a
+   * bad proof is refused there, with the reason; what no worker took, it checks itself).
+   * Returns null when there is nothing to wait for. Only for a block whose signature (the
+   * proposer's, or its commit) the caller has checked.
+   */
+  _blockProofs(block) {
+    const todo = this._proofsToCheck(block);
+    if (!todo) return null;
+    const checks = [];
+    for (const t of todo) {
+      const c = this._proofCheck(t, true);
+      if (c) checks.push(c.catch(() => null));
+    }
+    return checks.length ? Promise.all(checks) : null;
+  }
+  /** Run `then` once a block's proofs have been checked (straight away when there are none to check). */
+  _afterProofs(block, then) {
+    const wait = this._blockProofs(block);
+    if (!wait) return then();
+    wait.then(() => this.running && then());
   }
 
   /* ---------- compact blocks ----------
@@ -960,11 +1061,22 @@ class UmbraEngine extends EventEmitter {
     }
   }
 
+  /**
+   * A proposal that passed _worthExpanding, with its block whole: to consensus, after its
+   * private payments' proofs were checked on the workers if it is for the height being
+   * decided (then _worthExpanding has checked the proposer's signature on the block's hash;
+   * one for a later height is kept by consensus as it is).
+   */
+  _handleProposal(m) {
+    if (m.height !== this.chain.height + 1 || m.block.height !== m.height) return this.consensus.handle(m);
+    this._afterProofs(m.block, () => this.consensus.handle(m));
+  }
+
   _expand(cblock, from, done) {
     const ids = cblock.txIds;
     if (
       !Array.isArray(ids) ||
-      ids.length > this.chain.maxTxsPerBlock ||
+      ids.length > this.chain.maxBlockTxs ||
       !ids.every((x) => typeof x === 'string' && x.length === 64 && HEX64.test(x))
     )
       return;
@@ -992,7 +1104,7 @@ class UmbraEngine extends EventEmitter {
   _gotTxs(list) {
     if (!Array.isArray(list)) return;
     const ok = list
-      .slice(0, this.chain.maxTxsPerBlock)
+      .slice(0, this.chain.maxBlockTxs)
       .filter((t) => t && typeof t === 'object' && typeof t.id === 'string' && txId(t) === t.id);
     this._remember(ok);
     for (const t of ok) this._admit(t);
@@ -1012,16 +1124,27 @@ class UmbraEngine extends EventEmitter {
   }
 
   /* ---------- network sync + serving light wallets ---------- */
-  _onNetworkBlock(block, from) {
+  _onNetworkBlock(block, from, commitChecked = false) {
     if (!block || typeof block.height !== 'number') return;
     if (block.height === this.chain.height + 1) {
-      try {
-        const res = this.chain.addBlock(block);
-        this._onCommitted(block, 'gossip', res);
-        this.consensus.onExternalCommit();
-      } catch (e) {
-        this._log('chain', `Ignored block #${block.height} from network: ${e.message}`);
+      // proofs to check: only for a block that 2/3 of the stake signed
+      if (!commitChecked && this._proofsToCheck(block)) {
+        try {
+          this.chain.verifyCommit(block);
+        } catch (e) {
+          return void this._log('chain', `Ignored block #${block.height} from network: ${e.message}`);
+        }
       }
+      this._afterProofs(block, () => {
+        if (block.height !== this.chain.height + 1) return; // consensus or sync got there first
+        try {
+          const res = this.chain.addBlock(block);
+          this._onCommitted(block, 'gossip', res);
+          this.consensus.onExternalCommit();
+        } catch (e) {
+          this._log('chain', `Ignored block #${block.height} from network: ${e.message}`);
+        }
+      });
     } else if (block.height > this.chain.height + 1) {
       if (from) from.height = Math.max(from.height || 0, block.height);
       this._askSync();
@@ -1072,6 +1195,10 @@ class UmbraEngine extends EventEmitter {
             }
             await this._preverify(b);
             if (b.height !== this.chain.height + 1) continue; // consensus got there first
+            // and its private payments' proofs, on every worker (a bad one: the chain says so below)
+            const proofs = this._blockProofs(b);
+            if (proofs) await proofs;
+            if (b.height !== this.chain.height + 1) continue;
             try {
               const res = this.chain.addBlock(b);
               this._onCommitted(b, 'sync', res);
@@ -1210,7 +1337,7 @@ class UmbraEngine extends EventEmitter {
     try {
       block = decodeBlock(a.parts.length === 1 ? a.parts[0] : Buffer.concat(a.parts, a.bytes), {
         txId,
-        maxTxs: this.chain.maxTxsPerBlock,
+        maxTxs: this.chain.maxBlockTxs,
       });
     } catch (e) {
       this._log('chain', `Bad catch-up block #${h} from peer: ${e.message}`);

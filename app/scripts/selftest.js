@@ -905,6 +905,61 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
         assert.equal(sigBytesOf(d), null);
         assert.ok(encodeTx(d).equals(fresh2(d)) && !encodeTx(d).equals(wire));
       }
+      // a change inside tx.data counts the same: an amount, a recipient, one output more or
+      // fewer, a field added. (The memos remember the data by its shape and its leaves.)
+      {
+        const wire0 = Buffer.from(fresh2(samples[2]));
+        const id0 = samples[2].id;
+        const edits = [
+          (x) => (x.data.outputs[1][1] += 1),
+          (x) => (x.data.outputs[0][0] = x.data.outputs[1][0]),
+          (x) => x.data.outputs.push(['umb1' + 'ef'.repeat(20), 1]),
+          (x) => x.data.outputs.pop(),
+          (x) => x.data.outputs.reverse(),
+          (x) => (x.data.extra = 1),
+          (x) => (x.data = { outputs: x.data.outputs, extra: undefined }),
+        ];
+        for (const edit of edits) {
+          const x = decodeTx(Buffer.from(wire0), g.chainId, { remember: true });
+          assert.equal(txId(x), id0);
+          assert.ok(sigBytesOf(x) && encodeTx(x).equals(wire0));
+          edit(x);
+          assert.equal(sigBytesOf(x), null, 'the remembered bytes are dropped');
+          const now = encodeTx(x);
+          assert.ok(!now || !now.equals(wire0), 'and the transaction is encoded again');
+          if (JSON.stringify(x.data) !== JSON.stringify(samples[2].data)) assert.notEqual(txId(x), id0);
+          else assert.equal(txId(x), id0); // (a field that is undefined is no field: the same transaction)
+        }
+        // data with the same content in new objects is the same transaction, and nothing is redone wrongly
+        const y = decodeTx(Buffer.from(wire0), g.chainId, { remember: true });
+        assert.equal(txId(y), id0);
+        y.data = JSON.parse(JSON.stringify(y.data));
+        assert.equal(txId(y), id0);
+        assert.ok(encodeTx(y).equals(wire0));
+        // and the helper itself, on what it must and must not accept
+        const { snapshot, unchanged } = require('../src/core/snap');
+        const d = { nf: ['a', 'b'], rings: [[0, 5]], proof: 'p'.repeat(100) };
+        const sn = snapshot(d);
+        assert.ok(unchanged(d, sn) && unchanged(JSON.parse(JSON.stringify(d)), sn));
+        for (const change of [
+          (x) => (x.nf[1] = 'B'),
+          (x) => (x.rings[0][1] = 6),
+          (x) => (x.rings[0] = { 0: 0, 1: 5 }),
+          (x) => (x.out = 1),
+          (x) => delete x.proof,
+          (x) => (x.proof += 'q'),
+          (x) => (x.nf = 'a,b'),
+        ]) {
+          const x = JSON.parse(JSON.stringify(d));
+          change(x);
+          assert.ok(!unchanged(x, sn), String(change));
+        }
+        assert.ok(!unchanged({ rings: d.rings, nf: d.nf, proof: d.proof }, sn), 'another key order');
+        assert.ok(!unchanged(0, snapshot(-0)) && !unchanged('1', snapshot(1)) && !unchanged(undefined, snapshot(null)));
+        // what isn't plain data never counts as unchanged, so nothing is ever remembered for it
+        for (const odd of [Buffer.from('a'), new Date(0), { f() {} }, Object.create({ inherited: 1 }), new Map()])
+          assert.ok(!unchanged(odd, snapshot(odd)));
+      }
       // a batch payment's unused amount field set to junk: decodes to the same transaction,
       // but those bytes aren't its encoding, so they aren't kept
       const junk = Buffer.from(fresh2(samples[2]));

@@ -38,8 +38,8 @@
  *                           (see "Network upgrades" in LAUNCH.md)
  *   --signal <list>         validators: experimental upgrades to vote FOR, by name (shielded: private
  *                           payments). Experimental upgrades are never signalled unless named here
- *   --zk-threads <n>        worker threads for the proofs of private payments (default 2; 1 on a 2-core
- *                           machine). They start with the first private payment this node is sent
+ *   --zk-threads <n>        worker threads for the proofs of private payments (default: half the cores,
+ *                           1 to 8). They start with the first private payment this node is sent
  *   --metrics-port <n>      serve Prometheus-style metrics at http://127.0.0.1:<n>/metrics (local only)
  *   --create-wallet         create a new wallet in --data if none exists
  *   --passphrase-file <f>   read the passphrase from a file (or set UMBRA_PASSPHRASE)

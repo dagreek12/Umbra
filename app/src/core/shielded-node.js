@@ -205,7 +205,7 @@ const methods = {
       notes: z.sealed,
       pool: z.pool,
       height: ch.height,
-      perBlock: Math.floor(ch.maxTxsPerBlock / ch.shieldedWeight),
+      perBlock: ch.maxShieldedPerBlock,
     };
   },
   _shxReady() {
@@ -225,11 +225,10 @@ const methods = {
   },
   async _shxSubmit(tx) {
     // the proof was made here a moment ago; having a worker check it now spares the chain
-    // (and the block being built) the fifth of a second or more
-    const job = SH.proofJob(this.chain.state, tx, tx.id, this.chainId);
-    const good = job && this.zkPool ? await this.zkPool.verify(job) : null;
+    // (and the block being built) the 0.08 s or more
+    const check = this._proofCheck(tx, true); // (records the answer with the chain)
+    if (check) await check;
     if (!this.running) throw new Error('wallet locked');
-    if (good !== null) SH.markProof(this.chain.state, tx.id, good);
     this.chain.submitTx(tx);
     if (this.mode === 'network') this.p2p.gossip('tx', tx);
   },

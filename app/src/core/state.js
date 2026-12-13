@@ -58,7 +58,7 @@ class State {
     this.zk = NO_NOTES;
     // what this node has already worked out about private payments (checked proofs, rings
     // built from the notes): shared by every copy of this state, and no part of the state itself
-    this._zkc = { ok: new Map(), bad: new Map(), rings: new Map() };
+    this._zkc = { ok: new Map(), bad: new Map(), rings: new Map(), full: new Map() };
     this.height = -1;
     this.lastHash = '0'.repeat(64);
     this.treeV2 = false; // genesis.params.stateTree === 2: incremental bucketed tree

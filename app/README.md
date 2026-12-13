@@ -98,7 +98,7 @@ Every transaction is executed **once per node per block**. It is checked against
 | File | Responsibility |
 |---|---|
 | `src/core/crypto.js` | Crypto provider: native OpenSSL ML-DSA-65 and ML-DSA-44 (chosen by key length) and ML-KEM-768, with a noble fallback; SHA3 (one-shot), HKDF, AES-GCM, scrypt keystores. |
-| `src/core/chain.js` | The rules: genesis, `applyTx` (every transaction rule), block building and validation, commits, the mempool and its pending state. |
+| `src/core/chain.js`, `snap.js` | The rules: genesis, `applyTx` (every transaction rule), block building and validation (with separate room for ordinary and for private payments), commits, the mempool and its pending state; how a transaction's remembered ID and encoding notice a change to its data. |
 | `src/core/state.js`, `params.js`, `canonical.js` | The ledger's state with its Merkle tree, membership and absence proofs; the protocol's fixed numbers; deterministic JSON. |
 | `src/core/explorer.js` | The public API's views and the explorer index (methods of the full-node engine). |
 | `src/core/upgrades.js` | Network upgrades without a flag day: block signals, lock-in at 80% of a window, activation a day later, status. |
@@ -106,7 +106,7 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/core/shielded.js`, `shielded-wallet.js` | Private payments (experimental): the chain's rules around the proof (payment sizes, rings, nullifiers, the pool's turnstile, the running hash over payment records); the wallet side, shared by every kind of wallet (private addresses, encrypted notes, finding, choosing, spending and combining notes). |
 | `src/core/shielded-node.js`, `src/storage/notelog.js` | What a full node adds: a store of the records of private payments, rebuilt from blocks when needed, read by its own wallet and sent to light wallets with proofs. |
 | `src/light/shielded.js` | Private payments in a light wallet: it reads those records from nodes, checks them against the state tree, and builds rings only from what it verified. |
-| `src/zk/` | The zero-knowledge proof system behind private payments, from hash functions only: `proof.js` (VOLE-in-the-head with a QuickSilver check), `transfer.js` (a payment as constraints), `gf128.js`, `keccak.js` and `keccak-wasm.js` (field arithmetic; Keccak on lanes, bits and field elements, with a WebAssembly version for runtimes without SHA-3), `pool.js` and `worker.js` (proofs on worker threads). [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md) is the specification. |
+| `src/zk/` | The zero-knowledge proof system behind private payments, from hash functions only: `proof.js` (VOLE-in-the-head with a QuickSilver check), `transfer.js` (a payment as constraints), `gf128.js`, `keccak.js` and `keccak-wasm.js` (field arithmetic; Keccak on lanes, bits and field elements, with a WebAssembly version for runtimes without SHA-3), `kernel.js` and `field-wasm.js` (the inner loops in WebAssembly, assembled at start-up and checked against the JavaScript: two SHAKE128 streams per SIMD vector, field arithmetic on 64-bit words), `pool.js` and `worker.js` (proofs on worker threads, a waiting block's first). [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md) is the specification. |
 | `src/core/amount.js` | UMB and micro-UMB amounts, batch payment checks. |
 | `src/core/wallet.js`, `wallet-tools.js` | The encrypted keystore (create, restore); the wallet features both engines share: receive addresses, payment requests, notes, contacts, shared accounts, recovery phrase. |
 | `src/core/phrase.js`, `bip39-english.js`, `hd.js` | 24-word recovery phrase (BIP-39 encoding, word list checked by its hash); receive and note keys derived from the seed with HKDF. |
@@ -129,7 +129,7 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/vpn/` | The system-wide VPN: WireGuard keys, the client controller and helper, and the webhost server. |
 | `src/api/server.js`, `metrics.js` | Read-only public API for the website (each answer reused for a second within a block); local Prometheus metrics for operators. |
 | `scripts/` | `node.js`, `wallet.js`, key, genesis and release tools, state sync (`lib/state-sync.js`), the VPN helper and the test suites. |
-| `tools/` | `loadtest.js` (local or `--remote` network, real crypto), `fuzz.js`, `bench.js`, the QR check. |
+| `tools/` | `loadtest.js` (local or `--remote` network, real crypto), `loadtest-private.js` (the same for private payments), `fuzz.js`, `bench.js`, the QR check. |
 
 ## Data formats
 
@@ -194,6 +194,17 @@ Results with one validator on the 2-core test machine, which also runs the load 
 
 The two cores are the limit in these runs. At 0.29 ms per transaction, a validator with 4 cores has room for 5,000+ tx/s with ML-DSA-65 wallets, though that hasn't been measured. CPU per transaction per validator was 1.32 ms in the first version.
 
+**Private payments** (experimental, off unless a network switches them on) have their own room in every block, beside the ordinary payments: 32 of the smallest by default, 8 a second. On the same machine (`tools/loadtest-private.js`, one validator):
+
+| | Private payments a second | |
+|---|---|---|
+| Default limit (32 a block) | **8.0** | 32 in every block, blocks on time; validator CPU 0.09 s a payment |
+| With 25,000 ordinary payments in every block as well | 7.2 | and 5,900 ordinary payments a second (batch payments) |
+| Limit raised to 64 a block, one proof thread | 10.9 | what one core checks |
+| Limit raised to 96 a block, two proof threads | 19.7 | both cores |
+
+A proof takes a validator 0.08 s to check and a wallet 0.3 s to make (0.26 s and 1 s for the largest payment). In 0.6.0 those were 0.18 s and 0.8 s, private payments shared the room of ordinary ones, and six fit a block (1.5 a second). [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md), section 3, has the details and what the default assumes of a validator.
+
 ## Configuration
 
 **Node flags** (`node scripts/node.js --help`): `--data`, `--genesis`, `--port`, `--host`, `--seeds`, `--block-ms`, `--verify-threads`, `--cover off|low|medium|high|spam`, `--keep-signatures`, `--archive`, `--prune-bodies`, `--state-sync`, `--no-signal`, `--metrics-port`, `--region`, `--api-port`, `--api-host`, `--ws-listen`, `--ws-path`, `--public-url`, `--vpn-server`, `--create-wallet`, `--passphrase-file`.
@@ -204,6 +215,7 @@ The two cores are the limit in these runs. At 0.29 ms per transaction, a validat
 |---|---|---|
 | `maxBlockTxBytes` | 80 MB | Transaction bytes per block (binary size); 1 to 128 MB |
 | `maxTxsPerBlock` | 25,000 | Payments per block (a batch counts once per recipient); 100 to 50,000 |
+| `maxShieldedPerBlock` | 32 | Room for private payments per block, in the smallest of them (a larger one takes 1.75 or 3.25 times as much), apart from the room for ordinary payments; 4 to 256. Only matters where private payments are switched on |
 | `stakingRewardPercent` | 60 | Block reward share for the proposer; the rest goes to the webhost pool |
 | `serviceEpoch`, `serviceGrace` | 900, 90 | Webhost pay period and receipt grace, in blocks |
 | `livenessWindow`, `minSignedPercent`, `downtimeSlashBps`, `jailBlocks` | 100, 50, 10, 600 | Downtime rules |
@@ -226,7 +238,7 @@ Everything is in the app's data folder, or in `--data` for a server:
 ```bash
 node scripts/selftest.js      # single process: ledger, storage, pruning, batches, layers, wallet
 node scripts/featuretest.js   # upgrades, shared accounts, notes, phrase, requests, QR, state sync, releases
-node scripts/zktest.js        # private payments: the proof system from the field up, chain rules, wallets, light wallets (3 minutes; --quick: 2)
+node scripts/zktest.js        # private payments: the proof system from the field up (JavaScript and WebAssembly), chain rules, wallets, light wallets (a minute and a half)
 node tools/fuzz.js --seconds 60   # mutated input against every decoder and the transaction rules
 node scripts/nettest.js       # real nodes on localhost: consensus, sync, private payments, light wallet, CLI wallet, shaping, VPN, API
 node scripts/vpntest.js       # CLI wallet VPN through Apache2-style HTTPS webhosts
@@ -256,7 +268,7 @@ UMBRA_TEST_CRYPTO=1 node scripts/selftest.js   # fast stand-in crypto while deve
   * network upgrades, shared accounts, recovery phrases, receive addresses and private notes;
   * state sync from a checkpoint and body pruning.
 * **Real, tested, and experimental:**
-  * private payments: sender, recipient and amount hidden behind a zero-knowledge proof built from SHA-3 only. They work in the app as a full node, in the app as a light wallet, and in the command-line wallet; a payment spends up to eight notes at once and combines more by itself. The design follows published work (VOLE-in-the-head, QuickSilver), but the implementation is new and unaudited, so the feature is off unless a network's genesis or its validators switch it on. See [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md).
+  * private payments: sender, recipient and amount hidden behind a zero-knowledge proof built from SHA-3 only. They work in the app as a full node, in the app as a light wallet, and in the command-line wallet; a payment spends up to eight notes at once and combines more by itself. A block has room for 32 of them beside its ordinary payments (8 a second). The design follows published work (VOLE-in-the-head, QuickSilver), but the implementation is new and unaudited, so the feature is off unless a network's genesis or its validators switch it on. See [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md).
 * **Still before mainnet:**
   * the Windows VPN helper;
   * an independent security audit (start from [AUDIT.md](AUDIT.md));

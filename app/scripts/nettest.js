@@ -468,6 +468,47 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
       `nodes that changed one bit of a record were dropped by the light wallet (${lies} tampered answers, nothing credited); it read the true records once they were honest again; the wallet restored from its 24 words on another device found the same ${tv.notes.length} notes`,
     );
 
+    // a full node that joins now catches up on blocks that hold private payments: their
+    // proofs are checked on its worker threads, a block's worth at once, and the thread
+    // that runs its chain checks none
+    {
+      const dir = path.join(root, 'late-node');
+      new Keystore(dir).create(PASS);
+      const realVerify = Z.verifyTransfer;
+      let inline = 0;
+      Z.verifyTransfer = (...a) => {
+        inline++;
+        return realVerify(...a);
+      };
+      const late = new UmbraEngine(dir, {
+        mode: 'network',
+        blockMs: FAST.blockMs,
+        network: {
+          genesis,
+          port: BASE + 40,
+          host: '127.0.0.1',
+          seeds: [`127.0.0.1:${BASE}`],
+          timeouts: FAST.timeouts,
+          blockMs: FAST.blockMs,
+        },
+      });
+      try {
+        await late.init();
+        late.unlock(PASS);
+        await waitFor(() => late.chain.height >= nodes[0].chain.height - 1, 60000, 'a new full node to catch up');
+        const payments = late.chain.state.zk.count / 2;
+        assert.ok(payments >= 5, 'the chain it caught up on holds private payments');
+        assert.equal(late.zkPool.checked, payments, 'every proof was checked by a worker, once');
+        assert.equal(inline, 0, 'and none on the thread that runs the chain');
+        ok(
+          `a full node that joined late caught up to #${late.chain.height}: the ${payments} proofs in those blocks were checked on its worker threads, none on the thread that runs its chain`,
+        );
+      } finally {
+        Z.verifyTransfer = realVerify;
+        late.stop();
+      }
+    }
+
     // the command-line wallet (a light wallet too): its own keys, over the network
     const { execFile } = require('child_process');
     const cliDir = path.join(root, 'cli-wallet');

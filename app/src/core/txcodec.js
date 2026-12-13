@@ -22,6 +22,8 @@
  *   [u16 len + pubKey]   [u32 len + data JSON | u16 n + n x (20B address + f64 amount)]   [u16 len + signature]
  * chainId is not sent: a link only ever carries one chain.
  */
+const { snapshot, unchanged } = require('./snap');
+
 const TYPES = [
   'transfer',
   'stake',
@@ -114,15 +116,15 @@ function encodedHit(tx, c) {
     !Object.is(tx.timestamp, c.timestamp)
   )
     return false;
-  if ((tx.data !== undefined || c.dj !== undefined) && (tx.data === undefined || JSON.stringify(tx.data) !== c.dj))
+  if ((tx.data !== undefined || c.ds !== undefined) && (tx.data === undefined || !unchanged(tx.data, c.ds)))
     return false;
   return keyCount(tx) === c.n;
 }
 /** b: the encoding; sl: its signature's length (the signature is the last field). */
 function remember(tx, b, sl) {
   const { sig, from, to, type, v, pubKey, amount, fee, nonce, timestamp } = tx;
-  const dj = tx.data === undefined ? undefined : JSON.stringify(tx.data);
-  ENC.set(tx, { sig, from, to, type, v, pubKey, amount, fee, nonce, timestamp, dj, n: keyCount(tx), b, sl });
+  const ds = tx.data === undefined ? undefined : snapshot(tx.data); // (core/snap.js)
+  ENC.set(tx, { sig, from, to, type, v, pubKey, amount, fee, nonce, timestamp, ds, n: keyCount(tx), b, sl });
 }
 /** The signature's bytes, if this transaction's encoding is remembered and still matches it; else null. */
 function sigBytesOf(tx) {

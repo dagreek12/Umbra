@@ -36,7 +36,7 @@ The wallet has:
 - **private notes** on payments that only the recipient can read;
 - **an address book;**
 - **shared accounts**, which pay out only when, say, 2 of 3 members approve;
-- **private payments** (experimental): sender, recipient and amount hidden behind a zero-knowledge proof built from SHA-3 alone, so nothing in it is broken by a quantum computer. They work in the app, in a light wallet and from the command line. It is new and unaudited, and off unless a network switches it on. [The design, the measurements and the limits](app/PRIVACY-DESIGN.md).
+- **private payments** (experimental): sender, recipient and amount hidden behind a zero-knowledge proof built from SHA-3 alone, so nothing in it is broken by a quantum computer. They work in the app, in a light wallet and from the command line, at 8 a second beside the ordinary payments (a block has separate room for them). It is new and unaudited, and off unless a network switches it on. [The design, the measurements and the limits](app/PRIVACY-DESIGN.md).
 
 New network rules switch on by validator vote, a day after 80% of stake is ready, so nobody has to update at one agreed moment.
 
@@ -51,6 +51,7 @@ These numbers were measured with real post-quantum signatures on the default net
 | Batch payments, 100 recipients each | **12,500 payments/s** |
 | CPU per transaction per validator | **0.22 ms** (ML-DSA-44), **0.29 ms** (ML-DSA-65); was 1.32 ms |
 | Bytes each validator receives per payment | 2,559 (ML-DSA-44), 3,464 (ML-DSA-65), **107** in a batch |
+| Private payments (experimental), one validator | **8 a second** beside the ordinary ones: 32 in every block, blocks on time. 0.09 s of validator CPU and 198 KB each; 20 a second with room for 96 a block and two cores checking proofs |
 
 Where the time goes per transaction: about 110 µs (ML-DSA-44) or 170 µs (ML-DSA-65) to check its signature, done on OpenSSL's own thread pool across every core, and about 100 µs on the main thread for networking, mempool, block building and storage. A validator with 4 cores has room for 5,000+ transactions a second with either signature set, though that hasn't been measured. Bandwidth (13 to 17 MB/s each way at 5,000/s) and the block size, a genesis setting (default 25,000 payments and 80 MB per 4-second block), set the rest.
 
@@ -127,8 +128,8 @@ What Umbra does not hide: that you run Umbra, your total traffic volume and timi
 cd app
 node scripts/selftest.js      # 25 checks: chain, storage, pruning, batch payments, state layers, wallet, both signature sets
 node scripts/featuretest.js   # 13 checks: upgrades, shared accounts, webhost pay, notes, recovery phrase, requests, QR, absence proofs, state sync, releases
-node scripts/zktest.js        # 25 checks: the zero-knowledge proof system from the field up, private payments on the chain, in the wallet and in a light wallet
-node scripts/nettest.js       # 23 checks: 4 validators, sync, private payments (full nodes, a light wallet, the command-line wallet), receive addresses and shared accounts, link shaping, VPN relay, slashing, API
+node scripts/zktest.js        # 27 checks: the zero-knowledge proof system from the field up (JavaScript and WebAssembly), private payments on the chain, in the wallet and in a light wallet
+node scripts/nettest.js       # 24 checks: 4 validators, sync, private payments (full nodes, a light wallet, the command-line wallet, a node that catches up), receive addresses and shared accounts, link shaping, VPN relay, slashing, API
 node scripts/vpntest.js       # 10 checks: CLI wallet VPN through Apache2-style HTTPS webhosts, root helper, webhost firewall
 node scripts/traffictest.js   # traffic and cover reports behind the website
 node tools/fuzz.js --seconds 60   # mutated input against every decoder, the transaction rules and the wallet parsers

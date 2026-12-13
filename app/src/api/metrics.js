@@ -96,8 +96,27 @@ function metricsText(engine) {
   const zk = ch.state.zk;
   line(out, 'umbra_private_notes', 'Notes made by private payments so far', 'gauge', zk.count);
   line(out, 'umbra_private_pool_umb', 'Coins held in private notes', 'gauge', zk.pool / 1e6);
-  if (engine.zkPool)
+  if (engine.zkPool) {
     line(out, 'umbra_private_proofs_waiting', 'Proofs waiting for a worker thread', 'gauge', engine.zkPool.backlog);
+    line(
+      out,
+      'umbra_private_proofs_checked_total',
+      'Proofs checked on worker threads since start',
+      'counter',
+      engine.zkPool.checked,
+    );
+    line(out, 'umbra_private_proof_threads', 'Worker threads for proofs', 'gauge', engine.zkPool.size);
+  }
+  let waitingPrivate = 0;
+  for (const t of ch.mempool.values()) if (t.type === 'shielded') waitingPrivate++;
+  line(out, 'umbra_private_payments_waiting', 'Private payments waiting for a block', 'gauge', waitingPrivate);
+  line(
+    out,
+    'umbra_private_payments_per_block_max',
+    'Room for private payments in a block, in the smallest of them',
+    'gauge',
+    ch.maxShieldedPerBlock,
+  );
   const u = ch.upgradeStatus();
   for (const f of u.features)
     line(

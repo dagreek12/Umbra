@@ -18,9 +18,9 @@ This is the runbook for going from the devnet on your laptop to a public test ne
 | Founder vesting | Part of the founder allocation can be locked in the genesis, unlocking linearly over time. |
 | Launch tools | `keygen.js`, `make-genesis.js`, `verify-genesis.js`, the headless `node.js`, systemd units, a Dockerfile, a Caddyfile, and the VPN helper installers. |
 
-The tests are `npm test` (25 checks) and `npm run test:network` (23 checks), plus `npm run test:vpn` (10 checks) and `npm run test:zk` (25 checks, private payments). The network test starts real nodes on localhost and covers:
+The tests are `npm test` (25 checks) and `npm run test:network` (24 checks), plus `npm run test:vpn` (10 checks) and `npm run test:zk` (27 checks, private payments). The network test starts real nodes on localhost and covers:
 * consensus,
-* private payments between nodes, from a light wallet and from the command-line wallet, with nodes that lie to the light wallet,
+* private payments between nodes, from a light wallet and from the command-line wallet, with nodes that lie to the light wallet, and a node that joins late and catches up on those blocks,
 * one validator down,
 * half the validators down, where the chain must halt,
 * recovery,
@@ -40,7 +40,7 @@ The VPN tests check every WireGuard command and config the helper and server pro
 
 ## 1. Get the seed servers
 
-Rent 3–4 small Linux servers (1 vCPU, 1–2 GB RAM, Ubuntu 24.04), using at least two providers. On each one:
+Rent 3–4 small Linux servers (1 vCPU, 1–2 GB RAM, Ubuntu 24.04), using at least two providers. That is enough for a quiet network; a network that runs at its limits wants validators with 4 cores (see "Throughput"), and so does one that switches private payments on with the default room for them. On each one:
 * Install Node 22.
 * Install WireGuard and iptables: `sudo apt install wireguard-tools iptables`.
 * Open TCP 7447, for the network.
@@ -169,6 +169,27 @@ Per ML-DSA-65 transaction, a validator spends about 170 µs checking the signatu
 
 Those are full-load figures. A quieter network uses proportionally less.
 
+### Private payments
+
+Private payments are experimental and off unless the network switches them on (PRIVACY-DESIGN.md). Where they are on, every block has room for them apart from its 25,000 ordinary payments: 32 of the smallest by default, 8 a second. A payment that can spend 4 or 8 notes takes 1.75 or 3.25 times the room. The number is the genesis parameter `maxShieldedPerBlock` (4 to 256).
+
+Measured with `tools/loadtest-private.js` on a 2-core machine (Intel Xeon 2.3 GHz), validators in their own processes, payments made ahead of time and released at once:
+
+| | |
+|---|---|
+| One validator, default room | **8.0 private payments a second**: 32 in every block, blocks on time |
+| The same with 25,000 ordinary payments in every block (batch payments) | 7.2 a second, and 5,900 ordinary payments a second; blocks 4.2 s |
+| Room for 64 a block, one proof thread | 10.9 a second |
+| Room for 96 a block, two proof threads | 19.7 a second |
+| Four validators sharing the two cores | 4.3 a second (each proof is checked four times on this one machine); blocks 4.0 s on average |
+| CPU per private payment per validator | 0.09 s (0.2 s and 0.3 s for the two larger sizes) |
+| Bytes per private payment | 198 KB (334 KB and 605 KB) |
+| One wallet, payments one after another | 2.3 a second (0.3 s to make a proof) |
+
+Reproduce with `node tools/loadtest-private.js` (add `--per-block 64`, `--zk-threads 2`, `--public 150`, `--places 4` or `--validators 4`).
+
+What a validator needs: proofs are checked on worker threads, half the cores by default (`--zk-threads`, 1 to 8), and one thread checks about 11 of the smallest a second. The default room keeps one thread two thirds busy when every block is full; with 4 cores (two threads) a full block's proofs take 1.3 of the block's 4 seconds, and a node that is catching up checks proofs three times as fast as the chain can add them. To give a new network another number, allow about half of what its validators' proof threads can check in a block: threads x 11 x 4 x 0.5. A full block of private payments is 6.3 MB (137 GB a day if every block were full; `--prune-bodies` bounds what a node keeps). `--metrics-port` shows the private payments and proofs that are waiting and the proofs checked.
+
 What makes it fast (details in [README.md](README.md#performance-design)):
 - **Native post-quantum crypto on Node.js 24.** Signatures are checked on OpenSSL's own thread pool, with no copies between threads, a backlog that keeps every thread busy, answers in submission order, and refusal of new work when overloaded. **Run servers on Node.js 24.** `--verify-threads` sets how many checks run at once (default: cores minus one, at least two).
 - **Wallets send binary.** A transaction arrives as about 3.4 KB instead of 4.8 KB of JSON. The received bytes become its stored encoding, and its signature is checked straight from them.
@@ -183,7 +204,9 @@ What makes it fast (details in [README.md](README.md#performance-design)):
 
 ### Network rules that changed
 
-Version 0.6.0 (`package.json`): **no flag day**. Its three rule changes switch on through network upgrades (below), so validators update at their own pace:
+Version 0.6.1 changes only private payments, which no network should have switched on yet (they are experimental). A block now has separate room for them (above), where 0.6.0 had them share the room of ordinary payments, six to a block; and the feature signals on a new bit, so validators on 0.6.0 and on 0.6.1 can never switch it on together under different rules. Update every validator to 0.6.1 before any of them signals for `shielded`. A test network that had private payments on under 0.6.0 needs a new genesis. For a network that doesn't use them nothing changes: the same blocks are valid and the state roots are the same.
+
+Version 0.6.0 (`package.json` then): **no flag day**. Its three rule changes switch on through network upgrades (below), so validators update at their own pace:
 
 - **`pay-holders`.** A webhost's customer counts for the pay pool only if the wallet still holds the minimum when the pool is paid out. Before, one balance could be moved through many wallets during the period and counted for each.
 - **`shared-accounts`.** New transaction types `shared_create`, `shared_propose`, `shared_approve` and `shared_cancel` (see "Shared accounts").
@@ -199,7 +222,7 @@ Version 0.5.0 (upgrade every validator together):
 
 Version 0.4.0:
 
-- **Block capacity** is set in genesis: `params.maxBlockTxBytes` (1 to 128 MB) and `params.maxTxsPerBlock` (100 to 50,000 payments).
+- **Block capacity** is set in genesis: `params.maxBlockTxBytes` (1 to 128 MB), `params.maxTxsPerBlock` (100 to 50,000 payments) and, for private payments, `params.maxShieldedPerBlock` (4 to 256, default 32; see "Throughput").
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
@@ -274,14 +297,15 @@ Nodes now prove that an account or record doesn't exist. They send its bucket of
 A payment can hide its sender, recipient and amount. Coins move into "notes"; spending a note carries a zero-knowledge proof built from SHA-3 only (no elliptic curves, no lattices, no trusted setup). `PRIVACY-DESIGN.md` has the research behind the choice, the algorithm, the measurements and the limits.
 
 - **It is off unless you switch it on.** The proof system follows published constructions, but this implementation has had no outside audit.
-  - A new network: add `"shielded"` to `params.features` in the ceremony file (`make-genesis.js` prints which upgrades are on from block 0).
+  - A new network: add `"shielded"` to `params.features` in the ceremony file (`make-genesis.js` prints which upgrades are on from block 0), and set `params.maxShieldedPerBlock` if the default room of 32 a block doesn't suit its validators ("Throughput" above says how to choose).
   - A running network: each validator that wants it starts with `--signal shielded`. It then locks in and activates like any upgrade (next section). Without that flag a validator never votes for it.
   - The local devnet has it on, so you can try it in the app (Wallet > Private payments).
 - **Who can use it.** Every kind of wallet: the app as a full node, the app as a light wallet, and the command-line wallet (`wallet.js private`, `shield`, `send-private`, `unshield`, `combine`). A light wallet reads the records of private payments from nodes and checks each against the state the validators signed, so a node can keep it waiting but can't mislead it.
-- **What it costs.** A payment that spends up to 2 notes is 195 KB (its proof is 143 KB), takes a wallet about a second to make and a validator about 0.2 s to check (on a worker thread when it arrives from a peer); the fee is at least 0.1 UMB and a block holds six. Up to 4 notes: 328 KB, 0.175 UMB, three a block. Up to 8 notes: 593 KB, 0.325 UMB, one a block. A wallet picks the smallest that fits, and combines notes first when a payment needs more than eight. A node keeps at most 64 private payments waiting.
+- **What it costs.** A payment that spends up to 2 notes is 198 KB (its proof is 143 KB), takes a wallet 0.3 s to make and a validator 0.08 s to check, on a worker thread; the fee is at least 0.1 UMB and a block has room for 32, beside its ordinary payments. Up to 4 notes: 334 KB, 0.175 UMB, 18 a block. Up to 8 notes: 605 KB, 0.325 UMB, 9 a block. A wallet picks the smallest that fits, and combines notes first when a payment needs more than eight. A node keeps three blocks' worth of private payments waiting (96 with the default room) and refuses more.
+- **What a validator needs.** Proofs are checked on worker threads, half the cores by default (`--zk-threads`). With the default room, give validators 4 cores; "Throughput" has the measurements.
 - **What a node stores and serves.** Beside its blocks, each full node keeps the records and encrypted notes of private payments in `db/notes.idx` and `db/notes.enc` (about 3 KB a payment), and sends them to light wallets on request, at most 32 MB per wallet every ten seconds. The files are rebuilt from the node's blocks if they are lost or damaged. A node that prunes block bodies, or started from a checkpoint, can't rebuild records older than its blocks; light wallets then ask another node. Keep at least one node that has every block (started from genesis, without `--prune-bodies`) so that wallets restored from their 24 words can find old private notes.
 - **What stays safe if it fails.** The chain counts the coins held in notes and never lets that count go below zero, so a flaw in the proof system could cost the people using private payments their private coins, but could not create coins.
-- **Metrics:** `umbra_private_notes`, `umbra_private_pool_umb`, `umbra_private_proofs_waiting`. `/api/status` reports `privatePool` and `privateNotes`.
+- **Metrics:** `umbra_private_notes`, `umbra_private_pool_umb`, `umbra_private_payments_waiting`, `umbra_private_payments_per_block_max`, `umbra_private_proofs_waiting`, `umbra_private_proofs_checked_total`, `umbra_private_proof_threads`. `/api/status` reports `privatePool` and `privateNotes`.
 - **Not yet:** more than one recipient in a payment; a view-only key; removing old proofs from the block store.
 
 ### State sync and pruning
@@ -295,7 +319,7 @@ A payment can hide its sender, recipient and amount. Coins move into "notes"; sp
 
 ### Measuring on real machines
 
-1. Start each node with `--metrics-port 9464`. It serves Prometheus-format metrics on 127.0.0.1 only: height, transactions and payments committed, mempool, peers, link and cover bytes, relay counters, CPU, memory, store size and upgrade state. Read them with `curl http://127.0.0.1:9464/metrics` or Prometheus, over SSH if remote.
+1. Start each node with `--metrics-port 9464`. It serves Prometheus-format metrics on 127.0.0.1 only: height, transactions and payments committed, mempool, peers, link and cover bytes, relay counters, CPU, memory, store size, upgrade state, and for private payments how many wait, how many proofs wait for a worker thread and how many were checked. Read them with `curl http://127.0.0.1:9464/metrics` or Prometheus, over SSH if remote.
 2. From a machine outside the validators, drive the testnet. Use a funded test wallet folder, never the founder key:
    ```bash
    node tools/loadtest.js --remote --genesis genesis.json --seeds v1:7447,v2:7447,v3:7447,v4:7447 \

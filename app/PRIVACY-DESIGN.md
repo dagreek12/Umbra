@@ -1,6 +1,8 @@
 # Private payments for Umbra: a zero-knowledge proof from hash functions only
 
-Status: **implemented, experimental, not audited.** Written December 2026 for Umbra 0.6.0.
+Status: **implemented, experimental, not audited.** Written December 2026 for Umbra 0.6.0;
+the block rules for private payments (section 2.7) and the speeds (section 3) are those of
+0.6.1.
 The feature is called `shielded`. It is on in the local test network (devnet), off in a new
 network unless its genesis lists it, and validators vote for it only when their operator
 starts them with `--signal shielded`.
@@ -179,9 +181,9 @@ could disagree.
 **The trade that fits SHA-3.** A Keccak round has degree 2, so a prover that commits the
 1,600-bit state only every 4 rounds gets constraints of degree 2^4 = 16 and commits 5 states
 per hash instead of 23. Proof size falls by about four; the verifier's work stays the same
-(one field multiplication per AND gate); the prover's work grows with the degree, which is
-why proving takes a second and not a fifth of one. The ring lookup has degree 15, so 16
-serves both.
+(one field multiplication per AND gate); the prover's work grows with the degree (it runs
+the rules 17 times where the verifier runs them once), which is why making a proof takes
+several times as long as checking one. The ring lookup has degree 15, so 16 serves both.
 
 **Everything is SHAKE.** Tree nodes, leaf commitments and the stream generator are SHAKE128
 with a 128-bit seed and a domain tag that includes a per-proof random value, the tree number
@@ -254,8 +256,15 @@ on every platform and with every hashing back end.
   payment that would take the count below zero. If the proof system were ever broken, a
   thief could take other people's private coins but could not create coins: the supply of
   1,000,000,000 UMB holds regardless.
-- A private payment weighs 4,000, 7,000 or 13,000 ordinary ones against the block limit of
-  25,000, by size: six of the smallest per block, about 1.5 a second.
+- **Room in a block.** A block has room for private payments apart from its room for
+  25,000 ordinary ones: 32 of the smallest by default, which is 8 a second at 4 s blocks. It
+  is counted in the hashes a proof covers, the work validators do for it: a two-place
+  payment takes 8 units of the block's 256, a four-place one 14, an eight-place one 26 (so 18
+  or 9 of those fit). Neither kind of payment can take the other's room: a block full of
+  ordinary payments still takes its private ones, and the other way round. The number is a
+  rule of the network, set in its genesis (`maxShieldedPerBlock`, 4 to 256); section 3 says
+  what the default assumes of a validator. A node holds three blocks' worth of waiting
+  private payments and refuses more.
 - Each new note travels encrypted to its recipient: ML-KEM-768, HKDF-SHA256, AES-256-GCM,
   bound to the note's commitment, 1,278 bytes whatever it holds (value, blinding, a message
   of up to 119 bytes). A wallet finds its money by trying to open every encrypted note.
@@ -322,37 +331,80 @@ longer has old blocks says so, and the wallet asks another.
 
 ## 3. What was measured
 
-On the 2-core cloud machine this was built on, in JavaScript, one thread:
+On the 2-core cloud machine this was built on (Intel Xeon, 2.3 GHz), one thread:
 
 | | Ordinary payment | Private, 2 places | 4 places | 8 places |
 |---|---|---|---|---|
 | Proof | none | 143,156 bytes | 244,788 bytes | 448,052 bytes |
-| Transaction on the wire | 3.4 KB | 195 KB | 328 KB | 593 KB |
-| Wallet time to make | 1 ms | 1.0 s | 1.7 s | 3.0 s |
-| Validator time to check | 0.17 ms | 0.22 s | 0.34 s | 0.61 s |
-| Per block | 25,000 | 6 | 3 | 1 |
+| Transaction on the wire | 3.4 KB | 198 KB | 334 KB | 605 KB |
+| Wallet time to make | 1 ms | 0.30 s | 0.53 s | 1.0 s |
+| Validator time to check | 0.17 ms | 0.08 s | 0.14 s | 0.26 s |
+| Per block | 25,000 | 32 | 18 | 9 |
+| A second, at 4 s blocks | 6,250 | 8 | 4.5 | 2.25 |
 
-Where the time goes, for two places: stretching 4,096 leaves into 36 MB of SHAKE128 output
-is 0.13 s for both sides; one evaluation of all constraints is 0.04 s, which the verifier
-does once and the prover 16 times.
+**Where the time goes,** for two places. Checking: stretching 4,080 seeds into 36 MB of
+SHAKE128 output is 0.05 s; evaluating the rules once (about 330,000 field multiplications)
+is 0.01 s; the rest (the consistency hash, the ring tables, turning columns into rows) is
+0.02 s. Making: the same 0.05 s for the seeds, and 0.2 s for evaluating the rules 17 times.
+
+**How it is computed.** The inner loops exist twice. The reference is JavaScript
+(`proof.js`, `keccak.js`, `gf128.js`). On top of it there are two pieces of WebAssembly,
+assembled at start-up from the same tables (there is no binary file to trust):
+
+- `kernel.js` runs two SHAKE128 computations side by side, one in each half of a 128-bit
+  vector, straight into the rows they are added up from. That is 1.5 times the speed of
+  OpenSSL doing one at a time, and nothing is copied or allocated per seed.
+- `field-wasm.js` does the field arithmetic with 64-bit words: a multiplication in
+  GF(2^128) takes 37 ns, against 97 ns in JavaScript, which has 32-bit words only.
+
+Each is used only after it has reproduced the JavaScript results on test inputs at start-up;
+the tests make every kind of proof both ways and compare the bytes; and the known-answer
+proofs of section 2.6 pin both. A runtime that can't run them (no WebAssembly SIMD) uses the
+JavaScript alone: the same proofs, 0.18 s to check and 0.77 s to make. Before 0.6.1
+everything ran that way.
+
+Where the runtime has no SHA-3 of its own (Electron), a third piece of WebAssembly
+(`keccak-wasm.js`) does the remaining hashing; checking then takes 0.09 s. With no
+WebAssembly at all, checking takes about 1.4 s. All of these produce byte-identical proofs.
+
+**On a network.** `tools/loadtest-private.js` starts validators as separate processes, makes
+payments ahead of time (as that many wallets would have) and releases them at once. On the
+same 2-core machine:
+
+| | Private payments a second | Blocks |
+|---|---|---|
+| One validator, the default limit of 32 a block | 8.0 (32 in every block) | on time, 4.0 s |
+| The same with 25,000 ordinary payments in every block (batch payments) | 7.2, and 5,900 ordinary | 4.2 s |
+| Limit raised to 64, one proof thread | 10.9 | on time |
+| Limit raised to 96, two proof threads | 19.7 | on time |
+| Four validators sharing the two cores, limit 32 | 4.3 (every proof is checked four times here) | 4.0 s on average |
+| Four-place payments, eight-place payments | 4.4, 2.2 | on time |
+
+A validator spends about 0.09 s of CPU on a two-place private payment in all (0.08 s of it
+checking the proof, on a worker thread), 0.2 s on a four-place one and 0.3 s on an
+eight-place one. One wallet making payments one after another manages 2.3 a second.
+
+**What the default assumes.** 32 a block is set for validators with four cores, two of them
+checking proofs: a full block's proofs then take 1.3 of the block's 4 seconds, which leaves
+room for processors half as fast as the one measured, and a node that is catching up
+checks proofs three times as fast as the chain can add them. One core checking proofs
+keeps up as well (it is two thirds busy), with less to spare. A network whose validators
+are stronger can start with a higher number; one whose validators have a single core
+should start lower.
+
+A full block of private payments is 6.3 MB, against 80 MB for a full block of ordinary
+ones: 1.6 MB a second on every link and in every node's store for as long as it lasts.
 
 A light wallet's cost is download and trial decryption: 2,980 bytes a payment (424 for the
 record, 2,556 for the two encrypted notes), and 0.06 ms to try one note. Reading 100,000
 payments is about 300 MB and 13 seconds of one core. In the tests a wallet read a pool of
 8,492 payments in three chunks, from a node in the same process, in under half a second.
 
-Hashing uses OpenSSL where the runtime has SHA-3 (Node), a WebAssembly Keccak assembled at
-start-up where it doesn't (Electron), and plain JavaScript as the last resort. Verification
-takes 0.21 s with either of the first two and 2.0 s with the third. All three produce
-byte-identical proofs.
-
-Other settings that were measured and not chosen: committing every 6 rounds gives 104 KB
-proofs but 3.1 s to prove; every 3 rounds gives 194 KB. A ring of 1,024 instead of 16,384
-saves 25 ms of checking and nothing in size.
-
-Nodes check proofs on worker threads when a payment arrives from a peer, so the thread that
-runs consensus doesn't stop; the chain then finds the result already recorded. A peer that
-sends a bad proof is cut off, since an honest node never forwards one.
+Other settings that were measured and not chosen, for two places: committing every 6 rounds
+instead of every 4 gives a proof of 104,244 bytes that takes 0.07 s to check and 0.9 s to
+make (a quarter smaller and quicker for the network, three times slower for the wallet);
+every 3 rounds gives 194,100 bytes, 0.11 s and 0.3 s. A ring of 1,024 instead of 16,384
+saves about 5 ms of checking and nothing in size.
 
 ## 4. Security
 
@@ -455,14 +507,21 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
   (`stateTree` 1), a node can tell a light wallet that no private payment exists. It still
   can't show it a false one.
 - **One private address per wallet,** and no separate view-only key yet.
-- **Size.** 195 to 593 KB per payment stays in the block store: 100,000 of the smallest
-  private payments are 20 GB. Removing the proofs of old, finalized blocks (as signatures are removed today) is
+- **Size.** 198 to 605 KB per payment stays in the block store: 100,000 of the smallest
+  private payments are 20 GB, and a chain whose every block were full of them would grow by
+  137 GB a day. A node that prunes block bodies (`--prune-bodies`) keeps what it is told
+  to; removing only the proofs of old, finalized blocks (as signatures are removed today) is
   not built.
-- **Not constant-time.** Field multiplication uses tables indexed by secret data. Someone
-  who can measure the cache of the machine that makes a proof could learn about the
-  witness. Verification handles no secrets.
-- **Catching up is slower.** A node replaying a history full of private payments checks
-  two to five a second per core.
+- **Not constant-time.** Field multiplication uses tables indexed by secret data, in the
+  JavaScript and in the WebAssembly alike. Someone who can measure the cache of the machine
+  that makes a proof could learn about the witness. Verification handles no secrets.
+- **More code in the path of every check.** The WebAssembly is a second implementation of
+  the inner loops. It is tested against the first one (above), and a difference between
+  them would show as proofs that some nodes accept and others don't; an audit should read
+  both. `UMBRA_ZK_KERNEL=off` runs a node on the JavaScript alone.
+- **Catching up takes proof checks.** A node replaying blocks checks their proofs on all its
+  proof threads, about 12 two-place proofs a second for each; a chain full of private
+  payments grows by 8 a second.
 
 ## 7. Using it
 
@@ -472,24 +531,32 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
 - Command line: `node scripts/wallet.js private` (address, balance, notes), `shield
   <amount>`, `send-private <uz1... address> <amount> [--note <text>]`, `unshield <amount>
   [--to <umb1... address>]`, `combine`, and `private --rescan`. Each reads the payments
-  made since last time, makes its proof (1 to 4 seconds) and waits for its block.
-- A new network: add `"shielded"` to `params.features` in the genesis ceremony file.
+  made since last time, makes its proof (a second or less) and waits for its block.
+- A new network: add `"shielded"` to `params.features` in the genesis ceremony file, and
+  set `maxShieldedPerBlock` there if 32 a block doesn't suit its validators.
 - A running network: validators that want it start with `--signal shielded`. It locks in
   and activates like every upgrade (LAUNCH.md, "Network upgrades").
-- Tests: `node scripts/zktest.js` (25 checks, about three minutes; `--quick` skips the
+- Validators: proofs are checked on worker threads, half the cores by default
+  (`--zk-threads`, 1 to 8). `--metrics-port` shows how many proofs wait and how many were
+  checked.
+- Tests: `node scripts/zktest.js` (27 checks, about two minutes; `--quick` skips the
   slowest forgeries), `--full` to flip a bit in every byte of a proof. They cover the proof
-  system, the three sizes, the chain rules, the wallet, the node's store of records, and
-  what a light wallet accepts and refuses on a made-up pool of 8,492 payments. The network
-  test sends private payments between four real nodes, a light wallet and the command-line
-  wallet, with nodes that lie to the light wallet; the fuzzer mutates payments and the
+  system both ways (WebAssembly and JavaScript), the three sizes, the chain rules, the
+  wallet, the node's store of records, and what a light wallet accepts and refuses on a
+  made-up pool of 8,492 payments. The network test sends private payments between four
+  real nodes, a light wallet and the command-line wallet, with nodes that lie to the light
+  wallet and a node that catches up on those blocks; the fuzzer mutates payments and the
   answers a light wallet is sent.
+- Throughput: `node tools/loadtest-private.js` (section 3).
 
 ## 8. What would make it better
 
 1. An outside audit of sections 2.3, 2.4 and 2.8 as implemented.
-2. TurboSHAKE (12-round Keccak, RFC 9861) for trees and streams: about half the checking
-   time. Left out so that the first version rests on FIPS 202 only.
-3. Proving the 16 evaluations on several threads: proving time divided by the cores.
+2. TurboSHAKE (12-round Keccak, RFC 9861) for trees and streams: about a third off the
+   checking time, now that hashing is most of it. Left out so that the first version rests
+   on FIPS 202 only.
+3. Proving the 16 evaluations on several threads: most of the proving time divided by the
+   cores.
 4. More than one recipient per payment (more than two new notes), and a key that can see
    a wallet's private payments without being able to spend.
 5. A recursive proof per block (a STARK over the block's payments) so that old proofs can
