@@ -40,6 +40,8 @@ button, input { font: inherit; color: inherit; }
 .gate-form { text-align: left; display: grid; gap: 8px; }
 .gate-form label { color: var(--muted); font-size: 13px; }
 .gate-form input { width: 100%; margin-top: 4px; }
+.gate-form .gate-check { display: flex; gap: 10px; align-items: flex-start; line-height: 1.45; margin-top: 4px; }
+.gate-form .gate-check input { width: auto; margin: 2px 0 0; flex: none; }
 .gate-note { color: var(--muted); font-size: 13px; margin-top: 20px; line-height: 1.55; }
 .form-error { color: var(--coral); min-height: 1.2em; margin: 4px 0; font-size: 14px; }
 

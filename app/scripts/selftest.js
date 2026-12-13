@@ -54,7 +54,14 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
   const from = skHex.length > 128 ? 64 : 0;
   for (let i = from; i + 32 <= skHex.length; i += 32)
     assert.ok(!ksText.includes(skHex.slice(i, i + 32)), 'secret key bytes found in the keystore');
-  ok('founder secret key is only stored encrypted (scrypt + AES-256-GCM)');
+  // AES-GCM boxes open only with their full 16-byte tag (a cut-down tag is refused, not tried)
+  {
+    const key = crypto.randomBytes(32);
+    const box = C.aeadSeal(key, C.utf8('tag length'), 'aad');
+    assert.equal(Buffer.from(C.aeadOpen(key, box, 'aad')).toString(), 'tag length');
+    assert.throws(() => C.aeadOpen(key, { ...box, tag: box.tag.slice(0, 8) }, 'aad'), /tag length/i);
+  }
+  ok('founder secret key is only stored encrypted (scrypt + AES-256-GCM, full-length tags only)');
 
   const produce = (k) => {
     for (let i = 0; i < k; i++) e.tryProduce();
@@ -417,8 +424,33 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
     while (ch.height < jailedAt + P.jailBlocks) step(ks.slice(0, 3));
     step(ks.slice(0, 3), [signTx({ type: 'unjail', nonce: 1, fee: PARAMS.MIN_FEE }, ks[3], g.chainId)]);
     assert.ok(ch.state.validators().some(([a]) => a === ks[3].address));
+    // a commit padded with a forged signature for the offline validator doesn't count as its
+    // signing: it is jailed at the same height as without the forgery
+    {
+      const ch2 = new Chain(g);
+      let ts2 = g.timestamp;
+      let jailed2 = null;
+      for (let i = 0; i < 12 && jailed2 === null; i++) {
+        let res = null;
+        for (let r = 0; r < 50 && !res; r++) {
+          const signer = ks.slice(0, 3).find((k) => k.address === ch2.expectedProposer(r));
+          if (!signer) continue;
+          const b = ch2.buildProposal(signer, r, (ts2 += 1000));
+          const vs = ch2.state.valSet();
+          const sigs = ks
+            .slice(0, 3)
+            .filter((k) => vs.stakes.has(k.address))
+            .map((k) => ({ v: k.address, s: signVote(k, g.chainId, b.height, r, 'precommit', b.hash).sig }));
+          if (vs.stakes.has(ks[3].address)) sigs.push({ v: ks[3].address, s: 'ab'.repeat(3309) });
+          b.commit = { round: r, sigs };
+          res = ch2.addBlock(b);
+        }
+        if (res.jailedNow.length) jailed2 = ch2.height;
+      }
+      assert.equal(jailed2, jailedAt, 'a forged commit entry must not count as signing');
+    }
     ok(
-      `downtime: offline validator jailed at #${jailedAt} and slashed 0.1%; unjail refused early, accepted after ${P.jailBlocks} blocks`,
+      `downtime: offline validator jailed at #${jailedAt} and slashed 0.1% (a forged signature in a commit doesn't spare it); unjail refused early, accepted after ${P.jailBlocks} blocks`,
     );
   }
 
@@ -742,6 +774,40 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
       }
       assert.equal(M.root(leaves), cur[0]);
     }
+    // a transaction's canonical text written straight out equals the general version, for
+    // usual and unusual objects alike (extra keys, hidden or inherited ones, odd values)
+    {
+      const { txCanonical, stripSig } = require('../src/core/chain');
+      const KEYS = ['amount', 'chainId', 'data', 'fee', 'from', 'nonce', 'pubKey', 'timestamp', 'to', 'type', 'v'];
+      const odd = [
+        0,
+        -0,
+        1.5,
+        1e21,
+        -7,
+        NaN,
+        Infinity,
+        'x',
+        'q"u\\o\nte',
+        'é✓',
+        true,
+        null,
+        undefined,
+        [1, [2]],
+        { b: 1, a: [null] },
+      ];
+      for (let i = 0; i < 3000; i++) {
+        const t = rand() < 0.1 ? Object.create({ amount: 5 }) : {};
+        for (const k of KEYS) if (rand() < 0.7) t[k] = odd[(rand() * odd.length) | 0];
+        if (rand() < 0.3) t.sig = 'AAAA';
+        if (rand() < 0.3) t.id = 'ab';
+        if (rand() < 0.05) t.extra = 1;
+        if (rand() < 0.05) Object.defineProperty(t, 'fee', { value: 9, enumerable: false });
+        if (rand() < 0.05) t.data = gen(0);
+        assert.equal(txCanonical(t), canonicalOld(stripSig(t)));
+      }
+      for (const blk of all) for (const t of blk.txs || []) assert.equal(txCanonical(t), canonicalOld(stripSig(t)));
+    }
     // the ID memo notices edits anywhere, nested data included, and never mixes up objects
     const wt = signTx(
       { type: 'register_site', data: { url: 'https://a.example' }, nonce: 9, fee: PARAMS.MIN_FEE },
@@ -799,6 +865,55 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
       const w1 = encodeTx(wd);
       forgetEncoded([wd]);
       assert.ok(encodeTx(wd) !== w1 && encodeTx(wd).equals(w1));
+      // decoding keeps the received bytes only when they are exactly the encoding; the
+      // signature's bytes then come from them, with no base64 work
+      const { decodeTx, sigBytesOf } = require('../src/core/txcodec');
+      const fresh2 = (t) => encodeTx(JSON.parse(JSON.stringify(t)));
+      const samples = [
+        et,
+        signTx(
+          { type: 'transfer', to: 'umb1' + 'cd'.repeat(20), amount: 0, nonce: 5, fee: PARAMS.MIN_FEE },
+          ks[1],
+          g.chainId,
+        ),
+        signTx(
+          {
+            type: 'multi_transfer',
+            data: {
+              outputs: [
+                ['umb1' + 'ab'.repeat(20), 7],
+                ['umb1' + 'cd'.repeat(20), 9],
+              ],
+            },
+            nonce: 6,
+            fee: PARAMS.MIN_FEE,
+          },
+          ks[0],
+          g.chainId,
+          { withPubKey: false },
+        ),
+        signTx({ type: 'unjail', nonce: 7, fee: PARAMS.MIN_FEE }, ks[1], g.chainId),
+      ];
+      for (const t of samples) {
+        const wire = Buffer.from(fresh2(t));
+        const d = decodeTx(wire, g.chainId, { remember: true });
+        d.id = txId(d);
+        assert.equal(d.id, t.id);
+        assert.ok(encodeTx(d).equals(wire) && encodeTx(d).equals(fresh2(d)));
+        assert.ok(sigBytesOf(d).equals(Buffer.from(t.sig, 'base64')));
+        d.fee += 1; // any change: neither the bytes nor the signature view is used any more
+        assert.equal(sigBytesOf(d), null);
+        assert.ok(encodeTx(d).equals(fresh2(d)) && !encodeTx(d).equals(wire));
+      }
+      // a batch payment's unused amount field set to junk: decodes to the same transaction,
+      // but those bytes aren't its encoding, so they aren't kept
+      const junk = Buffer.from(fresh2(samples[2]));
+      junk.writeDoubleBE(12345, 3 + 20);
+      const dj = decodeTx(junk, g.chainId, { remember: true });
+      assert.equal(txId(dj), samples[2].id);
+      assert.equal(sigBytesOf(dj), null);
+      assert.ok(!encodeTx(dj).equals(junk) && encodeTx(dj).equals(fresh2(samples[2])));
+      assert.equal(sigBytesOf(decodeTx(fresh2(samples[1]), g.chainId)), null); // only when asked to keep them
     }
     ok(
       'faster canonical JSON, Merkle hashing, transaction-ID and encoding memos give byte-identical results (4,000 random structures, every block and state leaf)',
@@ -1050,6 +1165,166 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
       }
       ok(
         `batch payments: one signature paid ${rcpt.length} recipients in ${enc.length} bytes (vs ~${(rcpt.length * 3386).toLocaleString('en-US')} as separate transfers); duplicates, bad sizes, low fees, stray amounts and overspends refused; each recipient counts towards the block limit; blocks fill by fee, each sender's nonces in order`,
+      );
+    }
+
+    // network hardening: one peer's announcements can start at most 60,000 transaction
+    // requests (fake IDs can't fill memory), and requests it answers free its budget again
+    {
+      const { TxRelay } = require('../src/network/txrelay');
+      const { EventEmitter } = require('events');
+      const p2p = new EventEmitter();
+      p2p.peers = new Map();
+      const peer = { id: 'umb1' + 'ee'.repeat(20), caps: new Set(['txrelay2']), send: () => {} };
+      p2p.peers.set(peer.id, peer);
+      const got = [];
+      const relay = new TxRelay({
+        p2p,
+        chainId: 'x',
+        txId: () => '',
+        find: () => null,
+        have: () => false,
+        receive: (t) => got.push(t),
+      });
+      const ids = (n, k) =>
+        Array.from({ length: n }, (_, i) => crypto.createHash('sha256').update(`${k}:${i}`).digest('hex'));
+      for (let k = 0; k < 7; k++) relay.onDirect('inv', ids(10_000, k), peer);
+      assert.equal(relay.requested.size, 60_000);
+      const id0 = ids(1, 0)[0];
+      relay._settle(id0); // delivered: room for one more
+      relay.onDirect('inv', ids(2, 'more'), peer);
+      assert.equal(relay.requested.size, 60_000);
+      relay.stop();
+      ok('relay bookkeeping: one peer can start at most 60,000 requests; answered ones free room again');
+    }
+
+    // ML-DSA-44 wallets next to ML-DSA-65 ones, and the off-main-thread signature checker
+    // (OpenSSL's thread pool with native crypto, worker threads otherwise) agreeing with the chain
+    {
+      const { createVerifier } = require('../src/core/verify-pool');
+      const { txSigJob } = require('../src/core/chain');
+      const { encodeTx, decodeTx } = require('../src/core/txcodec');
+      const { Keystore } = require('../src/core/wallet');
+      const real = C.provider().name !== 'test-classical';
+      const gs = Chain.buildGenesis({
+        chainId: 'sig-test',
+        timestamp: Date.now() - 1e6,
+        founder: ks[0].address,
+        founderPubKey: C.toHex(ks[0].publicKey),
+        bootstrap: ks.map((k) => ({ address: k.address, pubKey: C.toHex(k.publicKey) })),
+        sites: [],
+      });
+      const cs = new Chain(gs);
+      const commitS = () => {
+        const b = cs.buildProposal(
+          ks.find((k) => k.address === cs.expectedProposer(0)),
+          0,
+        );
+        b.commit = {
+          round: 0,
+          sigs: ks.map((k) => ({ v: k.address, s: signVote(k, gs.chainId, b.height, 0, 'precommit', b.hash).sig })),
+        };
+        cs.addBlock(JSON.parse(JSON.stringify(b)));
+        return b;
+      };
+      const fast = newKeypair({ sig: 'ml-dsa-44' });
+      assert.throws(() => newKeypair({ sig: 'ml-dsa-87' }), /unknown signature parameter set/);
+      cs.submitTx(
+        signTx(
+          { type: 'transfer', to: fast.address, amount: 1000 * DECIMALS, nonce: 1, fee: PARAMS.MIN_FEE },
+          ks[0],
+          gs.chainId,
+        ),
+      );
+      commitS();
+      const pay = (n, withPubKey) =>
+        signTx(
+          { type: 'transfer', to: ks[1].address, amount: 5 * DECIMALS, nonce: n, fee: PARAMS.MIN_FEE },
+          fast,
+          gs.chainId,
+          { withPubKey },
+        );
+      const f1 = pay(1, true);
+      cs.submitTx(f1);
+      assert.equal(commitS().txs.length, 1);
+      const f2 = pay(2, false);
+      cs.submitTx(f2);
+      assert.equal(commitS().txs.length, 1);
+      assert.equal(cs.state.bal(fast.address), 990 * DECIMALS - 2 * PARAMS.MIN_FEE);
+      assert.equal(cs.state.totalSupply(), PARAMS.TOTAL_SUPPLY);
+      if (real) {
+        assert.equal(fast.publicKey.length, 1312);
+        assert.equal(Buffer.from(f2.sig, 'base64').length, 2420);
+        assert.ok(encodeTx(f2).length < 2520); // vs about 3,390 bytes with ML-DSA-65
+        // an ML-DSA-44 signature never passes for an ML-DSA-65 key, or the other way round
+        assert.equal(C.provider().dsa.verify(ks[0].publicKey, C.fromHex(f2.id), Buffer.from(f2.sig, 'base64')), false);
+      }
+      // a keystore remembers the parameter set
+      const kdir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-ks44-'));
+      const kst = new Keystore(kdir);
+      const made = kst.create(PASS, { sig: 'ml-dsa-44' });
+      const back = kst.unlock(PASS);
+      assert.equal(back.address, made.address);
+      const m = C.utf8('keystore round trip');
+      assert.ok(C.provider().dsa.verify(back.publicKey, m, C.provider().dsa.sign(back.secretKey, m)));
+      if (real) assert.equal(kst.publicInfo().alg, 'ML-DSA-44');
+      fs.rmSync(kdir, { recursive: true, force: true });
+
+      // the checker: every kind of job, answers in the order asked (worker threads don't hold a
+      // process open, so keep this one alive while it waits for them)
+      const alive = setInterval(() => {}, 1000);
+      const v = createVerifier(2);
+      const known = (a) => cs.pubKeyOf(a);
+      const stranger = newKeypair();
+      const first = signTx(
+        { type: 'transfer', to: ks[1].address, amount: 1, nonce: 1, fee: PARAMS.MIN_FEE },
+        stranger,
+        gs.chainId,
+      );
+      const wrongKey = { ...first, pubKey: Buffer.from(newKeypair().publicKey).toString('base64') };
+      wrongKey.id = txId(wrongKey);
+      const tampered = { ...f2, sig: Buffer.from(f2.sig, 'base64').reverse().toString('base64') };
+      const wire = decodeTx(Buffer.from(encodeTx(pay(3, false))), gs.chainId, { remember: true });
+      wire.id = txId(wire);
+      const cases = [
+        [f2, true], // ML-DSA-44, key from the chain
+        [tampered, false],
+        [signTx({ type: 'stake', amount: 1, nonce: 2, fee: PARAMS.MIN_FEE }, ks[0], gs.chainId), true], // ML-DSA-65
+        [first, true], // key carried by the transaction
+        [wrongKey, false], // carried key isn't the sender's
+        [wire, true], // decoded from binary: checked from the received bytes
+      ];
+      const order = [];
+      const answers = await Promise.all(
+        cases.map(([t], i) =>
+          v.check(txSigJob(t, known)).then((r) => {
+            order.push(i);
+            return r && r.ok;
+          }),
+        ),
+      );
+      assert.deepEqual(
+        answers,
+        cases.map(([, want]) => want),
+      );
+      assert.deepEqual(
+        order,
+        cases.map((_, i) => i),
+      );
+      const bad = await v.check({
+        kenc: 'hex',
+        key: 'zz',
+        own: false,
+        from: ks[0].address,
+        msg: 'nothex',
+        sig: 'x',
+        v2: true,
+      });
+      assert.equal(bad && bad.ok, false);
+      v.close();
+      clearInterval(alive);
+      ok(
+        `ML-DSA-44 wallets work beside ML-DSA-65 ones${real ? ' (1,312-byte keys, 2,420-byte signatures)' : ''}; the signature checker (${v.native ? "OpenSSL's thread pool" : 'worker threads'}) agrees with the chain on every kind of job, in order`,
       );
     }
   }

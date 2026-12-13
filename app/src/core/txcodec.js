@@ -77,9 +77,21 @@ function batchOutputs(tx) {
  * (compared by identity; data by content); if anything in the object changed, the values
  * differ and it is simply encoded again. The block store forgets the transactions it has
  * written (forgetEncoded), so what is held is about one mempool's worth.
+ * A transaction decoded from bytes that it would encode back to exactly (decodeTx with
+ * remember) starts out with those bytes remembered, so it is never encoded at all, and its
+ * signature's bytes are at hand for checking it (sigBytesOf) without any base64 work.
  * The returned buffer is shared: callers copy from it and never modify it.
  */
 const ENC = new WeakMap();
+// the key count leaves out 'id', which isn't encoded (it is added after decoding)
+const keyCount = (tx) => {
+  let n = 0;
+  for (const k in tx) {
+    if (!KNOWN.has(k)) return -1;
+    if (k !== 'id') n++;
+  }
+  return n;
+};
 function encodedHit(tx, c) {
   if (
     tx.sig !== c.sig ||
@@ -96,19 +108,18 @@ function encodedHit(tx, c) {
     return false;
   if ((tx.data !== undefined || c.dj !== undefined) && (tx.data === undefined || JSON.stringify(tx.data) !== c.dj))
     return false;
-  let n = 0;
-  for (const k in tx) {
-    if (!KNOWN.has(k)) return false;
-    n++;
-  }
-  return n === c.n;
+  return keyCount(tx) === c.n;
 }
-function remember(tx, b) {
-  let n = 0;
-  for (const k in tx) n++;
+/** b: the encoding; sl: its signature's length (the signature is the last field). */
+function remember(tx, b, sl) {
   const { sig, from, to, type, v, pubKey, amount, fee, nonce, timestamp } = tx;
   const dj = tx.data === undefined ? undefined : JSON.stringify(tx.data);
-  ENC.set(tx, { sig, from, to, type, v, pubKey, amount, fee, nonce, timestamp, dj, n, b });
+  ENC.set(tx, { sig, from, to, type, v, pubKey, amount, fee, nonce, timestamp, dj, n: keyCount(tx), b, sl });
+}
+/** The signature's bytes, if this transaction's encoding is remembered and still matches it; else null. */
+function sigBytesOf(tx) {
+  const c = tx && typeof tx === 'object' ? ENC.get(tx) : undefined;
+  return c && encodedHit(tx, c) ? c.b.subarray(c.b.length - c.sl) : null;
 }
 /** Drop the remembered encodings of transactions that are done with (written to a block). */
 function forgetEncoded(txs) {
@@ -121,7 +132,7 @@ function encodeTx(tx, opts) {
     const c = ENC.get(tx);
     if (c && encodedHit(tx, c)) return c.b;
     const b = encodeTxFresh(tx, opts);
-    if (b) remember(tx, b);
+    if (b) remember(tx, b, Buffer.byteLength(tx.sig, 'base64')); // canonical base64 (encodeTxFresh checked)
     return b;
   }
   return encodeTxFresh(tx, opts);
@@ -213,8 +224,15 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}) {
   return b;
 }
 
-/** Decode one transaction for this chain. Throws on anything malformed. */
-function decodeTx(b, chainId, { allowNoSig = false } = {}) {
+/**
+ * Decode one transaction for this chain. Throws on anything malformed.
+ * remember: when the bytes are exactly what the transaction encodes to (checked field by
+ * field below), keep a copy of them as its encoding (see ENC above); 'view' keeps the bytes
+ * without copying them.
+ */
+function decodeTx(b, chainId, { allowNoSig = false, remember: keep = false } = {}) {
+  // keep === 'view': remember b itself, not a copy (for a small frame that can live as long
+  // as its transactions do)
   let o = 0;
   const need = (n) => {
     if (o + n > b.length) throw new Error('truncated transaction');
@@ -274,12 +292,14 @@ function decodeTx(b, chainId, { allowNoSig = false } = {}) {
     data = { outputs };
   }
   let sig;
+  let sigAt = b.length;
   if (!(flags & 16)) {
     need(2);
     const n = b.readUInt16BE(o);
     o += 2;
     need(n);
     sig = b.toString('base64', o, o + n);
+    sigAt = o;
     o += n;
   }
   if (o !== b.length) throw new Error('trailing bytes in transaction');
@@ -289,6 +309,22 @@ function decodeTx(b, chainId, { allowNoSig = false } = {}) {
   if (flags & 8) tx.amount = amount;
   if (pubKey !== undefined) tx.pubKey = pubKey;
   if (data !== undefined) tx.data = data;
+  // These bytes are this transaction's encoding exactly when nothing in them is ignored or
+  // written differently by encodeTxFresh: a signature, no JSON data (its text could differ),
+  // finite numbers, an amount field of +0 when the flag says there is none (and a transfer has
+  // one), batch outputs only on a batch payment and with amounts that encode as they are.
+  if (
+    keep &&
+    sig !== undefined &&
+    !(flags & 4) &&
+    Number.isFinite(fee) &&
+    Number.isFinite(nonce) &&
+    Number.isFinite(timestamp) &&
+    (flags & 8 ? Number.isFinite(amount) : amount === 0 && !Object.is(amount, -0) && tx.type !== 'transfer') &&
+    (!(flags & 32) ||
+      (tx.type === 'multi_transfer' && data.outputs.every((x) => Number.isFinite(x[1]) && !Object.is(x[1], -0))))
+  )
+    remember(tx, keep === 'view' ? b : Buffer.from(b), b.length - sigAt);
   return tx;
 }
 
@@ -324,4 +360,4 @@ function decodeBatch(b, max = 20_000) {
   return out;
 }
 
-module.exports = { encodeTx, decodeTx, encodeBatch, decodeBatch, forgetEncoded };
+module.exports = { encodeTx, decodeTx, encodeBatch, decodeBatch, forgetEncoded, sigBytesOf };

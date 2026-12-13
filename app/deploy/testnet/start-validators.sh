@@ -18,7 +18,7 @@
 #   CHAIN=umbra-o-1 UMBRA_APP=~/Umbra/founder-app GENESIS=~/testnet/genesis.json ./start-validators.sh
 # Optional:  API_PORT=8080 (explorer and map API on validator 1)   REGION=US (country, for the map)
 #            BASE_PORT=7447   THREADS=1
-#            KEEP_SIGNATURES=2000 (newest blocks that keep transaction signatures)   ARCHIVE=1 (keep them all)
+#            KEEP_SIGNATURES=1000 (newest blocks that keep transaction signatures)   ARCHIVE=1 (keep them all)
 #            COVER=spam (cover traffic: off, low, medium, high or spam; spam = most decoys, contacts and chaff)
 set -euo pipefail
 

@@ -20,7 +20,9 @@ const nodeCrypto = require('crypto');
 const { EventEmitter } = require('events');
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const MAX_MESSAGE = 20 * 1024 * 1024;
+// one P2P frame per message: up to its 32 MB limit (p2p/node.js MAX_FRAME), plus its length,
+// AEAD tag and shaping padding (under 16 KB)
+const MAX_MESSAGE = 33 * 1024 * 1024;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const NOT_FOUND =

@@ -20,6 +20,7 @@
           <label for="pass2">Repeat passphrase</label>
           <input id="pass2" type="password" minlength="10">
         </div>
+        <label class="gate-check" id="sig-wrap" hidden><input type="checkbox" id="sig44"><span>Smaller, faster signatures (ML-DSA-44). Each payment is 27% smaller and quicker for the network to check, at NIST security level 2 instead of 3. You can't change this later.</span></label>
         <p class="form-error" id="gate-error" role="alert"></p>
         <button type="submit" class="btn btn-gold" id="gate-btn">Unlock</button>
       </form>

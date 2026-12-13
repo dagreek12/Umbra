@@ -7,6 +7,8 @@
  *                          [--rate <tx/s>] [--threads <verify threads>] [--sign-threads <n>] [--verbose] [--profile]
  *                          [--block-mb <MB>] [--block-txs <n>]   (test network with another block capacity)
  *                          [--batch <n>]   every transaction pays n recipients (batch payments)
+ *                          [--sig ml-dsa-44]   senders' wallets use ML-DSA-44 (default ML-DSA-65)
+ *                          [--json]        submit as older wallets do (JSON gossip, not binary frames)
  *
  * Starts the validators as separate processes (scripts/node.js), funds the senders from
  * the founder, then floods pre-signed transfers into the network from a separate
@@ -25,6 +27,7 @@ const C = require('../src/core/crypto');
 const { Chain, signTx, PARAMS, DECIMALS } = require('../src/core/chain');
 const { Keystore, newKeypair } = require('../src/core/wallet');
 const { P2PNode } = require('../src/p2p/node');
+const { encodeTx, encodeBatch } = require('../src/core/txcodec');
 
 const args = Object.fromEntries(
   process.argv
@@ -105,11 +108,10 @@ function cpuOf(pid) {
       String(BASE + 100 + i),
       '--api-host',
       '127.0.0.1',
-      '--verify-threads',
-      String(args.threads || 1),
       '--block-ms',
       String(BLOCK_MS),
     ];
+    if (args.threads) a.push('--verify-threads', String(args.threads)); // else the node's default
     if (root !== ROOT) a.splice(a.indexOf('--block-ms'), 2); // older copies may lack newer flags
     const prof =
       args.profile && i === Math.min(1, V - 1) ? ['--cpu-prof', '--cpu-prof-dir', path.join(tmp, 'prof')] : [];
@@ -149,7 +151,9 @@ function cpuOf(pid) {
   for (let k = 0; k < 60 && client.peers.size < V; k++) await sleep(250);
 
   const founder = ops[0].kp;
-  const senders = Array.from({ length: SENDERS }, () => newKeypair());
+  // --sig ml-dsa-44: the senders' wallets use the smaller parameter set
+  const SIG = args.sig && args.sig !== true ? String(args.sig).toLowerCase() : 'ml-dsa-65';
+  const senders = Array.from({ length: SENDERS }, () => newKeypair({ sig: SIG }));
 
   // pre-sign the load on every core (--sign-threads), while the senders are being funded
   const t0 = Date.now();
@@ -246,19 +250,51 @@ function cpuOf(pid) {
     `signed ${load.length} transfers on ${SIGNERS} threads in ${((Date.now() - t0) / 1000).toFixed(1)} s, during funding (avg ${Math.round(bytesPerTx)} bytes each as JSON)`,
   );
 
+  // --rate <tx/s>: offer the load at a steady rate, as many wallets would (0 = all at once)
+  const RATE = +(args.rate || 0);
+  // The load comes from many wallets: one more connection per 1,500 tx/s offered, so no
+  // single connection nears the per-peer message limit (60,000 per 10 s) that a node
+  // enforces. Each sender always uses the same connection, so its transactions stay in order.
+  const wallets = [client];
+  const W = Math.max(1, Math.ceil((RATE || 6000) / 1500));
+  for (let c = 1; c < W; c++) {
+    const cl = new P2PNode({
+      chainId: genesis.chainId,
+      genesisHash: genesis.hash,
+      identity: newKeypair(),
+      listen: false,
+      seeds: ops.map((_, j) => `127.0.0.1:${BASE + j}`),
+      maxPeers: V,
+      caps: ['light'],
+    });
+    await cl.start();
+    wallets.push(cl);
+  }
+  for (let k = 0; k < 80 && wallets.some((cl) => cl.peers.size < V); k++) await sleep(250);
+  const entries = wallets.map((cl) => [...cl.peers.values()]);
+
   const before = await Promise.all(ops.map((_, i) => status(i)));
   const cpu0 = procs.map((p) => cpuOf(p.pid));
   const h0 = before[0].height;
   const start = Date.now();
+  const genCpu0 = process.cpuUsage(); // the load generator's own CPU while it sends
+  // each transaction in its own frame, as a wallet sends it: binary to nodes that take it
+  // (txin2), the JSON gossip message otherwise (--json forces that, as older wallets do)
+  const submit = (peer, tx) => {
+    const b = !args.json && peer.caps && peer.caps.has('txin2') ? encodeTx(tx) : null;
+    if (b) peer.sendTxBatch(encodeBatch([b]));
+    else peer.send('gossip', { kind: 'tx', body: tx });
+  };
   // offer the load in waves, one nonce level at a time, so senders' order is kept
   // each sender talks to one node, as a wallet would; the network spreads it from there
-  const entry = [...client.peers.values()];
-  // --rate <tx/s>: offer the load at a steady rate, as many wallets would (0 = all at once)
-  const RATE = +(args.rate || 0);
+  const entryOf = (k) => {
+    const e = entries[k % entries.length];
+    return e[k % e.length];
+  };
   for (let n = 0; n < PER; n++) {
     const wave = load.slice(n * SENDERS, (n + 1) * SENDERS);
     for (let j = 0; j < wave.length; j += 100) {
-      wave.slice(j, j + 100).forEach((tx, i) => entry[(j + i) % entry.length].send('gossip', { kind: 'tx', body: tx }));
+      wave.slice(j, j + 100).forEach((tx, i) => submit(entryOf(j + i), tx));
       if (RATE) {
         const due = start + ((n * SENDERS + j + 100) / RATE) * 1000;
         if (due > Date.now()) await sleep(due - Date.now());
@@ -322,6 +358,8 @@ function cpuOf(pid) {
     : null;
   const result = {
     crypto: P.name,
+    senderSig: SIG,
+    submit: args.json ? 'json' : 'binary',
     validators: V,
     transfers: target,
     included,
@@ -334,6 +372,11 @@ function cpuOf(pid) {
     bytesReceivedPerTxPerNode: Math.round(rx.reduce((a, b) => a + b, 0) / V),
     txJsonBytes: Math.round(bytesPerTx),
     cpuMsPerTxPerNode: +(cpu.reduce((a, b) => a + b, 0) / V).toFixed(2),
+    loadGeneratorCpuMsPerTx: +(
+      (process.cpuUsage(genCpu0).user + process.cpuUsage(genCpu0).system) /
+      1000 /
+      included
+    ).toFixed(2),
     blocks: after[0].height - h0,
   };
   if (BATCH > 1)

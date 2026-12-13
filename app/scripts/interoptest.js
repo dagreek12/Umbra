@@ -53,6 +53,25 @@ const C = require('../src/core/crypto');
   }
   ok("ML-DSA-65: each verifies the other's signatures and refuses tampered ones");
 
+  // ML-DSA-44 (wallets that choose it): the same, and its secret key (byte 44 + seed) works in both
+  for (let i = 0; i < 5; i++) {
+    const sk = new Uint8Array([44, ...nodeCrypto.randomBytes(32)]);
+    assert.equal(C.toHex(native.dsa.publicOf(sk)), C.toHex(noble.dsa.publicOf(sk)));
+  }
+  for (const [a, A] of Object.entries(impls)) {
+    const kp = A.dsa.keygen('ml-dsa-44');
+    assert.equal(kp.publicKey.length, 1312);
+    const sig = A.dsa.sign(kp.secretKey, msg);
+    assert.equal(sig.length, 2420);
+    for (const [b, B] of Object.entries(impls)) {
+      assert.ok(B.dsa.verify(kp.publicKey, msg, sig), `${b} must accept ${a}'s ML-DSA-44 signature`);
+      assert.ok(!B.dsa.verify(kp.publicKey, C.utf8('tampered'), sig), `${b} must refuse a tampered message`);
+      const other = B.dsa.sign(B.dsa.keygen().secretKey, msg); // an ML-DSA-65 signature
+      assert.ok(!B.dsa.verify(kp.publicKey, msg, other), `${b} must refuse a signature of the other set`);
+    }
+  }
+  ok('ML-DSA-44: same keys from the same seed, signatures accepted across implementations, sets never mixed');
+
   // a key stored in the old expanded format (noble) still signs, for both to verify
   const { ml_dsa65 } = await import('@noble/post-quantum/ml-dsa.js');
   const old = ml_dsa65.keygen(new Uint8Array(nodeCrypto.randomBytes(32)));

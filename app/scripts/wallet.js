@@ -8,7 +8,9 @@
  *   node scripts/wallet.js <command> [options]
  *
  * Commands
- *   create                         make a new wallet (asks for a passphrase)
+ *   create [--sig ml-dsa-44]       make a new wallet (asks for a passphrase). Signatures are ML-DSA-65
+ *                                  by default; ML-DSA-44 makes every transaction 27% smaller and
+ *                                  faster for the network to check (NIST security category 2 instead of 3)
  *   address                        show this wallet's address
  *   balance                        balance, stake, validator/webhost status (alias: status)
  *   send <address> <amount>        send UMB
@@ -118,10 +120,12 @@ async function waitFor(fn, ms, what) {
 
   if (cmd === 'create') {
     if (ks.exists()) die(`a wallet already exists in ${dataDir}; move it aside first or use --data <new folder>`);
-    const kp = ks.create(await passphrase(a, 'Choose a passphrase (10+ characters): ', true));
+    const sig = a.sig === undefined || a.sig === true ? 'ml-dsa-65' : String(a.sig).toLowerCase();
+    if (!['ml-dsa-65', 'ml-dsa-44'].includes(sig)) die('--sig takes ml-dsa-65 (default) or ml-dsa-44');
+    const kp = ks.create(await passphrase(a, 'Choose a passphrase (10+ characters): ', true), { sig });
     return out(
-      `Created wallet ${kp.address}\nStored (encrypted) in ${ks.file}\nBack up that file and your passphrase.`,
-      { address: kp.address, keystore: ks.file },
+      `Created wallet ${kp.address} (${sig.toUpperCase()} signatures)\nStored (encrypted) in ${ks.file}\nBack up that file and your passphrase.`,
+      { address: kp.address, keystore: ks.file, sig },
     );
   }
   if (cmd === 'address') {

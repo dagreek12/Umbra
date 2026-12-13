@@ -58,4 +58,4 @@ function checkJob(j) {
   }
 }
 
-module.exports = { checkJob };
+module.exports = { checkJob, bin, HEX_RE };

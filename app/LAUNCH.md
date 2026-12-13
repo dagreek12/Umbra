@@ -18,7 +18,7 @@ This is the runbook for going from the devnet on your laptop to a public test ne
 | Founder vesting | Part of the founder allocation can be locked in the genesis, unlocking linearly over time. |
 | Launch tools | `keygen.js`, `make-genesis.js`, `verify-genesis.js`, the headless `node.js`, systemd units, a Dockerfile, a Caddyfile, and the VPN helper installers. |
 
-The tests are `npm test` (17 checks) and `npm run test:network` (16 checks). The network test starts real nodes on localhost and covers:
+The tests are `npm test` (25 checks) and `npm run test:network` (18 checks), plus `npm run test:vpn` (10 checks). The network test starts real nodes on localhost and covers:
 * consensus,
 * one validator down,
 * half the validators down, where the chain must halt,
@@ -146,37 +146,70 @@ Each validator and webhost sends a signed traffic summary once a minute: bytes s
 
 ## Throughput
 
-Measured with `tools/loadtest.js`, using real ML-DSA-65 and ML-KEM-768. Each transaction entered the network at one node, as a wallet's would. Everything ran on one 2-core test machine (Intel Xeon 2.1 GHz), load generator included.
+Measured with `tools/loadtest.js` on the default network settings, using real ML-DSA and ML-KEM. Each transaction entered the network at one node, in its own frame, as a wallet sends it. Everything ran on one 2-core test machine (Intel Xeon 2.1 GHz), load generator included, so the two cores are the limit here.
 
 | | First version | Now |
 |---|---|---|
-| One validator, default network (32 MB blocks every 4 s) | 141 tx/s | **2,477 tx/s**, every block full (9,909 transfers) |
-| One validator, 96 MB test network | | **about 3,700 tx/s** (3,653 and 3,771 in two runs), limited by the 2 cores |
+| One validator, wallets on ML-DSA-44 | | **5,751 tx/s** steady (blocks of 21,000 to 24,600) |
+| One validator, wallets on ML-DSA-65 (default) | 141 tx/s | **4,724 tx/s** steady (best block 5,375/s) |
 | Batch payments, 100 recipients each | | **12,500 payments/s** |
-| CPU per transaction per validator | 1.32 ms | **0.31 ms** |
-| Bytes each validator receives per payment | 18,818 | 4,813 single, **107** in a batch |
+| CPU per transaction per validator | 1.32 ms | **0.22 ms** (ML-DSA-44), **0.29 ms** (ML-DSA-65) |
+| Bytes each validator receives per payment | 18,818 | 2,559 (ML-DSA-44), 3,464 (ML-DSA-65), **107** in a batch |
 
-Per transaction, a validator spends about 170 µs checking the ML-DSA signature, on worker threads across all cores, and about 100 µs on its main thread. On a server with 4+ cores that's roughly 8,000 transactions/s of CPU. In practice the block size and the bandwidth it needs set the limit: at 2,477 tx/s each validator receives about 8.4 MB/s and sends a similar amount.
+Reproduce with `node tools/loadtest.js --validators 1 --senders 2500 --per 40 --rate 6200 --sig ml-dsa-44 --verbose` (or `--rate 5200` without `--sig`).
+
+Per ML-DSA-65 transaction, a validator spends about 170 µs checking the signature, on OpenSSL's thread pool across its cores, and about 100 µs on its main thread. A 4-core validator therefore has room for 5,000+ tx/s with either signature set (not measured here). The rest is bandwidth and disk:
+
+| At 5,000 tx/s, per validator | ML-DSA-65 wallets | ML-DSA-44 wallets |
+|---|---|---|
+| Transactions in (and about as much out to peers) | about 17 MB/s | about 13 MB/s |
+| Blocks that still have signatures (1,000 to 2,000 of them) | up to about 140 GB | up to about 100 GB |
+| Blocks after signatures are removed | about 35 GB a day | about 35 GB a day |
+
+Those are full-load figures. A quieter network uses proportionally less.
 
 What makes it fast (details in [README.md](README.md#performance-design)):
-- **Native post-quantum crypto on Node.js 24**, checked on worker threads. Decoding happens there too, answers come back in submission order, and the node refuses new work when overloaded instead of falling back to the main thread. **Run servers on Node.js 24.**
+- **Native post-quantum crypto on Node.js 24.** Signatures are checked on OpenSSL's own thread pool, with no copies between threads, a backlog that keeps every thread busy, answers in submission order, and refusal of new work when overloaded. **Run servers on Node.js 24.** `--verify-threads` sets how many checks run at once (default: cores minus one, at least two).
+- **Wallets send binary.** A transaction arrives as about 3.4 KB instead of 4.8 KB of JSON. The received bytes become its stored encoding, and its signature is checked straight from them.
+- **ML-DSA-44, if a wallet wants it.** 2,420-byte signatures instead of 3,309, and about a third less work to check them.
 - **Each block is executed once per node.** The proposer builds, executes and signs in one pass; validators reuse their check when the block commits.
 - **Copy-on-write state.** Running a block forks the state in O(1) and commits in O(changes). At a million accounts the old copy took 1.24 s per block.
-- **Cheaper hashing and caches.** One-shot SHA3, binary Merkle hashing, and caches tied to each transaction's exact content.
+- **Cheaper hashing and caches.** One-shot SHA3, binary Merkle hashing, transaction IDs written straight in canonical order, and caches tied to each transaction's exact content.
 - **Network.** Announce-then-fetch relay with binary batches, gossip serialized once, linear frame assembly, and compact block proposals. Light wallets get headers only.
-- **Storage.** Binary block records with the header first, a size-limited cache, and durability handled in the background. Each transaction is encoded once per node and the block store reuses those bytes. Catch-up sync sends blocks in binary parts, checks each commit first and checks signatures on the workers.
-- **Block building.** One queue per sender in a heap ordered by fee, so building a block is linear in the mempool whatever the fees look like, and a sender's higher-paying later transactions go in right after the one they wait for.
-- **Nothing else on the hot path.** The public API reuses each answer for a second within a block, so website viewers cost the validator almost nothing; snapshots are written in the background.
+- **Storage.** Binary block records with the header first, a size-limited cache, and durability handled in the background. Catch-up sync sends blocks in binary parts, checks each commit first and checks signatures off the main thread.
+- **Block building.** One queue per sender in a heap ordered by fee, so building a block is linear in the mempool whatever the fees look like.
+- **Nothing else on the hot path.** The public API reuses each answer for a second within a block; snapshots are written in the background.
 
 ### Network rules that changed (upgrade every validator together)
 
-These arrive with version 0.4.0 (`package.json`). Validators on 0.3.0 or earlier follow the old rules.
+Version 0.5.0 (`package.json`):
 
-- **Block capacity** is set in genesis: `params.maxBlockTxBytes` (default 32 MB, 1 to 128 MB) and `params.maxTxsPerBlock` (default 20,000 payments, 100 to 50,000). Existing networks get the defaults. Validators on an older version reject blocks above 16 MB or 10,000 transactions.
-- **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`. Older validators don't know this transaction type.
+- **ML-DSA-44 wallets.** Transactions may be signed with ML-DSA-44 (1,312-byte keys, 2,420-byte signatures, NIST category 2). The key's length says which set it is. Validators on 0.4.0 reject these transactions.
+- **Bigger default blocks:** `params.maxTxsPerBlock` 25,000 (was 20,000) and `params.maxBlockTxBytes` 80 MB (was 32 MB). They apply to every network whose genesis doesn't set them. Validators on 0.4.0 reject blocks above the old limits. `make-genesis.js` now writes the limits into every new genesis, so a later version's defaults can't change a running network.
+- **Downtime counts only valid signatures.** A validator listed in a block's previous commit with a signature that doesn't verify now counts as having missed that block. Before, a proposer could list an offline validator with a made-up signature and spare it from jailing. Honest proposers only list signatures that verify, so existing chains replay unchanged.
+
+Version 0.4.0:
+
+- **Block capacity** is set in genesis: `params.maxBlockTxBytes` (1 to 128 MB) and `params.maxTxsPerBlock` (100 to 50,000 payments).
+- **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
-Wallets and apps work with either version. Upgrade all validators before load rises or anyone sends a batch payment.
+### Security fixes in 0.5.0
+
+Found in a full review of the code. Update and, where noted, act:
+
+- **Webhost VPN clients reach the internet only.** Before, a client could reach other clients, the webhost's own services and its private networks through the tunnel, including a cloud server's metadata service (which can hand out credentials). Webhosts: restart the node so the VPN server applies the new firewall rules.
+- **The root VPN helper runs one command at a time.** Before, a "down" arriving while an "up" was still running could leave the interface, routes and kill switch mixed. Users of the system-wide VPN: run the helper installer again (`deploy/vpn/install-helper-linux.sh` or `install-helper-macos.sh`), because the helper is a root-owned copy.
+- **AES-GCM accepts only full 16-byte tags.** Before, a box with a tag cut down to 4 bytes was checked as given.
+- **Denial-of-service limits.** These limits are new:
+  - one peer can start at most 60,000 transaction requests;
+  - compact proposals and blocks are rebuilt only after their proposer's signature or commit checks out, with at most 32 rebuilds waiting;
+  - one peer can hold at most two of a webhost's tunnels;
+  - a new account's key is remembered for its next transactions only if it really is that account's;
+  - light wallets fetch the network-wide unbonding list and pay ledger once a minute instead of on every poll, and full nodes answer each proof key once per request.
+- **Disguised links carry every frame size the protocol uses.** They accepted messages only up to 20 MB, below the 24 MB block replies to wallets.
+
+Wallets and apps work with either version, except that an ML-DSA-44 wallet needs 0.5.0 validators. Upgrade all validators before load rises, anyone sends a batch payment or anyone creates an ML-DSA-44 wallet.
 
 ### Batch payments
 
@@ -192,7 +225,7 @@ From code: `engine.sendMany({ outputs: [{ to, amount }, ...] })`.
 
 An ML-DSA signature is 95% of a transfer: 4,634 bytes with it, 213 without. Once a block is final, its signatures aren't needed to trust it. Validators holding more than 2/3 of stake signed its commit after checking every signature, and a transaction's ID doesn't include its signature, so altering anything still breaks the block.
 
-- `--keep-signatures <n>`: keep them for the newest n blocks (default 2,000, about 2.2 hours; minimum 1,000). At full load each block with signatures is about 27 MB, so this bounds the space they take.
+- `--keep-signatures <n>`: keep them for the newest n blocks (default and minimum 1,000, about 1.1 hours). They are removed a segment of 1,000 blocks at a time, so 1,000 to 2,000 blocks have them. A full ML-DSA-65 block with signatures is about 70 MB, so this bounds the space they take (see the table above).
 - `--archive`: never remove them. Run one or two archive nodes for explorers and audits.
 
 Blocks are stored in segments of 1,000 (`db/blocks/`). A whole segment is rewritten without signatures into a temporary file, flushed in the background, then swapped in. A crash at any point leaves either the old segment or the finished new one. Blocks without signatures are accepted, from disk or from peers, only when their commit verifies first, and never as new proposals.

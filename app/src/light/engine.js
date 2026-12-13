@@ -7,7 +7,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { sigBytes } = require('../core/engine');
+const { sigBytes, sigAlgOf } = require('../core/engine');
 const { EventEmitter } = require('events');
 const nodeCrypto = require('crypto');
 const C = require('../core/crypto');
@@ -15,6 +15,7 @@ const { PARAMS, DECIMALS, RESERVE_ADDRESS, DEFAULT_PARAMS, signTx, epochOf } = r
 const { Keystore, newKeypair, serializePlain, deserializePlain } = require('../core/wallet');
 const { LightClient } = require('./client');
 const { P2PNode } = require('../p2p/node');
+const { encodeTx, encodeBatch } = require('../core/txcodec');
 const { NetMesh } = require('../network/net-mesh');
 const { hostOf } = require('../p2p/dns-cache');
 const { isWsUrl } = require('../p2p/ws');
@@ -83,9 +84,12 @@ class LightEngine extends EventEmitter {
     };
   }
 
-  setup(password) {
+  /** opts.sig: the wallet's signature parameter set ('ml-dsa-65' by default, or 'ml-dsa-44'). */
+  setup(password, { sig } = {}) {
+    // the app passes { password, sig } as one argument
+    if (password && typeof password === 'object') ({ password, sig } = password);
     if (this.keystore.exists()) throw new Error('already set up');
-    this.keystore.create(password);
+    this.keystore.create(password, { sig });
     return this.unlock(password);
   }
 
@@ -256,13 +260,16 @@ class LightEngine extends EventEmitter {
   _askProofs(peer) {
     this._needProofs = false;
     this.lastProof = Date.now();
-    const keys = [
-      'a:' + this.wallet.address,
-      'a:' + RESERVE_ADDRESS,
-      'x:unbonding',
-      'x:service',
-      'w:' + this.wallet.address,
-    ];
+    const keys = ['a:' + this.wallet.address, 'a:' + RESERVE_ADDRESS, 'w:' + this.wallet.address];
+    // The unbonding list and the webhost pay ledger are network-wide leaves that grow with
+    // the network (every unstake, every tunnel receipt of the hour). Fetching them on every
+    // poll from every wallet would load full nodes; once a minute is plenty for what the
+    // wallet shows, and every poll while its own stake or unstake is waiting to settle.
+    const now = Date.now();
+    if (now - (this.lastBig || 0) > 60_000 || this.pendingTx.size || this.unbonding.length) {
+      this.lastBig = now;
+      keys.push('x:unbonding', 'x:service');
+    }
     for (const p of this.p2p.peers.values())
       if (p.wallet && !keys.includes('w:' + p.wallet)) keys.push('w:' + p.wallet);
     // every webhost keeps 100,000 UMB staked, so it is in the validator set: check them all,
@@ -325,9 +332,12 @@ class LightEngine extends EventEmitter {
       this.accountHeight = d.height;
       const r = m.get('a:' + RESERVE_ADDRESS);
       if (r) this.reserve = r.b || 0;
-      this.serviceLeaf = m.get('x:service') || {};
-      const ub = m.get('x:unbonding');
-      this.unbonding = Array.isArray(ub) ? ub.filter((u) => u.address === this.wallet.address) : [];
+      // the network-wide leaves come every minute or so (see _askProofs): keep the last ones
+      if (m.has('x:service')) this.serviceLeaf = m.get('x:service') || {};
+      if (m.has('x:unbonding')) {
+        const ub = m.get('x:unbonding');
+        this.unbonding = Array.isArray(ub) ? ub.filter((u) => u.address === this.wallet.address) : [];
+      }
       for (const [k, v] of m)
         if (k.startsWith('w:')) {
           if (v) this.webhosts.set(k.slice(2), v);
@@ -355,11 +365,16 @@ class LightEngine extends EventEmitter {
     const tx = signTx({ ...fields, nonce, fee: fields.fee ?? PARAMS.MIN_FEE }, this.wallet, this.chainId, {
       withPubKey: !this.account.k,
     });
-    this.p2p.gossip('tx', tx);
+    // binary to nodes that take it (txin2: about 30% smaller and cheaper for them to read),
+    // the JSON gossip message to older ones
+    const bin = encodeTx(tx);
+    const takesBin = (p) => !!(bin && p.caps && p.caps.has('txin2'));
+    for (const p of this.p2p.peers.values()) if (p.ready && takesBin(p)) p.sendTxBatch(encodeBatch([bin]));
+    if ([...this.p2p.peers.values()].some((p) => !takesBin(p))) this.p2p.gossip('tx', tx, (p) => !takesBin(p));
     this.pendingTx.set(tx.id, { nonce, t: Date.now() });
     this._log(
       'tx',
-      `Submitted ${tx.type} ${tx.id.slice(0, 10)}... to the network (${sigBytes(tx)}-byte ML-DSA signature, ${JSON.stringify(tx).length} bytes in all)`,
+      `Submitted ${tx.type} ${tx.id.slice(0, 10)}... to the network (${sigBytes(tx)}-byte ${sigAlgOf(sigBytes(tx)) || 'ML-DSA'} signature, ${JSON.stringify(tx).length} bytes in all)`,
     );
     return { id: tx.id };
   }

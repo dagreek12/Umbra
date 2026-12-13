@@ -51,6 +51,56 @@ async function waitFor(fn, ms, what) {
   await C.init();
   console.log(`crypto provider: ${C.provider().name}\n`);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-vpntest-'));
+
+  // the root helper runs one command at a time: a "down" sent while an "up" is still
+  // working comes after it, so the interface ends down (as the last command asked)
+  {
+    const slow = [];
+    const h = new VpnHelper({
+      confDir: path.join(tmp, 'wg-order'),
+      exec: async (cmd, args) => {
+        slow.push(`${cmd} ${args[0]} start`);
+        await sleep(cmd === 'wg-quick' && args[0] === 'up' ? 150 : 10);
+        slow.push(`${cmd} ${args[0]} end`);
+        return '';
+      },
+    });
+    const key = 'A'.repeat(43) + '=';
+    const upCmd = {
+      op: 'up',
+      privateKey: key,
+      address: '10.66.0.2',
+      peer: { publicKey: key, psk: key, endpoint: '127.0.0.1:51820' },
+    };
+    await Promise.all([h.run(upCmd), h.run({ op: 'down' })]);
+    assert.deepEqual(slow, ['wg-quick up start', 'wg-quick up end', 'wg-quick down start', 'wg-quick down end']);
+    assert.equal(h.state.up, false);
+    await assert.rejects(h.run({ ...upCmd, address: '10.66.0.2; rm -rf /' }), /invalid interface settings/);
+    ok('the root helper runs commands one at a time and refuses anything that fails its checks');
+  }
+
+  // a webhost's VPN gives clients the internet only: not each other, not the server, not its
+  // private networks or the cloud metadata service (169.254.169.254)
+  {
+    const { VpnServer, BLOCKED } = require('../src/vpn/server');
+    const vdir = path.join(tmp, 'vpn-srv');
+    fs.mkdirSync(vdir);
+    const srv = new VpnServer({ dataDir: vdir, egress: 'eth0', exec: async () => '' });
+    await srv.start();
+    const conf = fs.readFileSync(srv.confFile, 'utf8');
+    const up = conf.split('\n').find((l) => l.startsWith('PostUp'));
+    const down = conf.split('\n').find((l) => l.startsWith('PostDown'));
+    for (const net of BLOCKED) {
+      assert.ok(up.includes(`iptables -I FORWARD -i umbra-srv -d ${net} -j DROP`), net);
+      assert.ok(down.includes(`iptables -D FORWARD -i umbra-srv -d ${net} -j DROP`), net);
+    }
+    assert.ok(BLOCKED.includes('169.254.0.0/16') && BLOCKED.includes('10.0.0.0/8'));
+    assert.ok(
+      up.includes('iptables -I INPUT -i umbra-srv -j DROP') && down.includes('iptables -D INPUT -i umbra-srv -j DROP'),
+    );
+    await srv.stop();
+    ok("a webhost's VPN clients reach the internet only: not each other, the server or its private networks");
+  }
   execFileSync(
     'openssl',
     [
@@ -173,7 +223,7 @@ async function waitFor(fn, ms, what) {
         while ((i = buf.indexOf('\n')) >= 0) {
           const line = buf.slice(0, i);
           buf = buf.slice(i + 1);
-          helper.handle(JSON.parse(line)).then(
+          helper.run(JSON.parse(line)).then(
             (r) => c.write(JSON.stringify({ ok: true, ...r }) + '\n'),
             (e) => c.write(JSON.stringify({ ok: false, error: e.message }) + '\n'),
           );

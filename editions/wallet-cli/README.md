@@ -40,6 +40,7 @@ For the local test network on your laptop, use this `network.json`:
 
 ```bash
 ./umbra-wallet create                  # new wallet (asks for a passphrase)
+./umbra-wallet create --sig ml-dsa-44  # or: smaller, faster signatures (see below)
 ./umbra-wallet balance
 ./umbra-wallet faucet                  # test networks only
 ./umbra-wallet send umb1... 25
@@ -54,6 +55,18 @@ To run it from anywhere as just `umbra-wallet`:
 npm link            # or: sudo npm link
 umbra-wallet balance
 ```
+
+## Choosing a signature set
+
+Every transaction carries a post-quantum ML-DSA signature, and you choose its parameter set when you create the wallet:
+
+| | ML-DSA-65 (default) | ML-DSA-44 (`create --sig ml-dsa-44`) |
+|---|---|---|
+| Security (NIST category) | 3 | 2 |
+| Signature | 3,309 bytes | 2,420 bytes |
+| Work for the network to check it | about 170 µs | about 110 µs |
+
+Both are FIPS 204 and resist quantum computers. ML-DSA-44 makes each of your transactions 27% smaller and lets the network carry more of them. The choice is fixed for the wallet's lifetime, because your address is derived from your key. ML-DSA-44 wallets need validators on version 0.5.0 or later.
 
 ## Paying many people at once
 

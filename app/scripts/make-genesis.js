@@ -25,7 +25,7 @@
 const fs = require('fs');
 const path = require('path');
 const C = require('../src/core/crypto');
-const { Chain, DECIMALS, PARAMS } = require('../src/core/chain');
+const { Chain, DECIMALS, PARAMS, MAX_BLOCK_TX_BYTES } = require('../src/core/chain');
 const { DEFAULT_SITES } = require('../src/core/engine');
 const { args, die } = require('./lib/cli');
 
@@ -66,7 +66,9 @@ const { args, die } = require('./lib/cli');
     founderPubKey: founder.pubKey,
     bootstrap,
     sites: cfg.sites || DEFAULT_SITES,
-    params: cfg.params || undefined,
+    // block capacity is written into genesis, so the network keeps it whatever a later
+    // version's defaults are (the ceremony's params can still set it)
+    params: { maxBlockTxBytes: MAX_BLOCK_TX_BYTES, maxTxsPerBlock: PARAMS.MAX_TXS_PER_BLOCK, ...(cfg.params || {}) },
     founderLock: cfg.founderLock
       ? {
           amount: Math.round(cfg.founderLock.amountUmb * DECIMALS),
@@ -86,6 +88,9 @@ const { args, die } = require('./lib/cli');
     console.log(
       `founder lock: ${(genesis.founderLock.amount / DECIMALS).toLocaleString('en-US')} UMB vesting linearly over ${genesis.founderLock.endHeight.toLocaleString('en-US')} blocks`,
     );
+  console.log(
+    `block limits: ${genesis.params.maxTxsPerBlock.toLocaleString('en-US')} payments, ${(genesis.params.maxBlockTxBytes / 1048576).toLocaleString('en-US')} MB of transactions`,
+  );
   console.log(`genesis hash: ${genesis.hash}`);
   console.log('\nEvery operator must see this same hash before starting their node.');
 })().catch((e) => die(e.message));

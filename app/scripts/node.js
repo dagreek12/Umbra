@@ -14,12 +14,13 @@
  *   --no-listen             outbound connections only
  *   --faucet <UMB>          give this many test UMB once per new wallet (testnets only)
  *   --api-port <n>          serve the read-only public API (for the website explorer)
- *   --verify-threads <n>    worker threads that check signatures (default: CPU cores - 1; 0 = none)
+ *   --verify-threads <n>    signature checks that run at once (default: CPU cores - 1, at least 2; 0 = none)
  *   --host <ip>             address to listen on for peers (default 0.0.0.0)
  *   --block-ms <n>          time between blocks (default 4000); every validator must use the same
  *   --cover <level>         cover traffic from this node: off (default), low, medium, high, or spam (for
  *                           webhosts: ~1,800 decoy site visits an hour, 4x the random contacts and chaff)
- *   --keep-signatures <n>   keep transaction signatures in the newest n blocks (default 10,000, about 11 hours)
+ *   --keep-signatures <n>   keep transaction signatures in the newest n blocks (default and minimum 1,000, about
+ *                           1.1 hours; they go a segment of 1,000 blocks at a time, so up to 2,000 blocks have them)
  *   --archive               never remove signatures from old blocks (for explorers and audits)
  *   --region <CC>           this server's country (ISO code, e.g. DE) for the website's traffic map; optional
  *   --api-host <ip>         address for the API (default 0.0.0.0; use 127.0.0.1 behind Caddy)
@@ -30,6 +31,16 @@
  *   --create-wallet         create a new wallet in --data if none exists
  *   --passphrase-file <f>   read the passphrase from a file (or set UMBRA_PASSPHRASE)
  */
+// Signature checks run on libuv's thread pool (OpenSSL verifies there; file I/O shares it).
+// Its size is fixed at first use, so set it now: one thread per check that runs at once,
+// by default every core but one (at least two), as core/verify-pool.js does.
+if (!process.env.UV_THREADPOOL_SIZE) {
+  const i = process.argv.indexOf('--verify-threads');
+  const os = require('os');
+  const cores = os.availableParallelism ? os.availableParallelism() : os.cpus().length;
+  const want = i > 0 && Number.isFinite(+process.argv[i + 1]) ? +process.argv[i + 1] : Math.max(2, cores - 1);
+  process.env.UV_THREADPOOL_SIZE = String(Math.max(1, Math.min(64, want | 0)));
+}
 const path = require('path');
 const { UmbraEngine } = require('../src/core/engine');
 const { args, passphrase, die } = require('./lib/cli');

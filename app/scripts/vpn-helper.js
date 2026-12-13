@@ -56,6 +56,18 @@ class VpnHelper {
     this.state = { up: false, peer: null, killSwitch: false, address: null };
     this.iface = null; // interface settings kept for a restart when the route mode changes
     this.allowed = null; // AllowedIPs the routes currently match
+    this.queue = Promise.resolve();
+  }
+
+  /**
+   * Run one command after the previous one has finished, whoever sent it. Two at once (a
+   * "down" while an "up" is still bringing the interface up) could leave the interface,
+   * its routes and the kill switch in a mixed state.
+   */
+  run(cmd) {
+    const p = this.queue.then(() => this.handle(cmd));
+    this.queue = p.catch(() => {});
+    return p;
   }
 
   /**
@@ -220,7 +232,7 @@ function serve(sockPath, group) {
           sock.write(JSON.stringify({ ok: false, error: 'bad json' }) + '\n');
           continue;
         }
-        helper.handle(cmd).then(
+        helper.run(cmd).then(
           (r) => sock.write(JSON.stringify({ ok: true, ...r }) + '\n'),
           (e) => sock.write(JSON.stringify({ ok: false, error: e.message }) + '\n'),
         );
@@ -240,7 +252,7 @@ function serve(sockPath, group) {
     console.log(`umbra-vpn-helper listening on ${sockPath}`);
   });
   const stop = () => {
-    helper.handle({ op: 'down' }).finally(() => process.exit(0));
+    helper.run({ op: 'down' }).finally(() => process.exit(0));
   };
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);

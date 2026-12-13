@@ -274,6 +274,11 @@ class NetMesh extends EventEmitter {
         this.hosting.has(d.sid)
       )
         return;
+      // a client needs one tunnel at a time (two while it switches): one peer can't take up
+      // every slot and lock real customers out
+      let mine = 0;
+      for (const h of this.hosting.values()) if (h.peerId === peer.id) mine++;
+      if (mine >= 2) return;
       const P = C.provider();
       const ss = P.kem.decapsulate(C.fromHex(d.ct), this.wallet.kemSecretKey);
       const salt = Buffer.from(String(d.salt), 'hex');

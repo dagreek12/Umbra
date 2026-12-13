@@ -1,4 +1,10 @@
 'use strict';
+// a full node checks signatures on libuv's thread pool, one thread per core but one (takes effect
+// if nothing has used the pool yet; otherwise it keeps libuv's default of 4)
+if (!process.env.UV_THREADPOOL_SIZE)
+  process.env.UV_THREADPOOL_SIZE = String(
+    Math.max(2, Math.min(64, (require('os').availableParallelism?.() ?? require('os').cpus().length) - 1)),
+  );
 const { app, BrowserWindow, ipcMain, shell } = require('electron');
 const os = require('os');
 const { execFile } = require('child_process');

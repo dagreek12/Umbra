@@ -32,6 +32,8 @@ async function boot() {
   const gate = $('#gate');
   gate.hidden = false;
   const customer = st.edition === 'customer';
+  // the signature choice is offered for personal wallets, not for the founder wallet
+  $('#sig-wrap').hidden = !(st.phase === 'setup' && (st.mode === 'network' || customer));
   if (st.phase === 'setup' && st.mode === 'network') {
     $('#gate-lede').textContent = 'Create your wallet';
     $('#pass-label').textContent = 'Choose a passphrase (10+ characters)';
@@ -80,7 +82,8 @@ $('#gate-form').addEventListener('submit', async (ev) => {
       if (p !== $('#pass2').value) throw new Error("The passphrases don't match.");
       btn.disabled = true;
       btn.textContent = 'Generating ML-DSA keys…';
-      await api('setup', p);
+      const fast = !$('#sig-wrap').hidden && $('#sig44').checked;
+      await api('setup', fast ? { password: p, sig: 'ml-dsa-44' } : p);
     } else {
       btn.disabled = true;
       btn.textContent = 'Unlocking…';
@@ -493,8 +496,8 @@ function renderMesh() {
     .map(
       (
         c,
-      ) => `<tr class="${c.local ? 'me' : ''}"><td>${c.id}${c.local ? '<span class="tag">you</span>' : ''}</td><td>${c.coverId}</td>
-    <td>${c.tunnel ? `<span class="tun-open">via ${c.tunnel.hostId}, ${Math.ceil(c.tunnel.remaining / 1000)} s</span>` : '<span class="tun-idle">waiting</span>'}</td><td class="num">${c.sessions}</td></tr>`,
+      ) => `<tr class="${c.local ? 'me' : ''}"><td>${esc(c.id)}${c.local ? '<span class="tag">you</span>' : ''}</td><td>${esc(c.coverId)}</td>
+    <td>${c.tunnel ? `<span class="tun-open">via ${esc(c.tunnel.hostId)}, ${Math.ceil(c.tunnel.remaining / 1000)} s</span>` : '<span class="tun-idle">waiting</span>'}</td><td class="num">${+c.sessions || 0}</td></tr>`,
     )
     .join('');
   const sites = o.sites;

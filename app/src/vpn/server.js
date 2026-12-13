@@ -8,6 +8,7 @@
  *   - a pre-shared key derived from the tunnel's ML-KEM-768 secret
  *   - one 10.77.x.y/32 address
  * and removes it again when the tunnel expires. Clients' traffic is never logged.
+ * Clients reach the internet only: not each other, not the server, not its private networks.
  *
  * Needs root (or CAP_NET_ADMIN) and wireguard-tools + iptables on the server.
  */
@@ -17,6 +18,25 @@ const { execFile } = require('child_process');
 const wg = require('./wireguard');
 
 const IFACE = 'umbra-srv';
+// Where a client's traffic may not go: other clients (10.77/16 is inside 10/8), the server's
+// private and link-local networks (cloud metadata services live at 169.254.169.254 and hand
+// out credentials), loopback, multicast and reserved ranges. Clients get the internet only.
+const BLOCKED = [
+  '0.0.0.0/8',
+  '10.0.0.0/8',
+  '100.64.0.0/10',
+  '127.0.0.0/8',
+  '169.254.0.0/16',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '224.0.0.0/4',
+  '240.0.0.0/4',
+];
+/** iptables commands that keep clients to the internet: "-I" to add them first, "-D" to remove. */
+const fence = (op) => [
+  `iptables ${op} INPUT -i ${IFACE} -j DROP`, // nothing on the server itself through the tunnel
+  ...BLOCKED.map((net) => `iptables ${op} FORWARD -i ${IFACE} -d ${net} -j DROP`),
+];
 
 function realExec(cmd, args, input) {
   return new Promise((resolve, reject) => {
@@ -62,8 +82,8 @@ class VpnServer {
       'Address = 10.77.0.1/16',
       `ListenPort = ${this.port}`,
       'SaveConfig = false',
-      `PostUp = sysctl -w net.ipv4.ip_forward=1; iptables -t nat -A POSTROUTING -s 10.77.0.0/16 -o ${egress} -j MASQUERADE; iptables -A FORWARD -i ${IFACE} -j ACCEPT; iptables -A FORWARD -o ${IFACE} -m state --state RELATED,ESTABLISHED -j ACCEPT`,
-      `PostDown = iptables -t nat -D POSTROUTING -s 10.77.0.0/16 -o ${egress} -j MASQUERADE; iptables -D FORWARD -i ${IFACE} -j ACCEPT; iptables -D FORWARD -o ${IFACE} -m state --state RELATED,ESTABLISHED -j ACCEPT`,
+      `PostUp = sysctl -w net.ipv4.ip_forward=1; iptables -t nat -A POSTROUTING -s 10.77.0.0/16 -o ${egress} -j MASQUERADE; iptables -A FORWARD -i ${IFACE} -j ACCEPT; iptables -A FORWARD -o ${IFACE} -m state --state RELATED,ESTABLISHED -j ACCEPT; ${fence('-I').join('; ')}`,
+      `PostDown = iptables -t nat -D POSTROUTING -s 10.77.0.0/16 -o ${egress} -j MASQUERADE; iptables -D FORWARD -i ${IFACE} -j ACCEPT; iptables -D FORWARD -o ${IFACE} -m state --state RELATED,ESTABLISHED -j ACCEPT; ${fence('-D').join('; ')}`,
       '',
     ].join('\n');
     this.confFile = path.join(this.dataDir, IFACE + '.conf');
@@ -125,4 +145,4 @@ class VpnServer {
   }
 }
 
-module.exports = { VpnServer, IFACE };
+module.exports = { VpnServer, IFACE, BLOCKED };

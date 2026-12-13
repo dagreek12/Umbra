@@ -52,7 +52,7 @@ class BlockStore {
    * archive: never remove signatures
    * syncWrites: make every block durable before append() returns (tests, tools)
    */
-  constructor(dir, { segmentSize = 1000, keepSignatures = 2000, archive = false, syncWrites = false } = {}) {
+  constructor(dir, { segmentSize = 1000, keepSignatures = 1000, archive = false, syncWrites = false } = {}) {
     this.dir = dir;
     this.segmentSize = segmentSize;
     this.keepSignatures = keepSignatures;

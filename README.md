@@ -31,24 +31,26 @@ To your internet provider, a tunnel is a visit to a website: the same port and t
 
 ## Performance
 
-These numbers were measured with real ML-DSA-65 signatures. Each transaction entered the network the way a wallet's would. Everything ran on one 2-core test machine (Intel Xeon, 2.1 GHz), load generator included.
+These numbers were measured with real post-quantum signatures on the default network settings. Each transaction entered the network the way a wallet sends it. Everything ran on one 2-core test machine (Intel Xeon, 2.1 GHz), load generator included, so the two cores are the limit.
 
 | | Result |
 |---|---|
-| One validator, default network (32 MB blocks, one every 4 s) | **2,477 transactions/s**, every block full |
-| One validator, 96 MB test network | **about 3,700 transactions/s**, limited by the 2-core machine |
+| One validator, wallets signing with ML-DSA-44 | **5,751 transactions/s** |
+| One validator, wallets signing with ML-DSA-65 (default) | **4,724 transactions/s** (best block 5,375/s) |
 | Batch payments, 100 recipients each | **12,500 payments/s** |
-| CPU per transaction per validator | **0.31 ms** (was 1.32 ms) |
-| Bytes each validator receives per payment | 4,800 single, **107** in a batch |
+| CPU per transaction per validator | **0.22 ms** (ML-DSA-44), **0.29 ms** (ML-DSA-65); was 1.32 ms |
+| Bytes each validator receives per payment | 2,559 (ML-DSA-44), 3,464 (ML-DSA-65), **107** in a batch |
 
-Where the time goes per transaction: about 170 µs to check its ML-DSA signature, spread over worker threads on every core, and about 100 µs on the main thread for networking, mempool, block building and storage. On a validator with its own cores, the 4-second block size is what limits throughput. That limit is a genesis setting.
+Where the time goes per transaction: about 110 µs (ML-DSA-44) or 170 µs (ML-DSA-65) to check its signature, done on OpenSSL's own thread pool across every core, and about 100 µs on the main thread for networking, mempool, block building and storage. A validator with 4 cores has room for 5,000+ transactions a second with either signature set, though that hasn't been measured. Bandwidth (13 to 17 MB/s each way at 5,000/s) and the block size, a genesis setting (default 25,000 payments and 80 MB per 4-second block), set the rest.
+
+Wallets choose their signature set when they are created. ML-DSA-65 (NIST category 3) is the default; ML-DSA-44 (category 2) makes every transaction 27% smaller and quicker to check.
 
 Reproduce:
 
 ```bash
 cd app
-node tools/loadtest.js --validators 1 --senders 1000 --per 60 --rate 3000 --verbose
-node tools/loadtest.js --validators 1 --senders 2000 --per 40 --rate 4000 --block-mb 96 --block-txs 40000
+node tools/loadtest.js --validators 1 --senders 2500 --per 40 --rate 6200 --sig ml-dsa-44 --verbose
+node tools/loadtest.js --validators 1 --senders 2500 --per 40 --rate 5200 --verbose
 node tools/loadtest.js --validators 1 --senders 1000 --per 6 --batch 100 --rate 500 --block-mb 96 --block-txs 50000
 ```
 
@@ -111,9 +113,9 @@ What Umbra does not hide: that you run Umbra, your total traffic volume and timi
 
 ```bash
 cd app
-node scripts/selftest.js      # 23 checks: chain, storage, pruning, batch payments, state layers, wallet, VPN helper
+node scripts/selftest.js      # 25 checks: chain, storage, pruning, batch payments, state layers, wallet, both signature sets
 node scripts/nettest.js       # 18 checks: 4 validators, sync, light wallet, link shaping, VPN relay, slashing, API
-node scripts/vpntest.js       #  8 checks: CLI wallet VPN through Apache2-style HTTPS webhosts
+node scripts/vpntest.js       # 10 checks: CLI wallet VPN through Apache2-style HTTPS webhosts, root helper, webhost firewall
 node scripts/traffictest.js   # traffic and cover reports behind the website
 ```
 

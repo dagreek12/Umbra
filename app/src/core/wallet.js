@@ -14,9 +14,18 @@ const fs = require('fs');
 const path = require('path');
 const C = require('./crypto');
 
-function newKeypair() {
-  const kp = C.provider().dsa.keygen();
+/**
+ * A new key pair. sig: 'ml-dsa-65' (default, NIST category 3) or 'ml-dsa-44' (category 2:
+ * 27% smaller signatures, about a third less work to verify; see core/crypto.js).
+ */
+function newKeypair({ sig = 'ml-dsa-65' } = {}) {
+  const kp = C.provider().dsa.keygen(sig);
   return { address: C.addressFromPub(kp.publicKey), publicKey: kp.publicKey, secretKey: kp.secretKey };
+}
+/** The signature parameter set of a public key, for display: 'ML-DSA-65', 'ML-DSA-44' or the provider's name. */
+function sigName(publicKey) {
+  const a = C.dsaAlgOfPub(publicKey);
+  return a ? a.toUpperCase() : C.provider().sigAlg;
 }
 
 function serializePlain(kp) {
@@ -43,17 +52,18 @@ class Keystore {
     return { address: j.address, publicKey: j.publicKey, alg: j.alg, created: j.created };
   }
 
-  create(password) {
+  /** opts.sig: the signature parameter set for this wallet ('ml-dsa-65' by default, or 'ml-dsa-44'). */
+  create(password, { sig } = {}) {
     if (this.exists()) throw new Error('keystore already exists');
     if (typeof password !== 'string' || password.length < 10)
       throw new Error('passphrase must be at least 10 characters');
-    const kp = newKeypair();
+    const kp = newKeypair({ sig });
     const kem = C.provider().kem.keygen(); // used if the owner runs a webhost
     kp.kemPublicKey = kem.publicKey;
     kp.kemSecretKey = kem.secretKey;
     const record = {
       version: 1,
-      alg: C.provider().sigAlg,
+      alg: sigName(kp.publicKey),
       kemAlg: C.provider().kemAlg,
       address: kp.address,
       publicKey: C.toHex(kp.publicKey),
@@ -86,4 +96,4 @@ class Keystore {
   }
 }
 
-module.exports = { Keystore, newKeypair, serializePlain, deserializePlain };
+module.exports = { Keystore, newKeypair, sigName, serializePlain, deserializePlain };

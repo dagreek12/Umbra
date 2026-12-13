@@ -68,7 +68,8 @@ class VerifyPool {
    * worker). Resolves { ok, pubHex }, or null if the pool is overloaded or gone.
    */
   check(job) {
-    return this._enqueue({ ...job });
+    const { sigBytes: _bytes, ...j } = job; // workers decode the text themselves; no need to copy bytes over
+    return this._enqueue(j);
   }
 
   _enqueue(job) {
@@ -161,3 +162,193 @@ class VerifyPool {
 }
 
 module.exports = { VerifyPool, BUSY };
+
+/*
+ * Signature checks on OpenSSL's own threads (libuv's thread pool), used when the crypto
+ * provider is native (Node 24+). Nothing is copied between threads and no JavaScript runs
+ * off the main thread: the main thread decodes the inputs (about 2 µs), OpenSSL verifies
+ * on the pool, and a callback hands back the answer. Per check that is about a sixth of
+ * the main-thread time a worker job took, and the pool threads spend all their time in
+ * ML-DSA itself.
+ *
+ * The pool has one thread per check that may run at once (scripts/node.js sizes it before
+ * anything uses it). A backlog of up to BACKLOG checks per thread is handed to it, so the
+ * threads keep verifying while the main thread builds a block; file I/O, which shares the
+ * pool, waits behind at most that backlog (a few milliseconds). Answers come back in
+ * submission order and a full queue refuses new work, as with the workers.
+ */
+const C = require('./crypto');
+const { bin, HEX_RE } = require('./sig-check');
+
+const KEY_CACHE = 16_384; // senders' key objects (an ML-DSA-65 key object holds about 9 KB)
+const BACKLOG = 16; // checks handed to the pool per thread
+
+class NativeVerifier {
+  constructor(threads) {
+    const pool = +process.env.UV_THREADPOOL_SIZE || 4;
+    this.threads = Math.max(1, Math.min(threads, pool));
+    this.size = this.threads * BACKLOG; // checks handed to the pool at once
+    this.native = true;
+    this.queue = [];
+    this.qHead = 0;
+    this.running = 0;
+    this.waiting = new Map();
+    this.results = new Map();
+    this.nextId = 1;
+    this.nextOut = 1;
+    this.keys = new Map(); // sender address -> key object, least recently used first
+    this.closed = false;
+  }
+
+  /**
+   * Threads that check at once by default: every core but one, which the main thread keeps,
+   * and at least two (on a 2-core server, checking on both measured 35% faster than on one).
+   */
+  static defaultThreads() {
+    return Math.max(2, Math.min(64, (os.availableParallelism ? os.availableParallelism() : os.cpus().length) - 1));
+  }
+
+  get usable() {
+    return !this.closed;
+  }
+
+  /** Same contract as VerifyPool.check: { ok, pubHex }, BUSY when overloaded, null when closed. */
+  check(job) {
+    return this._enqueue({ job });
+  }
+
+  verify(pub, msg, sig) {
+    return this._enqueue({ pub, msg, sig }).then((r) => (r ? r.ok : null));
+  }
+
+  _enqueue(e) {
+    if (this.closed) return Promise.resolve(null);
+    if (this.queue.length - this.qHead >= MAX_QUEUE) return Promise.resolve(BUSY);
+    return new Promise((resolve) => {
+      e.id = this.nextId++;
+      this.waiting.set(e.id, resolve);
+      this.queue.push(e);
+      this._pump();
+    });
+  }
+
+  _pump() {
+    while (this.running < this.size && this.qHead < this.queue.length) {
+      const e = this.queue[this.qHead];
+      this.queue[this.qHead++] = undefined;
+      if (this.qHead >= this.queue.length) {
+        this.queue = [];
+        this.qHead = 0;
+      } else if (this.qHead > 4096 && this.qHead * 2 > this.queue.length) {
+        this.queue = this.queue.slice(this.qHead);
+        this.qHead = 0;
+      }
+      this._start(e);
+    }
+  }
+
+  _start(e) {
+    const P = C.provider();
+    let input = null;
+    try {
+      input = e.job ? this._inputs(e.job, P) : { key: P.dsa.importPublic(e.pub), msg: e.msg, sig: e.sig };
+    } catch (_) {
+      input = null;
+    }
+    if (!input || !input.key) return this._answer(e.id, { ok: false });
+    this.running++;
+    try {
+      P.dsa.verifyAsync(input.key, input.msg, input.sig, (err, ok) => {
+        this.running--;
+        this._answer(e.id, { ok: !err && ok === true, pubHex: input.pubHex });
+        this._pump();
+      });
+    } catch (_) {
+      this.running--;
+      this._answer(e.id, { ok: false });
+    }
+  }
+
+  /** The key object, message and signature for a job from chain.txSigJob, or null if malformed. */
+  _inputs(j, P) {
+    if (typeof j.msg !== 'string' || j.msg.length !== 64 || !HEX_RE.test(j.msg)) return null;
+    let key;
+    let pubHex;
+    if (j.own) {
+      // a key the transaction carries (or one still being checked): it must hash to the sender
+      const pub = bin(j.key, j.kenc === 'b64');
+      if (C.addressFromPub(pub) !== j.from) return null;
+      pubHex = j.kenc === 'b64' ? Buffer.from(pub.buffer, pub.byteOffset, pub.length).toString('hex') : j.key;
+      key = this._key(j.from, () => pub, P);
+    } else {
+      // the chain's stored key for this address, checked when it was stored
+      key = this._key(j.from, () => bin(j.key, false, true), P);
+    }
+    // the signature: its bytes as received when the tx came in binary, else decoded from its text
+    return { key, msg: Buffer.from(j.msg, 'hex'), sig: j.sigBytes || bin(j.sig, j.v2), pubHex };
+  }
+
+  /**
+   * The key object for a sender. Cached by address: an address is a hash of its key, so it
+   * has exactly one, and every key cached here was checked against its address first.
+   */
+  _key(addr, pubOf, P) {
+    let k = this.keys.get(addr);
+    if (k) {
+      this.keys.delete(addr);
+      this.keys.set(addr, k);
+      return k;
+    }
+    k = P.dsa.importPublic(pubOf());
+    if (!k) return null;
+    this.keys.set(addr, k);
+    if (this.keys.size > KEY_CACHE) this.keys.delete(this.keys.keys().next().value);
+    return k;
+  }
+
+  _answer(id, r) {
+    this.results.set(id, r);
+    this._release();
+  }
+
+  /** Hand answers out in the order the jobs came in (a sender's transactions stay in nonce order). */
+  _release() {
+    while (this.results.has(this.nextOut)) {
+      const v = this.results.get(this.nextOut);
+      this.results.delete(this.nextOut);
+      const r = this.waiting.get(this.nextOut);
+      this.waiting.delete(this.nextOut);
+      this.nextOut++;
+      if (r) r(v);
+    }
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    for (let i = this.qHead; i < this.queue.length; i++) if (this.queue[i]) this.results.set(this.queue[i].id, null);
+    this.queue = [];
+    this.qHead = 0;
+    this._release();
+  }
+}
+
+/**
+ * The best signature checker for this process: OpenSSL's thread pool with the native
+ * provider, worker threads otherwise. threads: checks at once (undefined = default; 0 = none,
+ * the chain checks inline).
+ */
+function createVerifier(threads) {
+  let native = false;
+  try {
+    native = !!C.provider().asyncVerify;
+  } catch (_) {
+    native = false;
+  }
+  const n = threads ?? (native ? NativeVerifier.defaultThreads() : VerifyPool.defaultThreads());
+  if (!(n > 0)) return null;
+  return native ? new NativeVerifier(n) : new VerifyPool(n);
+}
+
+module.exports.NativeVerifier = NativeVerifier;
+module.exports.createVerifier = createVerifier;

@@ -21,6 +21,10 @@ const RETRY_MS = 2000; // ask the next announcer after this
 const MAX_IDS = 10_000; // per message
 const MAX_BATCH_BYTES = 6 * 1024 * 1024; // per binary frame (frames are capped at 16 MB)
 const KNOWN_PER_PEER = 60_000;
+const WALLET_BATCH = 64; // transactions per frame from a wallet (it sends its own, a few at a time)
+// Outstanding requests one peer's announcements may start (2.4 full blocks' worth). A peer
+// announcing IDs it never delivers can't fill memory with requests or get every one asked for.
+const PER_PEER_REQUESTS = 60_000;
 
 class Known {
   // bounded set
@@ -65,7 +69,7 @@ class TxRelay {
   _st(p) {
     let st = this.peerState.get(p);
     if (!st) {
-      st = { known: new Known(KNOWN_PER_PEER), inv: [], want: [] };
+      st = { known: new Known(KNOWN_PER_PEER), inv: [], want: [], asked: 0 };
       this.peerState.set(p, st);
     }
     return st;
@@ -104,11 +108,7 @@ class TxRelay {
   request(ids, peer) {
     if (!peer || !peer.caps || !peer.caps.has('txrelay2')) return false;
     const st = this._st(peer);
-    for (const id of ids)
-      if (!this.requested.has(id) && !this.have(id)) {
-        this.requested.set(id, { peer, at: Date.now(), alt: [] });
-        st.want.push(id);
-      }
+    for (const id of ids) if (!this.requested.has(id) && !this.have(id)) this._ask(id, peer, st);
     this._schedule();
     return true;
   }
@@ -125,23 +125,34 @@ class TxRelay {
     }
   }
 
+  /** Ask `peer` for a transaction (counted against what its announcements may start). */
+  _ask(id, peer, st = this._st(peer)) {
+    this.requested.set(id, { peer, at: Date.now(), alt: [] });
+    st.asked++;
+    st.want.push(id);
+  }
+  /** A request is over (delivered, or given up): the peer it was asked of may be asked more. */
+  _settle(id) {
+    const r = this.requested.get(id);
+    if (!r) return;
+    this.requested.delete(id);
+    const st = this.peerState.get(r.peer);
+    if (st && st.asked > 0) st.asked--;
+  }
+
   _retry() {
     const now = Date.now();
     for (const [id, r] of this.requested) {
       if (now - r.at < RETRY_MS) continue;
       if (this.have(id)) {
-        this.requested.delete(id);
+        this._settle(id);
         continue;
       }
       const next = r.alt.find((p) => this.p2p.peers.get(p.id) === p);
-      if (!next) {
-        this.requested.delete(id);
-        continue;
-      } // a later announcement can start again
-      r.alt = r.alt.filter((p) => p !== next);
-      r.peer = next;
-      r.at = now;
-      this._st(next).want.push(id);
+      this._settle(id);
+      if (!next) continue; // a later announcement can start again
+      this._ask(id, next);
+      this.requested.get(id).alt = r.alt.filter((p) => p !== next);
       this.stats.retried++;
     }
     this._schedule();
@@ -158,11 +169,11 @@ class TxRelay {
         if (this.have(id)) continue;
         const r = this.requested.get(id);
         if (r) {
-          if (r.peer !== peer && !r.alt.includes(peer)) r.alt.push(peer);
+          if (r.peer !== peer && !r.alt.includes(peer) && r.alt.length < 8) r.alt.push(peer);
           continue;
         }
-        this.requested.set(id, { peer, at: Date.now(), alt: [] });
-        st.want.push(id);
+        if (st.asked >= PER_PEER_REQUESTS) continue;
+        this._ask(id, peer, st);
       }
       this._schedule();
       return true;
@@ -202,25 +213,32 @@ class TxRelay {
     return false;
   }
 
-  /** A binary batch arrived. */
+  /**
+   * A binary batch arrived: from a relaying node, or a wallet's own transactions (at most
+   * WALLET_BATCH per frame from a peer that doesn't relay).
+   */
   onBatch(peer, buf) {
     let parts;
     try {
-      parts = decodeBatch(buf);
+      parts = decodeBatch(buf, peer.caps && peer.caps.has('txrelay2') ? undefined : WALLET_BATCH);
     } catch (_) {
       return;
     }
     const st = this._st(peer);
+    // the received bytes become the transactions' encodings (never re-encoded, signature at
+    // hand); a wallet's small frame is used as it is, a big relay batch is copied from so it
+    // isn't kept alive by a few transactions
+    const keep = parts.length <= 16 ? 'view' : true;
     for (const b of parts) {
       let tx;
       try {
-        tx = decodeTx(b, this.chainId);
+        tx = decodeTx(b, this.chainId, { remember: keep });
         tx.id = this.txId(tx);
       } catch (_) {
         continue;
       }
       st.known.add(tx.id);
-      this.requested.delete(tx.id);
+      this._settle(tx.id);
       this.stats.received++;
       this.receive(tx, peer);
     }

@@ -2,7 +2,8 @@
 /**
  * Umbra post-quantum crypto layer.
  *
- *  Signatures : ML-DSA-65  (FIPS 204, formerly CRYSTALS-Dilithium)
+ *  Signatures : ML-DSA-65  (FIPS 204, formerly CRYSTALS-Dilithium), or ML-DSA-44 for accounts
+ *               that choose the smaller, faster parameter set (see "parameter sets" below)
  *  Key exchange: ML-KEM-768 (FIPS 203, formerly CRYSTALS-Kyber)
  *  Hashing    : SHA3-256   (FIPS 202)
  *  KDF        : HKDF-SHA256
@@ -20,6 +21,12 @@
  * which both implementations expand into the same key (FIPS 204 KeyGen from xi, FIPS 203
  * KeyGen from d||z). Keys made before this were stored expanded (4032 / 2400 bytes);
  * those still work, signed through noble.
+ *
+ * Parameter sets: ML-DSA-65 (NIST category 3) is the default for every key. ML-DSA-44
+ * (category 2: 2,420-byte signatures instead of 3,309, about 35% less time to verify) can
+ * be chosen for wallet accounts. A public key's length says which set it is (1,952 or
+ * 1,312 bytes), and an address is a hash of the key, so an address can never change set.
+ * ML-DSA-44 secret keys are stored as the byte 44 followed by the 32-byte seed.
  *
  * A "test" provider (Ed25519/X25519 stand-ins) exists ONLY so the core logic can
  * be unit-tested where the noble packages are not installed. It is NOT quantum
@@ -41,6 +48,26 @@ let N = null; // noble, when installed (also needed by native for keys stored ex
 
 const DSA_SEED = 32;
 const KEM_SEED = 64;
+const DSA44_TAG = 44;
+const DSA_PUB = { 'ml-dsa-65': 1952, 'ml-dsa-44': 1312 };
+const DSA_SIG = { 'ml-dsa-65': 3309, 'ml-dsa-44': 2420 };
+/** The parameter set a public key belongs to, from its length, or null. */
+const dsaAlgOfPub = (pk) => (pk && pk.length === 1952 ? 'ml-dsa-65' : pk && pk.length === 1312 ? 'ml-dsa-44' : null);
+/** [parameter set, 32-byte seed] for a secret key, or null for a key stored expanded (older format). */
+const dsaSeedOf = (sk) =>
+  sk.length === DSA_SEED
+    ? ['ml-dsa-65', sk]
+    : sk.length === DSA_SEED + 1 && sk[0] === DSA44_TAG
+      ? ['ml-dsa-44', sk.subarray(1)]
+      : null;
+const DSA_ALGS = Object.keys(DSA_PUB);
+const checkAlg = (alg) => {
+  if (!DSA_ALGS.includes(alg)) throw new Error(`unknown signature parameter set "${alg}" (use ml-dsa-65 or ml-dsa-44)`);
+  return alg;
+};
+/** A new secret key for a parameter set, from a fresh 32-byte seed. */
+const dsaSecretFromSeed = (alg, seed) =>
+  alg === 'ml-dsa-44' ? new Uint8Array([DSA44_TAG, ...seed]) : new Uint8Array(seed);
 
 const utf8 = (s) => new TextEncoder().encode(s);
 const toHex = (u8) => Buffer.from(u8).toString('hex');
@@ -108,7 +135,7 @@ function lru(max) {
   };
 }
 
-/** Native ML-DSA-65 / ML-KEM-768 (Node 24+ built on OpenSSL 3.5). Throws if unavailable. */
+/** Native ML-DSA-65 + ML-DSA-44 / ML-KEM-768 (Node 24+ built on OpenSSL 3.5). Throws if unavailable. */
 function loadNative() {
   const c = nodeCrypto;
   const B = (u8) => (Buffer.isBuffer(u8) ? u8 : Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength));
@@ -122,12 +149,18 @@ function loadNative() {
     typeof c.hash === 'function'
       ? (b) => c.hash('sha256', b, 'base64')
       : (b) => c.createHash('sha256').update(b).digest('base64');
-  const dsaPub = (pk) =>
-    pubKeys(fp(B(pk)), () => c.createPublicKey({ key: B(pk), format: 'raw-public', asymmetricKeyType: 'ml-dsa-65' }));
-  const dsaSec = (seed) =>
-    secKeys('d' + B(seed).toString('base64'), () =>
-      c.createPrivateKey({ key: B(seed), format: 'raw-seed', asymmetricKeyType: 'ml-dsa-65' }),
+  /** A key object for a raw public key (no cache), or null if it isn't an ML-DSA key we know. */
+  const importPublic = (pk) => {
+    const alg = dsaAlgOfPub(pk);
+    return alg ? c.createPublicKey({ key: B(pk), format: 'raw-public', asymmetricKeyType: alg }) : null;
+  };
+  const dsaPub = (pk) => pubKeys(fp(B(pk)), () => importPublic(pk));
+  const dsaSec = (sk) => {
+    const s = dsaSeedOf(sk);
+    return secKeys('d' + B(sk).toString('base64'), () =>
+      c.createPrivateKey({ key: B(s[1]), format: 'raw-seed', asymmetricKeyType: s[0] }),
     );
+  };
   const kemSec = (seed) =>
     secKeys('k' + B(seed).toString('base64'), () =>
       c.createPrivateKey({ key: B(seed), format: 'raw-seed', asymmetricKeyType: 'ml-kem-768' }),
@@ -140,20 +173,28 @@ function loadNative() {
     return N;
   };
   const dsa = {
-    keygen: () => {
-      const seed = c.randomBytes(DSA_SEED);
+    keygen: (alg = 'ml-dsa-65') => {
+      const sk = dsaSecretFromSeed(checkAlg(alg), c.randomBytes(DSA_SEED));
       return {
-        publicKey: new Uint8Array(c.createPublicKey(dsaSec(seed)).export({ format: 'raw-public' })),
-        secretKey: new Uint8Array(seed),
+        publicKey: new Uint8Array(c.createPublicKey(dsaSec(sk)).export({ format: 'raw-public' })),
+        secretKey: sk,
       };
     },
     sign: (sk, msg) =>
-      sk.length === DSA_SEED
-        ? new Uint8Array(c.sign(null, B(msg), dsaSec(sk)))
-        : needNoble('signing key').dsa.sign(sk, msg),
-    verify: (pk, msg, sig) => safe(() => pk.length === 1952 && c.verify(null, B(msg), dsaPub(pk), B(sig))),
+      dsaSeedOf(sk) ? new Uint8Array(c.sign(null, B(msg), dsaSec(sk))) : needNoble('signing key').dsa.sign(sk, msg),
+    verify: (pk, msg, sig) =>
+      safe(() => {
+        const alg = dsaAlgOfPub(pk);
+        return !!alg && sig.length === DSA_SIG[alg] && c.verify(null, B(msg), dsaPub(pk), B(sig));
+      }),
     publicOf: (sk) =>
-      sk.length === DSA_SEED ? new Uint8Array(c.createPublicKey(dsaSec(sk)).export({ format: 'raw-public' })) : null,
+      dsaSeedOf(sk) ? new Uint8Array(c.createPublicKey(dsaSec(sk)).export({ format: 'raw-public' })) : null,
+    importPublic,
+    /**
+     * Verify on libuv's thread pool: OpenSSL does the work off the main thread and the
+     * callback gets (err, ok). key: a key object from importPublic.
+     */
+    verifyAsync: (key, msg, sig, cb) => c.verify(null, B(msg), key, B(sig), cb),
   };
   const kem = {
     keygen: () => {
@@ -175,17 +216,19 @@ function loadNative() {
         ? new Uint8Array(c.decapsulate(kemSec(sk), B(ct)))
         : needNoble('key-exchange key').kem.decapsulate(ct, sk),
   };
-  // self-test: sign/verify, a tampered message must fail, KEM round trip
-  const kp = dsa.keygen();
+  // self-test: sign/verify with both parameter sets, a tampered message must fail, KEM round trip
   const m = utf8('umbra-native-selftest');
-  const sig = dsa.sign(kp.secretKey, m);
-  if (
-    sig.length !== 3309 ||
-    kp.publicKey.length !== 1952 ||
-    !dsa.verify(kp.publicKey, m, sig) ||
-    dsa.verify(kp.publicKey, utf8('other'), sig)
-  )
-    throw new Error('native ML-DSA self-test failed');
+  for (const alg of DSA_ALGS) {
+    const kp = dsa.keygen(alg);
+    const sig = dsa.sign(kp.secretKey, m);
+    if (
+      sig.length !== DSA_SIG[alg] ||
+      kp.publicKey.length !== DSA_PUB[alg] ||
+      !dsa.verify(kp.publicKey, m, sig) ||
+      dsa.verify(kp.publicKey, utf8('other'), sig)
+    )
+      throw new Error(`native ${alg} self-test failed`);
+  }
   const kk = kem.keygen();
   const e = kem.encapsulate(kk.publicKey);
   if (
@@ -197,7 +240,9 @@ function loadNative() {
   return {
     name: 'native',
     quantumSafe: true,
+    asyncVerify: true,
     sigAlg: 'ML-DSA-65 (FIPS 204, OpenSSL ' + process.versions.openssl + ')',
+    sigAlgs: ['ML-DSA-65', 'ML-DSA-44'],
     kemAlg: 'ML-KEM-768 (FIPS 203, OpenSSL ' + process.versions.openssl + ')',
     hash: (data) =>
       new Uint8Array(
@@ -213,24 +258,38 @@ function loadNative() {
 }
 
 async function loadNoble() {
-  const { ml_dsa65 } = await import('@noble/post-quantum/ml-dsa.js');
+  const { ml_dsa65, ml_dsa44 } = await import('@noble/post-quantum/ml-dsa.js');
   const { ml_kem768 } = await import('@noble/post-quantum/ml-kem.js');
   const { sha3_256 } = await import('@noble/hashes/sha3.js');
   const { sha256 } = await import('@noble/hashes/sha2.js');
   const { hkdf } = await import('@noble/hashes/hkdf.js');
-  const raw = adaptDsa(ml_dsa65);
+  // [noble implementation, its sign/verify adapted to this release's argument order]
+  const algs = { 'ml-dsa-65': [ml_dsa65, adaptDsa(ml_dsa65)], 'ml-dsa-44': [ml_dsa44, adaptDsa(ml_dsa44)] };
   const dsaExpand = lru(256);
   const kemExpand = lru(256);
-  const dsaSk = (sk) => (sk.length === DSA_SEED ? dsaExpand(toHex(sk), () => ml_dsa65.keygen(sk).secretKey) : sk);
   const kemSk = (sk) => (sk.length === KEM_SEED ? kemExpand(toHex(sk), () => ml_kem768.keygen(sk).secretKey) : sk);
   const dsa = {
-    keygen: () => {
+    keygen: (alg = 'ml-dsa-65') => {
       const seed = new Uint8Array(nodeCrypto.randomBytes(DSA_SEED));
-      return { publicKey: ml_dsa65.keygen(seed).publicKey, secretKey: seed };
+      return { publicKey: algs[checkAlg(alg)][0].keygen(seed).publicKey, secretKey: dsaSecretFromSeed(alg, seed) };
     },
-    sign: (sk, msg) => raw.sign(dsaSk(sk), msg),
-    verify: raw.verify,
-    publicOf: (sk) => (sk.length === DSA_SEED ? ml_dsa65.keygen(sk).publicKey : null),
+    sign: (sk, msg) => {
+      const s = dsaSeedOf(sk);
+      if (!s) return algs['ml-dsa-65'][1].sign(sk, msg); // stored expanded (older format)
+      const [m, raw] = algs[s[0]];
+      return raw.sign(
+        dsaExpand(s[0] + toHex(s[1]), () => m.keygen(s[1]).secretKey),
+        msg,
+      );
+    },
+    verify: (pk, msg, sig) => {
+      const alg = dsaAlgOfPub(pk);
+      return !!alg && sig.length === DSA_SIG[alg] && algs[alg][1].verify(pk, msg, sig);
+    },
+    publicOf: (sk) => {
+      const s = dsaSeedOf(sk);
+      return s ? algs[s[0]][0].keygen(s[1]).publicKey : null;
+    },
   };
 
   // KEM self-test
@@ -243,6 +302,7 @@ async function loadNoble() {
     name: 'noble',
     quantumSafe: true,
     sigAlg: 'ML-DSA-65 (FIPS 204)',
+    sigAlgs: ['ML-DSA-65', 'ML-DSA-44'],
     kemAlg: 'ML-KEM-768 (FIPS 203)',
     hash: (data) => sha3_256(typeof data === 'string' ? utf8(data) : data),
     hkdf: (ikm, salt, info, len) => hkdf(sha256, ikm, salt, utf8(info), len),
@@ -281,7 +341,8 @@ function loadTestProvider() {
     hkdf: (ikm, salt, info, len) =>
       new Uint8Array(nodeCrypto.hkdfSync('sha256', Buffer.from(ikm), Buffer.from(salt), info, len)),
     dsa: {
-      keygen: () => {
+      keygen: (alg = 'ml-dsa-65') => {
+        checkAlg(alg); // stand-in keys whichever set is asked for
         const { publicKey, privateKey } = nodeCrypto.generateKeyPairSync('ed25519');
         return { publicKey: der(publicKey), secretKey: der(privateKey) };
       },
@@ -400,7 +461,11 @@ function aeadSeal(key32, plaintext, aad = '') {
 }
 
 function aeadOpen(key32, box, aad = '') {
-  const d = nodeCrypto.createDecipheriv('aes-256-gcm', Buffer.from(key32), Buffer.from(box.iv, 'hex'));
+  // the full 16-byte tag only: without authTagLength, GCM would accept a tag cut down to 4
+  // bytes from whoever supplied the box (tunnel frames come from peers)
+  const d = nodeCrypto.createDecipheriv('aes-256-gcm', Buffer.from(key32), Buffer.from(box.iv, 'hex'), {
+    authTagLength: 16,
+  });
   if (aad) d.setAAD(Buffer.from(aad));
   d.setAuthTag(Buffer.from(box.tag, 'hex'));
   return new Uint8Array(Buffer.concat([d.update(Buffer.from(box.ct, 'hex')), d.final()]));
@@ -452,6 +517,10 @@ module.exports = {
   hash,
   hashHex,
   addressFromPub,
+  dsaAlgOfPub,
+  DSA_ALGS,
+  DSA_PUB,
+  DSA_SIG,
   utf8,
   toHex,
   fromHex,

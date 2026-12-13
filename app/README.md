@@ -24,6 +24,8 @@ node scripts/wallet.js help # command-line light wallet
 
 Use Node.js 24 for servers. Its OpenSSL 3.5 provides ML-DSA and ML-KEM natively, and `src/core/crypto.js` uses them automatically. The JavaScript fallback is there for runtimes without them (Electron's BoringSSL, Node 22) and for keys stored in the older expanded format. Both produce and accept identical keys and signatures (`scripts/interoptest.js`).
 
+Wallets sign with ML-DSA-65 by default. A wallet can be created with ML-DSA-44 instead (`wallet.js create --sig ml-dsa-44`, or the checkbox when the app creates a personal wallet). Its signatures are 2,420 bytes instead of 3,309 and take about a third less work to check. Its security is NIST category 2 instead of 3. The key's length tells every node which set it is, and an address is a hash of its key, so an address can never switch sets. Validators, blocks, votes and node identities stay on ML-DSA-65.
+
 The app runs in one of two modes:
 
 * **Devnet** (no `network.json`): a preview network on this computer, with the other validators simulated.
@@ -72,12 +74,12 @@ flowchart TB
 sequenceDiagram
   participant W as Wallet
   participant N as Node (main thread)
-  participant P as Signature workers
+  participant P as OpenSSL thread pool
   participant C as Chain
   participant V as Other validators
-  W->>N: gossip 'tx' (encrypted frame)
-  N->>N: dedup (SHA-256 of the bytes), tx ID (SHA3 of canonical JSON)
-  N->>P: check: decode key + signature, key matches sender, ML-DSA verify
+  W->>N: binary transaction (encrypted frame; JSON gossip for older nodes)
+  N->>N: decode (the received bytes are kept as its encoding), tx ID (SHA3 of canonical JSON)
+  N->>P: ML-DSA verify on OpenSSL's thread pool (key object cached per sender)
   P-->>N: valid (answers come back in submission order)
   N->>C: submitTx: rules checked against the pending state (1.6 µs)
   N->>V: announce its ID ('inv'); peers fetch what they lack as a binary batch
@@ -95,12 +97,12 @@ Every transaction is executed **once per node per block**. It is checked against
 
 | File | Responsibility |
 |---|---|
-| `src/core/crypto.js` | Crypto provider: native OpenSSL ML-DSA-65 / ML-KEM-768 with a noble fallback; SHA3 (one-shot), HKDF, AES-GCM, scrypt keystores. |
+| `src/core/crypto.js` | Crypto provider: native OpenSSL ML-DSA-65 and ML-DSA-44 (chosen by key length) and ML-KEM-768, with a noble fallback; SHA3 (one-shot), HKDF, AES-GCM, scrypt keystores. |
 | `src/core/chain.js` | The ledger: genesis, `applyTx` (every transaction rule), block building and validation, commits, the mempool and its pending state. |
 | `src/core/layer-map.js` | Copy-on-write maps behind the state: a block runs on an O(1) fork, and committing merges O(changes). |
 | `src/core/state-tree.js`, `merkle.js` | The incremental state tree (65,536 buckets): roots cost per change, not per account. Merkle proofs for light wallets. |
-| `src/core/txcodec.js` | Binary form of a transaction (about 30% smaller than JSON; 28 bytes per batch recipient). Exact round trip, or JSON. |
-| `src/core/verify-pool.js`, `verify-worker.js`, `sig-check.js` | Signature checks on worker threads, with decoding included, results in order, and refusal rather than inline checks when overloaded. |
+| `src/core/txcodec.js` | Binary form of a transaction (about 30% smaller than JSON; 28 bytes per batch recipient). Exact round trip, or JSON. Each transaction is encoded at most once per node; bytes received from a peer are reused as its encoding when they are exact. |
+| `src/core/verify-pool.js`, `verify-worker.js`, `sig-check.js` | Signature checks off the main thread: on OpenSSL's own thread pool with native crypto (no copies, about 2 µs of main-thread time each), on worker threads otherwise. Results in order; refusal rather than inline checks when overloaded. |
 | `src/core/engine.js` | `UmbraEngine`, a full node: wires the chain, consensus, store, P2P, relay, mesh, VPN, API and explorer together; sync. |
 | `src/consensus/tendermint.js` | BFT consensus (propose, prevote, precommit, rounds, locking), with double-sign evidence. |
 | `src/storage/blockstore.js`, `blockcodec.js` | Segmented block database: binary records with the header first, a byte-bounded cache, durability off the main thread, and signature pruning. |
@@ -121,7 +123,7 @@ Every transaction is executed **once per node per block**. It is checked against
 **Transaction (v2).** JSON fields: `v, type, chainId, from, to?, amount?, fee, nonce, timestamp, pubKey?, data?, sig`.
 
 - The ID is SHA3-256 of the canonical JSON (sorted keys), without `sig` and `id`.
-- `pubKey` and `sig` are base64. `pubKey` is only needed on an address's first transaction.
+- `pubKey` and `sig` are base64. `pubKey` is only needed on an address's first transaction. ML-DSA-65: 1,952-byte keys and 3,309-byte signatures; ML-DSA-44: 1,312 and 2,420.
 - Types: `transfer`, `multi_transfer` (a batch payment: `data.outputs` = 2 to 500 `[address, amount]` pairs, with a fee of at least 0.001 UMB per 4 recipients), `stake`, `unstake`, `register_webhost`, `register_site`, `service_claim`, `evidence`, `unjail`.
 
 **Binary transaction** (`txcodec.js`), used between nodes and in storage:
@@ -163,8 +165,21 @@ Measured on a 2-core test machine with real ML-DSA. Each row includes the rows a
 | Blocks built from a heap of per-sender queues; pending state rebuilt in acceptance order | Linear in the mempool: 3x faster when fees rise with the nonce, rebuild 2x faster |
 | Verify queue without front splices; validator set, stake totals and pay ledger shared until changed | No O(queue) or O(accounts) work per transaction or block |
 | API answers reused for a second per block; explorer entries packed; snapshot and size scans off the hot path | Website viewers and housekeeping don't take time from transactions |
+| Verification on OpenSSL's thread pool instead of JavaScript workers, with a backlog per thread | Main thread 2 µs per check instead of about 14; the pool never idles while a block is built |
+| Wallets send binary transactions; received bytes kept as the encoding; signature checked from those bytes | 28% fewer bytes from wallets; no base64 round trips; nothing re-encoded |
+| Transaction IDs written in canonical key order directly | Half the cost per ID; same bytes (fuzz-tested) |
+| ML-DSA-44 wallets (optional) | 27% smaller transactions, 36% less verification work |
+| Default blocks: 25,000 payments, 80 MB | Room for 5,000+ transactions a second |
 
-Results: 2,477 TPS at the default 32 MB blocks (every block full), about 3,700 TPS on a 96 MB test network (3,653 and 3,771 in two runs; the 2-core machine is the limit), 12,500 payments/s with batches. CPU per transaction per validator fell from 1.32 ms to 0.31 ms.
+Results with one validator on the 2-core test machine, which also runs the load generator, on the default network:
+
+| Wallets sign with | Steady throughput | CPU per transaction | Bytes per transaction received |
+|---|---|---|---|
+| ML-DSA-44 | **5,751 tx/s** | 0.22 ms | 2,559 |
+| ML-DSA-65 (default) | **4,724 tx/s** (best block 5,375/s) | 0.29 ms | 3,464 |
+| Batch payments of 100 | 12,500 payments/s | | 107 per payment |
+
+The two cores are the limit in these runs. At 0.29 ms per transaction, a validator with 4 cores has room for 5,000+ tx/s with ML-DSA-65 wallets, though that hasn't been measured. CPU per transaction per validator was 1.32 ms in the first version.
 
 ## Configuration
 
@@ -174,8 +189,8 @@ Results: 2,477 TPS at the default 32 MB blocks (every block full), about 3,700 T
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `maxBlockTxBytes` | 32 MB | Transaction bytes per block (binary size); 1 to 128 MB |
-| `maxTxsPerBlock` | 20,000 | Payments per block (a batch counts once per recipient); 100 to 50,000 |
+| `maxBlockTxBytes` | 80 MB | Transaction bytes per block (binary size); 1 to 128 MB |
+| `maxTxsPerBlock` | 25,000 | Payments per block (a batch counts once per recipient); 100 to 50,000 |
 | `stakingRewardPercent` | 60 | Block reward share for the proposer; the rest goes to the webhost pool |
 | `serviceEpoch`, `serviceGrace` | 900, 90 | Webhost pay period and receipt grace, in blocks |
 | `livenessWindow`, `minSignedPercent`, `downtimeSlashBps`, `jailBlocks` | 100, 50, 10, 600 | Downtime rules |

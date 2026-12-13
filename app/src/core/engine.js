@@ -28,8 +28,9 @@ const {
   markTxVerified,
   txSigJob,
   TX_VERSION,
+  verifySig,
 } = require('./chain');
-const { VerifyPool } = require('./verify-pool');
+const { createVerifier } = require('./verify-pool');
 const { TxRelay } = require('../network/txrelay');
 const { Reporter, checkReport, TrafficBook, REPORT_EVERY_MS } = require('../network/traffic');
 const { hostOf } = require('../p2p/dns-cache');
@@ -40,7 +41,7 @@ const { Mesh } = require('../network/mesh');
 const { NetMesh } = require('../network/net-mesh');
 const { CoverTraffic } = require('../network/cover-traffic');
 const { ispView } = require('../network/isp-view');
-const { Tendermint } = require('../consensus/tendermint');
+const { Tendermint, proposalBytes } = require('../consensus/tendermint');
 const { P2PNode } = require('../p2p/node');
 const { VpnController } = require('../vpn/controller');
 const { VpnServer } = require('../vpn/server');
@@ -55,7 +56,10 @@ const TXPOS = 1 << 20; // index entries pack (height, position) as height * TXPO
 const BLOCK_TX_VIEW = 1000; // transactions shown per block page
 /** Signature size in bytes, whichever encoding the tx uses. */
 const sigBytes = (t) =>
-  !t || typeof t.sig !== 'string' ? 0 : t.v === 2 ? Buffer.from(t.sig, 'base64').length : t.sig.length / 2;
+  !t || typeof t.sig !== 'string' ? 0 : t.v === 2 ? Buffer.byteLength(t.sig, 'base64') : t.sig.length / 2;
+/** The signature parameter set, from a signature's length ('ML-DSA-65', 'ML-DSA-44'), or null. */
+const sigAlgOf = (n) =>
+  n === C.DSA_SIG['ml-dsa-65'] ? 'ML-DSA-65' : n === C.DSA_SIG['ml-dsa-44'] ? 'ML-DSA-44' : null;
 const SNAPSHOT_EVERY = 200;
 // --cover levels: decoy visits (core/cover-traffic), contacts per mesh tick, chaff gap on disguised links
 const COVER_LEVELS = {
@@ -126,10 +130,25 @@ function batchPayment(outputs) {
   const fee = PARAMS.MIN_FEE * Math.ceil(outs.length / PARAMS.BATCH_OUTPUTS_PER_FEE);
   return { data: { outputs: outs }, fee, total: outs.reduce((t, [, a]) => t + a, 0) };
 }
+/** Whether a transaction's own public key hashes to its sender's address (first-use transactions). */
+function keyIsSenders(tx) {
+  try {
+    const enc = tx.v === TX_VERSION ? 'base64' : 'hex';
+    const pub = Buffer.from(tx.pubKey, enc);
+    if (pub.toString(enc) !== tx.pubKey) return false; // the canonical text only, as the checker requires
+    return C.addressFromPub(new Uint8Array(pub.buffer, pub.byteOffset, pub.length)) === tx.from;
+  } catch (_) {
+    return false;
+  }
+}
+
 const toMicro = (umb) => {
   const n = Number(umb);
   if (!Number.isFinite(n) || n <= 0) throw new Error('enter a positive amount');
-  return Math.round(n * DECIMALS);
+  const m = Math.round(n * DECIMALS);
+  if (m < 1) throw new Error('the smallest amount is 0.000001 UMB'); // would round to nothing
+  if (!Number.isSafeInteger(m)) throw new Error('amount too large');
+  return m;
 };
 
 class UmbraEngine extends EventEmitter {
@@ -198,9 +217,12 @@ class UmbraEngine extends EventEmitter {
   }
 
   /* ---------- first run ---------- */
-  setup(password) {
+  /** opts.sig: the wallet's signature parameter set ('ml-dsa-65' by default, or 'ml-dsa-44'). */
+  setup(password, { sig } = {}) {
+    // the app passes { password, sig } as one argument
+    if (password && typeof password === 'object') ({ password, sig } = password);
     if (this.keystore.exists()) throw new Error('already set up');
-    const owner = this.keystore.create(password);
+    const owner = this.keystore.create(password, { sig });
     if (this.mode === 'devnet') this._makeDevnet(owner);
     const st = this.unlock(password);
     if (this.mode === 'devnet') this._previewFaucet();
@@ -261,7 +283,7 @@ class UmbraEngine extends EventEmitter {
   _openChain(genesis) {
     const n = this.opts.network || {};
     const store = new BlockStore(this.dbDir, {
-      keepSignatures: n.keepSignatures ?? this.opts.keepSignatures ?? 2_000,
+      keepSignatures: n.keepSignatures ?? this.opts.keepSignatures ?? 1_000, // 1,000-2,000 blocks keep them (segments of 1,000)
       archive: !!(n.archive || this.opts.archive),
       syncWrites: this.mode === 'devnet',
     });
@@ -375,8 +397,8 @@ class UmbraEngine extends EventEmitter {
 
   _setupNetwork() {
     const n = this.opts.network || {};
-    const threads = n.verifyThreads ?? VerifyPool.defaultThreads();
-    this.verifyPool = threads > 0 ? new VerifyPool(threads) : null;
+    // signature checks: on OpenSSL's thread pool with native crypto, else on worker threads
+    this.verifyPool = createVerifier(n.verifyThreads);
     this.p2p = new P2PNode({
       chainId: this.chainId,
       genesisHash: this.genesis.hash,
@@ -479,13 +501,28 @@ class UmbraEngine extends EventEmitter {
     this.p2p.on('peer-gone', (p, why) => this._log('net', `Peer ${p.id.slice(0, 14)}... disconnected (${why})`));
     this.p2p.on('gossip', (kind, body, from) => {
       if (kind === 'cons') {
-        if (body && body.kind === 'proposal' && body.block && body.block.txIds)
-          this._expand(body.block, from, (block) => this.consensus.handle({ ...body, block }));
-        else this.consensus.handle(body);
+        if (body && body.kind === 'proposal' && body.block && body.block.txIds) {
+          // rebuilding a compact proposal costs a lookup per transaction (25,000 of them in a
+          // full block) and may fetch what's missing: first check it is the expected proposer's
+          if (this._worthExpanding(body))
+            this._expand(body.block, from, (block) => this.consensus.handle({ ...body, block }));
+        } else this.consensus.handle(body);
       } else if (kind === 'tx') this._admit(body);
       else if (kind === 'block') {
-        if (body && body.txIds) this._expand(body, from, (b) => this._onNetworkBlock(b, from));
-        else if (body && Array.isArray(body.txs)) this._onNetworkBlock(body, from);
+        if (body && body.txIds) {
+          // the same for a compact committed block: its commit is checked before it is rebuilt
+          if (body.height === this.chain.height + 1) {
+            try {
+              this.chain.verifyCommit(body);
+            } catch (_) {
+              return;
+            }
+            this._expand(body, from, (b) => this._onNetworkBlock(b, from));
+          } else if (Number.isInteger(body.height) && body.height > this.chain.height + 1) {
+            if (from) from.height = Math.max(from.height || 0, body.height);
+            this._askSync();
+          }
+        } else if (body && Array.isArray(body.txs)) this._onNetworkBlock(body, from);
         else if (body && Number.isInteger(body.height) && body.height > this.chain.height + 1) {
           if (from) from.height = Math.max(from.height || 0, body.height);
           this._askSync();
@@ -741,7 +778,10 @@ class UmbraEngine extends EventEmitter {
     if (!job) return submit(); // malformed or key unknown: the chain gives the exact reason
     const id = tx.id;
     this.checking.set(id, tx); // still counts as "have it" for compact blocks
-    if (tx.pubKey !== undefined && !this.checkingKeys.has(tx.from)) {
+    // a new sender's key, so its next transactions can be checked before this one is in a
+    // block; only a key that is really the sender's (it hashes to the address), or anyone
+    // could plant a wrong one first and get the sender's follow-ups dropped
+    if (tx.pubKey !== undefined && !this.checkingKeys.has(tx.from) && keyIsSenders(tx)) {
       this.checkingKeys.set(tx.from, { key: tx.pubKey, v2: tx.v === TX_VERSION });
       if (this.checkingKeys.size > 50_000) this.checkingKeys.delete(this.checkingKeys.keys().next().value);
     }
@@ -791,6 +831,31 @@ class UmbraEngine extends EventEmitter {
       return { ...msg, block: this._compactBlock(msg.block) };
     return msg;
   }
+  /**
+   * Whether a compact proposal is worth rebuilding: for the height being decided it must
+   * carry the expected proposer's valid signature (the same check consensus makes next, so
+   * it is cached); one or two heights ahead it can't be checked yet, and the cap on waiting
+   * rebuilds bounds what those can cost.
+   */
+  _worthExpanding(m) {
+    const h = this.chain.height + 1;
+    if (!m || !Number.isInteger(m.height) || m.height < h || m.height > h + 2) return false;
+    if (m.height > h) return true;
+    if (!Number.isInteger(m.round) || m.round < 0 || m.round > 10_000) return false;
+    if (m.proposer !== this.chain.expectedProposer(m.round)) return false;
+    const pub = this.chain.validatorPub(m.proposer);
+    if (!pub || typeof m.sig !== 'string' || typeof m.block.hash !== 'string') return false;
+    try {
+      return verifySig(
+        C.fromHex(pub),
+        proposalBytes(this.chainId, m.height, m.round, m.validRound, m.block.hash),
+        C.fromHex(m.sig),
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+
   _expand(cblock, from, done) {
     const ids = cblock.txIds;
     if (
@@ -813,7 +878,7 @@ class UmbraEngine extends EventEmitter {
     if (full) return done(full);
     if (!this.waitingTx) this.waitingTx = new Map();
     const key = cblock.hash + ':' + (from ? from.id : '');
-    if (this.waitingTx.has(key)) return;
+    if (this.waitingTx.has(key) || this.waitingTx.size >= 32) return; // bounded: each holds its ID list
     const missing = ids.filter((id) => !this._findTx(id));
     this.waitingTx.set(key, { build, done, until: Date.now() + 8000 });
     if (!(this.relay && this.relay.request(missing, from)))
@@ -1039,6 +1104,10 @@ class UmbraEngine extends EventEmitter {
       const out = [];
       let size = 0;
       for (let h = from; h <= to; h++) {
+        // the stored record is never bigger than the block's JSON: skip the JSON work (seconds
+        // for a full block) for a block that can't be sent anyway
+        const raw = this.chain.getRaw(h);
+        if (raw && (raw.length > MAX_REPLY_JSON || (size + raw.length > 8 * 1024 * 1024 && out.length))) break;
         const b = this.chain.getBlock(h);
         const n = JSON.stringify(b).length;
         if (n > MAX_REPLY_JSON || (size + n > 8 * 1024 * 1024 && out.length)) break;
@@ -1066,8 +1135,9 @@ class UmbraEngine extends EventEmitter {
       }
       p.send('headers', out);
     } else if (t === 'getproof') {
+      // each key once (asking for one large leaf 64 times must not get it 64 times)
       const keys = Array.isArray(d.keys)
-        ? d.keys.filter((k) => typeof k === 'string' && k.length < 300).slice(0, 64)
+        ? [...new Set(d.keys.filter((k) => typeof k === 'string' && k.length < 300))].slice(0, 64)
         : [];
       const st = this.chain.state;
       p.send('proof', {
@@ -1152,7 +1222,7 @@ class UmbraEngine extends EventEmitter {
     if (this.mode === 'network') this.p2p.gossip('tx', tx);
     this._log(
       'tx',
-      `Submitted ${tx.type} ${tx.id.slice(0, 10)}... (${sigBytes(tx)}-byte ML-DSA signature, ${JSON.stringify(tx).length} bytes in all)`,
+      `Submitted ${tx.type} ${tx.id.slice(0, 10)}... (${sigBytes(tx)}-byte ${sigAlgOf(sigBytes(tx)) || 'ML-DSA'} signature, ${JSON.stringify(tx).length} bytes in all)`,
     );
     return { id: tx.id };
   }
@@ -1640,6 +1710,7 @@ class UmbraEngine extends EventEmitter {
       time: hd.timestamp,
       confirmations: this.chain.height - h + 1,
       sigBytes: sigBytes(t),
+      sigAlg: sigAlgOf(sigBytes(t)),
       bytes: JSON.stringify(t).length,
     };
   }
@@ -1690,4 +1761,15 @@ class UmbraEngine extends EventEmitter {
   }
 }
 
-module.exports = { batchPayment, sigBytes, UmbraEngine, CHAIN_ID, CHAIN_IDS, FAUCET_UMB, DEFAULT_SITES, toMicro, fmt };
+module.exports = {
+  batchPayment,
+  sigBytes,
+  sigAlgOf,
+  UmbraEngine,
+  CHAIN_ID,
+  CHAIN_IDS,
+  FAUCET_UMB,
+  DEFAULT_SITES,
+  toMicro,
+  fmt,
+};

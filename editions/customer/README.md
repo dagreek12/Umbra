@@ -32,6 +32,10 @@ On Linux (.deb) and macOS, the Mesh page has the **System-wide VPN** switch. The
 
 Existing preview wallets aren't affected. Network data is kept in its own folder.
 
+## Signature choice
+
+When the app creates a wallet, the user can tick **Smaller, faster signatures (ML-DSA-44)**. Their transactions are then 27% smaller and quicker for the network to check, at NIST security category 2 instead of 3. Left unticked, the wallet uses ML-DSA-65. The choice is fixed for that wallet. ML-DSA-44 wallets need validators on version 0.5.0 or later.
+
 ## Cover traffic
 
 The Mesh page's **Live cover** switch makes the app load real decoy websites in the background, so a user's own browsing blends in. The intensity runs from **Low** (about 30 visits an hour) through Medium and High to **Spam** (about 1,800 an hour, meant for webhosts, which also meet more random contacts and send more decoy messages on their links). The website's cover meter shows how much of the network's traffic is cover and whether the network as a whole is covered.
@@ -60,7 +64,7 @@ Customers sign a receipt automatically each time a tunnel closes. Webhosts are p
 
 ```bash
 npm install
-npm test     # 23 checks, including the customer edition
+npm test     # 25 checks, including the customer edition
 npm start
 ```
 

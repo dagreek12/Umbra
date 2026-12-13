@@ -28,7 +28,8 @@ const PROTOCOL = 1;
 //   light:    a wallet: wants headers only (no transactions, no consensus votes)
 //   blocks2:  takes catch-up blocks as binary parts (any block size; see core/engine.js)
 //   shape1:   understands padded and chaff frames (see "Link shaping" below)
-const CAPS = ['txrelay2', 'light', 'blocks2', 'shape1'];
+// txin2: this node takes binary transaction frames from any peer, wallets included
+const CAPS = ['txrelay2', 'light', 'blocks2', 'shape1', 'txin2'];
 const floodsTo = (x) => !x.caps || !(x.caps.has('txrelay2') || x.caps.has('light')); // who still gets transaction floods
 const BIN_VPN = 1; // binary frame kinds (first plaintext byte); anything else is JSON
 const BIN_TXS = 2;
@@ -196,7 +197,7 @@ class Peer extends EventEmitter {
     if (frame.length < 17) throw new Error('short frame');
     const iv = Buffer.alloc(12);
     iv.writeBigUInt64BE(this.recvCtr++, 4);
-    const d = nodeCrypto.createDecipheriv('aes-256-gcm', this.recvKey, iv);
+    const d = nodeCrypto.createDecipheriv('aes-256-gcm', this.recvKey, iv, { authTagLength: 16 });
     d.setAuthTag(frame.subarray(frame.length - 16));
     const pt = d.update(frame.subarray(0, frame.length - 16));
     d.final(); // throws unless the tag checks out: nothing below runs on unauthenticated bytes
@@ -225,8 +226,9 @@ class Peer extends EventEmitter {
       return this.node.emit('binary', this, pt.subarray(1));
     }
     if (pt[0] === BIN_TXS) {
-      // a batch of transactions, binary encoded
-      if (!this.caps.has('txrelay2')) throw new Error('unexpected binary frame');
+      // a batch of transactions, binary encoded: from relaying nodes, or from wallets when this
+      // node takes them (txin2)
+      if (!this.caps.has('txrelay2') && !this.node.caps.includes('txin2')) throw new Error('unexpected binary frame');
       this.rate.n++;
       return this.node.emit('txbatch', this, pt.subarray(1));
     }
@@ -438,7 +440,7 @@ class P2PNode extends EventEmitter {
     ws = null,
     publicUrl = null,
     region = null,
-    caps = ['txrelay2', 'blocks2', 'shape1'],
+    caps = ['txrelay2', 'blocks2', 'shape1', 'txin2'],
     relay = true,
     chaffMs = 400,
   }) {
@@ -651,12 +653,16 @@ class P2PNode extends EventEmitter {
     }
   }
 
-  /** Flood a message to the whole network (deduplicated by its exact bytes). */
-  gossip(kind, body) {
+  /**
+   * Flood a message to the whole network (deduplicated by its exact bytes). only(peer): an
+   * extra filter for who gets it from this node.
+   */
+  gossip(kind, body, only = null) {
     const d = { kind, body };
     const pt = Buffer.from(JSON.stringify({ t: 'gossip', d }));
     this._seen(gidOf(pt));
-    this._relayPlain(pt, d, null, this.noFlood.has(kind) ? floodsTo : null);
+    const flood = this.noFlood.has(kind) ? floodsTo : null;
+    this._relayPlain(pt, d, null, only && flood ? (p) => flood(p) && only(p) : only || flood);
   }
 
   sendTo(id, t, d) {

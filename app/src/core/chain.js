@@ -27,7 +27,7 @@ const C = require('./crypto');
 const M = require('./merkle');
 const { Tree } = require('./state-tree');
 const { LayerMap } = require('./layer-map');
-const { encodeTx } = require('./txcodec');
+const { encodeTx, sigBytesOf } = require('./txcodec');
 
 const DECIMALS = 1_000_000; // 1 UMB = 1,000,000 micro-UMB (integers stay < 2^53)
 const UMB = (n) => Math.round(n * DECIMALS);
@@ -41,7 +41,7 @@ const PARAMS = Object.freeze({
   MIN_VALIDATOR_STAKE: UMB(100_000),
   MIN_WEBHOST_STAKE: UMB(100_000),
   UNBONDING_BLOCKS: 30,
-  MAX_TXS_PER_BLOCK: 20_000, // block weight: a batch payment counts once per recipient
+  MAX_TXS_PER_BLOCK: 25_000, // block weight: a batch payment counts once per recipient
   MAX_BATCH_OUTPUTS: 500, // recipients in one batch payment (multi_transfer)
   BATCH_OUTPUTS_PER_FEE: 4, // a batch pays at least MIN_FEE per 4 recipients
   MAX_SITES: 5000,
@@ -69,7 +69,7 @@ const DEFAULT_LIVENESS = Object.freeze({
 const DEFAULT_PARAMS = DEFAULT_LIVENESS;
 // Measured in binary transaction size: about 9,900 transfers, ~2,475/s at one block every
 // 4 s, ~8 MB/s per validator. (Consensus rule: every validator must run the same limit.)
-const MAX_BLOCK_TX_BYTES = 32 * 1024 * 1024;
+const MAX_BLOCK_TX_BYTES = 80 * 1024 * 1024;
 const EARLY_MAX = 5000; // txs held because an earlier nonce from the same sender hasn't arrived yet
 const EARLY_TTL_MS = 60_000;
 
@@ -137,14 +137,15 @@ function txSigJob(tx, knownPub, pendingKey) {
   try {
     if (!tx || typeof tx.id !== 'string' || typeof tx.sig !== 'string' || txId(tx) !== tx.id) return null;
     const v2 = tx.v === TX_VERSION;
+    // the signature's bytes, when the tx came in binary and still matches them (no base64 to undo)
+    const sigBytes = v2 ? sigBytesOf(tx) : null;
+    const base = { from: tx.from, msg: tx.id, sig: tx.sig, v2, sigBytes };
     if (tx.pubKey !== undefined)
-      return typeof tx.pubKey === 'string'
-        ? { kenc: v2 ? 'b64' : 'hex', key: tx.pubKey, own: true, from: tx.from, msg: tx.id, sig: tx.sig, v2 }
-        : null;
+      return typeof tx.pubKey === 'string' ? { kenc: v2 ? 'b64' : 'hex', key: tx.pubKey, own: true, ...base } : null;
     const hex = knownPub(tx.from);
-    if (hex) return { kenc: 'hex', key: hex, own: false, from: tx.from, msg: tx.id, sig: tx.sig, v2 };
+    if (hex) return { kenc: 'hex', key: hex, own: false, ...base };
     const p = pendingKey && pendingKey(tx.from); // the sender's first tx is still being checked
-    if (p) return { kenc: p.v2 ? 'b64' : 'hex', key: p.key, own: true, from: tx.from, msg: tx.id, sig: tx.sig, v2 };
+    if (p) return { kenc: p.v2 ? 'b64' : 'hex', key: p.key, own: true, ...base };
     return null;
   } catch (_) {
     return null;
@@ -198,6 +199,32 @@ const stripSig = (o) => {
   const { sig, hash, id, ...rest } = o;
   return rest;
 };
+/*
+ * The canonical text of a transaction without sig/id/hash, written straight out when it has
+ * only the usual fields: their sorted order is fixed, so no copy, no key sort. Byte-for-byte
+ * what canonical(stripSig(tx)) gives (scripts/selftest compares them on random objects);
+ * anything unusual goes the general way.
+ */
+const TX_KEYS = ['amount', 'chainId', 'data', 'fee', 'from', 'nonce', 'pubKey', 'timestamp', 'to', 'type', 'v'];
+if (TX_KEYS.join() !== [...TX_KEYS].sort().join()) throw new Error('TX_KEYS must be in sorted order');
+const TX_KEY_OK = new Set([...TX_KEYS, 'sig', 'id', 'hash']);
+const TX_KEY_TEXT = TX_KEYS.map((k) => JSON.stringify(k) + ':');
+const ownEnumerable = Object.prototype.propertyIsEnumerable; // exactly the keys Object.keys lists
+function txCanonical(tx) {
+  for (const k of Object.keys(tx)) if (!TX_KEY_OK.has(k)) return canonical(stripSig(tx));
+  let s = '{';
+  let first = true;
+  for (let i = 0; i < TX_KEYS.length; i++) {
+    const k = TX_KEYS[i];
+    if (!ownEnumerable.call(tx, k)) continue;
+    const x = tx[k];
+    if (x === undefined) continue;
+    if (!first) s += ',';
+    first = false;
+    s += TX_KEY_TEXT[i] + canonical(x);
+  }
+  return s + '}';
+}
 // Each transaction object remembers its ID, its key check and whether its signature
 // checked out, so the several checks a transaction goes through don't redo the work.
 // Every cached answer remembers the exact field values it was computed from (compared by
@@ -238,7 +265,7 @@ const txId = (tx) => {
   const c = TX_ID.get(tx);
   if (c && sameFields(tx, c)) return c.id;
   const snap = fieldSnap(tx);
-  const id = C.hashHex(canonical(stripSig(tx)));
+  const id = C.hashHex(txCanonical(tx));
   TX_ID.set(tx, { ks: snap.ks, vs: snap.vs, id });
   return id;
 };
@@ -1078,9 +1105,11 @@ class Chain {
     if (P.stateTree !== undefined && P.stateTree !== 1 && P.stateTree !== 2)
       throw new Error('stateTree must be 1 or 2');
     // Block capacity is a network rule (every validator must use the same), so it lives in
-    // genesis. Defaults: 32 MB of transactions (~9,900 transfers, ~2,475/s at 4 s blocks).
-    // Each validator then needs about 8 MB/s in and out at full load; bigger blocks raise
-    // that in proportion, so the bounds stop a network from asking for the impossible.
+    // genesis. Defaults: 25,000 payments and 80 MB of transactions per block, so 5,000+
+    // transactions a second fit with either signature set at 4 s blocks (about 23,600
+    // ML-DSA-65 transfers or 25,000 ML-DSA-44 ones). At full load each validator then needs
+    // about 20 MB/s in and out; bigger blocks raise that in proportion, so the bounds stop a
+    // network from asking for the impossible.
     this.maxBlockTxBytes = P.maxBlockTxBytes ?? MAX_BLOCK_TX_BYTES;
     this.maxTxsPerBlock = P.maxTxsPerBlock ?? PARAMS.MAX_TXS_PER_BLOCK;
     if (
@@ -1243,9 +1272,12 @@ class Chain {
       }
       return true;
     });
-    // downtime accounting from the (hash-committed) lastCommit
+    // downtime accounting from the (hash-committed) lastCommit. Only signatures that verify
+    // count as signed: checkCommit skips entries that don't, so a proposer could otherwise
+    // list a validator that never signed and spare it from downtime jailing. (The checks are
+    // cached from validating the commit, so this costs a hash per signature.)
     if (block.lastCommit && this.prevVals) {
-      const signed = new Set(block.lastCommit.sigs.map((x) => x.v));
+      const signed = checkCommit(this.prevVals, this.chainId, h - 1, base.lastHash, block.lastCommit);
       for (const a of this.prevVals.stakes.keys())
         if (!signed.has(a) && !s.jailed.has(a)) s.missed.set(a, (s.missed.get(a) || 0) + 1);
     }
@@ -1678,6 +1710,8 @@ module.exports = {
   markTxVerified,
   txSigInputs,
   txSigJob,
+  txCanonical,
+  stripSig,
   decodeBin,
   TX_VERSION,
   MAX_BLOCK_TX_BYTES,
