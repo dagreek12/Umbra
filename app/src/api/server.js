@@ -6,6 +6,7 @@
  *   GET /api/blocks?limit=20&before=<height>
  *   GET /api/block/<height>
  *   GET /api/validators
+ *   GET /api/checkpoint          newest height:hash other nodes can start from (state sync)
  *   GET /api/traffic             bandwidth by country and between countries, from node reports (for the map)
  *   GET /api/address/<umb1...>   balance, stake, vesting, roles, recent transactions
  *   GET /api/tx/<id>
@@ -37,6 +38,7 @@ function route(engine, url) {
     return b ? [200, b] : [404, { error: 'no such block' }];
   }
   if (url.pathname === '/api/validators') return [200, engine.publicValidators()];
+  if (url.pathname === '/api/checkpoint') return [200, engine.checkpoint()];
   if (url.pathname === '/api/traffic') {
     const t = engine.publicTraffic();
     return t ? [200, t] : [404, { error: 'traffic reports need a network node' }];

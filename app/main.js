@@ -5,7 +5,7 @@ if (!process.env.UV_THREADPOOL_SIZE)
   process.env.UV_THREADPOOL_SIZE = String(
     Math.max(2, Math.min(64, (require('os').availableParallelism?.() ?? require('os').cpus().length) - 1)),
   );
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
 const os = require('os');
 const { execFile } = require('child_process');
 const path = require('path');
@@ -67,6 +67,39 @@ const METHODS = [
   'vpnDisable',
   'vpnInstallHelper',
   'ispView',
+  // 0.6.0: receiving privately, contacts, shared accounts, recovery phrase, upgrades, updates
+  'restore',
+  'receiveAddresses',
+  'newReceiveAddress',
+  'paymentRequest',
+  'readRequest',
+  'payRequest',
+  'sendFrom',
+  'sweep',
+  'notes',
+  'findUsedAddresses',
+  'contacts',
+  'saveContact',
+  'removeContact',
+  'sharedAccounts',
+  'sharedCreate',
+  'sharedPropose',
+  'sharedProposeMembers',
+  'sharedApprove',
+  'sharedCancel',
+  'sharedFollow',
+  'sharedUnfollow',
+  'recoveryPhrase',
+  'upgrades',
+  'checkForUpdate',
+  'verifyDownload',
+  // private payments (experimental; core/shielded-wallet.js)
+  'shieldedOverview',
+  'shield',
+  'sendShielded',
+  'unshield',
+  'combineShielded',
+  'rescanShielded',
 ];
 
 // Files for the VPN helper live outside the app archive so a root installer can read them.
@@ -179,9 +212,20 @@ app.whenReady().then(async () => {
     if (!METHODS.includes(method)) return { ok: false, error: 'unknown method' };
     if (initError) return { ok: false, error: initError };
     try {
-      if (method !== 'status' && method !== 'setup' && method !== 'unlock' && !engine.running)
+      if (method !== 'status' && method !== 'setup' && method !== 'restore' && method !== 'unlock' && !engine.running)
         throw new Error('wallet locked');
       if (method === 'vpnInstallHelper') return { ok: true, data: await installVpnHelper() };
+      if (method === 'verifyDownload') {
+        // the person picks the file here; the page never supplies a path
+        const pick = await dialog.showOpenDialog(win, {
+          title: 'Choose the Umbra installer you downloaded',
+          properties: ['openFile'],
+        });
+        if (pick.canceled || !pick.filePaths.length) return { ok: true, data: { cancelled: true } };
+        const file = pick.filePaths[0];
+        const r = require('./src/core/updates').verifyDownload(file, path.basename(file));
+        return { ok: true, data: { ...r, name: path.basename(file) } };
+      }
       return { ok: true, data: await engine[method](args || {}) };
     } catch (err) {
       return { ok: false, error: err.message };

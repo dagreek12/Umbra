@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * Binary form of a block, used by the block store and for catch-up between nodes.
@@ -74,6 +75,10 @@ function readPrefix(buf) {
 /**
  * The block in a record. txId(tx) computes a transaction's ID (core/chain.js); it is set
  * on every transaction, as on blocks kept as JSON. maxTxs bounds the work for untrusted input.
+ */
+/**
+ * @param {Buffer} buf
+ * @param {{txId?: (tx: object) => string, maxTxs?: number}} [opts]
  */
 function decodeBlock(buf, { txId, maxTxs = 200_000 } = {}) {
   if (!buf || !buf.length) throw new Error('empty block record');

@@ -98,14 +98,27 @@ Every transaction is executed **once per node per block**. It is checked against
 | File | Responsibility |
 |---|---|
 | `src/core/crypto.js` | Crypto provider: native OpenSSL ML-DSA-65 and ML-DSA-44 (chosen by key length) and ML-KEM-768, with a noble fallback; SHA3 (one-shot), HKDF, AES-GCM, scrypt keystores. |
-| `src/core/chain.js` | The ledger: genesis, `applyTx` (every transaction rule), block building and validation, commits, the mempool and its pending state. |
+| `src/core/chain.js` | The rules: genesis, `applyTx` (every transaction rule), block building and validation, commits, the mempool and its pending state. |
+| `src/core/state.js`, `params.js`, `canonical.js` | The ledger's state with its Merkle tree, membership and absence proofs; the protocol's fixed numbers; deterministic JSON. |
+| `src/core/explorer.js` | The public API's views and the explorer index (methods of the full-node engine). |
+| `src/core/upgrades.js` | Network upgrades without a flag day: block signals, lock-in at 80% of a window, activation a day later, status. |
+| `src/core/shared.js` | Shared (m-of-n) accounts: create, propose, approve, cancel; built from ordinary single-signature transactions. |
+| `src/core/shielded.js`, `shielded-wallet.js` | Private payments (experimental): the chain's rules around the proof (payment sizes, rings, nullifiers, the pool's turnstile, the running hash over payment records); the wallet side, shared by every kind of wallet (private addresses, encrypted notes, finding, choosing, spending and combining notes). |
+| `src/core/shielded-node.js`, `src/storage/notelog.js` | What a full node adds: a store of the records of private payments, rebuilt from blocks when needed, read by its own wallet and sent to light wallets with proofs. |
+| `src/light/shielded.js` | Private payments in a light wallet: it reads those records from nodes, checks them against the state tree, and builds rings only from what it verified. |
+| `src/zk/` | The zero-knowledge proof system behind private payments, from hash functions only: `proof.js` (VOLE-in-the-head with a QuickSilver check), `transfer.js` (a payment as constraints), `gf128.js`, `keccak.js` and `keccak-wasm.js` (field arithmetic; Keccak on lanes, bits and field elements, with a WebAssembly version for runtimes without SHA-3), `pool.js` and `worker.js` (proofs on worker threads). [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md) is the specification. |
+| `src/core/amount.js` | UMB and micro-UMB amounts, batch payment checks. |
+| `src/core/wallet.js`, `wallet-tools.js` | The encrypted keystore (create, restore); the wallet features both engines share: receive addresses, payment requests, notes, contacts, shared accounts, recovery phrase. |
+| `src/core/phrase.js`, `bip39-english.js`, `hd.js` | 24-word recovery phrase (BIP-39 encoding, word list checked by its hash); receive and note keys derived from the seed with HKDF. |
+| `src/core/memo.js`, `payreq.js`, `qr.js` | Private notes (ML-KEM-768 + AES-256-GCM, fixed size), `umbra:` payment requests, a QR code encoder (checked against ZXing by `tools/qr-check.py`). |
+| `src/core/release.js`, `release-keys.js`, `updates.js` | Signed release manifests (ML-DSA-65), the release keys this build trusts, on-request update checks. |
 | `src/core/layer-map.js` | Copy-on-write maps behind the state: a block runs on an O(1) fork, and committing merges O(changes). |
 | `src/core/state-tree.js`, `merkle.js` | The incremental state tree (65,536 buckets): roots cost per change, not per account. Merkle proofs for light wallets. |
 | `src/core/txcodec.js` | Binary form of a transaction (about 30% smaller than JSON; 28 bytes per batch recipient). Exact round trip, or JSON. Each transaction is encoded at most once per node; bytes received from a peer are reused as its encoding when they are exact. |
 | `src/core/verify-pool.js`, `verify-worker.js`, `sig-check.js` | Signature checks off the main thread: on OpenSSL's own thread pool with native crypto (no copies, about 2 µs of main-thread time each), on worker threads otherwise. Results in order; refusal rather than inline checks when overloaded. |
 | `src/core/engine.js` | `UmbraEngine`, a full node: wires the chain, consensus, store, P2P, relay, mesh, VPN, API and explorer together; sync. |
 | `src/consensus/tendermint.js` | BFT consensus (propose, prevote, precommit, rounds, locking), with double-sign evidence. |
-| `src/storage/blockstore.js`, `blockcodec.js` | Segmented block database: binary records with the header first, a byte-bounded cache, durability off the main thread, and signature pruning. |
+| `src/storage/blockstore.js`, `blockcodec.js` | Segmented block database: binary records with the header first, a byte-bounded cache, durability off the main thread, signature and body pruning, and starting from a checkpoint. |
 | `src/p2p/node.js` | Post-quantum handshake (ML-KEM + ML-DSA), AES-GCM frames, gossip, capabilities, link shaping, rate and memory limits. |
 | `src/p2p/ws.js` | WebSocket transport for links that hide inside HTTPS behind Apache2. Uses browser-ordered TLS with X25519MLKEM768. |
 | `src/network/txrelay.js` | Announce-then-fetch relay: each node downloads each transaction about once. |
@@ -114,9 +127,9 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/network/traffic.js` | Signed per-minute traffic and cover reports behind the website's map and cover meter. |
 | `src/light/` | Light client (headers by commit, balances by Merkle proof) and `LightEngine` for customers. |
 | `src/vpn/` | The system-wide VPN: WireGuard keys, the client controller and helper, and the webhost server. |
-| `src/api/server.js` | Read-only public API for the website; each answer is reused for a second within a block. |
-| `scripts/` | `node.js`, `wallet.js`, key and genesis tools, the VPN helper and the four test suites. |
-| `tools/` | `loadtest.js` (real network, real crypto) and `bench.js`. |
+| `src/api/server.js`, `metrics.js` | Read-only public API for the website (each answer reused for a second within a block); local Prometheus metrics for operators. |
+| `scripts/` | `node.js`, `wallet.js`, key, genesis and release tools, state sync (`lib/state-sync.js`), the VPN helper and the test suites. |
+| `tools/` | `loadtest.js` (local or `--remote` network, real crypto), `fuzz.js`, `bench.js`, the QR check. |
 
 ## Data formats
 
@@ -183,7 +196,7 @@ The two cores are the limit in these runs. At 0.29 ms per transaction, a validat
 
 ## Configuration
 
-**Node flags** (`node scripts/node.js --help`): `--data`, `--genesis`, `--port`, `--host`, `--seeds`, `--block-ms`, `--verify-threads`, `--cover off|low|medium|high|spam`, `--keep-signatures`, `--archive`, `--region`, `--api-port`, `--api-host`, `--ws-listen`, `--ws-path`, `--public-url`, `--vpn-server`, `--create-wallet`, `--passphrase-file`.
+**Node flags** (`node scripts/node.js --help`): `--data`, `--genesis`, `--port`, `--host`, `--seeds`, `--block-ms`, `--verify-threads`, `--cover off|low|medium|high|spam`, `--keep-signatures`, `--archive`, `--prune-bodies`, `--state-sync`, `--no-signal`, `--metrics-port`, `--region`, `--api-port`, `--api-host`, `--ws-listen`, `--ws-path`, `--public-url`, `--vpn-server`, `--create-wallet`, `--passphrase-file`.
 
 **Genesis parameters** (`genesis.params`). These are network rules, so every validator uses the same values:
 
@@ -195,12 +208,15 @@ The two cores are the limit in these runs. At 0.29 ms per transaction, a validat
 | `serviceEpoch`, `serviceGrace` | 900, 90 | Webhost pay period and receipt grace, in blocks |
 | `livenessWindow`, `minSignedPercent`, `downtimeSlashBps`, `jailBlocks` | 100, 50, 10, 600 | Downtime rules |
 | `stateTree` | 2 | Incremental state tree (new networks) |
+| `features` | all (new networks) | Upgrades on from block 0: `pay-holders`, `shared-accounts`, `memos` |
+| `upgradeWindow`, `upgradeThreshold`, `upgradeDelay` | 1,000, 80, 21,600 | Upgrade signalling: window in blocks, percent of a window to lock in, blocks until activation |
 
 ## Where data lives
 
 Everything is in the app's data folder, or in `--data` for a server:
 
-* `founder.keystore.json`: your wallet key, encrypted with your passphrase (scrypt + AES-256-GCM). Back it up together with the passphrase; neither can be recovered.
+* `founder.keystore.json`: your wallet key, encrypted with your passphrase (scrypt + AES-256-GCM). Back it up together with the passphrase, or write down the 24-word recovery phrase (Security > Recovery phrase, or `wallet.js phrase`), which restores the wallet with a new passphrase.
+* `wallet-meta.json`: receive-address labels, contacts and followed shared accounts, encrypted with a key derived from the wallet seed.
 * `node-key.json`: the node's P2P identity.
 * `db/blocks/`, `db/snapshots/`: the block database and state snapshots.
 * `devnet-validators.json` (devnet only): the local preview network, including its simulated validators' keys. Never reuse those keys on a real network.
@@ -209,7 +225,10 @@ Everything is in the app's data folder, or in `--data` for a server:
 
 ```bash
 node scripts/selftest.js      # single process: ledger, storage, pruning, batches, layers, wallet
-node scripts/nettest.js       # real nodes on localhost: consensus, sync, light wallet, shaping, VPN, API
+node scripts/featuretest.js   # upgrades, shared accounts, notes, phrase, requests, QR, state sync, releases
+node scripts/zktest.js        # private payments: the proof system from the field up, chain rules, wallets, light wallets (3 minutes; --quick: 2)
+node tools/fuzz.js --seconds 60   # mutated input against every decoder and the transaction rules
+node scripts/nettest.js       # real nodes on localhost: consensus, sync, private payments, light wallet, CLI wallet, shaping, VPN, API
 node scripts/vpntest.js       # CLI wallet VPN through Apache2-style HTTPS webhosts
 node scripts/traffictest.js   # traffic and cover reports
 node scripts/interoptest.js   # native and noble crypto agree (needs npm install)
@@ -217,10 +236,11 @@ UMBRA_TEST_CRYPTO=1 node scripts/selftest.js   # fast stand-in crypto while deve
 ```
 
 * **Load and profile:** `node tools/loadtest.js --help` covers the options (`--validators`, `--rate`, `--batch`, `--block-mb`, `--profile`). `--profile` writes a CPU profile of a validator.
+* **Type checking:** files that start with `// @ts-check` are checked by the TypeScript compiler (`npx tsc -p tsconfig.json`, in CI). Add the line to a file once its JSDoc types are right; 26 modules have it so far (all of `src/zk` among them), `chain.js` and `engine.js` not yet.
 * **Formatting:** Prettier with `.prettierrc.json` (120 columns, single quotes). Run `npx prettier --write "src/**/*.js" "scripts/**/*.js" "tools/**/*.js"`.
 * **Conventions:**
   * Every rule a block must follow lives in `chain.js`.
-  * Anything changing what a valid block is counts as a consensus change. Note it in LAUNCH.md, because every validator must upgrade together.
+  * Anything changing what a valid block is counts as a consensus change. Put it behind a new feature in `upgrades.js` (a new bit, never a reused one) so it switches on by signalling, and note it in LAUNCH.md.
   * New wire features go behind a handshake capability (`CAPS` in `p2p/node.js`), so old and new nodes keep working together.
 
 ## What this build is and isn't
@@ -232,10 +252,16 @@ UMBRA_TEST_CRYPTO=1 node scripts/selftest.js   # fast stand-in crypto while deve
   * the system-wide VPN on Linux and macOS;
   * Apache2 webhosts with link shaping;
   * cover traffic;
-  * the public API.
+  * the public API;
+  * network upgrades, shared accounts, recovery phrases, receive addresses and private notes;
+  * state sync from a checkpoint and body pruning.
+* **Real, tested, and experimental:**
+  * private payments: sender, recipient and amount hidden behind a zero-knowledge proof built from SHA-3 only. They work in the app as a full node, in the app as a light wallet, and in the command-line wallet; a payment spends up to eight notes at once and combines more by itself. The design follows published work (VOLE-in-the-head, QuickSilver), but the implementation is new and unaudited, so the feature is off unless a network's genesis or its validators switch it on. See [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md).
 * **Still before mainnet:**
   * the Windows VPN helper;
-  * an independent security audit;
+  * an independent security audit (start from [AUDIT.md](AUDIT.md));
+  * code-signing certificates and the release key (see "Signed installers and releases" in LAUNCH.md);
+  * load measurements on separate machines (`tools/loadtest.js --remote`);
   * the items marked "you" in [MAINNET.md](MAINNET.md).
 
 **Safety scope.**

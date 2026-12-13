@@ -18,6 +18,11 @@
  *   "sites": ["https://www.wikipedia.org", ...],  // optional; defaults to the built-in list
  *   "founderLock": { "amountUmb": 60000000, "vestingBlocks": 7884000 },  // optional linear vesting
  *   "params": { "livenessWindow": 100, "minSignedPercent": 50, "downtimeSlashBps": 10, "jailBlocks": 600 }  // optional
+ *   "params.features": network upgrades on from block 0. A new network gets every upgrade this
+ *                      release knows (pay-holders, shared-accounts, memos) unless the ceremony
+ *                      lists its own (an empty list: all of them by signalling later).
+ *                      Experimental upgrades (shielded: private payments) are never on by
+ *                      default: a ceremony that wants one lists it here by name
  * }
  * Validator stakes must add up to 40,000,000 UMB; leave stakeUmb out to split equally.
  * Everyone then runs from the identical genesis.json - compare the printed hash.
@@ -68,7 +73,13 @@ const { args, die } = require('./lib/cli');
     sites: cfg.sites || DEFAULT_SITES,
     // block capacity is written into genesis, so the network keeps it whatever a later
     // version's defaults are (the ceremony's params can still set it)
-    params: { maxBlockTxBytes: MAX_BLOCK_TX_BYTES, maxTxsPerBlock: PARAMS.MAX_TXS_PER_BLOCK, ...(cfg.params || {}) },
+    params: {
+      maxBlockTxBytes: MAX_BLOCK_TX_BYTES,
+      maxTxsPerBlock: PARAMS.MAX_TXS_PER_BLOCK,
+      // a new network starts with every upgrade on, except experimental ones
+      features: require('../src/core/upgrades').standardFeatures(),
+      ...(cfg.params || {}),
+    },
     founderLock: cfg.founderLock
       ? {
           amount: Math.round(cfg.founderLock.amountUmb * DECIMALS),
@@ -88,6 +99,9 @@ const { args, die } = require('./lib/cli');
     console.log(
       `founder lock: ${(genesis.founderLock.amount / DECIMALS).toLocaleString('en-US')} UMB vesting linearly over ${genesis.founderLock.endHeight.toLocaleString('en-US')} blocks`,
     );
+  console.log(
+    `upgrades on from block 0: ${(genesis.params.features || []).join(', ') || 'none (they switch on by validator signalling)'}`,
+  );
   console.log(
     `block limits: ${genesis.params.maxTxsPerBlock.toLocaleString('en-US')} payments, ${(genesis.params.maxBlockTxBytes / 1048576).toLocaleString('en-US')} MB of transactions`,
   );

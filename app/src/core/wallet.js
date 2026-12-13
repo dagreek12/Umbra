@@ -49,15 +49,28 @@ class Keystore {
   publicInfo() {
     if (!this.exists()) return null;
     const j = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-    return { address: j.address, publicKey: j.publicKey, alg: j.alg, created: j.created };
+    return { address: j.address, publicKey: j.publicKey, alg: j.alg, created: j.created, restored: !!j.restored };
   }
 
   /** opts.sig: the signature parameter set for this wallet ('ml-dsa-65' by default, or 'ml-dsa-44'). */
   create(password, { sig } = {}) {
+    return this._write(password, newKeypair({ sig }));
+  }
+
+  /**
+   * A wallet re-made from its recovery phrase (core/phrase.js): the same key and address,
+   * a new passphrase. The webhost key-exchange key is new (it isn't derived from the phrase;
+   * a webhost re-registers to publish it).
+   */
+  restore(password, seed, sig = 'ml-dsa-65') {
+    const kp = C.provider().dsa.fromSeed(sig, seed);
+    return this._write(password, { address: C.addressFromPub(kp.publicKey), ...kp }, { restored: true });
+  }
+
+  _write(password, kp, { restored = false } = {}) {
     if (this.exists()) throw new Error('keystore already exists');
     if (typeof password !== 'string' || password.length < 10)
       throw new Error('passphrase must be at least 10 characters');
-    const kp = newKeypair({ sig });
     const kem = C.provider().kem.keygen(); // used if the owner runs a webhost
     kp.kemPublicKey = kem.publicKey;
     kp.kemSecretKey = kem.secretKey;
@@ -69,6 +82,8 @@ class Keystore {
       publicKey: C.toHex(kp.publicKey),
       kemPublicKey: C.toHex(kem.publicKey),
       created: new Date().toISOString(),
+      // these keys existed before this file: a wallet looking for private notes can't skip the past
+      ...(restored ? { restored: true } : {}),
       crypto: C.encryptWithPassword(password, kp.secretKey),
       kemCrypto: C.encryptWithPassword(password, kem.secretKey),
     };

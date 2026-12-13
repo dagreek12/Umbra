@@ -10,6 +10,16 @@
  *                          [--sig ml-dsa-44]   senders' wallets use ML-DSA-44 (default ML-DSA-65)
  *                          [--json]        submit as older wallets do (JSON gossip, not binary frames)
  *
+ *   node tools/loadtest.js --remote --genesis genesis.json --seeds a.example:7447,b.example:7447
+ *                          --api https://a.example/api-base,http://10.0.0.2:8080 --funder <wallet folder>
+ *                          [--passphrase-file <f>] [--senders 200] [--per 25] [--rate <tx/s>] [--sig ml-dsa-44]
+ *
+ * --remote drives a network that is already running on real machines (a testnet: never
+ * mainnet). The funder wallet (a folder with founder.keystore.json) pays the test senders;
+ * each node in --api must serve the public API (node.js --api-port). Node CPU isn't
+ * visible from here: read it from each node's --metrics-port (see LAUNCH.md, "Measuring
+ * on real machines").
+ *
  * Starts the validators as separate processes (scripts/node.js), funds the senders from
  * the founder, then floods pre-signed transfers into the network from a separate
  * gossip-only peer (like many wallets would) and measures:
@@ -60,6 +70,42 @@ function cpuOf(pid) {
   const P = await C.init();
   console.log(`crypto: ${P.name} | ${P.sigAlg}`);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-load-'));
+  if (args.remote) return remoteSetup(tmp);
+  return localRun(tmp, P);
+})().catch((e) => {
+  console.error('FAILED:', e.message);
+  process.exit(1);
+});
+
+/** --remote: connect to a running network instead of starting one. */
+async function remoteSetup(tmp) {
+  const list = (x) =>
+    String(x || '')
+      .split(',')
+      .map((v) => v.trim())
+      .filter(Boolean);
+  if (!args.genesis || !args.seeds || !args.api || !args.funder)
+    throw new Error('--remote needs --genesis <file> --seeds <host:port,...> --api <url,...> --funder <wallet folder>');
+  const genesis = JSON.parse(fs.readFileSync(String(args.genesis), 'utf8'));
+  if (/^umbra-1$|main/i.test(genesis.chainId) && !args['i-know-this-is-not-mainnet'])
+    throw new Error(`refusing to load-test "${genesis.chainId}": use a test network`);
+  const pass = args['passphrase-file']
+    ? fs.readFileSync(String(args['passphrase-file']), 'utf8').replace(/\r?\n$/, '')
+    : process.env.UMBRA_PASSPHRASE;
+  if (!pass) throw new Error('give the funder wallet passphrase with --passphrase-file or UMBRA_PASSPHRASE');
+  const founder = new Keystore(path.resolve(String(args.funder))).unlock(pass);
+  return run({
+    tmp,
+    genesis,
+    founder,
+    seeds: list(args.seeds),
+    apis: list(args.api).map((u) => u.replace(/\/$/, '')),
+    procs: [],
+    P: C.provider(),
+  });
+}
+
+async function localRun(tmp, P) {
   const PASS = 'load test passphrase 1';
   fs.writeFileSync(path.join(tmp, 'pass'), PASS + '\n');
   const ops = [];
@@ -137,20 +183,42 @@ function cpuOf(pid) {
     } catch (_) {}
   }
 
+  return run({
+    tmp,
+    genesis,
+    founder: ops[0].kp,
+    seeds: ops.map((_, j) => `127.0.0.1:${BASE + j}`),
+    apis: ops.map((_, i) => `http://127.0.0.1:${BASE + 100 + i}`),
+    procs,
+    P,
+  });
+}
+
+/** Fund the senders, offer the load, measure. */
+async function run({ tmp, genesis, founder, seeds, apis, procs, P }) {
+  const V = apis.length;
+  const ops = apis; // one entry per node whose API is read
+  const api = (i, p) => fetch(`${apis[i]}${p}`).then((r) => r.json());
+  const status = (i) => api(i, '/api/status');
+  const stop = () =>
+    procs.forEach((p) => {
+      try {
+        p.kill();
+      } catch (_) {}
+    });
   // a gossip-only peer, like a wallet would use
   const client = new P2PNode({
     chainId: genesis.chainId,
     genesisHash: genesis.hash,
     identity: newKeypair(),
     listen: false,
-    seeds: ops.map((_, j) => `127.0.0.1:${BASE + j}`),
-    maxPeers: V,
+    seeds,
+    maxPeers: Math.max(V, seeds.length),
     caps: ['light'],
   });
   await client.start();
-  for (let k = 0; k < 60 && client.peers.size < V; k++) await sleep(250);
+  for (let k = 0; k < 60 && client.peers.size < Math.min(V, seeds.length); k++) await sleep(250);
 
-  const founder = ops[0].kp;
   // --sig ml-dsa-44: the senders' wallets use the smaller parameter set
   const SIG = args.sig && args.sig !== true ? String(args.sig).toLowerCase() : 'ml-dsa-65';
   const senders = Array.from({ length: SENDERS }, () => newKeypair({ sig: SIG }));
@@ -189,7 +257,7 @@ function cpuOf(pid) {
 
   // fund the senders through a two-level tree: founder -> distributors -> senders, at most
   // 60 transactions per account per block (the pending limit is 64)
-  let fnonce = 0;
+  let fnonce = (await api(0, `/api/address/${founder.address}`).catch(() => ({ nonce: 0 }))).nonce || 0;
   const fee = PARAMS.MIN_FEE;
   const funded = async (list) => {
     for (let w = 0; w < 240; w++) {
@@ -240,7 +308,9 @@ function cpuOf(pid) {
     );
     await funded(groups.map((g) => g[g.length - 1]));
   }
-  console.log(`network up: ${V} validators, ${SENDERS} funded senders; block every ${BLOCK_MS} ms`);
+  console.log(
+    `network up: ${V} node API(s), ${SENDERS} funded senders${procs.length ? `; block every ${BLOCK_MS} ms` : ''}`,
+  );
 
   const parts = await signing; // parts[w][n] = worker w's transactions with nonce n+1
   const load = [];
@@ -263,14 +333,14 @@ function cpuOf(pid) {
       genesisHash: genesis.hash,
       identity: newKeypair(),
       listen: false,
-      seeds: ops.map((_, j) => `127.0.0.1:${BASE + j}`),
-      maxPeers: V,
+      seeds,
+      maxPeers: Math.max(V, seeds.length),
       caps: ['light'],
     });
     await cl.start();
     wallets.push(cl);
   }
-  for (let k = 0; k < 80 && wallets.some((cl) => cl.peers.size < V); k++) await sleep(250);
+  for (let k = 0; k < 80 && wallets.some((cl) => cl.peers.size < Math.min(V, seeds.length)); k++) await sleep(250);
   const entries = wallets.map((cl) => [...cl.peers.values()]);
 
   const before = await Promise.all(ops.map((_, i) => status(i)));
@@ -371,7 +441,7 @@ function cpuOf(pid) {
       : null,
     bytesReceivedPerTxPerNode: Math.round(rx.reduce((a, b) => a + b, 0) / V),
     txJsonBytes: Math.round(bytesPerTx),
-    cpuMsPerTxPerNode: +(cpu.reduce((a, b) => a + b, 0) / V).toFixed(2),
+    cpuMsPerTxPerNode: procs.length ? +(cpu.reduce((a, b) => a + b, 0) / V).toFixed(2) : null, // remote: see each node's metrics
     loadGeneratorCpuMsPerTx: +(
       (process.cpuUsage(genCpu0).user + process.cpuUsage(genCpu0).system) /
       1000 /
@@ -396,7 +466,4 @@ function cpuOf(pid) {
   }
   stop();
   setTimeout(() => process.exit(0), 300);
-})().catch((e) => {
-  console.error('FAILED:', e.message);
-  process.exit(1);
-});
+}

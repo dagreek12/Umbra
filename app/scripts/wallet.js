@@ -2,8 +2,9 @@
 'use strict';
 /*
  * Umbra command-line wallet: everything the app's wallet does, without a display.
- * It is a light wallet (verified headers + Merkle proofs), uses the same
- * network.json / genesis.json and, by default, the same wallet folder as the app.
+ * It is a light wallet (verified headers + Merkle proofs; for private payments, records
+ * checked against the chain's state), uses the same network.json / genesis.json and, by
+ * default, the same wallet folder as the app.
  *
  *   node scripts/wallet.js <command> [options]
  *
@@ -11,6 +12,11 @@
  *   create [--sig ml-dsa-44]       make a new wallet (asks for a passphrase). Signatures are ML-DSA-65
  *                                  by default; ML-DSA-44 makes every transaction 27% smaller and
  *                                  faster for the network to check (NIST security category 2 instead of 3)
+ *   restore                        re-make a wallet from its 24-word recovery phrase (asks for the words
+ *                                  and a new passphrase; --phrase-file <f> or UMBRA_PHRASE for scripts;
+ *                                  --sig ml-dsa-44 only if asked)
+ *   phrase                         show this wallet's 24-word recovery phrase (write it on paper; anyone
+ *                                  with it has the wallet)
  *   address                        show this wallet's address
  *   balance                        balance, stake, validator/webhost status (alias: status)
  *   send <address> <amount>        send UMB
@@ -35,6 +41,57 @@
  *   webhosts                       list webhosts, which offer a VPN and which hide behind HTTPS
  *   watch                          stay connected and print activity until Ctrl+C
  *
+ * Receiving privately
+ *   receive [--amount <n>] [--label <text>] [--light-terminal]
+ *                                  a fresh address for one payer, as a payment request and a QR code.
+ *                                  Payers can't see each other's payments or the rest of your wallet.
+ *   request [<index>] [--amount <n>] [--label <text>]   the request for an existing address (0 = main)
+ *   addresses [--find]             every address of this wallet with its balance; --find looks for used
+ *                                  receive addresses (after a restore), 20 past the last one found
+ *   pay <request> [--amount <n>] [--note <text>] [--from <index>]
+ *                                  pay an umbra: payment request; --note is encrypted so only the
+ *                                  recipient can read it (needs the "memos" upgrade on the network)
+ *   send-from <index> <address> <amount>   send from one of your receive addresses
+ *   sweep <index>                  move a receive address's coins to the main account (this links the two
+ *                                  addresses in public; leave them apart for privacy)
+ *
+ * Private payments (experimental; the network must have switched them on, see "upgrades")
+ *   private [--rescan]             your private address (uz1...), private balance and notes. Reads the
+ *                                  private payments made since last time first, checking each against
+ *                                  the chain. --rescan looks through all of them again
+ *   shield <amount> [--to <uz1... address>] [--note <text>]
+ *                                  move coins from your public balance into a private note: your own,
+ *                                  or someone's private address. This step and its amount are public;
+ *                                  what happens to the note afterwards is not
+ *   send-private <uz1... address> <amount> [--note <text>]
+ *                                  pay from your private balance. The ledger shows no sender, no
+ *                                  recipient and no amount; only the recipient can read --note.
+ *                                  Spends up to 8 of your notes at once and combines more by itself
+ *   unshield <amount> [--to <umb1... address>]
+ *                                  move coins from your private balance to a public address (yours
+ *                                  unless --to is given). The amount and that address are public
+ *   combine                        merge up to eight of your smallest private notes into one
+ *                                  Fees: 0.1 UMB for a payment that spends up to 2 notes, 0.175 up to
+ *                                  4, 0.325 up to 8. Making the proof takes this computer 1-4 seconds
+ *
+ * Address book (stored encrypted with the wallet)
+ *   contacts                       list contacts
+ *   contact-add <name> <address or payment request> [--note <text>]
+ *   contact-remove <address>
+ *
+ * Shared accounts (needs the "shared-accounts" upgrade on the network)
+ *   shared-create --members <a,b,c> --need <n> [--amount <n>]
+ *                                  an account that pays out only when n of its members approve
+ *   shared [<account>]             show followed shared accounts (or one), with open proposals
+ *   shared-follow <account>        watch a shared account you are a member of
+ *   shared-propose <account> <to> <amount>       propose a payment (counts as your approval)
+ *   shared-members <account> --members <a,b,c> --need <n>   propose new members / approval count
+ *   shared-approve <account> <id>  approve proposal <id>; it runs when enough members have approved
+ *   shared-cancel <account> <id>   withdraw your own proposal
+ *
+ * Network
+ *   upgrades                       network upgrades active on the network (verified by proof)
+ *
  * Options
  *   --network <file>     network settings (default: ./network.json, then next to the wallet, then the app's)
  *   --seed <a,b,…>       extra entrances to connect to (host:port or wss://domain/secret), comma-separated
@@ -49,7 +106,7 @@ const path = require('path');
 const C = require('../src/core/crypto');
 const { Keystore } = require('../src/core/wallet');
 const { ADDR_RE } = require('../src/core/chain');
-const { args, passphrase, die } = require('./lib/cli');
+const { args, passphrase, secretLine, die } = require('./lib/cli');
 
 const a = args();
 const cmd = a._[0];
@@ -128,10 +185,110 @@ async function waitFor(fn, ms, what) {
       { address: kp.address, keystore: ks.file, sig },
     );
   }
+  if (cmd === 'restore') {
+    if (ks.exists()) die(`a wallet already exists in ${dataDir}; move it aside first or use --data <new folder>`);
+    const { fromPhrase, chooseAlg } = require('../src/core/phrase');
+    let parsed;
+    try {
+      parsed = fromPhrase(
+        await secretLine(a, 'Recovery phrase (24 words, not shown): ', 'phrase-file', 'UMBRA_PHRASE'),
+      );
+    } catch (e) {
+      die(e.message);
+    }
+    let sig;
+    try {
+      sig = chooseAlg(parsed.algs, a.sig === true ? undefined : a.sig);
+    } catch (e) {
+      die(e.message + ' (add --sig ml-dsa-65 or --sig ml-dsa-44)');
+    }
+    const kp = ks.restore(await passphrase(a, 'New passphrase (10+ characters): ', true), parsed.seed, sig);
+    return out(
+      `Restored wallet ${kp.address} (${sig.toUpperCase()} signatures)\nStored (encrypted) in ${ks.file}\nReceive addresses come back as you ask for them again ("receive" numbers them in order).`,
+      { address: kp.address, keystore: ks.file, sig },
+    );
+  }
   if (cmd === 'address') {
     if (!ks.exists()) die(`no wallet in ${dataDir}. Run: node scripts/wallet.js create`);
     const info = ks.publicInfo();
     return out(info.address, { address: info.address });
+  }
+  // commands that need only the wallet's keys and records: no network connection
+  const OFFLINE = ['phrase', 'receive', 'request', 'contacts', 'contact-add', 'contact-remove'];
+  if (OFFLINE.includes(cmd)) {
+    if (!ks.exists()) die(`no wallet in ${dataDir}. Run: node scripts/wallet.js create`);
+    const { OfflineWallet } = require('../src/core/wallet-tools');
+    const QR = require('../src/core/qr');
+    const w = new OfflineWallet(dataDir, net.genesis.chainId, ks);
+    const pass = await passphrase(a, 'Wallet passphrase: ');
+    try {
+      w.unlock(pass);
+    } catch (e) {
+      die(e.message === 'wrong passphrase' ? 'that passphrase does not unlock this wallet' : e.message);
+    }
+    const showRequest = (r) => {
+      const q = QR.encode(r.shortUri, { ecc: 'M' });
+      out(
+        [
+          `Address ${r.index ? '#' + r.index : '(main)'}  ${r.address}`,
+          '',
+          'Payment request (with your note key, so the payer can add a private note):',
+          r.uri,
+          '',
+          'QR code (address and amount; scan with an Umbra wallet):',
+          QR.terminal(q, { light: !!a['light-terminal'] }),
+        ].join('\n'),
+        { index: r.index, address: r.address, request: r.uri, shortRequest: r.shortUri },
+      );
+    };
+    try {
+      switch (cmd) {
+        case 'phrase': {
+          const r = w.recoveryPhrase({ password: pass });
+          if (json) return out('', { words: r.words, sig: r.sig, address: r.address });
+          console.log(`Recovery phrase for ${r.address} (${r.sig}). Write it on paper and keep it offline;`);
+          console.log('anyone who has these words has this wallet.\n');
+          r.words.forEach((wd, i) =>
+            process.stdout.write(`${String(i + 1).padStart(2)}. ${wd.padEnd(10)}${i % 4 === 3 ? '\n' : '  '}`),
+          );
+          return;
+        }
+        case 'receive':
+          return showRequest(
+            w.newReceiveAddress({
+              label: a.label === true ? '' : a.label,
+              amount: a.amount === undefined ? undefined : a.amount,
+            }),
+          );
+        case 'request':
+          return showRequest(
+            w.paymentRequest({
+              index: +(a._[1] || 0),
+              amount: a.amount === undefined ? undefined : a.amount,
+              label: a.label,
+            }),
+          );
+        case 'contacts': {
+          const c = w.contacts().contacts;
+          return out(
+            c.map((x) => `${x.name.padEnd(24)} ${x.address}${x.note ? '  (' + x.note + ')' : ''}`).join('\n') ||
+              'no contacts yet',
+            c,
+          );
+        }
+        case 'contact-add': {
+          if (!a._[1] || !a._[2])
+            die('usage: wallet.js contact-add <name> <address or payment request> [--note <text>]');
+          w.saveContact({ name: a._[1], address: a._[2], note: a.note === true ? '' : a.note });
+          return out(`Saved ${a._[1]}.`, { saved: a._[1] });
+        }
+        case 'contact-remove':
+          w.removeContact({ address: a._[1] });
+          return out('Removed.', { removed: a._[1] });
+      }
+    } catch (e) {
+      die(e.message);
+    }
   }
   if (!ks.exists())
     die(`no wallet in ${dataDir}. Run "node scripts/wallet.js create", or copy a founder.keystore.json there.`);
@@ -160,6 +317,9 @@ async function waitFor(fn, ms, what) {
     'register-webhost': () => isEntrance(a._[1]) && a._[1].length <= 100 && vpnPortOk,
     'add-site': () => /^https?:\/\//.test(a._[1] || ''),
     vpn: () => a._[1] === 'on',
+    shield: () => +a._[1] > 0 && (a.to === undefined || /^uz1[A-Za-z0-9_-]+$/.test(a.to)),
+    'send-private': () => /^uz1[A-Za-z0-9_-]+$/.test(a._[1] || '') && +a._[2] > 0,
+    unshield: () => +a._[1] > 0 && (a.to === undefined || ADDR_RE.test(a.to)),
   };
   const usage = {
     send: 'send <umb1… address> <amount>',
@@ -170,6 +330,9 @@ async function waitFor(fn, ms, what) {
       'register-webhost <host:port | wss://domain/secret> [--vpn-port <1-65535>]   (at most 100 characters)',
     'add-site': 'add-site <https://…>',
     vpn: 'vpn on [--kill-switch] [--via wss://domain/secret]',
+    shield: 'shield <amount> [--to <uz1… private address>] [--note <text>]',
+    'send-private': 'send-private <uz1… private address> <amount> [--note <text>]',
+    unshield: 'unshield <amount> [--to <umb1… address>]',
   };
   const known = [
     'balance',
@@ -185,9 +348,37 @@ async function waitFor(fn, ms, what) {
     'vpn',
     'watch',
     'webhosts',
+    'addresses',
+    'pay',
+    'send-from',
+    'sweep',
+    'shared',
+    'shared-create',
+    'shared-follow',
+    'shared-propose',
+    'shared-members',
+    'shared-approve',
+    'shared-cancel',
+    'upgrades',
+    'private',
+    'shield',
+    'send-private',
+    'unshield',
+    'combine',
   ];
+  const PRIVATE = ['private', 'shield', 'send-private', 'unshield', 'combine'];
   if (!known.includes(cmd)) die(`unknown command "${cmd}". Run: node scripts/wallet.js help`);
   if (need[cmd] && !need[cmd]()) die('usage: node scripts/wallet.js ' + usage[cmd]);
+  {
+    // a private address has a check built in: catch a typing mistake before connecting
+    const priv = cmd === 'send-private' ? a._[1] : cmd === 'shield' ? a.to : undefined;
+    if (priv !== undefined)
+      try {
+        require('../src/core/shielded-wallet').decodeAddress(priv);
+      } catch (e) {
+        die(e.message);
+      }
+  }
   const engine = new LightEngine(dataDir, {
     network: { ...net, lightPollMs: 700 },
     ephemeralNodeKey: true,
@@ -198,6 +389,9 @@ async function waitFor(fn, ms, what) {
   const verbose = cmd === 'watch' || cmd === 'vpn';
   engine.on('event', (e) => {
     if (verbose && e.kind !== 'cover') console.log(`${new Date(e.t).toTimeString().slice(0, 8)}  ${e.text}`);
+    // a private payment can take a few steps (combining notes first): say what is happening
+    else if (!json && PRIVATE.includes(cmd) && /^This private payment needs|^Looking through/.test(e.text))
+      process.stderr.write(`\n${e.text}\n`);
   });
   try {
     engine.unlock(await passphrase(a, 'Wallet passphrase: '));
@@ -278,10 +472,137 @@ async function waitFor(fn, ms, what) {
       out(done(), { id: r.id, status: 'included', balance: o().founder.balance, staked: o().founder.staked });
     };
 
+    /** Read the private payments this wallet hasn't seen (each is checked against the chain), showing progress. */
+    const privSync = async () => {
+      const v0 = engine.shieldedOverview();
+      if (!v0.available) throw new Error(v0.why || 'this wallet has no private address');
+      if (!json) process.stderr.write('Reading private payments…');
+      // a restored wallet on a busy network has a lot to read: go on for as long as it moves
+      let last = -1;
+      let moved = Date.now();
+      for (;;) {
+        try {
+          await engine.shieldedSync({ timeoutMs: 2000 });
+          break;
+        } catch (e) {
+          if (/not switched on|locked/.test(e.message)) throw e;
+          const v = engine.shieldedOverview();
+          const at = v.scanned || 0;
+          if (at !== last) {
+            last = at;
+            moved = Date.now();
+          } else if (Date.now() - moved > 90_000) throw e;
+          if (!json && v.pool && at < v.pool.notes)
+            process.stderr.write(`\rReading private payments… ${nf(at / 2)} of ${nf(v.pool.notes / 2)}`);
+        }
+      }
+      if (!json) process.stderr.write(' up to date\n');
+      return engine.shieldedOverview();
+    };
+    /** A private payment: catch up, make it (the proof takes a few seconds), wait for its block. */
+    const privTx = async (fn, done) => {
+      await privSync();
+      if (!json) process.stderr.write('Making the proof…');
+      const r = await fn();
+      const made = `${(r.proveMs / 1000).toFixed(1)} s`;
+      if (a['no-wait']) {
+        if (!json) process.stderr.write('\n');
+        return out(`Submitted ${r.id} (proof made in ${made}).`, { ...r, status: 'submitted' });
+      }
+      if (!json) process.stderr.write(` ${made}. Submitted ${r.id.slice(0, 16)}… waiting for a block`);
+      await waitFor(
+        () => {
+          engine._lsKick();
+          const h = engine.shieldedOverview().history.find((x) => x.tx === r.id);
+          if (h && h.lost) throw new Error('the network did not include this payment; nothing was spent');
+          return !!(h && h.height);
+        },
+        240_000,
+        'for the private payment to be included',
+      );
+      const v = await engine.shieldedSync({ timeoutMs: 30_000 }).catch(() => engine.shieldedOverview());
+      if (!json) process.stderr.write('\n');
+      out(done(r, v), {
+        ...r,
+        status: 'included',
+        height: v.history.find((x) => x.tx === r.id).height,
+        privateBalance: v.balance,
+        balance: o().founder.balance,
+      });
+    };
+    const note = a.note === true || a.note === undefined ? undefined : String(a.note);
+
     switch (cmd) {
       case 'balance':
       case 'status':
         show();
+        break;
+      case 'private': {
+        if (a.rescan) {
+          await privSync();
+          engine.rescanShielded();
+          if (!json) console.error('Looking through every private payment again.');
+        }
+        const v = await privSync();
+        const hidden = (x) =>
+          x.hiddenAmong ? `hidden among ${nf(x.hiddenAmong)} notes` : 'spendable from the next block';
+        out(
+          [
+            `Private address  ${v.address}`,
+            `Private balance  ${nf(v.balance)} UMB${v.pending ? `   (${nf(v.pending)} UMB more is in a payment not yet in a block)` : ''}`,
+            `Notes            ${v.notes.length}${v.notes.length > v.maxNotes ? `   (a payment spends up to ${v.maxNotes} at once and combines more by itself)` : ''}`,
+            ...v.notes.map(
+              (x) =>
+                `    ${nf(x.value).padStart(14)} UMB   block ${x.height}   ${x.pending ? 'being spent' : hidden(x)}${x.memo ? `   "${x.memo}"` : ''}`,
+            ),
+            `Network          ${nf(v.pool.notes)} private notes in all, holding ${nf(v.pool.coins)} UMB; this wallet has read every payment since number ${nf(v.since + 1)}`,
+            `Fees             ${v.fees.map((f) => `${f.fee} UMB up to ${f.notes} notes`).join(', ')}`,
+            ...(v.history.length
+              ? [
+                  'Payments made from this wallet',
+                  ...v.history
+                    .slice(0, 10)
+                    .map(
+                      (h) =>
+                        `    ${h.kind.padEnd(16)} ${nf(h.amount).padStart(12)} UMB   ${h.height ? 'block ' + h.height : h.lost ? 'not included' : 'waiting for a block'}${h.to ? '   to ' + (h.to.length > 30 ? h.to.slice(0, 24) + '…' : h.to) : ''}`,
+                    ),
+                ]
+              : []),
+            ...(v.gap ? [`Payments before number ${nf(v.gap)} could not be read from this network's nodes.`] : []),
+          ].join('\n'),
+          v,
+        );
+        break;
+      }
+      case 'shield':
+        await privTx(
+          () => engine.shield({ amount: a._[1], to: a.to, memo: note }),
+          (r, v) =>
+            a.to
+              ? `Paid ${nf(a._[1])} UMB from your public balance into a private note for ${String(a.to).slice(0, 20)}… (fee ${r.fee} UMB).`
+              : `Moved ${nf(a._[1])} UMB into your private balance (fee ${r.fee} UMB). Private balance now ${nf(v.balance)} UMB.`,
+        );
+        break;
+      case 'send-private':
+        await privTx(
+          () => engine.sendShielded({ to: a._[1], amount: a._[2], memo: note }),
+          (r, v) =>
+            `Sent ${nf(a._[2])} UMB privately (fee ${r.fee} UMB, ${r.notes} of your notes spent). The ledger shows no sender, recipient or amount. Private balance now ${nf(v.balance)} UMB.`,
+        );
+        break;
+      case 'unshield':
+        await privTx(
+          () => engine.unshield({ amount: a._[1], to: a.to }),
+          (r, v) =>
+            `Moved ${nf(a._[1])} UMB out of your private balance to ${a.to || 'your public address'} (fee ${r.fee} UMB). Private balance now ${nf(v.balance)} UMB.`,
+        );
+        break;
+      case 'combine':
+        await privTx(
+          () => engine.combineShielded(),
+          (r, v) =>
+            `Combined ${r.notes} notes into one (fee ${r.fee} UMB). You now have ${v.notes.length} note(s) holding ${nf(v.balance)} UMB.`,
+        );
         break;
       case 'send': {
         const [to, amt] = [a._[1], a._[2]];
@@ -435,6 +756,150 @@ async function waitFor(fn, ms, what) {
           else console.log(`${t()}  VPN: ${v.state}${v.error ? ' - ' + v.error : ''}`);
         });
         return; // keep running
+      }
+      case 'addresses': {
+        if (a.find) {
+          const f = await engine.findUsedAddresses();
+          if (!json)
+            console.log(
+              f.found.length
+                ? `Found ${f.found.length} used receive address(es).`
+                : 'No more used receive addresses found.',
+            );
+        }
+        await sleep(1500); // the first proofs for the extra addresses
+        const r = engine.receiveAddresses().addresses;
+        out(
+          r
+            .map(
+              (x) =>
+                `${String(x.index).padStart(4)}  ${x.address}  ${x.balance === null ? '…' : nf(x.balance) + ' UMB'}${x.label ? '  ' + x.label : ''}`,
+            )
+            .join('\n'),
+          r,
+        );
+        break;
+      }
+      case 'pay': {
+        if (!a._[1]) die('usage: wallet.js pay <umbra:… request> [--amount <n>] [--note <text>] [--from <index>]');
+        const info = engine.readRequest({ request: a._[1] });
+        const amt = a.amount !== undefined ? a.amount : info.amount;
+        if (+(a.from || 0) >= 1) {
+          // from a receive address: the main account's nonce doesn't move, so don't wait on it
+          const r = engine.payRequest({
+            request: a._[1],
+            amount: a.amount,
+            note: a.note === true ? '' : a.note,
+            fromIndex: +a.from,
+          });
+          out(`Submitted ${r.id}: ${nf(amt)} UMB from receive address #${a.from}.`, r);
+          break;
+        }
+        await tx(
+          () =>
+            engine.payRequest({
+              request: a._[1],
+              amount: a.amount,
+              note: a.note === true ? '' : a.note,
+              fromIndex: +(a.from || 0),
+            }),
+          () =>
+            `Paid ${nf(amt)} UMB to ${info.label ? info.label + ' (' + info.address + ')' : info.address}${a.note ? ' with a private note' : ''}.`,
+        );
+        break;
+      }
+      case 'send-from': {
+        const [idx, to, amt] = [+a._[1], a._[2], a._[3]];
+        if (!(idx >= 1) || !ADDR_RE.test(to || '') || !(+amt > 0))
+          die('usage: wallet.js send-from <index> <address> <amount>');
+        await sleep(1500);
+        const r = engine.sendFrom({ fromIndex: idx, to, amount: amt });
+        out(`Submitted ${r.id} from receive address #${idx}.`, r);
+        break;
+      }
+      case 'sweep': {
+        const idx = +a._[1];
+        if (!(idx >= 1)) die('usage: wallet.js sweep <index>');
+        await sleep(1500);
+        const r = engine.sweep({ index: idx });
+        out(`Moving receive address #${idx}'s coins to the main account (${r.id}).`, r);
+        break;
+      }
+      case 'shared':
+      case 'shared-follow': {
+        if (a._[1]) engine.sharedFollow({ account: a._[1] });
+        await sleep(2500);
+        const list = engine.sharedAccounts().accounts.filter((x) => !a._[1] || x.address === a._[1]);
+        out(
+          list
+            .map((x) =>
+              [
+                `${x.address}  ${x.balance === null ? '…' : nf(x.balance) + ' UMB'}  ${x.exists ? `${x.need} of ${x.members.length} approvals` : x.loaded ? 'not found' : 'checking…'}`,
+                ...(x.members || []).map((m) => `    member ${m}${m === engine.wallet.address ? '  (you)' : ''}`),
+                ...(x.open || []).map(
+                  (p) =>
+                    `    #${p.id} ${p.kind === 'payment' ? `pay ${nf(p.amount)} UMB to ${p.to}` : `members -> ${p.members.length}, need ${p.need}`}  approved by ${p.approvals.length}, needs ${p.missing} more  (expires at block ${p.expiresAt})`,
+                ),
+              ].join('\n'),
+            )
+            .join('\n\n') || 'no shared accounts followed yet (shared-follow <account>)',
+          list,
+        );
+        break;
+      }
+      case 'shared-create': {
+        if (!a.members || !(+a.need >= 1))
+          die('usage: wallet.js shared-create --members <a,b,c> --need <n> [--amount <n>]');
+        let made;
+        await tx(
+          () => (made = engine.sharedCreate({ members: String(a.members), need: +a.need, amount: a.amount })),
+          () =>
+            `Created shared account ${made.account} (${a.need} approvals needed). Share its address with the other members.`,
+        );
+        break;
+      }
+      case 'shared-propose': {
+        const [acct, to, amt] = [a._[1], a._[2], a._[3]];
+        if (!ADDR_RE.test(acct || '') || !ADDR_RE.test(to || '') || !(+amt > 0))
+          die('usage: wallet.js shared-propose <account> <to> <amount>');
+        await tx(
+          () => engine.sharedPropose({ account: acct, to, amount: amt }),
+          () =>
+            `Proposed paying ${nf(amt)} UMB to ${to}. Other members approve with: shared-approve ${acct} <id> (see: shared ${acct}).`,
+        );
+        break;
+      }
+      case 'shared-members': {
+        if (!ADDR_RE.test(a._[1] || '') || !a.members || !(+a.need >= 1))
+          die('usage: wallet.js shared-members <account> --members <a,b,c> --need <n>');
+        await tx(
+          () => engine.sharedProposeMembers({ account: a._[1], members: String(a.members), need: +a.need }),
+          () => 'Proposed the new member list. It applies once enough members approve.',
+        );
+        break;
+      }
+      case 'shared-approve':
+      case 'shared-cancel': {
+        if (!ADDR_RE.test(a._[1] || '') || !(+a._[2] >= 1)) die(`usage: wallet.js ${cmd} <account> <id>`);
+        await tx(
+          () => engine[cmd === 'shared-approve' ? 'sharedApprove' : 'sharedCancel']({ account: a._[1], id: +a._[2] }),
+          () => (cmd === 'shared-approve' ? `Approved proposal #${a._[2]}.` : `Cancelled proposal #${a._[2]}.`),
+        );
+        break;
+      }
+      case 'upgrades': {
+        await sleep(1500);
+        const u = engine.upgrades();
+        out(
+          u.features
+            .map(
+              (f) =>
+                `${f.name.padEnd(16)} ${f.state}${f.since !== undefined ? ' since block ' + f.since : ''}  ${f.title}`,
+            )
+            .join('\n'),
+          u,
+        );
+        break;
       }
       case 'watch':
         show();

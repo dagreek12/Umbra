@@ -47,7 +47,18 @@ jobs:
         run: node scripts/interoptest.js
       - name: Self-test (chain, consensus, wallet, VPN helper)
         run: node scripts/selftest.js
-      - name: Network test (4 validators, light wallet, WebSocket entrance, VPN relay)
+      - name: Type check (files marked // @ts-check)
+        if: matrix.node == 24
+        run: |
+          npm install --no-save typescript@6.0.2 @types/node@26.1.2
+          npx tsc -p tsconfig.json
+      - name: Feature tests (upgrades, shared accounts, notes, recovery phrase, QR)
+        run: node scripts/featuretest.js
+      - name: Private payments (zero-knowledge proofs, chain rules, wallets, light wallets)
+        run: node scripts/zktest.js
+      - name: Fuzz the decoders and rules (30 s)
+        run: node tools/fuzz.js --seconds 30
+      - name: Network test (4 validators, private payments, light wallet, command-line wallet, WebSocket entrance, VPN relay)
         run: node scripts/nettest.js
       - name: Apache2 VPN test (CLI wallet through HTTPS webhosts)
         run: node scripts/vpntest.js

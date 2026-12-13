@@ -1,0 +1,257 @@
+// @ts-check
+'use strict';
+/**
+ * Network upgrades without a flag day.
+ *
+ * A change to the network's rules is a "feature" with a fixed bit. It switches on in
+ * three steps, so nobody has to update at one agreed moment:
+ *
+ *  1. Signal. A release that knows a feature has its validators set the feature's bit
+ *     in the `signal` field of every block they propose (operators can leave a feature
+ *     out with --no-signal). Older releases hash the field like any other header field
+ *     and ignore it, so they keep following the chain.
+ *  2. Lock in. Blocks are counted in windows of `upgradeWindow` blocks (heights 1-W,
+ *     W+1 to 2W, ...). Proposers are picked in proportion to stake, so the share of a
+ *     window's blocks that signal is the share of active stake running the release. When
+ *     it reaches `upgradeThreshold` percent at the end of a window, the feature locks in.
+ *  3. Activate. `upgradeDelay` blocks later its rules apply. That gap is for everyone
+ *     else (webhosts, explorers, nodes that don't validate) to update.
+ *
+ * The count and any locked-in feature live with the state but outside its Merkle root,
+ * so nodes that haven't updated keep agreeing on every block until a feature activates.
+ * From that block on the state tree holds the active features (leaf "x:upgrades"): an
+ * old node stops there (its state root differs) instead of following different rules,
+ * and light wallets can prove which rules are in force.
+ *
+ * A genesis can switch features on from the start (genesis.params.features), which is
+ * how new networks and tests get them.
+ *
+ * Changing a feature's bit, or a default below, changes the rules: never do it for a
+ * network that is running. New features take new bits; a bit is never reused.
+ */
+
+/**
+ * experimental: known to this release but not signalled for (or switched on in a new
+ * genesis) unless an operator names it.
+ * @type {Readonly<Record<string, Readonly<{bit: number, title: string, about: string, experimental?: boolean}>>>}
+ */
+const FEATURES = Object.freeze({
+  'pay-holders': Object.freeze({
+    bit: 0,
+    title: 'Webhost pay goes to real customers',
+    about:
+      "A customer counts toward a webhost's share of the pay pool only if the wallet still holds the minimum balance when the pool is paid out, so the same coins can't stand in for many wallets.",
+  }),
+  'shared-accounts': Object.freeze({
+    bit: 1,
+    title: 'Shared accounts',
+    about:
+      'Accounts that no single key controls: a payment leaves only when enough members approve it (for example 2 of 3). For treasury and founder funds.',
+  }),
+  memos: Object.freeze({
+    bit: 2,
+    title: 'Private notes on payments',
+    about: 'Room on a payment for a note that only the recipient can read (ML-KEM-768 and AES-256-GCM).',
+  }),
+  shielded: Object.freeze({
+    bit: 3,
+    title: 'Private payments',
+    about:
+      'Payments that hide who paid whom and how much, proved correct with a zero-knowledge proof built from hash functions only (PRIVACY-DESIGN.md). Experimental until it has had an outside audit: validators signal for it only when their operator asks them to.',
+    experimental: true,
+  }),
+});
+
+const BITS = 31; // signal is a whole number below 2^31
+/** @type {Map<number, string>} */
+const BY_BIT = new Map(Object.entries(FEATURES).map(([name, f]) => [f.bit, name]));
+const DEFAULTS = Object.freeze({
+  upgradeWindow: 1000, // blocks per count, about 67 minutes at 4 s blocks
+  upgradeThreshold: 80, // percent of a window's blocks; stake that hasn't updated stays below 20%
+  upgradeDelay: 21_600, // blocks from lock-in to activation: about a day at 4 s blocks
+});
+
+/** Throw if a genesis has unusable upgrade settings (P has the defaults merged in). */
+function checkParams(P) {
+  const int = (x, lo, hi) => Number.isInteger(x) && x >= lo && x <= hi;
+  if (!int(P.upgradeWindow, 10, 100_000)) throw new Error('upgradeWindow must be 10-100,000 blocks');
+  // over two thirds: once a feature is active, blocks need validators running it to commit
+  if (!int(P.upgradeThreshold, 67, 100)) throw new Error('upgradeThreshold must be 67-100 percent');
+  if (!int(P.upgradeDelay, 1, 10_000_000)) throw new Error('upgradeDelay must be at least 1 block');
+  if (P.features !== undefined) {
+    if (!Array.isArray(P.features)) throw new Error('features must be a list of names');
+    const seen = new Set();
+    for (const f of P.features) {
+      if (!Object.prototype.hasOwnProperty.call(FEATURES, f))
+        throw new Error(`this genesis switches on "${f}", which this release doesn't know: update Umbra`);
+      if (seen.has(f)) throw new Error(`feature "${f}" listed twice`);
+      seen.add(f);
+    }
+  }
+}
+
+/** Upgrade bookkeeping for a new chain: features the genesis switches on are active from block 0. */
+function initial(P) {
+  const u = { active: {}, pending: {}, counts: {}, foreign: {} };
+  for (const f of P.features || []) u.active[f] = 0;
+  return u;
+}
+
+const copy = (u) => ({
+  active: { ...u.active },
+  pending: { ...u.pending },
+  counts: { ...u.counts },
+  foreign: { ...(u.foreign || {}) },
+});
+
+/** The block's signal bits; anything that isn't a whole number below 2^31 counts as none (never a reason to refuse a block). */
+const signalOf = (block) =>
+  block && Number.isInteger(block.signal) && block.signal > 0 && block.signal < 2 ** BITS ? block.signal : 0;
+
+/**
+ * Start of block h: locked-in features whose time has come become active.
+ * True if the active set changed (the state tree's "x:upgrades" leaf).
+ */
+function activateDue(u, h) {
+  let changed = false;
+  for (const name of Object.keys(u.pending)) {
+    if (u.pending[name] <= h) {
+      u.active[name] = u.pending[name];
+      delete u.pending[name];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** End of a block: count its signal; at the end of a window, lock in what reached the threshold. */
+function countBlock(u, block, P) {
+  const sig = signalOf(block);
+  if (sig) for (let b = 0; b < BITS; b++) if (sig & (1 << b)) u.counts[b] = (u.counts[b] || 0) + 1;
+  const h = block.height;
+  if (h % P.upgradeWindow !== 0) return;
+  const need = Math.ceil((P.upgradeWindow * P.upgradeThreshold) / 100);
+  for (const [b, n] of Object.entries(u.counts)) {
+    if (n < need) continue;
+    const name = BY_BIT.get(Number(b));
+    if (name === undefined) {
+      // a feature of a newer release: remembered so this node can say it needs updating
+      if (u.foreign[b] === undefined) u.foreign[b] = h;
+    } else if (u.active[name] === undefined && u.pending[name] === undefined) u.pending[name] = h + P.upgradeDelay;
+  }
+  u.counts = {};
+}
+
+/** Whether a feature's rules apply to a block at `height` (also right for the mempool's view of the next block). */
+function isOn(u, name, height) {
+  return u.active[name] !== undefined || (u.pending[name] !== undefined && u.pending[name] <= height);
+}
+
+/** The state tree leaf: active features and the height each switched on at; undefined while there are none. */
+const leafOf = (u) => (Object.keys(u.active).length ? { ...u.active } : undefined);
+
+/**
+ * Bits this node puts in the blocks it proposes: known features not yet locked in, minus
+ * those the operator left out. Experimental features are left out unless the operator
+ * names them (`also`: a set of names).
+ */
+function signalFor(u, skip, also) {
+  let sig = 0;
+  for (const [name, f] of Object.entries(FEATURES)) {
+    if (u.active[name] !== undefined || u.pending[name] !== undefined || (skip && skip.has(name))) continue;
+    if (f.experimental && !(also && also.has(name))) continue;
+    sig |= 1 << f.bit;
+  }
+  return sig;
+}
+
+/** Features a new network starts with by default: everything that isn't experimental. */
+const standardFeatures = () => Object.keys(FEATURES).filter((n) => !FEATURES[n].experimental);
+
+/** Resolve operator input (names of experimental features to signal for) into a set. */
+function alsoSet(names) {
+  const list = (Array.isArray(names) ? names : String(names || '').split(','))
+    .map((s) => String(s).trim())
+    .filter(Boolean);
+  for (const n of list)
+    if (!Object.prototype.hasOwnProperty.call(FEATURES, n))
+      throw new Error(`unknown feature "${n}" (known: ${Object.keys(FEATURES).join(', ')})`);
+  return new Set(list);
+}
+
+/** Resolve operator input ("all", "none", or names) into the set of features NOT to signal. */
+function skipSet(noSignal) {
+  if (!noSignal) return new Set();
+  const list = Array.isArray(noSignal) ? noSignal : String(noSignal).split(',');
+  const names = list.map((s) => String(s).trim()).filter(Boolean);
+  if (names.includes('all')) return new Set(Object.keys(FEATURES));
+  for (const n of names)
+    if (!Object.prototype.hasOwnProperty.call(FEATURES, n))
+      throw new Error(`unknown feature "${n}" (known: ${Object.keys(FEATURES).join(', ')})`);
+  return new Set(names);
+}
+
+/** Status of every feature, for the app, the API and the CLI. */
+function status(u, height, P, skip, also) {
+  const W = P.upgradeWindow;
+  const windowStart = Math.floor(height / W) * W + 1;
+  const seen = height - windowStart + 1; // blocks of the current window so far
+  const need = Math.ceil((W * P.upgradeThreshold) / 100);
+  const features = Object.entries(FEATURES).map(([name, f]) => {
+    const o = { name, bit: f.bit, title: f.title, about: f.about, experimental: !!f.experimental };
+    if (u.active[name] !== undefined) return { ...o, state: 'active', since: u.active[name] };
+    if (u.pending[name] !== undefined)
+      return { ...o, state: 'locked-in', activatesAt: u.pending[name], blocksLeft: u.pending[name] - height };
+    return {
+      ...o,
+      state: 'signaling',
+      window: { from: windowStart, to: windowStart + W - 1, seen, signaled: u.counts[f.bit] || 0, needed: need },
+      thisNodeSignals: !(skip && skip.has(name)) && (!f.experimental || !!(also && also.has(name))),
+    };
+  });
+  const foreign = Object.entries(u.foreign || {}).map(([bit, at]) => ({
+    bit: Number(bit),
+    lockedInAt: at,
+    activatesAround: at + P.upgradeDelay,
+  }));
+  return { window: W, thresholdPercent: P.upgradeThreshold, delay: P.upgradeDelay, features, unknownLockedIn: foreign };
+}
+
+/**
+ * Rebuild the bookkeeping from block headers, for a state saved by a release that had none
+ * (0.5.0 and older). Such a release stops at the first activation, so nothing it saved can
+ * be past one: only lock-ins from windows that ended less than upgradeDelay blocks ago, and
+ * the current window's count, can be missing. headerAt(h) returns the stored header.
+ */
+function rebuild(P, height, headerAt) {
+  const u = initial(P);
+  const W = P.upgradeWindow;
+  const firstEnd = Math.max(W, (Math.floor((height - P.upgradeDelay) / W) + 1) * W); // earliest window end that matters
+  const from = Math.max(1, Math.min(firstEnd - W + 1, Math.floor(height / W) * W + 1));
+  for (let h = from; h <= height; h++) {
+    const b = headerAt(h);
+    if (!b) throw new Error(`block ${h} missing while rebuilding upgrade signals`);
+    activateDue(u, h);
+    countBlock(u, { height: h, signal: b.signal }, P);
+  }
+  return u;
+}
+
+module.exports = {
+  FEATURES,
+  DEFAULTS,
+  checkParams,
+  initial,
+  copy,
+  signalOf,
+  activateDue,
+  countBlock,
+  isOn,
+  leafOf,
+  signalFor,
+  standardFeatures,
+  alsoSet,
+  skipSet,
+  status,
+  rebuild,
+};

@@ -22,12 +22,25 @@
  *   --keep-signatures <n>   keep transaction signatures in the newest n blocks (default and minimum 1,000, about
  *                           1.1 hours; they go a segment of 1,000 blocks at a time, so up to 2,000 blocks have them)
  *   --archive               never remove signatures from old blocks (for explorers and audits)
+ *   --prune-bodies <n>      keep only the headers of blocks older than n blocks (at least 10,000). Saves most of
+ *                           the disk; such a node can't serve old blocks to nodes catching up from genesis
+ *   --state-sync <h:hash>   first start only: begin from the checkpoint at height h (block hash `hash`) instead
+ *                           of replaying from genesis. Get it from a node you trust: GET /api/checkpoint
+ *                           (or that node's log). See "State sync" in LAUNCH.md
  *   --region <CC>           this server's country (ISO code, e.g. DE) for the website's traffic map; optional
  *   --api-host <ip>         address for the API (default 0.0.0.0; use 127.0.0.1 behind Caddy)
  *   --vpn-server <udpPort>  webhosts: offer the system-wide VPN (needs root + wireguard-tools)
  *   --ws-listen <ip:port>   also accept disguised links over WebSocket (put Apache2 in front; default 127.0.0.1:7443)
  *   --ws-path </secret>     the secret URL path Apache forwards to this node
  *   --public-url <wss://…>  the disguised entrance other nodes and wallets should use
+ *   --no-signal <list|all>  validators: network upgrades NOT to vote for, by name (pay-holders, shared-accounts,
+ *                           memos) or "all". By default a validator signals every upgrade this release knows
+ *                           (see "Network upgrades" in LAUNCH.md)
+ *   --signal <list>         validators: experimental upgrades to vote FOR, by name (shielded: private
+ *                           payments). Experimental upgrades are never signalled unless named here
+ *   --zk-threads <n>        worker threads for the proofs of private payments (default 2; 1 on a 2-core
+ *                           machine). They start with the first private payment this node is sent
+ *   --metrics-port <n>      serve Prometheus-style metrics at http://127.0.0.1:<n>/metrics (local only)
  *   --create-wallet         create a new wallet in --data if none exists
  *   --passphrase-file <f>   read the passphrase from a file (or set UMBRA_PASSPHRASE)
  */
@@ -53,6 +66,36 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
     die('usage: node scripts/node.js --data <dir> --genesis <genesis.json> [--port 7447] [--seeds host:port,...]');
   if (a.region !== undefined && !/^[A-Za-z]{2}$/.test(String(a.region)))
     die('--region needs a two-letter country code, like DE or US');
+  const seedList = a.seeds
+    ? String(a.seeds)
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean)
+    : [];
+  if (a['prune-bodies'] !== undefined && !(+a['prune-bodies'] >= 10_000))
+    die('--prune-bodies needs at least 10000 blocks (so nodes catching up and the explorer still find recent blocks)');
+  if (a['state-sync']) {
+    const fs = require('fs');
+    const genesis = JSON.parse(fs.readFileSync(path.resolve(String(a.genesis)), 'utf8'));
+    const { stateSync } = require('./lib/state-sync');
+    const db = path.join(path.resolve(a.data), 'db', 'blocks');
+    if (fs.existsSync(db) && fs.readdirSync(db).some((f) => f.endsWith('.log')))
+      console.log('state sync: this node already has blocks, so --state-sync is ignored');
+    else {
+      if (!seedList.length) die('--state-sync needs --seeds to fetch the state from');
+      try {
+        await stateSync({
+          dataDir: path.resolve(a.data),
+          genesis,
+          seeds: seedList,
+          checkpoint: String(a['state-sync']),
+          log: (t) => console.log('state sync: ' + t),
+        });
+      } catch (e) {
+        die(`state sync failed: ${e.message}`);
+      }
+    }
+  }
   const engine = new UmbraEngine(path.resolve(a.data), {
     mode: 'network',
     network: {
@@ -84,6 +127,11 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
       keepSignatures: a['keep-signatures'] !== undefined ? Math.max(1000, +a['keep-signatures'] | 0) : undefined,
       cover: a.cover !== undefined ? coverLevel(a.cover) : undefined,
       archive: !!a.archive,
+      pruneBodies: a['prune-bodies'] !== undefined ? +a['prune-bodies'] : undefined,
+      noSignal: a['no-signal'] !== undefined ? String(a['no-signal']) : undefined,
+      signal: a.signal !== undefined ? String(a.signal) : undefined,
+      zkThreads: a['zk-threads'] !== undefined ? Math.max(1, Math.min(8, +a['zk-threads'] | 0)) : undefined,
+      metrics: a['metrics-port'] ? { port: +a['metrics-port'] } : undefined,
     },
   });
   const st = await engine.init();
@@ -109,12 +157,39 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
     `wallet ${o.founder.address} | balance ${o.founder.balance} UMB | staked ${o.founder.staked} UMB${o.founder.isValidator ? ' | VALIDATOR' : ''}${o.founder.isWebhost ? ' | WEBHOST' : ''}`,
   );
   console.log(`genesis ${engine.genesis.hash}`);
+  // network upgrades: what this release knows, and where each one stands
+  let lastUpgrades = '';
+  let lastCheckpoint = null;
+  const showUpgrades = (always) => {
+    const u = engine.upgrades();
+    const line = u.features
+      .map((f) =>
+        f.state === 'active'
+          ? `${f.name} active since #${f.since}`
+          : f.state === 'locked-in'
+            ? `${f.name} activates at #${f.activatesAt}`
+            : `${f.name} ${f.window.signaled}/${f.window.seen} blocks this window (needs ${f.window.needed}/${u.window})${f.thisNodeSignals ? '' : ', not signalled here'}`,
+      )
+      .join(' | ');
+    if (always || line !== lastUpgrades) console.log(`${ts()}  upgrades     ${line}`);
+    lastUpgrades = line;
+    for (const x of u.unknownLockedIn)
+      console.log(
+        `${ts()}  UPDATE NEEDED a network upgrade this release doesn't know locked in at #${x.lockedInAt}; it activates around #${x.activatesAround}, and this node stops following the chain there. Install the latest Umbra.`,
+      );
+  };
+  showUpgrades(true);
 
   setInterval(() => {
     const x = engine.overview();
     console.log(
       `${ts()}  status       height #${x.height} | peers ${x.network.peers.length} | round ${x.network.consensus.round} ${x.network.consensus.step} | mempool ${x.mempool} | db ${(x.storage.bytes / 1048576).toFixed(1)} MB${x.founder.jailedUntil ? ' | JAILED until #' + x.founder.jailedUntil : ''}${x.network.vpnServer ? ' | vpn clients ' + x.network.vpnServer.clients : ''}`,
     );
+    showUpgrades(false);
+    const cp = engine.checkpoint();
+    if (cp.checkpoint && cp.checkpoint !== lastCheckpoint)
+      console.log(`${ts()}  checkpoint   new nodes can start here with --state-sync ${cp.checkpoint}`);
+    lastCheckpoint = cp.checkpoint;
   }, 60_000).unref();
 
   const shutdown = () => {

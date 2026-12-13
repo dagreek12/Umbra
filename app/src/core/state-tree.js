@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * Incremental state tree (genesis.params.stateTree = 2).
@@ -110,6 +111,51 @@ class Tree {
     }
     return path;
   }
+
+  /**
+   * For proving a key is absent: the keys of its bucket (sorted) and the 16-step path from
+   * the bucket's root to the state root. Whoever has the bucket's [key, value] pairs can
+   * recompute its root and see the key isn't among them.
+   */
+  bucketProof(key) {
+    const b = bucketOf(key);
+    const bk = this.buckets.get(b);
+    const path = [];
+    let idx = b;
+    for (let d = 0; d < BITS; d++) {
+      path.push([idx % 2 ? 'L' : 'R', this.node(d, idx ^ 1)]);
+      idx >>= 1;
+    }
+    return { bucket: b, keys: bk ? bk.keys.slice() : [], path };
+  }
+}
+
+/**
+ * Check an absence proof: `entries` must be every [key, value] of the bucket the key falls
+ * in (sorted, each really in that bucket), their Merkle root plus `path` must give
+ * `stateRoot`, and the key must not be among them. True only if all of that holds.
+ */
+function verifyAbsence(stateRoot, key, entries, path, canonical) {
+  if (typeof key !== 'string' || !Array.isArray(entries) || !Array.isArray(path) || path.length !== BITS) return false;
+  if (entries.length > 100_000) return false;
+  const b = bucketOf(key);
+  let prev = null;
+  const hashes = [];
+  for (const e of entries) {
+    if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string' || e[1] === undefined || e[1] === null)
+      return false;
+    if (prev !== null && !(prev < e[0])) return false; // strictly sorted, so no key twice
+    if (e[0] === key || bucketOf(e[0]) !== b) return false;
+    prev = e[0];
+    hashes.push(M.leafHash(canonical(e)));
+  }
+  // the path's sides must be the ones bucket b's position gives, or it would prove another bucket
+  let idx = b;
+  for (const step of path) {
+    if (!Array.isArray(step) || step[0] !== (idx % 2 ? 'L' : 'R')) return false;
+    idx >>= 1;
+  }
+  return M.verify(hashes.length ? M.root(hashes) : M.EMPTY, path, stateRoot);
 }
 
 function sortedIndex(arr, key) {
@@ -123,4 +169,4 @@ function sortedIndex(arr, key) {
   return lo;
 }
 
-module.exports = { Tree, bucketOf, emptyAt };
+module.exports = { Tree, bucketOf, emptyAt, verifyAbsence };

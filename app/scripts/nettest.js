@@ -12,7 +12,9 @@ const C = require('../src/core/crypto');
 const { UmbraEngine } = require('../src/core/engine');
 const { LightEngine } = require('../src/light/engine');
 const { VpnHelper } = require('./vpn-helper');
-const { Chain, DECIMALS, signVote } = require('../src/core/chain');
+const { Chain, DECIMALS, signVote, signTx } = require('../src/core/chain');
+const SH = require('../src/core/shielded');
+const Z = require('../src/zk/transfer');
 const { Keystore } = require('../src/core/wallet');
 
 const PASS = 'network test passphrase';
@@ -56,7 +58,7 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
       webhost: i === 1 || i === 2 ? { endpoint: `127.0.0.1:${BASE + i}`, kemPub: o.kemPub } : undefined,
     })),
     sites: ['https://www.wikipedia.org'],
-    params: { serviceEpoch: 20, serviceGrace: 3 },
+    params: { serviceEpoch: 20, serviceGrace: 3, features: ['shared-accounts', 'memos', 'shielded'] },
   });
 
   const nodes = [];
@@ -114,6 +116,94 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     'transfer to propagate',
   );
   ok('transaction gossiped from node 0 was included and applied on every node');
+
+  // 2b. private payments: proved on one node, checked by the others on worker threads,
+  // found by the recipient's wallet on another node
+  {
+    const addr = (i) => nodes[i].shieldedOverview().address;
+    const paid = await nodes[0].shield({ amount: 250, to: addr(1), memo: 'over the network' });
+    await waitFor(
+      () => nodes.every((e) => e.chain.state.zk.count === 2),
+      30000,
+      'the private payment in a block everywhere',
+    );
+    await waitFor(() => nodes[1].shieldedOverview().balance === 250, 10000, "the recipient's wallet to find its note");
+    assert.equal(nodes[1].shieldedOverview().notes[0].memo, 'over the network');
+    // a payment between notes, from a one-time sender, gossiped from node 1
+    const h0 = nodes[0].chain.height;
+    await nodes[1].sendShielded({ to: addr(2), amount: 100, memo: 'second hop' });
+    await waitFor(() => nodes[2].shieldedOverview().balance === 100, 30000, 'the second private payment to arrive');
+    await waitFor(() => nodes.every((e) => e.chain.state.zk.count === 4), 10000, 'every node to have both payments');
+    assert.equal(Math.round(nodes[1].shieldedOverview().balance * 1e6), 149_900_000);
+    assert.equal(nodes[3].chain.state.zk.pool, Math.round(249.9 * DECIMALS));
+    assert.equal(nodes[3].shieldedOverview().balance, 0, 'a node that was not paid sees nothing');
+    const blk = (() => {
+      for (let h = nodes[0].chain.height; h > h0; h--) {
+        const b = nodes[0].chain.getBlock(h);
+        if (b.txs.some((x) => x.type === 'shielded')) return b;
+      }
+    })();
+    const tx = blk.txs.find((x) => x.type === 'shielded');
+    assert.ok(tx.amount === undefined && tx.to === undefined && !nodes[0].chain.state.nonces.has(tx.from));
+    assert.ok(nodes.every((e) => e.chain.getBlock(blk.height).hash === blk.hash));
+    // what a node does with a private payment a peer sends it: the proof is checked on a
+    // worker thread; a bad one gets the peer cut off, a good one goes to the mempool and on
+    const byHand = (garbage) => {
+      const ch = nodes[0].chain;
+      const rnd = (k) => require('crypto').randomBytes(k);
+      const ref = SH.ringsFor(ch.state.zk.sealed - 1, ch.state.zk.sealed)[0];
+      const plan = Z.planTransfer({ outputs: [{ value: 5 * DECIMALS, owner: rnd(32) }] });
+      const data = {
+        nf: plan.nf.map((x) => x.toString('hex')),
+        cm: plan.cm.map((x) => x.toString('hex')),
+        rings: [ref, ref],
+        enc: [rnd(SH.ENC_BYTES).toString('base64'), rnd(SH.ENC_BYTES).toString('base64')],
+      };
+      const w = nodes[0].wallet;
+      const fields = {
+        type: 'shielded',
+        amount: 5 * DECIMALS + SH.MIN_FEE,
+        fee: SH.MIN_FEE,
+        nonce: ch.nextNonce(w.address),
+        timestamp: Date.now(),
+        data,
+      };
+      const ring = SH.ringOf(ch.state, ref[0], ref[1]);
+      data.proof = garbage
+        ? rnd(SH.PROOF_BYTES()).toString('base64')
+        : Z.proveTransfer(SH.stmt(), {
+            inputs: plan.ins,
+            outputs: plan.outs,
+            rings: [ring, ring],
+            pin: fields.amount,
+            pout: SH.MIN_FEE,
+            message: SH.bindingOf({ ...fields, from: w.address }, genesis.chainId),
+          }).proof.toString('base64');
+      return signTx(fields, w, genesis.chainId, { withPubKey: false });
+    };
+    let cut = null;
+    const stranger = { remoteHost: '203.0.113.9', close: (why) => (cut = why) };
+    const junk = byHand(true);
+    nodes[2]._admit(JSON.parse(JSON.stringify(junk)), stranger);
+    await waitFor(() => cut !== null, 20000, 'the sender of a bad proof to be cut off');
+    assert.match(cut, /invalid proof/);
+    assert.ok(nodes[2].zkPool.started, 'the proof was checked on a worker thread');
+    assert.ok(!nodes[2].chain.mempool.has(junk.id) && nodes[2].zkBanned.get('203.0.113.9') > Date.now());
+    const good = byHand(false);
+    nodes[2]._admit(JSON.parse(JSON.stringify(good)), stranger); // still shut out: not even looked at
+    await sleep(1500);
+    assert.ok(!nodes[2].chain.mempool.has(good.id) && SH.proofKnown(nodes[2].chain.state, good.id) === null);
+    nodes[2]._admit(JSON.parse(JSON.stringify(good)), { remoteHost: '198.51.100.7', close() {} });
+    await waitFor(
+      () => nodes.every((e) => e.chain.state.zk.count === 6),
+      30000,
+      'a private payment that arrived from a peer to be included',
+    );
+    assert.equal(SH.proofKnown(nodes[2].chain.state, good.id), true);
+    ok(
+      `private payments over the network: a ${Math.round(JSON.stringify(tx).length / 1024)} KB transaction made on one node (proof in ${(paid.proveMs / 1000).toFixed(1)} s), included in a block and found by the recipient's wallet on another node; a second payment between notes shows no sender, recipient or amount; a payment arriving from a peer has its proof checked on a worker thread, and a peer that sends a bad proof is cut off`,
+    );
+  }
 
   // 3. one validator (25% stake) goes offline: chain keeps going
   nodes[3].stop();
@@ -212,6 +302,229 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
   cust.send({ to: friend2, amount: 10 });
   await waitFor(() => nodes[0].chain.state.bal(friend2) === 10 * DECIMALS, 30000, 'light wallet transfer');
   ok('faucet paid 1,000 test UMB once; the light wallet saw it by proof and sent a transaction the network accepted');
+
+  // 0.6.0 wallet features in a light wallet: everything it shows is verified by proof
+  {
+    await waitFor(
+      () => cust.upgrades().features.filter((f) => f.state === 'active').length === 3,
+      30000,
+      'upgrade status by proof',
+    );
+    const req = cust.newReceiveAddress({ label: 'from node 0' });
+    nodes[0].payRequest({ request: req.uri, amount: 5, note: 'paid from a full node' });
+    await waitFor(() => cust.receiveAddresses().addresses[1].balance === 5, 30000, 'receive address balance by proof');
+    const outside = 'umb1' + 'ef'.repeat(20);
+    cust.sendFrom({ fromIndex: 1, to: outside, amount: 2 });
+    await waitFor(() => nodes[0].chain.state.bal(outside) === 2 * DECIMALS, 30000, 'payment signed by the receive key');
+    const made = cust.sharedCreate({ members: [cust.wallet.address, nodes[0].wallet.address], need: 2, amount: 100 });
+    await waitFor(
+      () => {
+        const x = cust.sharedAccounts().accounts[0];
+        return x && x.exists && x.balance === 100;
+      },
+      30000,
+      'shared account by proof',
+    );
+    cust.sharedPropose({ account: made.account, to: outside, amount: 40 });
+    await waitFor(() => (cust.sharedAccounts().accounts[0].open || []).length === 1, 30000, 'open proposal by proof');
+    nodes[0].sharedApprove({ account: made.account, id: 1 });
+    await waitFor(() => cust.sharedAccounts().accounts[0].balance === 60, 30000, 'approved payment by proof');
+    assert.equal(nodes[0].chain.state.bal(outside), 42 * DECIMALS);
+    const notes = nodes[0].notes();
+    assert.equal(notes.notes.length, 0, "the note was for the light wallet's address, not the node's");
+    ok(
+      'light wallet: upgrade status, a receive address paid with a private note, a payment signed by that address, and a 2-of-2 shared account (created, proposed, approved by a full node) all seen by Merkle proof',
+    );
+  }
+
+  // private payments in a light wallet. It holds no blocks, so a node sends it the records of
+  // private payments; everything it is sent is checked against the state tree
+  {
+    const micro = (x) => Math.round(x * 1e6);
+    const pv = () => cust.shieldedOverview();
+    await waitFor(() => pv().synced, 30000, 'the light wallet to read the private pool');
+    const v = pv();
+    assert.ok(v.on && v.available && v.light && v.address.startsWith('uz1'));
+    assert.deepEqual([v.since, v.balance, v.pool.notes], [3, 0, 6], 'a new wallet begins at the pool as it found it');
+    // coins from its public balance into a private note of its own
+    const pub0 = cust.account.b;
+    const r1 = await cust.shield({ amount: 50 });
+    await waitFor(() => pv().balance === 50, 30000, 'the light wallet to find its own note');
+    assert.equal(nodes[0].chain.state.bal(cust.wallet.address), pub0 - 50.1 * DECIMALS);
+    // a full node pays the light wallet's private address
+    await nodes[1].sendShielded({ to: v.address, amount: 30, memo: 'to a light wallet' });
+    await waitFor(() => pv().balance === 80, 30000, 'a private payment from a full node to reach the light wallet');
+    assert.ok(pv().notes.some((x) => x.memo === 'to a light wallet' && x.value === 30));
+    // the ring it would use is, byte for byte, the one full nodes check proofs against
+    {
+      await waitFor(() => pv().synced, 10000, 'the light wallet to be up to date');
+      const sealed = cust._shxView().notes;
+      assert.ok(sealed >= 10 && sealed <= nodes[0].chain.state.zk.sealed);
+      assert.ok((await cust._shxRing(0, sealed)).equals(SH.ringOf(nodes[0].chain.state, 0, sealed)));
+    }
+    // the light wallet pays a full node's private address, from a one-time sender
+    const r2 = await cust.sendShielded({
+      to: nodes[3].shieldedOverview().address,
+      amount: 60,
+      memo: 'from a light wallet',
+    });
+    assert.deepEqual([r2.notes, r2.places], [2, 2]);
+    await waitFor(
+      () => nodes[3].shieldedOverview().balance === 60,
+      30000,
+      'the full node to be paid by the light wallet',
+    );
+    assert.equal(nodes[3].shieldedOverview().notes[0].memo, 'from a light wallet');
+    await waitFor(() => micro(pv().balance) === 19_900_000 && pv().pending === 0, 30000, "the light wallet's change");
+    // and out to a public address
+    const outAddr = 'umb1' + '9a'.repeat(20);
+    await cust.unshield({ amount: 5, to: outAddr });
+    await waitFor(() => nodes[0].chain.state.bal(outAddr) === 5 * DECIMALS, 30000, 'coins leaving to a public address');
+    await waitFor(() => micro(pv().balance) === 14_800_000, 30000, 'the light wallet after moving coins out');
+    await waitFor(
+      () => pv().history.every((h) => h.height > 0 && !h.waiting),
+      10000,
+      'every payment to show its block',
+    );
+    assert.deepEqual(
+      pv().history.map((h) => h.kind),
+      ['made public', 'sent privately', 'made private'],
+    );
+    {
+      // its ledger view shows of each private payment what is public, and nothing else
+      const hist = pv().history;
+      const seen = async (h) => (await cust.block({ height: h.height })).txs.find((x) => x.id === h.tx);
+      const moved = await seen(hist[2]);
+      assert.deepEqual(
+        [moved.type, moved.from, moved.amount, moved.data.publicIn, moved.data.places, moved.data.private],
+        ['shielded', cust.wallet.address, 50.1, 50.1, 2, true],
+      );
+      const between = await seen(hist[1]);
+      assert.deepEqual(
+        [between.from, between.to, between.amount, between.data.publicIn, between.data.publicOut],
+        [null, null, 0, 0, 0],
+      );
+      assert.equal(between.data.proofBytes, SH.PROOF_BYTES(2));
+    }
+    ok(
+      `private payments in a light wallet: it made 50 UMB private (proof in ${(r1.proveMs / 1000).toFixed(1)} s), was paid by a full node, paid a full node and moved coins out, with records and rings it checked against the state tree`,
+    );
+
+    // nodes that lie about the records: one changed bit and the wallet drops them, crediting nothing
+    let lies = 0;
+    const lying = function (t, d, p) {
+      const honest = Object.getPrototypeOf(this)._shServe;
+      if (t !== 'getnotes') return honest.call(this, t, d, p);
+      const send = p.send;
+      p.send = (type, body) => {
+        if (body.recs) {
+          const raw = Buffer.from(body.recs, 'base64');
+          raw[raw.length - 20] ^= 1; // in the hash of the newest payment's second encrypted note
+          body = { ...body, recs: raw.toString('base64') };
+          lies++;
+        }
+        return send.call(p, type, body);
+      };
+      try {
+        return honest.call(this, t, d, p);
+      } finally {
+        p.send = send;
+      }
+    };
+    for (const e of nodes) e._shServe = lying;
+    const before = pv().balance;
+    await nodes[1].sendShielded({ to: v.address, amount: 1, memo: 'while the nodes lie' });
+    await waitFor(
+      () => cust.events.some((e) => /sent private-payment records that don't match the chain/.test(e.text)),
+      60000,
+      'the light wallet to notice the changed record',
+    );
+    await sleep(1500);
+    assert.ok(lies >= 2 && pv().balance === before && !pv().synced);
+    for (const e of nodes) delete e._shServe; // honest again
+    await waitFor(
+      () => micro(pv().balance) === micro(before + 1) && pv().synced,
+      90000,
+      'the light wallet to read the true records',
+    );
+    assert.ok(pv().notes.some((x) => x.memo === 'while the nodes lie'));
+
+    // the same wallet restored from its 24 words on another device looks through the whole pool
+    const words = cust.recoveryPhrase({ password: PASS }).words.join(' ');
+    const twin = new LightEngine(path.join(root, 'customer-restored'), {
+      network: { genesis, seeds: [`127.0.0.1:${BASE}`], blockMs: FAST.blockMs, lightPollMs: 500, meshTickMs: 100000 },
+    });
+    await twin.init();
+    twin.restore({ password: PASS, words });
+    await waitFor(() => twin.shieldedOverview().synced, 90000, 'a restored light wallet to look through the pool');
+    const tv = twin.shieldedOverview();
+    assert.deepEqual(
+      [tv.since, micro(tv.balance), tv.notes.length, tv.address],
+      [0, micro(pv().balance), pv().notes.length, v.address],
+    );
+    twin.stop();
+    ok(
+      `nodes that changed one bit of a record were dropped by the light wallet (${lies} tampered answers, nothing credited); it read the true records once they were honest again; the wallet restored from its 24 words on another device found the same ${tv.notes.length} notes`,
+    );
+
+    // the command-line wallet (a light wallet too): its own keys, over the network
+    const { execFile } = require('child_process');
+    const cliDir = path.join(root, 'cli-wallet');
+    const netFile = path.join(root, 'cli-network.json');
+    fs.writeFileSync(path.join(root, 'cli-genesis.json'), JSON.stringify(genesis));
+    fs.writeFileSync(
+      netFile,
+      JSON.stringify({
+        mode: 'network',
+        genesis: 'cli-genesis.json',
+        seeds: [`127.0.0.1:${BASE}`, `127.0.0.1:${BASE + 3}`],
+      }),
+    );
+    const cli = (...args) =>
+      new Promise((res, rej) => {
+        execFile(
+          process.execPath,
+          [path.join(__dirname, 'wallet.js'), ...args, '--network', netFile, '--data', cliDir, '--json'],
+          { env: { ...process.env, UMBRA_PASSPHRASE: PASS }, timeout: 300000 },
+          (err, stdout, stderr) => {
+            if (err) return rej(new Error(`wallet.js ${args.join(' ')}: ${(stderr || err.message).trim()}`));
+            res(JSON.parse(stdout.trim().split('\n').pop()));
+          },
+        );
+      });
+    const made = await cli('create');
+    nodes[0].send({ to: made.address, amount: 100 });
+    await waitFor(
+      () => nodes[0].chain.state.bal(made.address) === 100 * DECIMALS,
+      30000,
+      'coins for the command-line wallet',
+    );
+    const p0 = await cli('private');
+    assert.ok(p0.address.startsWith('uz1') && p0.address !== v.address && p0.balance === 0 && p0.light);
+    const s1 = await cli('shield', '40');
+    assert.deepEqual([s1.status, s1.privateBalance, s1.fee, s1.balance], ['included', 40, 0.1, 59.9]);
+    const custBefore = pv().balance;
+    const s2 = await cli('send-private', v.address, '15', '--note', 'from the command line');
+    assert.deepEqual([s2.status, micro(s2.privateBalance), s2.notes], ['included', 24_900_000, 1]);
+    await waitFor(
+      () => micro(pv().balance) === micro(custBefore + 15),
+      30000,
+      'the payment from the command line to arrive',
+    );
+    assert.ok(pv().notes.some((x) => x.memo === 'from the command line'));
+    const s3 = await cli('unshield', '4');
+    assert.deepEqual([s3.status, micro(s3.privateBalance), micro(s3.balance)], ['included', 20_800_000, 63_900_000]);
+    await cli('shield', '3');
+    const s4 = await cli('combine');
+    assert.deepEqual([s4.status, s4.notes, micro(s4.privateBalance)], ['included', 2, 23_700_000]);
+    const p1 = await cli('private');
+    assert.deepEqual([micro(p1.balance), p1.notes.length, p1.history.length], [23_700_000, 1, 5]);
+    await assert.rejects(cli('send-private', v.address, '500'), /not enough private balance/);
+    await assert.rejects(cli('send-private', 'uz1notanaddress', '1'), /incomplete|mistake|usage/);
+    ok(
+      'the command-line wallet: private, shield, send-private (with a note the recipient read), unshield and combine, each waiting for its block; a payment it cannot cover is refused with the reason',
+    );
+  }
 
   // 8. system-wide VPN: light wallet meets a webhost; WireGuard keys agreed through the ML-KEM tunnel
   await cust.vpnEnable({ killSwitch: true });

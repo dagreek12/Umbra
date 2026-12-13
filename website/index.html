@@ -870,7 +870,9 @@ async function loadVals() {
 }
 const num = (v) => new Intl.NumberFormat('en-US', { maximumFractionDigits: 6 }).format(+v || 0);
 const q = (v, label) => `<button type="button" class="q" data-q="${esc(v)}">${esc(label || v)}</button>`;
-const TX_NAMES = { transfer: 'Transfer', stake: 'Stake', unstake: 'Unstake', register_webhost: 'Webhost sign-up', register_site: 'Site added', evidence: 'Double-sign proof', unjail: 'Unjail', service_claim: 'Webhost pay claim', multi_transfer: 'Batch payment', faucet: 'Faucet' };
+const TX_NAMES = { transfer: 'Transfer', stake: 'Stake', unstake: 'Unstake', register_webhost: 'Webhost sign-up', register_site: 'Site added', evidence: 'Double-sign proof', unjail: 'Unjail', service_claim: 'Webhost pay claim', multi_transfer: 'Batch payment', faucet: 'Faucet', shielded: 'Private payment' };
+// what a private payment shows in public: coins entering or leaving, never who paid whom between notes
+const privLine = (t) => t.data && +t.data.publicIn ? `${num(t.data.publicIn)} UMB made private by ${q(t.from, short(t.from))}` : t.data && +t.data.publicOut ? `${num(t.data.publicOut)} UMB made public to ${q(t.to, short(t.to))}` : 'between private notes: sender, recipient and amount hidden';
 const txName = (t) => TX_NAMES[t] || String(t).replace(/_/g, ' ');
 function panel(html) { $('#bdetail').innerHTML = html; }
 function setHash(h) { if (location.hash !== h) history.replaceState(null, '', h); }
@@ -881,7 +883,7 @@ async function showBlock(h) {
   document.querySelectorAll('#blocks tbody tr').forEach((tr) => tr.classList.toggle('sel', +tr.dataset.h === h));
   try {
     const b = await get('/api/block/' + h);
-    const txs = b.txs.length ? b.txs.map((t) => `<li><b>${esc(txName(t.type))}</b> from ${q(t.from, short(t.from))}${t.to ? ` to ${q(t.to, short(t.to))}` : ''}${+t.amount ? ` · ${num(t.amount)} UMB` : ''} · ${q(t.id, 'details')}</li>`).join('') : '<li class="small">No transactions</li>';
+    const txs = b.txs.length ? b.txs.map((t) => t.type === 'shielded' ? `<li><b>Private payment</b> · ${privLine(t)} · ${q(t.id, 'details')}</li>` : `<li><b>${esc(txName(t.type))}</b> from ${q(t.from, short(t.from))}${t.to ? ` to ${q(t.to, short(t.to))}` : ''}${+t.amount ? ` · ${num(t.amount)} UMB` : ''} · ${q(t.id, 'details')}</li>`).join('') : '<li class="small">No transactions</li>';
     panel(`<h3 style="font-size:26px;margin:0">Block ${nf.format(b.height)}</h3>
       <dl><dt>Time</dt><dd>${esc(new Date(b.timestamp).toLocaleString())}</dd><dt>Hash</dt><dd>${esc(b.hash)}</dd><dt>Proposer</dt><dd>${b.proposer === 'genesis' ? 'genesis' : q(b.proposer)}</dd>
       <dt>Finality</dt><dd>${b.signers.length} validator signatures, round ${+b.commitRound}</dd><dt>State root</dt><dd>${esc(b.stateRoot)}</dd></dl>
@@ -894,11 +896,12 @@ async function showTx(id) {
   setHash('#/tx/' + id);
   try {
     const t = await get('/api/tx/' + id);
-    const extra = t.data ? Object.entries(t.data).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('') : '';
+    const priv = t.type === 'shielded';
+    const extra = priv ? `<dt>On the ledger</dt><dd>${privLine(t)}</dd><dt>Proof</dt><dd>${nf.format(+t.data.proofBytes || 0)} bytes, zero-knowledge, from SHA-3 only${+t.data.places ? `; could spend up to ${+t.data.places} notes` : ''}</dd>` : t.data ? Object.entries(t.data).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('') : '';
     panel(`<button type="button" class="back" data-q="${+t.height}">Block ${nf.format(t.height)}</button>
       <h3 style="font-size:26px;margin:4px 0 0">${esc(txName(t.type))}</h3>
       <dl><dt>Status</dt><dd>Final, ${nf.format(t.confirmations)} block${t.confirmations === 1 ? '' : 's'} deep</dd><dt>When</dt><dd>${esc(new Date(t.time).toLocaleString())}</dd>
-      <dt>From</dt><dd>${q(t.from)}</dd>${t.to ? `<dt>To</dt><dd>${q(t.to)}</dd>` : ''}${+t.amount ? `<dt>Amount</dt><dd>${num(t.amount)} UMB</dd>` : ''}
+      ${priv ? '' : `<dt>From</dt><dd>${q(t.from)}</dd>${t.to ? `<dt>To</dt><dd>${q(t.to)}</dd>` : ''}${+t.amount ? `<dt>Amount</dt><dd>${num(t.amount)} UMB</dd>` : ''}`}
       <dt>Fee</dt><dd>${num(t.fee)} UMB</dd><dt>Nonce</dt><dd>${+t.nonce}</dd>${extra}<dt>ID</dt><dd>${esc(t.id)}</dd><dt>Signature</dt><dd>${t.sigBytes ? `${esc(t.sigAlg || (t.sigBytes === 2420 ? 'ML-DSA-44' : 'ML-DSA-65'))}, ${nf.format(t.sigBytes)} bytes` : 'Removed to save space. This block is old, and its validators’ commit still proves the transaction.'}</dd></dl>`);
   } catch (_) { panel(`<p class="small">That transaction isn't in this node's index. It may be older than the indexed range or not yet in a block.</p>`); }
 }

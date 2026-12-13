@@ -18,8 +18,9 @@ This is the runbook for going from the devnet on your laptop to a public test ne
 | Founder vesting | Part of the founder allocation can be locked in the genesis, unlocking linearly over time. |
 | Launch tools | `keygen.js`, `make-genesis.js`, `verify-genesis.js`, the headless `node.js`, systemd units, a Dockerfile, a Caddyfile, and the VPN helper installers. |
 
-The tests are `npm test` (25 checks) and `npm run test:network` (18 checks), plus `npm run test:vpn` (10 checks). The network test starts real nodes on localhost and covers:
+The tests are `npm test` (25 checks) and `npm run test:network` (23 checks), plus `npm run test:vpn` (10 checks) and `npm run test:zk` (25 checks, private payments). The network test starts real nodes on localhost and covers:
 * consensus,
+* private payments between nodes, from a light wallet and from the command-line wallet, with nodes that lie to the light wallet,
 * one validator down,
 * half the validators down, where the chain must halt,
 * recovery,
@@ -180,9 +181,17 @@ What makes it fast (details in [README.md](README.md#performance-design)):
 - **Block building.** One queue per sender in a heap ordered by fee, so building a block is linear in the mempool whatever the fees look like.
 - **Nothing else on the hot path.** The public API reuses each answer for a second within a block; snapshots are written in the background.
 
-### Network rules that changed (upgrade every validator together)
+### Network rules that changed
 
-Version 0.5.0 (`package.json`):
+Version 0.6.0 (`package.json`): **no flag day**. Its three rule changes switch on through network upgrades (below), so validators update at their own pace:
+
+- **`pay-holders`.** A webhost's customer counts for the pay pool only if the wallet still holds the minimum when the pool is paid out. Before, one balance could be moved through many wallets during the period and counted for each.
+- **`shared-accounts`.** New transaction types `shared_create`, `shared_propose`, `shared_approve` and `shared_cancel` (see "Shared accounts").
+- **`memos`.** A payment may carry an encrypted note of up to 2 KB as `{memo: base64}` (other payment data stays limited to 1 KB).
+
+New networks made with `make-genesis.js` have all three on from block 0 (`params.features`).
+
+Version 0.5.0 (upgrade every validator together):
 
 - **ML-DSA-44 wallets.** Transactions may be signed with ML-DSA-44 (1,312-byte keys, 2,420-byte signatures, NIST category 2). The key's length says which set it is. Validators on 0.4.0 reject these transactions.
 - **Bigger default blocks:** `params.maxTxsPerBlock` 25,000 (was 20,000) and `params.maxBlockTxBytes` 80 MB (was 32 MB). They apply to every network whose genesis doesn't set them. Validators on 0.4.0 reject blocks above the old limits. `make-genesis.js` now writes the limits into every new genesis, so a later version's defaults can't change a running network.
@@ -210,6 +219,108 @@ Found in a full review of the code. Update and, where noted, act:
 - **Disguised links carry every frame size the protocol uses.** They accepted messages only up to 20 MB, below the 24 MB block replies to wallets.
 
 Wallets and apps work with either version, except that an ML-DSA-44 wallet needs 0.5.0 validators. Upgrade all validators before load rises, anyone sends a batch payment or anyone creates an ML-DSA-44 wallet.
+
+### Network upgrades without a flag day
+
+From 0.6.0 on, new rules don't need everyone to update at an agreed moment:
+
+1. A release that knows an upgrade has its validators **signal** for it in every block they propose. Older releases ignore the field and keep following the chain.
+2. Blocks are counted in windows of 1,000 (`params.upgradeWindow`). When at least 80% of a window's blocks signal (`params.upgradeThreshold`, 67 to 100), the upgrade **locks in**. Proposers are picked by stake, so that is 80% of active stake.
+3. It **activates** 21,600 blocks (about a day, `params.upgradeDelay`) later. That day is for webhosts, explorers and other nodes to update.
+
+Before activation nothing changes in the state root, so 0.5.0 nodes keep agreeing on every block. At activation they stop with a state-root mismatch rather than follow different rules.
+
+- **See where each upgrade stands:** the node log (`upgrades` line every minute), the app (Security > Network upgrades), `node scripts/wallet.js upgrades`, or `umbra_upgrade_state` in the metrics.
+- **Decline an upgrade:** start the validator with `--no-signal shared-accounts` (or several names, or `all`). With more than 20% of stake declining, an upgrade never locks in.
+- **Experimental upgrades are the other way round:** a validator votes for one only when started with `--signal <name>` (today that is `shielded`, private payments).
+- **When a newer release's upgrade locks in,** older 0.6.x nodes log `UPDATE NEEDED` with the activation height.
+
+The network rules, then, are: every validator runs 0.6.0 or later; operators who agree keep the default; and the upgrade takes effect a day after 80% of stake signals.
+
+### Shared accounts (founder and treasury funds)
+
+A shared account pays out only when enough of its members approve. No key can sign for it: its address comes from the transaction that made it. Each member approves from their own wallet with an ordinary signed transaction, so nothing new has to be trusted.
+
+For the founder's 100,000,000 UMB, a sensible setup is 2 of 3 members:
+- the founder wallet;
+- a second wallet on a different computer;
+- a third wallet whose recovery phrase is kept offline, for example with a lawyer.
+
+Then move most of the founder balance into the shared account. One stolen or lost key can't move it.
+
+```bash
+node scripts/wallet.js shared-create --members umb1aaa…,umb1bbb…,umb1ccc… --need 2 --amount 90000000
+node scripts/wallet.js shared-propose <account> <recipient> 250000     # counts as your approval
+node scripts/wallet.js shared <account>                                # other members see it…
+node scripts/wallet.js shared-approve <account> 1                      # …and approve; it runs at 2 of 3
+```
+
+Changing the members works the same way (`shared-members <account> --members … --need …`), and it clears every open proposal. A proposal expires after 7 days. Each member can have at most 4 open. Vesting still applies: only the unlocked part of the founder balance can move in. The app has the same under Wallet > Shared accounts.
+
+### Recovery phrase and receiving privately
+
+- **Recovery phrase.** Every wallet whose key is stored as a seed (all made since 0.4) has a 24-word recovery phrase: Security > Recovery phrase in the app, or `wallet.js phrase`. It uses the standard BIP-39 word list. `restore` (or "Restore a wallet" on the app's first screen) makes the same wallet again with a new passphrase. `addresses --find` then finds the receive addresses that were used. The founder key from `keygen.js` has a phrase too: write it down and keep it offline.
+- **Receive addresses.** `wallet.js receive` (Wallet > Receive privately in the app) makes a new address for each payer, with a payment request (`umbra:umb1…?amount=…&key=…`) and a QR code. Payers can't see each other's payments or the rest of the wallet.
+- **Private notes.** The request carries a note key, and `wallet.js pay <request> --note "…"` encrypts a note only the recipient can read (ML-KEM-768 + AES-256-GCM, always the same size). This needs the `memos` upgrade.
+- **What is still public:** amounts, the sending address and the receiving address. Moving coins from a receive address to the main account (`sweep`) links the two in public.
+- **Address book:** `contact-add`, `contacts`, or Wallet > Contacts in the app. Labels and contacts are stored encrypted with a key derived from the recovery phrase.
+
+### Light wallets and missing accounts
+
+Nodes now prove that an account or record doesn't exist. They send its bucket of the state tree and that bucket's path to the root. A light wallet talking to such a node no longer believes a bare "doesn't exist", so a hostile node can't make a balance look like zero. Older nodes still answer the old way, and the wallet accepts that from them as before.
+
+### Private payments (experimental)
+
+A payment can hide its sender, recipient and amount. Coins move into "notes"; spending a note carries a zero-knowledge proof built from SHA-3 only (no elliptic curves, no lattices, no trusted setup). `PRIVACY-DESIGN.md` has the research behind the choice, the algorithm, the measurements and the limits.
+
+- **It is off unless you switch it on.** The proof system follows published constructions, but this implementation has had no outside audit.
+  - A new network: add `"shielded"` to `params.features` in the ceremony file (`make-genesis.js` prints which upgrades are on from block 0).
+  - A running network: each validator that wants it starts with `--signal shielded`. It then locks in and activates like any upgrade (next section). Without that flag a validator never votes for it.
+  - The local devnet has it on, so you can try it in the app (Wallet > Private payments).
+- **Who can use it.** Every kind of wallet: the app as a full node, the app as a light wallet, and the command-line wallet (`wallet.js private`, `shield`, `send-private`, `unshield`, `combine`). A light wallet reads the records of private payments from nodes and checks each against the state the validators signed, so a node can keep it waiting but can't mislead it.
+- **What it costs.** A payment that spends up to 2 notes is 195 KB (its proof is 143 KB), takes a wallet about a second to make and a validator about 0.2 s to check (on a worker thread when it arrives from a peer); the fee is at least 0.1 UMB and a block holds six. Up to 4 notes: 328 KB, 0.175 UMB, three a block. Up to 8 notes: 593 KB, 0.325 UMB, one a block. A wallet picks the smallest that fits, and combines notes first when a payment needs more than eight. A node keeps at most 64 private payments waiting.
+- **What a node stores and serves.** Beside its blocks, each full node keeps the records and encrypted notes of private payments in `db/notes.idx` and `db/notes.enc` (about 3 KB a payment), and sends them to light wallets on request, at most 32 MB per wallet every ten seconds. The files are rebuilt from the node's blocks if they are lost or damaged. A node that prunes block bodies, or started from a checkpoint, can't rebuild records older than its blocks; light wallets then ask another node. Keep at least one node that has every block (started from genesis, without `--prune-bodies`) so that wallets restored from their 24 words can find old private notes.
+- **What stays safe if it fails.** The chain counts the coins held in notes and never lets that count go below zero, so a flaw in the proof system could cost the people using private payments their private coins, but could not create coins.
+- **Metrics:** `umbra_private_notes`, `umbra_private_pool_umb`, `umbra_private_proofs_waiting`. `/api/status` reports `privatePool` and `privateNotes`.
+- **Not yet:** more than one recipient in a payment; a view-only key; removing old proofs from the block store.
+
+### State sync and pruning
+
+- **Start a node from a checkpoint** instead of replaying from genesis. Get a checkpoint from a node you trust: `curl https://your-node/api/checkpoint`, or the `checkpoint` line in its log. Then:
+  ```bash
+  node scripts/node.js --data /var/lib/umbra --genesis genesis.json --seeds seed1.example.org:7447 --state-sync 184000:9f2c…
+  ```
+  The node fetches the state at that height and checks everything against the hash before using it: the state root, the validator sets, the commit and the supply. Then it follows the chain from there. Nodes keep the 3 newest checkpoints (every 1,000 blocks), so use a recent one.
+- **`--prune-bodies <n>`** (n at least 10,000) keeps only the headers of older blocks. That is a few KB per block instead of up to 2 MB. Light wallets and the explorer's block list still work. A pruned node can't serve old blocks, so keep one or two `--archive` nodes for anyone syncing from genesis.
+
+### Measuring on real machines
+
+1. Start each node with `--metrics-port 9464`. It serves Prometheus-format metrics on 127.0.0.1 only: height, transactions and payments committed, mempool, peers, link and cover bytes, relay counters, CPU, memory, store size and upgrade state. Read them with `curl http://127.0.0.1:9464/metrics` or Prometheus, over SSH if remote.
+2. From a machine outside the validators, drive the testnet. Use a funded test wallet folder, never the founder key:
+   ```bash
+   node tools/loadtest.js --remote --genesis genesis.json --seeds v1:7447,v2:7447,v3:7447,v4:7447 \
+     --api https://v1.example.org,https://v2.example.org --funder ./loadtest-wallet --rate 5000 --senders 400 --per 25
+   ```
+   It prints included transactions per second and bytes received per transaction per node. It refuses a chain id that looks like mainnet.
+3. Watch `umbra_process_cpu_seconds_total` and `umbra_link_bytes` on each validator during the run. Then repeat with `--sig ml-dsa-44`, and with the validators in different regions.
+
+### Signed installers and releases
+
+- **Code signing:** add these repository secrets and the release workflow signs:
+  - macOS: `CSC_LINK` (Developer ID Application certificate, base64 .p12), `CSC_KEY_PASSWORD`, and `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` for notarization;
+  - Windows: `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD`.
+
+  Without them it builds unsigned installers, as before. The certificates come from Apple's Developer Program and a Windows code-signing certificate authority.
+- **Release key:**
+  1. Make it once, on an offline computer: `node scripts/release.js key --out ~/umbra-release-key`.
+  2. Put the printed public key in `src/core/release-keys.js` and release a build with it.
+  3. For each release, the workflow attaches `SHA256SUMS`. Run `node scripts/release.js sign --key ~/umbra-release-key --version 0.6.1 --sums SHA256SUMS` and attach the resulting `release-manifest.json` to the release.
+- **In the app:** Security > Updates checks only when pressed, because a check tells your network that you run Umbra. It believes a newer version only if the manifest is signed by that key, and it can check a downloaded installer's SHA-256 against it. Until a release key is built in, it says so and doesn't trust any manifest.
+
+### Security review package
+
+- `AUDIT.md`: scope by priority, threat model, the invariants to try to break, where the risk is concentrated, known limits, and how to run everything. Send it to the auditors.
+- `tools/fuzz.js` runs in CI (30 seconds) against every decoder of network input, the transaction rules and the wallet parsers. Before an audit, run it for hours: `node tools/fuzz.js --seconds 7200`.
 
 ### Batch payments
 
@@ -274,10 +385,10 @@ On a Linux or macOS laptop:
 
 ## 8. Audit, then mainnet
 
-Hire an independent blockchain security firm, such as Trail of Bits, Least Authority, NCC Group or Zellic, to review:
+Hire an independent blockchain security firm, such as Trail of Bits, Least Authority, NCC Group or Zellic, and give them `AUDIT.md`. At minimum they should review:
 * `src/consensus`
 * `src/p2p`
-* `src/core/chain.js`
+* `src/core/chain.js`, `upgrades.js`, `shared.js`
 * `src/light`
 * `src/vpn`
 * `scripts/vpn-helper.js`

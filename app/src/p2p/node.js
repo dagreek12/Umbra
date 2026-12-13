@@ -29,7 +29,8 @@ const PROTOCOL = 1;
 //   blocks2:  takes catch-up blocks as binary parts (any block size; see core/engine.js)
 //   shape1:   understands padded and chaff frames (see "Link shaping" below)
 // txin2: this node takes binary transaction frames from any peer, wallets included
-const CAPS = ['txrelay2', 'light', 'blocks2', 'shape1', 'txin2'];
+// absent1: proves missing state; notes1: serves the records of private payments to light wallets (both 0.6.0)
+const CAPS = ['txrelay2', 'light', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1'];
 const floodsTo = (x) => !x.caps || !(x.caps.has('txrelay2') || x.caps.has('light')); // who still gets transaction floods
 const BIN_VPN = 1; // binary frame kinds (first plaintext byte); anything else is JSON
 const BIN_TXS = 2;
@@ -440,7 +441,7 @@ class P2PNode extends EventEmitter {
     ws = null,
     publicUrl = null,
     region = null,
-    caps = ['txrelay2', 'blocks2', 'shape1', 'txin2'],
+    caps = ['txrelay2', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1'],
     relay = true,
     chaffMs = 400,
   }) {
@@ -715,4 +716,4 @@ class P2PNode extends EventEmitter {
   }
 }
 
-module.exports = { CAPS, P2PNode, PROTOCOL };
+module.exports = { CAPS, P2PNode, PROTOCOL, Peer }; // Peer: for tools/fuzz.js

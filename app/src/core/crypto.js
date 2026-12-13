@@ -189,6 +189,17 @@ function loadNative() {
       }),
     publicOf: (sk) =>
       dsaSeedOf(sk) ? new Uint8Array(c.createPublicKey(dsaSec(sk)).export({ format: 'raw-public' })) : null,
+    /** [parameter set, seed] of a secret key, or null for one stored expanded (no recovery phrase). */
+    seedOf: dsaSeedOf,
+    /** The key pair FIPS 204 KeyGen makes from a 32-byte seed (wallet keys derived from a recovery phrase). */
+    fromSeed: (alg, seed) => {
+      if (!seed || seed.length !== DSA_SEED) throw new Error('an ML-DSA seed is 32 bytes');
+      const sk = dsaSecretFromSeed(checkAlg(alg), seed);
+      return {
+        publicKey: new Uint8Array(c.createPublicKey(dsaSec(sk)).export({ format: 'raw-public' })),
+        secretKey: sk,
+      };
+    },
     importPublic,
     /**
      * Verify on libuv's thread pool: OpenSSL does the work off the main thread and the
@@ -196,14 +207,17 @@ function loadNative() {
      */
     verifyAsync: (key, msg, sig, cb) => c.verify(null, B(msg), key, B(sig), cb),
   };
+  const kemFromSeed = (seed) => {
+    if (!seed || seed.length !== KEM_SEED) throw new Error('an ML-KEM seed is 64 bytes');
+    return {
+      publicKey: new Uint8Array(c.createPublicKey(kemSec(seed)).export({ format: 'raw-public' })),
+      secretKey: new Uint8Array(seed),
+    };
+  };
   const kem = {
-    keygen: () => {
-      const seed = c.randomBytes(KEM_SEED);
-      return {
-        publicKey: new Uint8Array(c.createPublicKey(kemSec(seed)).export({ format: 'raw-public' })),
-        secretKey: new Uint8Array(seed),
-      };
-    },
+    keygen: () => kemFromSeed(c.randomBytes(KEM_SEED)),
+    /** The key pair FIPS 203 KeyGen makes from a 64-byte seed (d || z). */
+    fromSeed: kemFromSeed,
     encapsulate: (pk) => {
       const k = kemPub(B(pk).toString('base64'), () =>
         c.createPublicKey({ key: B(pk), format: 'raw-public', asymmetricKeyType: 'ml-kem-768' }),
@@ -290,6 +304,12 @@ async function loadNoble() {
       const s = dsaSeedOf(sk);
       return s ? algs[s[0]][0].keygen(s[1]).publicKey : null;
     },
+    seedOf: dsaSeedOf,
+    fromSeed: (alg, seed) => {
+      if (!seed || seed.length !== DSA_SEED) throw new Error('an ML-DSA seed is 32 bytes');
+      const sk = dsaSecretFromSeed(checkAlg(alg), seed);
+      return { publicKey: algs[alg][0].keygen(new Uint8Array(seed)).publicKey, secretKey: sk };
+    },
   };
 
   // KEM self-test
@@ -312,6 +332,10 @@ async function loadNoble() {
         const seed = new Uint8Array(nodeCrypto.randomBytes(KEM_SEED));
         return { publicKey: ml_kem768.keygen(seed).publicKey, secretKey: seed };
       },
+      fromSeed: (seed) => {
+        if (!seed || seed.length !== KEM_SEED) throw new Error('an ML-KEM seed is 64 bytes');
+        return { publicKey: ml_kem768.keygen(new Uint8Array(seed)).publicKey, secretKey: new Uint8Array(seed) };
+      },
       encapsulate: (pk) => {
         const r = ml_kem768.encapsulate(pk);
         return { cipherText: r.cipherText, sharedSecret: r.sharedSecret };
@@ -324,6 +348,15 @@ async function loadNoble() {
 /** TEST ONLY: classical stand-ins so chain logic can run in CI without noble. */
 function loadTestProvider() {
   const der = (k) => new Uint8Array(k.export({ format: 'der', type: k.type === 'public' ? 'spki' : 'pkcs8' }));
+  // stand-in keys from a seed: the PKCS#8 form of an Ed25519 / X25519 key is a fixed prefix + 32 bytes
+  const fromSeed32 = (prefixHex, seed) => {
+    const sk = nodeCrypto.createPrivateKey({
+      key: Buffer.concat([Buffer.from(prefixHex, 'hex'), Buffer.from(seed).subarray(0, 32)]),
+      format: 'der',
+      type: 'pkcs8',
+    });
+    return { publicKey: der(nodeCrypto.createPublicKey(sk)), secretKey: der(sk) };
+  };
   const pub = (u8) => nodeCrypto.createPublicKey({ key: Buffer.from(u8), format: 'der', type: 'spki' });
   const priv = (u8) => nodeCrypto.createPrivateKey({ key: Buffer.from(u8), format: 'der', type: 'pkcs8' });
   return {
@@ -348,6 +381,14 @@ function loadTestProvider() {
       },
       sign: (sk, msg) => new Uint8Array(nodeCrypto.sign(null, Buffer.from(msg), priv(sk))),
       verify: (pk, msg, sig) => safe(() => nodeCrypto.verify(null, Buffer.from(msg), pub(pk), Buffer.from(sig))),
+      publicOf: (sk) => der(nodeCrypto.createPublicKey(priv(sk))),
+      // a stand-in key's PKCS#8 form ends with its 32-byte seed
+      seedOf: (sk) => (sk && sk.length === 48 ? ['ml-dsa-65', sk.subarray(16)] : null),
+      fromSeed: (alg, seed) => {
+        checkAlg(alg);
+        if (!seed || seed.length !== DSA_SEED) throw new Error('an ML-DSA seed is 32 bytes');
+        return fromSeed32('302e020100300506032b657004220420', seed);
+      },
     },
     kem: {
       keygen: () => {
@@ -360,6 +401,10 @@ function loadTestProvider() {
         return { cipherText: der(eph.publicKey), sharedSecret: new Uint8Array(ss) };
       },
       decapsulate: (ct, sk) => new Uint8Array(nodeCrypto.diffieHellman({ privateKey: priv(sk), publicKey: pub(ct) })),
+      fromSeed: (seed) => {
+        if (!seed || seed.length !== KEM_SEED) throw new Error('an ML-KEM seed is 64 bytes');
+        return fromSeed32('302e020100300506032b656e04220420', seed);
+      },
     },
   };
 }
@@ -518,6 +563,7 @@ module.exports = {
   hashHex,
   addressFromPub,
   dsaAlgOfPub,
+  dsaSeedOf,
   DSA_ALGS,
   DSA_PUB,
   DSA_SIG,

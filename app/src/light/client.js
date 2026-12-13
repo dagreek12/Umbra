@@ -14,7 +14,15 @@
  * > 2/3 of the stake signing a forged block, which is the same trust a full node has.
  */
 const C = require('../core/crypto');
-const { Chain, blockHash, checkCommit, valHashOf, valSetFromList, verifyStateProof } = require('../core/chain');
+const {
+  Chain,
+  blockHash,
+  checkCommit,
+  valHashOf,
+  valSetFromList,
+  verifyStateProof,
+  verifyAbsence,
+} = require('../core/chain');
 
 const KEEP = 600;
 
@@ -94,16 +102,25 @@ class LightClient {
     return x ? x.stateRoot : null;
   }
 
-  /** Verify a proof bundle {height, items:[{key, value, proof} | {key, absent:true}]}. Returns Map key->value (absent = null). */
-  verifyProofs(bundle) {
+  /**
+   * Verify a proof bundle {height, items:[{key, value, proof} | {key, absent, bucket?, path?}]}.
+   * Returns Map key -> value, with null for a key proven absent. strict (a peer that can prove
+   * absence, on the incremental state tree): an absence without proof is left out of the
+   * map (unknown), so a node can't hide an account by saying it doesn't exist. Without
+   * strict (older peers, legacy tree), an unproven absence counts as absent, as before.
+   */
+  verifyProofs(bundle, { strict = false } = {}) {
     const root = this.rootAt(bundle.height);
     if (!root) throw new Error('no trusted header at that height');
     const out = new Map();
     for (const it of bundle.items || []) {
-      if (it.absent) {
-        out.set(it.key, null);
+      if (it && it.absent) {
+        if (it.bucket !== undefined || it.path !== undefined) {
+          if (!verifyAbsence(root, it)) throw new Error(`absence proof for ${it.key} is invalid`);
+          out.set(it.key, null);
+        } else if (!strict) out.set(it.key, null);
         continue;
-      } // absence is not proven; treated as "nothing yet"
+      }
       if (!verifyStateProof(root, it)) throw new Error(`proof for ${it.key} is invalid`);
       out.set(it.key, it.value);
     }

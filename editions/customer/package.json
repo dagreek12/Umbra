@@ -1,7 +1,7 @@
 {
   "name": "umbra-client",
   "productName": "Umbra",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Umbra privacy network: wallet, cover node and chance VPN tunnels, secured with post-quantum cryptography.",
   "main": "main.js",
   "homepage": "https://umbra.example",
@@ -15,6 +15,7 @@
   "scripts": {
     "start": "electron .",
     "test": "node scripts/selftest.js",
+    "test:zk": "node scripts/zktest.js",
     "test:network": "node scripts/nettest.js",
     "keygen": "node scripts/keygen.js",
     "genesis": "node scripts/make-genesis.js",

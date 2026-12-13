@@ -1,0 +1,734 @@
+'use strict';
+/**
+ * The wallet side of private payments (core/shielded.js has the chain's rules, src/zk the
+ * proofs; PRIVACY-DESIGN.md explains the whole design). The same code runs in the full
+ * node's wallet (core/engine.js) and in the light wallet (light/engine.js, which the
+ * command-line wallet uses): each supplies the few things that differ, listed below.
+ *
+ * Keys come from the wallet's seed (core/hd.js), so the 24 words restore them:
+ *   spending key   32 secret bytes; its hash is the "owner tag" inside every note sent here
+ *   note key       ML-KEM-768; notes sent here are encrypted to it
+ * A private address ("uz1...") is the owner tag and the note key's public half.
+ *
+ * Each new note travels in its transaction encrypted to its recipient:
+ *   ML-KEM-768 encapsulation to the recipient's note key -> shared secret
+ *   key = HKDF-SHA256(shared secret, "umbra/zk1/note", commitment)
+ *   AES-256-GCM over value (8 bytes), blinding (32) and a short message, bound to the
+ *   commitment and to the key-exchange bytes
+ * Every encrypted note has the same size. The wallet tries to open each one it sees; one
+ * that opens and matches its commitment is money received.
+ *
+ * The wallet follows the pool through its records, one per private payment, in order (the
+ * nullifiers it published, the commitments it made, its two encrypted notes). A full node
+ * reads them from its own store (storage/notelog.js); a light wallet is sent them and
+ * checks them against the state tree (light/shielded.js). What the wallet learns is kept
+ * in wallet-meta.json (encrypted, see core/wallet-tools.js).
+ *
+ * A payment spends up to 8 notes in one transaction (2, 4 or 8 places: a larger shape is a
+ * longer proof and a higher fee). One that needs more first combines notes, eight at a
+ * time, a block apart, and then pays.
+ *
+ * What an engine supplies:
+ *   _shxOn()              private payments are active on this network
+ *   _shxChainKey()        the genesis hash (records are kept per chain)
+ *   _shxView()            { notes: notes that can be spent now, pool: micro-UMB in the pool or null,
+ *                           height, perBlock }
+ *   _shxReady()           throws while the wallet hasn't caught up with the chain
+ *   _shxRing(k, n)        -> ring k with its first n notes (a promise of RING * 32 bytes)
+ *   _shxWalletSender()    -> { signer, nonce, withPubKey } for a payment the wallet's own account signs
+ *   _shxPublicFree()      micro-UMB the wallet can move in from its public balance
+ *   _shxSubmit(tx)        hand a finished payment to the network (a promise)
+ *   _shxPending(id)       true/false if the engine knows whether a payment still waits, else null
+ *   _shxSpent(nullifier)  true/false if the engine can see whether a note was spent, else null
+ * and, if it has them:
+ *   _shxSettle()          wait until the wallet has caught up, before a payment (a promise)
+ *   _shxStatus()          more fields for the overview
+ */
+const nodeCrypto = require('crypto');
+const C = require('./crypto');
+const HD = require('./hd');
+const SH = require('./shielded');
+const Z = require('../zk/transfer');
+const { signTx, ADDR_RE, DECIMALS } = require('./chain');
+const { newKeypair } = require('./wallet');
+const { toMicro, fmt } = require('./amount');
+
+const PREFIX = 'uz1';
+const SALT = C.utf8('umbra/zk1/note');
+const MEMO_MAX = SH.NOTE_BODY - 41; // after the value (8), the blinding (32) and a length byte
+const LOG_MAX = 500;
+const KEEP_SPENT = 1000; // spent notes the wallet remembers (the oldest go first)
+const MAX_IN = SH.SHAPES[SH.SHAPES.length - 1]; // notes one transaction can spend
+
+/* ---------- addresses ---------- */
+const checksum = (owner, kemPub) =>
+  Buffer.from(C.hash(Buffer.concat([Buffer.from('umbra-shielded-address'), owner, Buffer.from(kemPub)]))).subarray(
+    0,
+    4,
+  );
+function encodeAddress(owner, kemPub) {
+  return PREFIX + Buffer.concat([owner, Buffer.from(kemPub), checksum(owner, kemPub)]).toString('base64url');
+}
+/** { owner, kemPub } of a private address; throws with a reason a person can act on. */
+function decodeAddress(s) {
+  const str = String(s || '').trim();
+  if (!str.startsWith(PREFIX)) throw new Error('that is not a private address (private addresses start with uz1)');
+  const b = Buffer.from(str.slice(PREFIX.length), 'base64url');
+  if (b.length < 32 + 32 + 4 || b.toString('base64url') !== str.slice(PREFIX.length))
+    throw new Error('that private address is incomplete or has characters that do not belong');
+  const owner = Buffer.from(b.subarray(0, 32));
+  const kemPub = new Uint8Array(b.subarray(32, b.length - 4));
+  if (!checksum(owner, kemPub).equals(b.subarray(b.length - 4)))
+    throw new Error('that private address has a mistake in it (its check digits do not match)');
+  return { owner, kemPub };
+}
+
+/* ---------- encrypted notes ---------- */
+// what the encryption is bound to: the note's commitment and the key-exchange part of the message
+const aadOf = (cm, head) => Buffer.concat([Buffer.from('umbra-zk1-note'), cm, head]);
+function sealNote(kemPub, cm, { value, r, memo = '' }) {
+  const text = Buffer.from(String(memo), 'utf8');
+  if (text.length > MEMO_MAX) throw new Error(`a message on a private payment holds at most ${MEMO_MAX} bytes`);
+  const P = C.provider();
+  const e = P.kem.encapsulate(kemPub);
+  const ct = Buffer.from(e.cipherText);
+  if (ct.length > SH.KEM_ROOM) throw new Error('unexpected key-exchange size');
+  const key = Buffer.from(P.hkdf(e.sharedSecret, SALT, cm.toString('hex'), 32));
+  const body = Buffer.alloc(SH.NOTE_BODY);
+  body.writeBigUInt64LE(BigInt(value), 0);
+  r.copy(body, 8);
+  body[40] = text.length;
+  text.copy(body, 41);
+  const out = Buffer.alloc(SH.ENC_BYTES);
+  out.writeUInt16BE(ct.length, 0);
+  ct.copy(out, 2);
+  const iv = nodeCrypto.randomBytes(12);
+  const c = nodeCrypto.createCipheriv('aes-256-gcm', key, iv);
+  c.setAAD(aadOf(cm, out.subarray(0, 2 + SH.KEM_ROOM)));
+  const sealed = Buffer.concat([c.update(body), c.final()]);
+  iv.copy(out, 2 + SH.KEM_ROOM);
+  c.getAuthTag().copy(out, 2 + SH.KEM_ROOM + 12);
+  sealed.copy(out, 2 + SH.KEM_ROOM + 28);
+  return out;
+}
+/** { value, r, memo } if this encrypted note is for the key, else null. */
+function openNote(kemSecret, cm, enc) {
+  try {
+    if (!Buffer.isBuffer(enc) || enc.length !== SH.ENC_BYTES) return null;
+    const n = enc.readUInt16BE(0);
+    if (n < 1 || n > SH.KEM_ROOM) return null;
+    for (let i = 2 + n; i < 2 + SH.KEM_ROOM; i++) if (enc[i] !== 0) return null; // one way to write each note
+    const P = C.provider();
+    const ss = P.kem.decapsulate(new Uint8Array(enc.subarray(2, 2 + n)), kemSecret);
+    const key = Buffer.from(P.hkdf(ss, SALT, cm.toString('hex'), 32));
+    const o = 2 + SH.KEM_ROOM;
+    const d = nodeCrypto.createDecipheriv('aes-256-gcm', key, enc.subarray(o, o + 12), { authTagLength: 16 });
+    d.setAAD(aadOf(cm, enc.subarray(0, o)));
+    d.setAuthTag(enc.subarray(o + 12, o + 28));
+    const body = Buffer.concat([d.update(enc.subarray(o + 28)), d.final()]);
+    const value = body.readBigUInt64LE(0);
+    if (value >= BigInt(SH.MAX_VALUE) || body[40] > MEMO_MAX) return null;
+    return {
+      value: Number(value),
+      r: Buffer.from(body.subarray(8, 40)),
+      memo: body.subarray(41, 41 + body[40]).toString('utf8'),
+    };
+  } catch (_) {
+    return null; // not for this key
+  }
+}
+
+const hex = (b) => b.toString('hex');
+const unhex = (s) => Buffer.from(s, 'hex');
+const clean = (s, max) =>
+  String(s ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .trim()
+    .slice(0, max);
+const sumOf = (a, f) => a.reduce((t, x) => t + f(x), 0);
+const sleep = (ms) =>
+  new Promise((res) => {
+    const t = setTimeout(res, ms);
+    if (t.unref) t.unref();
+  });
+
+const methods = {
+  /* ---------- keys and records ---------- */
+  /** After the wallet is unlocked: derive the keys. Does nothing for a wallet without a seed. */
+  _shInit() {
+    this._sh = null;
+    if (!this.hd) return;
+    const k = HD.shieldedKeys(this.hd);
+    const sk = Buffer.from(k.spend);
+    const owner = Z.ownerOf(sk);
+    this._sh = { sk, owner, kem: k.kem, address: encodeAddress(owner, k.kem.publicKey) };
+  },
+  /**
+   * The wallet's records of its notes, for the chain it is on now.
+   *   count   notes looked at so far (two per private payment, in order)
+   *   notes   the wallet's own: { i: position, v: value, rho, r, cm, nf, h, tx, memo, spent, pend, pendAt }
+   *   log     payments this wallet made (only it knows what they were): { t, tx, kind, amount, fee,
+   *           to, memo, at: the block height when it was sent, h: the block it is in, lost: never included }
+   */
+  _shMeta() {
+    let m = this.meta.shielded;
+    if (!m || m.chain !== this._shxChainKey() || !Array.isArray(m.notes))
+      m = this.meta.shielded = { chain: this._shxChainKey(), count: 0, notes: [], log: [] };
+    return m;
+  },
+  /** Forget what was read from the chain (the chain was replaced, or the records don't fit it). */
+  _shReset() {
+    const m = this._shMeta();
+    m.count = 0;
+    m.notes = [];
+    delete m.gap;
+    delete m.light;
+    this._shOpen = null;
+    this._shNf = null;
+    this._shDirty = true;
+  },
+  /** The wallet's unspent notes by nullifier (a wallet with many notes reads a long history quickly). */
+  _shUnspent() {
+    if (!this._shNf || this._shNfOf !== this.meta.shielded) {
+      this._shNfOf = this.meta.shielded;
+      this._shNf = new Map(
+        this._shMeta()
+          .notes.filter((x) => !x.spent)
+          .map((x) => [x.nf, x]),
+      );
+    }
+    return this._shNf;
+  },
+  /** Payments of ours not yet seen in a block: transaction ID -> log entry. */
+  _shWaiting() {
+    if (!this._shOpen || this._shOpenOf !== this.meta.shielded) {
+      this._shOpenOf = this.meta.shielded;
+      this._shOpen = new Map(
+        this._shMeta()
+          .log.filter((l) => l.at !== undefined && l.h === undefined)
+          .map((l) => [l.tx, l]),
+      );
+    }
+    return this._shOpen;
+  },
+  _shSave() {
+    this._shDirty = false;
+    // spent notes are kept for a while and then dropped: the records would otherwise only grow
+    const m = this.meta.shielded;
+    if (m && Array.isArray(m.notes) && m.notes.length > 2 * KEEP_SPENT) {
+      let extra = m.notes.filter((x) => x.spent).length - KEEP_SPENT;
+      if (extra > 0) m.notes = m.notes.filter((x) => !x.spent || extra-- <= 0);
+    }
+    try {
+      this._wtSaveMeta();
+    } catch (e) {
+      this._log('error', `Could not save the wallet's private notes: ${e.message}`);
+    }
+  },
+  _shNeed() {
+    if (!this.running) throw new Error('wallet locked');
+    if (!this._sh) this._wtNeedHd();
+    if (!this._shxOn()) throw new Error('private payments are not switched on for this network yet');
+    return this._sh;
+  },
+  _shFree() {
+    return this._shMeta()
+      .notes.filter((x) => !x.spent && !x.pend)
+      .sort((a, b) => b.v - a.v);
+  },
+
+  /* ---------- finding the wallet's notes ---------- */
+  /**
+   * The next record of the pool, in order: { t: its number, h, id, nf: [hex], cm: [hex, hex],
+   * enc: [Buffer, Buffer] or null }. Marks notes of ours that it spent and keeps new notes
+   * that open with our key. A record without its encrypted notes (null: this node never
+   * had them) only moves the count on.
+   */
+  _shTake(rec) {
+    const sh = this._sh;
+    const m = this._shMeta();
+    if (rec.t * 2 !== m.count) throw new Error('private-payment records out of order');
+    const ours = this._shWaiting().get(rec.id);
+    if (ours) {
+      ours.h = rec.h; // a payment this wallet made is in a block
+      delete ours.lost;
+      this._shOpen.delete(rec.id);
+      this._shDirty = true;
+    }
+    const unspent = this._shUnspent();
+    for (const nf of rec.nf) {
+      const mine = unspent.get(nf);
+      if (!mine) continue;
+      unspent.delete(nf);
+      mine.spent = rec.h;
+      delete mine.pend;
+      delete mine.pendAt;
+      this._shDirty = true;
+    }
+    if (rec.enc) {
+      const nfs = rec.nf.map(unhex);
+      for (let j = 0; j < 2; j++) {
+        const cm = unhex(rec.cm[j]);
+        const o = openNote(sh.kem.secretKey, cm, rec.enc[j]);
+        if (!o || o.value <= 0) continue;
+        const rho = Z.rhoOf(nfs, j);
+        // the sender chose what is inside: only a note that matches its commitment can be spent
+        if (!Z.commitmentOf(o.value, sh.owner, rho, o.r).equals(cm)) continue;
+        const note = {
+          i: m.count + j,
+          v: o.value,
+          rho: hex(rho),
+          r: hex(o.r),
+          cm: rec.cm[j],
+          nf: hex(Z.nullifierOf(sh.sk, rho)),
+          h: rec.h,
+          tx: rec.id,
+          memo: clean(o.memo, MEMO_MAX) || undefined,
+        };
+        m.notes.push(note);
+        unspent.set(note.nf, note);
+        this._shDirty = true;
+        if (!this._shQuiet && !m.log.some((l) => l.tx === rec.id))
+          this._log('tx', `Private payment received: ${fmt(o.value)} UMB${o.memo ? ` ("${clean(o.memo, 60)}")` : ''}`);
+      }
+    } else if (!m.gap) m.gap = rec.t + 1; // payments from here on (numbered from 1) could not be read
+    m.count += 2;
+  },
+  /**
+   * After the wallet has caught up: a payment of ours that never made it into a block frees
+   * its notes again, and a note spent where the wallet couldn't see it (by another copy of
+   * this wallet, in records this node never had) is marked spent.
+   */
+  _shExpire() {
+    const m = this._shMeta();
+    const height = this._shxView().height;
+    for (const x of m.notes) {
+      if (x.spent) continue;
+      if (this._shxSpent(x.nf) === true) {
+        x.spent = height;
+        this._shUnspent().delete(x.nf);
+        delete x.pend;
+        delete x.pendAt;
+        this._shDirty = true;
+        continue;
+      }
+      if (!x.pend) continue;
+      const waiting = this._shxPending(x.pend);
+      if (waiting === true) continue;
+      if (height > x.pendAt + (waiting === false ? 3 : 15)) {
+        delete x.pend;
+        delete x.pendAt;
+        this._shDirty = true;
+      }
+    }
+    // and the payment itself is marked as not included, so it isn't shown as on its way for ever
+    for (const [id, l] of this._shWaiting()) {
+      if (l.lost) continue; // (kept in the list: should it turn up in a block after all, it is put right)
+      const waiting = this._shxPending(id);
+      if (waiting === true || height <= l.at + (waiting === false ? 3 : 15)) continue;
+      l.lost = true;
+      this._shDirty = true;
+      this._log('error', `Private payment ${id.slice(0, 10)}... was not included in a block; nothing was spent`);
+    }
+  },
+
+  /* ---------- what the app shows ---------- */
+  shieldedOverview() {
+    const on = !!this.running && this._shxOn();
+    const view = on ? this._shxView() : { notes: 0, pool: null, height: 0, perBlock: 0 };
+    const base = {
+      on,
+      experimental: true,
+      available: !!this._sh,
+      fee: SH.MIN_FEE / DECIMALS,
+      fees: SH.SHAPES.map((n) => ({ notes: n, fee: SH.minFee(n) / DECIMALS, proofBytes: SH.PROOF_BYTES(n) })),
+      maxNotes: MAX_IN,
+      ringSize: SH.RING,
+      proofBytes: SH.PROOF_BYTES(),
+      perBlock: view.perBlock,
+      pool: { notes: view.notes, coins: view.pool === null ? null : view.pool / DECIMALS },
+      messageMax: MEMO_MAX,
+      light: !!this.light,
+    };
+    if (!this._sh)
+      return { ...base, why: 'this wallet was made before keys were stored as seeds, so it has no private address' };
+    if (!this.running) return { ...base, address: this._sh.address };
+    const extra = this._shxStatus ? this._shxStatus() : {};
+    // a light wallet gives out its address once it knows where it begins looking for notes
+    if (extra.starting) return { ...base, ...extra, balance: 0, pending: 0, notes: [], history: [] };
+    const m = this._shMeta();
+    const open = m.notes.filter((x) => !x.spent);
+    const free = open.filter((x) => !x.pend);
+    return {
+      ...base,
+      ...extra,
+      address: this._sh.address,
+      balance: sumOf(free, (x) => x.v) / DECIMALS,
+      pending:
+        sumOf(
+          open.filter((x) => x.pend),
+          (x) => x.v,
+        ) / DECIMALS,
+      notes: open
+        .slice()
+        .sort((a, b) => b.i - a.i)
+        .map((x) => ({
+          value: x.v / DECIMALS,
+          height: x.h,
+          tx: x.tx,
+          memo: x.memo || '',
+          pending: !!x.pend,
+          hiddenAmong: (SH.ringsFor(x.i, view.notes)[0] || [0, 0])[1], // notes in its fullest ring right now
+        })),
+      // each with where it stands: in a block (height), still waiting, or never included (lost)
+      history: m.log
+        .slice(-100)
+        .reverse()
+        .map(({ at, h, ...l }) => ({ ...l, height: h, waiting: at !== undefined && h === undefined && !l.lost })),
+      scanned: m.count,
+      height: view.height,
+      catchingUp: on && m.count < view.notes,
+      busy: this._shStep || null,
+      gap: m.gap || null,
+    };
+  },
+
+  /* ---------- paying ---------- */
+  /**
+   * The notes for a payment of `value`: { notes, nIn, fee }, in the smallest shape whose
+   * places can hold enough. Within that shape it takes the smallest notes that still cover
+   * the amount, so small notes get used up along the way. null when even the eight largest
+   * are not enough (the notes must be combined first); throws when the wallet doesn't hold it.
+   */
+  _shPick(value) {
+    const asc = this._shFree().reverse();
+    const total = sumOf(asc, (x) => x.v);
+    for (const nIn of SH.SHAPES) {
+      const fee = SH.minFee(nIn);
+      const need = value + fee;
+      const k = Math.min(nIn, asc.length);
+      // j of the smallest and k - j of the largest: the most small ones that still reach the amount
+      for (let j = k; j >= 0; j--) {
+        const notes = [...asc.slice(0, j), ...asc.slice(asc.length - (k - j))];
+        if (sumOf(notes, (x) => x.v) >= need) return { notes, nIn, fee };
+      }
+    }
+    const least = value + SH.minFee(SH.SHAPES[0]);
+    if (total < least) {
+      const onItsWay = sumOf(
+        this._shMeta().notes.filter((x) => !x.spent && x.pend),
+        (x) => x.v,
+      );
+      throw new Error(
+        `not enough private balance: this needs ${fmt(least)} UMB including the fee, and ${fmt(total)} UMB is free` +
+          (onItsWay
+            ? ` (${fmt(onItsWay)} UMB more is in a payment that isn't in a block yet; try again after the next block)`
+            : ''),
+      );
+    }
+    return null;
+  },
+  /**
+   * For a payment the eight largest notes can't cover: how many times eight notes would have
+   * to be combined into one before it can be made, and the most that could be sent once
+   * everything is combined. { steps: null } when no amount of combining is enough.
+   */
+  _shPlan(value) {
+    const feeAll = SH.minFee(MAX_IN);
+    // the most a payment can send from these notes: the best of each shape's largest notes, less its fee
+    const most = (vals) => Math.max(0, ...SH.SHAPES.map((n) => sumOf(vals.slice(0, n), (x) => x) - SH.minFee(n)));
+    let vals = this._shFree().map((x) => x.v); // largest first
+    let steps = 0;
+    let found = null;
+    for (;;) {
+      if (found === null && most(vals) >= value) found = steps;
+      if (vals.length <= MAX_IN) break;
+      // the eight largest become one; the next seven largest then fit beside it
+      const merged = sumOf(vals.slice(0, MAX_IN), (x) => x) - feeAll;
+      if (merged <= 0) break;
+      vals = [merged, ...vals.slice(MAX_IN)].sort((a, b) => b - a);
+      steps++;
+    }
+    return { steps: found, most: most(vals) };
+  },
+  /**
+   * As _shPick, and when the payment needs more than eight notes: combine the eight largest
+   * into one (a transaction of its own, with its own fee), wait for it to be in a block,
+   * and look again, until eight are enough.
+   */
+  async _shGather(value) {
+    let plan = null;
+    for (let round = 1; round <= 64; round++) {
+      const pick = this._shPick(value);
+      if (pick) return pick;
+      const free = this._shFree();
+      const fee = SH.minFee(MAX_IN);
+      if (!plan) {
+        plan = this._shPlan(value);
+        if (plan.steps === null)
+          throw new Error(
+            `not enough private balance: your ${free.length} notes hold ${fmt(sumOf(free, (x) => x.v))} UMB, a payment spends ${MAX_IN} at a time, and combining them first costs ${fmt(fee)} UMB a time. The most you could send is ${fmt(plan.most)} UMB`,
+          );
+      }
+      const notes = free.slice(0, MAX_IN);
+      this._shStep = `combining ${notes.length} of your ${free.length} notes first (step ${round} of ${Math.max(round, plan.steps)})`;
+      this._log('tx', `This private payment needs more than ${MAX_IN} notes: ${this._shStep}`);
+      await this._shPay({
+        notes,
+        nIn: MAX_IN,
+        fee,
+        outputs: [this._shChange(notes, fee)],
+        entry: { kind: 'combined notes', amount: (sumOf(notes, (x) => x.v) - fee) / DECIMALS },
+      });
+      const done = () => {
+        if (!notes.every((x) => x.spent)) return false;
+        try {
+          this._shxReady(); // and the wallet has read everything up to that block
+          return true;
+        } catch (_) {
+          return false;
+        }
+      };
+      for (let waited = 0; !done(); waited += 250) {
+        if (!this.running) throw new Error('wallet locked');
+        if (notes.some((x) => !x.spent && !x.pend))
+          throw new Error(
+            'the network did not include the payment that combines your notes; nothing was spent. Try again',
+          );
+        if (waited > 180_000)
+          throw new Error(
+            'your notes are being combined, which is taking longer than expected. Send again once it is in a block',
+          );
+        await sleep(250);
+      }
+    }
+    throw new Error('this payment needs too many notes to combine in one go; combine notes first');
+  },
+
+  /**
+   * Build, prove and send one private payment.
+   *   notes      the wallet's notes to spend (at most nIn)
+   *   nIn        places for notes in this payment: 2, 4 or 8 (unused ones are filled with
+   *              notes nobody owns, so every payment of a shape looks the same)
+   *   outputs    new notes: [{ owner, kemPub, value, memo }] (0-2); unused places become
+   *              zero-value notes to this wallet
+   *   publicIn   coins moved in from the wallet's public balance
+   *   publicOut  coins moved out to the public address `to`
+   */
+  async _shPay({ notes = [], nIn = 2, outputs = [], publicIn = 0, publicOut = 0, to, fee = SH.minFee(nIn), entry }) {
+    const sh = this._shNeed();
+    if (this._shBusy) throw new Error('another private payment is still being prepared, try again in a moment');
+    this._shxReady();
+    if (sumOf(notes, (x) => x.v) + publicIn !== sumOf(outputs, (o) => o.value) + publicOut + fee)
+      throw new Error('internal: the payment does not balance');
+    this._shBusy = true;
+    try {
+      const m = this._shMeta();
+      const view = this._shxView();
+      // The notes take places in a random order among the unused ones, so a place says nothing.
+      const slots = [...notes, ...new Array(nIn - notes.length).fill(null)];
+      for (let i = slots.length - 1; i > 0; i--) {
+        const j = nodeCrypto.randomInt(i + 1);
+        [slots[i], slots[j]] = [slots[j], slots[i]];
+      }
+      // each note's ring: the fuller of the two it is in (either, when they are equally full)
+      const used = slots.map((x) => {
+        if (!x) return null;
+        const c = SH.ringsFor(x.i, view.notes);
+        if (!c.length) throw new Error('a note in this payment is too new to spend, wait for the next block');
+        const best = c.filter((r) => r[1] === c[0][1]);
+        return best[nodeCrypto.randomInt(best.length)];
+      });
+      // an unused place points at the ring of one of the used ones, or at the newest ring
+      const real = used.filter(Boolean);
+      const newest = SH.ringsFor(Math.max(0, view.notes - 1), view.notes)[0] || [0, 0];
+      const ringRefs = used.map((r) => r || (real.length ? real[nodeCrypto.randomInt(real.length)] : newest));
+      const fetched = new Map();
+      const rings = [];
+      for (const [k, n] of ringRefs) {
+        const key = k + ':' + n;
+        if (!fetched.has(key)) fetched.set(key, await this._shxRing(k, n));
+        rings.push(fetched.get(key));
+      }
+      const self = { owner: sh.owner, kemPub: sh.kem.publicKey };
+      const outs = [0, 1].map((j) => outputs[j] || { ...self, value: 0 });
+      const plan = Z.planTransfer({
+        nIn,
+        inputs: slots.map((x, i) => {
+          if (!x) return undefined;
+          const index = x.i - ringRefs[i][0] * SH.STEP;
+          // the wallet's own check, before it spends a second on a proof: the note is where it should be
+          if (rings[i].subarray(32 * index, 32 * index + 32).toString('hex') !== x.cm)
+            throw new Error("the wallet's record of a note doesn't match the chain. Nothing was sent");
+          return { sk: sh.sk, value: x.v, rho: unhex(x.rho), r: unhex(x.r), index };
+        }),
+        outputs: outs.map((o) => ({ value: o.value, owner: o.owner })),
+      });
+      const data = {
+        nf: plan.nf.map(hex),
+        cm: plan.cm.map(hex),
+        rings: ringRefs,
+        enc: plan.notes.map((n, j) =>
+          sealNote(outs[j].kemPub, n.cm, { value: n.value, r: n.r, memo: outs[j].memo }).toString('base64'),
+        ),
+      };
+      if (publicOut) data.out = publicOut;
+      // coins from the public balance are signed for by the wallet; a payment between notes
+      // by a key made for this one transaction, which links it to nothing
+      const sender =
+        publicIn > 0
+          ? this._shxWalletSender()
+          : { signer: newKeypair({ sig: 'ml-dsa-44' }), nonce: 1, withPubKey: true };
+      const fields = { type: 'shielded', fee, nonce: sender.nonce, timestamp: Date.now(), data };
+      if (publicIn) fields.amount = publicIn;
+      if (publicOut) fields.to = to;
+      const message = SH.bindingOf({ ...fields, from: sender.signer.address }, this.chainId);
+      const args = { inputs: plan.ins, outputs: plan.outs, rings, pin: publicIn, pout: publicOut + fee, message };
+      const t0 = Date.now();
+      let proof = this.zkPool ? await this.zkPool.prove(args) : null;
+      if (!this.running) throw new Error('wallet locked');
+      if (!proof) proof = Z.proveTransfer(SH.stmt(nIn), args).proof; // no worker threads: prove here
+      const proveMs = Date.now() - t0;
+      data.proof = proof.toString('base64');
+      const tx = signTx(fields, sender.signer, this.chainId, { withPubKey: sender.withPubKey });
+      await this._shxSubmit(tx);
+      const height = this._shxView().height;
+      for (const x of notes) {
+        x.pend = tx.id;
+        x.pendAt = height;
+      }
+      const logged = { t: Date.now(), tx: tx.id, fee: fee / DECIMALS, at: height, ...entry };
+      m.log.push(logged);
+      if (m.log.length > LOG_MAX) m.log.splice(0, m.log.length - LOG_MAX);
+      this._shWaiting().set(tx.id, logged);
+      this._shSave();
+      this._log(
+        'tx',
+        `Private payment ${tx.id.slice(0, 10)}... sent (${entry.kind}): proof of ${proof.length.toLocaleString('en-US')} bytes made in ${(proveMs / 1000).toFixed(1)} s, each note hidden among ${ringRefs[0][1].toLocaleString('en-US')} others`,
+      );
+      return {
+        id: tx.id,
+        fee: fee / DECIMALS,
+        notes: notes.length,
+        places: nIn,
+        proveMs,
+        hiddenAmong: real.length ? real.map((r) => r[1]) : [ringRefs[0][1]],
+      };
+    } finally {
+      this._shBusy = false;
+    }
+  },
+  _shChange(notes, spend) {
+    const sh = this._sh;
+    return { owner: sh.owner, kemPub: sh.kem.publicKey, value: sumOf(notes, (x) => x.v) - spend };
+  },
+  /** One payment at a time, with the steps before it (combining notes) shown as "busy". */
+  async _shRun(fn) {
+    if (this._shRunning) throw new Error('another private payment is still being prepared, try again in a moment');
+    this._shRunning = true;
+    try {
+      if (this._shxSettle) await this._shxSettle(); // a light wallet first reads what it hasn't seen
+      return await fn();
+    } finally {
+      this._shRunning = false;
+      this._shStep = null;
+    }
+  },
+
+  /** Move coins from the public balance into a private note (this wallet's, or another private address). */
+  shield({ amount, to, memo } = {}) {
+    const sh = this._shNeed();
+    const value = toMicro(amount);
+    const dest = to ? decodeAddress(to) : { owner: sh.owner, kemPub: sh.kem.publicKey };
+    const fee = SH.minFee(2);
+    const total = value + fee;
+    const free = this._shxPublicFree();
+    if (free < total)
+      throw new Error(
+        `not enough public balance: ${fmt(value)} UMB plus the ${fmt(fee)} UMB fee is needed, ${fmt(Math.max(0, free))} UMB is free`,
+      );
+    return this._shRun(() =>
+      this._shPay({
+        outputs: [{ ...dest, value, memo: clean(memo, 200) }],
+        publicIn: total,
+        fee,
+        entry: {
+          kind: to ? 'paid from public' : 'made private',
+          amount: value / DECIMALS,
+          to: to ? String(to).trim() : undefined,
+          memo: clean(memo, 200) || undefined,
+        },
+      }),
+    );
+  },
+
+  /** Pay a private address from the private balance. */
+  sendShielded({ to, amount, memo } = {}) {
+    this._shNeed();
+    const dest = decodeAddress(to);
+    const value = toMicro(amount);
+    return this._shRun(async () => {
+      const { notes, nIn, fee } = await this._shGather(value);
+      return this._shPay({
+        notes,
+        nIn,
+        fee,
+        outputs: [{ ...dest, value, memo: clean(memo, 200) }, this._shChange(notes, value + fee)],
+        entry: {
+          kind: 'sent privately',
+          amount: value / DECIMALS,
+          to: String(to).trim(),
+          memo: clean(memo, 200) || undefined,
+        },
+      });
+    });
+  },
+
+  /** Move coins from the private balance to a public address (this wallet's main address by default). */
+  unshield({ amount, to } = {}) {
+    this._shNeed();
+    const dest = String(to || this.wallet.address).trim();
+    if (!ADDR_RE.test(dest)) throw new Error('that is not a public Umbra address (umb1...)');
+    const value = toMicro(amount);
+    return this._shRun(async () => {
+      const { notes, nIn, fee } = await this._shGather(value);
+      return this._shPay({
+        notes,
+        nIn,
+        fee,
+        outputs: [this._shChange(notes, value + fee)],
+        publicOut: value,
+        to: dest,
+        entry: { kind: 'made public', amount: value / DECIMALS, to: dest },
+      });
+    });
+  },
+
+  /**
+   * Combine up to eight of the wallet's smallest notes into one. A payment already takes
+   * small notes along when it has room, so this is housekeeping, not something a payment needs.
+   */
+  combineShielded() {
+    this._shNeed();
+    const free = this._shFree();
+    if (free.length < 2)
+      throw new Error('there is nothing to combine: this wallet has fewer than two free private notes');
+    const notes = free.reverse().slice(0, MAX_IN);
+    const nIn = SH.SHAPES.find((n) => n >= notes.length);
+    const fee = SH.minFee(nIn);
+    if (sumOf(notes, (x) => x.v) <= fee) throw new Error('these notes hold less than the fee for combining them');
+    return this._shRun(() =>
+      this._shPay({
+        notes,
+        nIn,
+        fee,
+        outputs: [this._shChange(notes, fee)],
+        entry: { kind: 'combined notes', amount: (sumOf(notes, (x) => x.v) - fee) / DECIMALS },
+      }),
+    );
+  },
+};
+
+const addShieldedWallet = (Cls) => Object.assign(Cls.prototype, methods);
+
+module.exports = { addShieldedWallet, encodeAddress, decodeAddress, sealNote, openNote, MEMO_MAX };

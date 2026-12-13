@@ -29,6 +29,17 @@ flowchart LR
 
 To your internet provider, a tunnel is a visit to a website: the same port and the same TLS, with traffic padded to fixed sizes and kept busy with chaff. Decoy visits are real page loads.
 
+The wallet has:
+
+- **a 24-word recovery phrase;**
+- **a fresh address for every payer**, with payment requests and QR codes;
+- **private notes** on payments that only the recipient can read;
+- **an address book;**
+- **shared accounts**, which pay out only when, say, 2 of 3 members approve;
+- **private payments** (experimental): sender, recipient and amount hidden behind a zero-knowledge proof built from SHA-3 alone, so nothing in it is broken by a quantum computer. They work in the app, in a light wallet and from the command line. It is new and unaudited, and off unless a network switches it on. [The design, the measurements and the limits](app/PRIVACY-DESIGN.md).
+
+New network rules switch on by validator vote, a day after 80% of stake is ready, so nobody has to update at one agreed moment.
+
 ## Performance
 
 These numbers were measured with real post-quantum signatures on the default network settings. Each transaction entered the network the way a wallet sends it. Everything ran on one 2-core test machine (Intel Xeon, 2.1 GHz), load generator included, so the two cores are the limit.
@@ -94,8 +105,9 @@ On Linux the desktop app also needs, once: `sudo chown root:root node_modules/el
 | Link and tunnel encryption | AES-256-GCM with per-direction counters |
 | Hashes, addresses, Merkle and state roots | SHA3-256 |
 | Keystores | scrypt + AES-256-GCM |
+| Private payments (experimental) | A zero-knowledge proof from SHAKE128/256 only (VOLE-in-the-head with a QuickSilver check, FAEST-128f parameters); notes and nullifiers are SHA3-256; new notes travel under ML-KEM-768 and AES-256-GCM |
 
-Consensus is Tendermint-style BFT: a block is final once validators holding more than two thirds of the stake have signed it. Each block's commit is checked before any of its transactions run. Old blocks may drop their transactions' signatures and are then accepted on the strength of that commit. Every signature that decides validity uses OpenSSL's ML-DSA, not a homemade implementation.
+Consensus is Tendermint-style BFT: a block is final once validators holding more than two thirds of the stake have signed it. Each block's commit is checked before any of its transactions run. Old blocks may drop their transactions' signatures and are then accepted on the strength of that commit. Every signature that decides validity uses OpenSSL's ML-DSA, not a homemade implementation. The one piece of cryptography implemented in this repository is the proof system for private payments ([`app/src/zk`](app/src/zk)): it follows published constructions, is unaudited, works at the 128-bit level, and stays off unless a network switches it on.
 
 What Umbra does not hide: that you run Umbra, your total traffic volume and timing, DNS lookups made outside the tunnel, and anything you reveal by signing in to a site. A Node.js TLS hello also can't match a browser's byte for byte. Have the protocol independently audited before anyone holds real value on it.
 
@@ -114,10 +126,15 @@ What Umbra does not hide: that you run Umbra, your total traffic volume and timi
 ```bash
 cd app
 node scripts/selftest.js      # 25 checks: chain, storage, pruning, batch payments, state layers, wallet, both signature sets
-node scripts/nettest.js       # 18 checks: 4 validators, sync, light wallet, link shaping, VPN relay, slashing, API
+node scripts/featuretest.js   # 13 checks: upgrades, shared accounts, webhost pay, notes, recovery phrase, requests, QR, absence proofs, state sync, releases
+node scripts/zktest.js        # 25 checks: the zero-knowledge proof system from the field up, private payments on the chain, in the wallet and in a light wallet
+node scripts/nettest.js       # 23 checks: 4 validators, sync, private payments (full nodes, a light wallet, the command-line wallet), receive addresses and shared accounts, link shaping, VPN relay, slashing, API
 node scripts/vpntest.js       # 10 checks: CLI wallet VPN through Apache2-style HTTPS webhosts, root helper, webhost firewall
 node scripts/traffictest.js   # traffic and cover reports behind the website
+node tools/fuzz.js --seconds 60   # mutated input against every decoder, the transaction rules and the wallet parsers
 ```
+
+For outside reviewers, [app/AUDIT.md](app/AUDIT.md) sets out the scope, threat model and invariants.
 
 `UMBRA_TEST_CRYPTO=1` swaps in fast stand-in crypto while developing. CI runs every suite with the real post-quantum crypto on Node 22 and 24 on each push. The code is formatted with Prettier (`app/.prettierrc.json`).
 

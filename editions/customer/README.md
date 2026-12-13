@@ -34,7 +34,16 @@ Existing preview wallets aren't affected. Network data is kept in its own folder
 
 ## Signature choice
 
-When the app creates a wallet, the user can tick **Smaller, faster signatures (ML-DSA-44)**. Their transactions are then 27% smaller and quicker for the network to check, at NIST security category 2 instead of 3. Left unticked, the wallet uses ML-DSA-65. The choice is fixed for that wallet. ML-DSA-44 wallets need validators on version 0.5.0 or later.
+When the app creates a wallet, the user can tick **Smaller, faster signatures (ML-DSA-44)**. Their transactions are then 27% smaller and quicker for the network to check, at NIST security category 2 instead of 3. Left unticked, the wallet uses ML-DSA-65. The choice is fixed for that wallet. ML-DSA-44 wallets need validators on version 0.5.0 or later; recovery phrases, receive addresses, notes and shared accounts need 0.6.0.
+
+## Private payments (experimental)
+
+On the preview network the Wallet page has **Private payments**: make coins private, pay a private address (`uz1…`) so that the ledger shows no sender, recipient or amount, and make coins public again. Each one carries a zero-knowledge proof built from SHA-3 only. Making it takes the app one to four seconds and costs 0.1 UMB (0.175 or 0.325 UMB when it spends more than two, or more than four, of the wallet's notes at once).
+
+Two things to know before offering it on a real network:
+
+* It is **experimental**. The design follows published cryptography, but this implementation has had no outside audit, so a network has it only if its genesis or its validators switch it on (see "Private payments" in [LAUNCH.md](LAUNCH.md) and [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md)).
+* It works in a **light wallet** (`"light": true` in `network.json`, the usual customer setup) as well as in a full node. A light wallet reads the record of every private payment made since it began from your nodes, about 3 KB each, and checks each against the state the validators signed, so a node can keep it waiting but can't mislead it. For that, keep at least one of your nodes with every block (started from genesis, without `--prune-bodies`): a customer who restores a wallet from its 24 words needs the old records to find old notes.
 
 ## Cover traffic
 

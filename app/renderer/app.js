@@ -61,8 +61,26 @@ async function boot() {
   } else {
     $('#gate-note').textContent = st.founder ? 'Wallet ' + short(st.founder.address, 14) : '';
   }
+  // a personal wallet can be restored from its 24 words instead of made new
+  $('#restore-toggle').hidden = !(st.phase === 'setup' && (st.mode === 'network' || customer));
   $('#pass').focus();
 }
+
+S.restoring = false;
+$('#restore-toggle').addEventListener('click', () => {
+  S.restoring = !S.restoring;
+  $('#phrase-wrap').hidden = !S.restoring;
+  $('#sig-wrap').hidden = S.restoring;
+  $('#gate-lede').textContent = S.restoring ? 'Restore your wallet' : 'Create your wallet';
+  $('#pass-label').textContent = S.restoring
+    ? 'Choose a new passphrase (10+ characters)'
+    : 'Choose a passphrase (10+ characters)';
+  $('#gate-btn').textContent = S.restoring ? 'Restore wallet' : 'Create wallet';
+  $('#restore-toggle').textContent = S.restoring
+    ? 'Make a new wallet instead'
+    : 'Restore a wallet from its recovery phrase';
+  (S.restoring ? $('#phrase-in') : $('#pass')).focus();
+});
 
 function showFatal(msg) {
   $('#gate').hidden = false;
@@ -81,9 +99,15 @@ $('#gate-form').addEventListener('submit', async (ev) => {
     if (S.status.phase === 'setup') {
       if (p !== $('#pass2').value) throw new Error("The passphrases don't match.");
       btn.disabled = true;
-      btn.textContent = 'Generating ML-DSA keys…';
-      const fast = !$('#sig-wrap').hidden && $('#sig44').checked;
-      await api('setup', fast ? { password: p, sig: 'ml-dsa-44' } : p);
+      if (S.restoring) {
+        btn.textContent = 'Restoring…';
+        await api('restore', { password: p, words: $('#phrase-in').value });
+        $('#phrase-in').value = '';
+      } else {
+        btn.textContent = 'Generating ML-DSA keys…';
+        const fast = !$('#sig-wrap').hidden && $('#sig44').checked;
+        await api('setup', fast ? { password: p, sig: 'ml-dsa-44' } : p);
+      }
     } else {
       btn.disabled = true;
       btn.textContent = 'Unlocking…';
@@ -96,7 +120,14 @@ $('#gate-form').addEventListener('submit', async (ev) => {
   } catch (e) {
     err.textContent = e.message === 'wrong passphrase' ? "That passphrase doesn't unlock this wallet." : e.message;
     btn.disabled = false;
-    btn.textContent = S.status.phase === 'setup' ? 'Create wallet and genesis block' : 'Unlock';
+    btn.textContent =
+      S.status.phase !== 'setup'
+        ? 'Unlock'
+        : S.restoring
+          ? 'Restore wallet'
+          : S.status.edition === 'customer' || S.status.mode === 'network'
+            ? 'Create wallet'
+            : 'Create wallet and genesis block';
   }
 });
 
@@ -540,8 +571,18 @@ async function showBlock(h) {
   const b = await api('block', { height: h });
   const txs = b.txs.length
     ? b.txs
-        .map(
-          (t) => `<div class="tx"><b>${esc(t.type.replace('_', ' '))}</b>
+        .map((t) =>
+          t.type === 'shielded'
+            ? `<div class="tx"><b>private payment</b>
+      <span class="muted">${
+        t.data.publicIn
+          ? `${nf.format(t.data.publicIn)} UMB made private by ${esc(short(t.from, 14))} (the fee included)`
+          : t.data.publicOut
+            ? `${nf.format(t.data.publicOut)} UMB made public to ${esc(short(t.to, 14))}`
+            : 'between private notes: sender, recipient and amount are hidden'
+      }</span>
+      <span>fee ${t.fee} · proof of ${nf0.format(t.data.proofBytes)} bytes${t.data.places ? ` · could spend up to ${t.data.places} notes` : ''}</span></div>`
+            : `<div class="tx"><b>${esc(t.type.replace('_', ' '))}</b>
       <span class="muted">from ${esc(short(t.from, 14))}${t.to ? ' to ' + esc(short(t.to, 14)) : ''}</span>
       <span>${t.amount ? nf.format(t.amount) + ' UMB · ' : ''}fee ${t.fee} · nonce ${t.nonce}${t.data && t.data.url ? ' · ' + esc(t.data.url) : ''}${t.data && t.data.endpoint ? ' · ' + esc(t.data.endpoint) : ''}</span></div>`,
         )

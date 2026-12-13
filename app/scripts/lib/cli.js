@@ -3,6 +3,19 @@
 const readline = require('readline');
 const fs = require('fs');
 
+// flags that never take a value, so "--json phrase" doesn't read "phrase" as the flag's value
+const SWITCHES = new Set([
+  'json',
+  'help',
+  'no-wait',
+  'kill-switch',
+  'light-terminal',
+  'archive',
+  'no-listen',
+  'create-wallet',
+  'find',
+]);
+
 function args(argv = process.argv.slice(2)) {
   const out = { _: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -10,7 +23,7 @@ function args(argv = process.argv.slice(2)) {
     if (a.startsWith('--')) {
       const [k, v] = a.slice(2).split('=');
       if (v !== undefined) out[k] = v;
-      else if (argv[i + 1] && !argv[i + 1].startsWith('--')) out[k] = argv[++i];
+      else if (!SWITCHES.has(k) && argv[i + 1] && !argv[i + 1].startsWith('--')) out[k] = argv[++i];
       else out[k] = true;
     } else out._.push(a);
   }
@@ -38,9 +51,16 @@ async function passphrase(opts, prompt = 'Passphrase: ', confirm = false) {
   return p;
 }
 
+/** A secret line (a recovery phrase): from --<fileOpt> or env[envVar] if given, else typed without echo. */
+async function secretLine(opts, prompt, fileOpt, envVar) {
+  if (opts[fileOpt]) return fs.readFileSync(opts[fileOpt], 'utf8').trim();
+  if (process.env[envVar]) return process.env[envVar];
+  return passphrase({}, prompt);
+}
+
 function die(msg) {
   console.error('error: ' + msg);
   process.exit(1);
 }
 
-module.exports = { args, passphrase, die };
+module.exports = { args, passphrase, secretLine, die };

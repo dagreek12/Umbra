@@ -21,8 +21,13 @@
           <input id="pass2" type="password" minlength="10">
         </div>
         <label class="gate-check" id="sig-wrap" hidden><input type="checkbox" id="sig44"><span>Smaller, faster signatures (ML-DSA-44). Each payment is 27% smaller and quicker for the network to check, at NIST security level 2 instead of 3. You can't change this later.</span></label>
+        <div id="phrase-wrap" hidden>
+          <label for="phrase-in">Recovery phrase (24 words)</label>
+          <textarea id="phrase-in" rows="4" spellcheck="false" autocomplete="off"></textarea>
+        </div>
         <p class="form-error" id="gate-error" role="alert"></p>
         <button type="submit" class="btn btn-gold" id="gate-btn">Unlock</button>
+        <button type="button" class="btn-link" id="restore-toggle" hidden>Restore a wallet from its recovery phrase</button>
       </form>
       <p class="gate-note" id="gate-note"></p>
     </div>
@@ -133,6 +138,126 @@
             </div>
             <p class="form-msg" role="status"></p>
           </form>
+
+          <section class="panel wide private" id="private-panel" aria-labelledby="private-title">
+            <div class="private-head">
+              <h3 id="private-title">Private payments</h3>
+              <span class="tag">experimental</span>
+            </div>
+            <p class="hint" id="private-hint">Coins you make private move into notes. The ledger then shows that a payment happened and the fee it paid, but not who paid whom or how much. The proof system behind this has not had an outside audit yet, so keep amounts small.</p>
+            <p class="warn" id="private-off" hidden></p>
+            <div class="private-body" id="private-body" hidden>
+              <div class="private-figures">
+                <div class="shade"><p class="kicker">Private balance</p><p class="big" id="p-balance">—</p><p class="muted" id="p-pending"></p></div>
+                <div><p class="kicker">Your notes hide among</p><p class="big" id="p-hidden">—</p><p class="muted" id="p-hidden-note"></p></div>
+                <div><p class="kicker">Held privately on this network</p><p class="big" id="p-pool">—</p><p class="muted" id="p-pool-notes"></p></div>
+              </div>
+              <label>Your private address (give it to anyone who should pay you privately)
+                <textarea id="p-address" rows="3" readonly spellcheck="false"></textarea>
+              </label>
+              <div class="btn-row"><button class="btn btn-quiet" type="button" id="p-copy">Copy private address</button></div>
+              <div class="private-forms">
+                <form id="p-shield">
+                  <p class="kicker">Make coins private</p>
+                  <label>Amount (UMB)<input name="amount" type="number" min="0" step="any" required></label>
+                  <button class="btn btn-gold">Make private</button>
+                </form>
+                <form id="p-send">
+                  <p class="kicker">Pay a private address</p>
+                  <label>Private address<textarea name="to" rows="2" placeholder="uz1…" spellcheck="false" required></textarea></label>
+                  <label>Amount (UMB)<input name="amount" type="number" min="0" step="any" required></label>
+                  <label>Message (only the recipient can read it)<input name="memo" maxlength="100"></label>
+                  <button class="btn btn-gold">Send privately</button>
+                </form>
+                <form id="p-unshield">
+                  <p class="kicker">Make coins public again</p>
+                  <label>Amount (UMB)<input name="amount" type="number" min="0" step="any" required></label>
+                  <label>To (leave empty for your own address)<input name="to" placeholder="umb1…" spellcheck="false"></label>
+                  <button class="btn btn-quiet">Make public</button>
+                </form>
+              </div>
+              <p class="form-msg" id="p-msg" role="status"></p>
+              <p class="hint" id="p-fee"></p>
+              <table class="tbl" id="p-notes"><thead><tr><th class="num">Note</th><th>Received</th><th>Message</th><th class="num">Hides among</th><th></th></tr></thead><tbody></tbody></table>
+              <div class="btn-row"><button class="btn btn-quiet" type="button" id="p-combine" hidden>Combine my smallest notes</button><button class="btn btn-quiet" type="button" id="p-rescan" title="Reads every private payment again and checks each for notes of this wallet. Use it if a payment you expect is not showing.">Look for my notes again</button></div>
+              <div id="p-history-box" hidden>
+                <h4>Private payments you made</h4>
+                <ul class="notes" id="p-history"></ul>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel wide" id="receive-panel" aria-labelledby="receive-title">
+            <h3 id="receive-title">Receive privately</h3>
+            <p class="hint">Give each payer their own address. Nobody who looks one up can see your other payments or what the rest of your wallet holds. The request also carries a key so the payer can add a private note.</p>
+            <form class="inline-form" id="receive-form">
+              <label>Label (only you see it)<input name="label" maxlength="60" placeholder="Invoice 12"></label>
+              <label>Amount (UMB, optional)<input name="amount" type="number" min="0" step="any"></label>
+              <button class="btn btn-gold">New receive address</button>
+            </form>
+            <div class="request" id="request-box" hidden>
+              <svg class="qr" id="request-qr" role="img" aria-label="QR code of the payment request"></svg>
+              <div class="request-text">
+                <p class="kicker" id="request-for"></p>
+                <p class="addr" id="request-address"></p>
+                <textarea id="request-uri" rows="3" readonly spellcheck="false" aria-label="Payment request"></textarea>
+                <div class="btn-row">
+                  <button class="btn btn-quiet" type="button" id="copy-request">Copy request</button>
+                  <button class="btn btn-quiet" type="button" id="toggle-qr">Code with note key</button>
+                </div>
+              </div>
+            </div>
+            <table class="tbl" id="receive-list"><thead><tr><th>#</th><th>Address</th><th>Label</th><th class="num">Balance</th><th></th></tr></thead><tbody></tbody></table>
+            <p class="hint" id="receive-note"></p>
+            <div id="notes-box" hidden>
+              <h4>Private notes you received</h4>
+              <ul class="notes" id="notes-list"></ul>
+            </div>
+            <p class="form-msg" id="receive-msg" role="status"></p>
+          </section>
+
+          <form class="panel" id="pay-form">
+            <h3>Pay a request</h3>
+            <label>Payment request<textarea name="request" rows="3" placeholder="umbra:umb1…" spellcheck="false" required></textarea></label>
+            <p class="hint" id="pay-info"></p>
+            <label>Amount (UMB)<input name="amount" type="number" min="0" step="any"></label>
+            <label id="pay-note-wrap" hidden>Private note (only the recipient can read it)<input name="note" maxlength="200"></label>
+            <button class="btn btn-gold">Pay</button>
+            <p class="form-msg" role="status"></p>
+          </form>
+
+          <section class="panel" id="contacts-panel" aria-labelledby="contacts-title">
+            <h3 id="contacts-title">Contacts</h3>
+            <ul class="contacts" id="contacts-list"></ul>
+            <form class="inline-form" id="contact-form">
+              <label>Name<input name="name" maxlength="60" required></label>
+              <label>Address or payment request<input name="address" required spellcheck="false" placeholder="umb1… or umbra:…"></label>
+              <button class="btn btn-quiet">Save contact</button>
+            </form>
+            <p class="hint">Stored encrypted with your wallet. Choose a contact to fill in the send or pay form.</p>
+            <p class="form-msg" role="status" id="contact-msg"></p>
+          </section>
+
+          <section class="panel wide" id="shared-panel" aria-labelledby="shared-title">
+            <h3 id="shared-title">Shared accounts</h3>
+            <p class="hint" id="shared-hint">An account no single key controls: a payment leaves only when enough members approve it. Each member approves from their own wallet. Use one for treasury or founder funds, so one lost or stolen key can't empty it.</p>
+            <div id="shared-list"></div>
+            <div class="shared-forms" id="shared-forms">
+              <form class="inline-form" id="shared-create">
+                <p class="kicker">New shared account</p>
+                <label>Members (addresses, one per line; include your own)<textarea name="members" rows="3" spellcheck="false" required></textarea></label>
+                <label>Approvals needed<input name="need" type="number" min="1" max="16" value="2" required></label>
+                <label>Move in now (UMB, optional)<input name="amount" type="number" min="0" step="any"></label>
+                <button class="btn btn-gold">Create shared account</button>
+              </form>
+              <form class="inline-form" id="shared-follow">
+                <p class="kicker">Follow an account you're a member of</p>
+                <label>Shared account address<input name="account" spellcheck="false" placeholder="umb1…" required></label>
+                <button class="btn btn-quiet">Follow</button>
+              </form>
+            </div>
+            <p class="form-msg" role="status" id="shared-msg"></p>
+          </section>
 
           <section class="panel earn" aria-labelledby="earn-title">
             <h3 id="earn-title">How block rewards are shared</h3>
@@ -255,6 +380,28 @@
         <div class="prose">
           <p id="sec-warning" class="warn" hidden></p>
           <dl class="suite" id="suite"></dl>
+          <section class="sec-block" aria-labelledby="phrase-title">
+            <h3 id="phrase-title">Recovery phrase</h3>
+            <p>Your wallet key, receive addresses and note keys all come from 24 words. Write them on paper and keep them offline: anyone with them has your wallet, and with them you can restore it on any computer.</p>
+            <form class="inline-form" id="phrase-form">
+              <label>Type your passphrase again to show the words<input type="password" name="password" required minlength="10" autocomplete="off"></label>
+              <div class="btn-row"><button class="btn btn-quiet">Show recovery phrase</button><button class="btn btn-quiet" type="button" id="phrase-hide" hidden>Hide</button></div>
+            </form>
+            <ol class="phrase" id="phrase-words" hidden></ol>
+            <p class="form-msg" role="status" id="phrase-msg"></p>
+          </section>
+          <section class="sec-block" aria-labelledby="upgrades-title">
+            <h3 id="upgrades-title">Network upgrades</h3>
+            <p>New network rules switch on only once validators with most of the stake run a release that has them, and a day later, so everyone has time to update.</p>
+            <table class="tbl" id="upgrades-table"><thead><tr><th>Upgrade</th><th>Status</th></tr></thead><tbody></tbody></table>
+            <p class="warn" id="upgrades-warn" hidden></p>
+          </section>
+          <section class="sec-block" aria-labelledby="updates-title">
+            <h3 id="updates-title">Updates</h3>
+            <p>Umbra never checks for updates on its own: asking github.com would tell your network that this computer runs Umbra. When you check, the answer counts only if it is signed with the Umbra release key built into this app.</p>
+            <div class="btn-row"><button class="btn btn-quiet" type="button" id="update-check">Check for updates</button><button class="btn btn-quiet" type="button" id="update-verify" hidden>Check a downloaded installer</button></div>
+            <p class="form-msg" role="status" id="update-msg"></p>
+          </section>
           <h3>What protects what</h3>
           <p>Every transaction and block is signed with ML-DSA, a lattice signature standardised by NIST in FIPS 204. Each VPN tunnel agrees its key with ML-KEM, the FIPS 203 lattice key exchange, so a recording of today's traffic can't be decrypted later by a quantum computer. Tunnel frames are sealed with AES-256-GCM and padded to 1,024 bytes so their size gives nothing away.</p>
           <p>Your wallet key never touches disk unencrypted. It is sealed with a key stretched from your passphrase by scrypt, and only decrypted in memory while Umbra is open.</p>
@@ -262,8 +409,11 @@
           <ul>
             <li>On the devnet and preview, the other validators, webhosts and clients are simulated on this machine. On a network, they are real computers. The cryptography on every block and tunnel is real either way.</li>
             <li>Blocks are final once validators holding more than two thirds of the stake sign them. A validator caught signing two conflicting votes loses 5% of its stake and is removed.</li>
-            <li>Tunnels carry padded test frames, not your system traffic. Routing the operating system through them needs a WireGuard adapter, which is the next step in LAUNCH.md.</li>
-            <li>The cryptography libraries are audited, but this protocol has not been. Get an independent review before holding real value on it.</li>
+            <li>Ordinary payments are public on the ledger: sender, recipient address and amount. Fresh receive addresses keep payers from linking your payments together, and private notes hide what a note says, but moving coins between your own addresses links them.</li>
+            <li>Private payments (Wallet) hide sender, recipient and amount behind a zero-knowledge proof built from hash functions only. They are experimental: the design follows published work, but this implementation has not had an outside audit, it works at the 128-bit security level (the rest of Umbra's signatures are a level higher), and moving coins in or out of private notes is itself visible, with its amount. A payment shows whether it could spend up to 2, 4 or 8 notes, and nothing finer. PRIVACY-DESIGN.md has the details.</li>
+            <li>A light wallet finds its private notes by reading every private payment made since it began (about 3 KB each) from a node, and checks each against the validators' signed state, so a node can keep it waiting but can't show it a false payment or a false set of notes to hide in.</li>
+            <li>A light wallet checks every balance it shows against a block signed by the validators, but a node can still hold information back from it (for example, say an account doesn't exist).</li>
+            <li>The cryptography libraries are audited, but this protocol has not been. Get an independent review (AUDIT.md is the starting point) before holding real value on it.</li>
           </ul>
         </div>
       </section>
@@ -272,5 +422,6 @@
 
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="app.js"></script>
+  <script src="wallet-extra.js"></script>
 </body>
 </html>

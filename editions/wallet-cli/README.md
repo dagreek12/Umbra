@@ -5,6 +5,7 @@ This is a standalone light wallet for Umbra. It needs no display, no Electron an
 * send, stake, unstake and unjail,
 * run a webhost,
 * request test coins,
+* make private payments (experimental, on networks that have switched them on),
 * switch on the system-wide VPN.
 
 It verifies every block's validator signatures and checks your balance with a cryptographic proof, the same way the app does.
@@ -56,6 +57,27 @@ npm link            # or: sudo npm link
 umbra-wallet balance
 ```
 
+## Private payments (experimental)
+
+A private payment shows no sender, no recipient and no amount on the ledger. Coins move into private "notes" first; a payment between notes carries a zero-knowledge proof built from SHA-3 only. The network has to have the `shielded` upgrade switched on (`./umbra-wallet upgrades` shows it).
+
+```bash
+./umbra-wallet private                          # your private address (uz1...), private balance and notes
+./umbra-wallet shield 50                        # move 50 UMB from your public balance into a private note
+./umbra-wallet send-private uz1... 20 --note "thanks"   # pay a private address; only the recipient reads the note
+./umbra-wallet unshield 10                      # back to your public address (or --to umb1...)
+./umbra-wallet combine                          # merge up to eight of your smallest notes into one
+./umbra-wallet private --rescan                 # read every private payment again, if a note seems to be missing
+```
+
+What to expect:
+
+* **Each command reads the private payments made since last time first**, about 3 KB each, and checks every one against the state the validators signed. A node can keep the wallet waiting, but can't show it a payment that isn't on the chain or a false set of notes to hide in. A new wallet starts at the pool as it finds it, so use it once (any command that connects) soon after `create`; a wallet restored from its 24 words reads everything, which takes a while on a busy network.
+* **Making the proof takes 1 to 4 seconds**, then the command waits for the block (`--no-wait` returns as soon as the payment is sent).
+* **Fees:** 0.1 UMB for a payment that spends up to 2 of your notes, 0.175 up to 4, 0.325 up to 8. The wallet picks the smallest that fits. A payment that needs more than 8 notes first combines them, a block at a time, and says so.
+* **What stays visible:** `shield` and `unshield` are public, with their amounts and your public address. Payments between private addresses are not. Putting an amount in and taking the same amount out soon after links the two.
+* **It is experimental.** The design follows published cryptography, but this implementation has had no outside audit. Keep amounts small. [PRIVACY-DESIGN.md](https://github.com/dagreek12/Umbra/blob/main/app/PRIVACY-DESIGN.md) has the details.
+
 ## Choosing a signature set
 
 Every transaction carries a post-quantum ML-DSA signature, and you choose its parameter set when you create the wallet:
@@ -66,7 +88,7 @@ Every transaction carries a post-quantum ML-DSA signature, and you choose its pa
 | Signature | 3,309 bytes | 2,420 bytes |
 | Work for the network to check it | about 170 µs | about 110 µs |
 
-Both are FIPS 204 and resist quantum computers. ML-DSA-44 makes each of your transactions 27% smaller and lets the network carry more of them. The choice is fixed for the wallet's lifetime, because your address is derived from your key. ML-DSA-44 wallets need validators on version 0.5.0 or later.
+Both are FIPS 204 and resist quantum computers. ML-DSA-44 makes each of your transactions 27% smaller and lets the network carry more of them. The choice is fixed for the wallet's lifetime, because your address is derived from your key. ML-DSA-44 wallets need validators on version 0.5.0 or later; recovery phrases, receive addresses, notes and shared accounts need 0.6.0.
 
 ## Paying many people at once
 

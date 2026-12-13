@@ -18,6 +18,10 @@ umbra-data/
 umbra-logs/
 light-node-key.json
 node-key.json
+devnet-validators.json
+wallet-meta.json
+light-headers.json
+light-notes/
 db/
 
 # a real network's files belong to its operators, not this repository

@@ -234,8 +234,87 @@ h3 { font-family: var(--serif); font-weight: 400; font-size: 21px; margin: 0 0 1
 @media (max-width: 1180px) { .earn-figs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* ISP view */
-.sel { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--muted); }
-.sel select, .isp-inputs select, .isp-inputs input { background: var(--night-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color: var(--text); font: inherit; width: auto; }
+/* label.sel, not .sel: the ledger marks its selected row with the same class name */
+label.sel { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--muted); }
+label.sel select, .isp-inputs select, .isp-inputs input { background: var(--night-2); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; color: var(--text); font: inherit; width: auto; }
 .isp-inputs { display: flex; gap: 24px; flex-wrap: wrap; font-size: 14px; color: var(--muted); }
 .isp-inputs label { display: flex; align-items: center; gap: 8px; }
 .isp-inputs input { width: 90px; }
+
+/* ---------------- 0.6.0: receive, pay, contacts, shared accounts, phrase ---------------- */
+textarea {
+  background: var(--night-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  width: 100%;
+  font: 13px/1.45 var(--code);
+  color: var(--text);
+  resize: vertical;
+}
+textarea:focus { border-color: var(--penumbra); outline: none; }
+.btn-link { background: none; border: 0; padding: 4px 6px; color: var(--flare); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; font-size: 13px; }
+.btn-link:hover { color: var(--corona); }
+.gate-form .btn-link { justify-self: center; margin-top: 6px; }
+.panel.wide { grid-column: 1 / -1; }
+.panel h4 { margin: 8px 0 0; font-size: 14px; font-weight: 600; }
+.inline-form { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); align-items: end; }
+.inline-form .kicker { grid-column: 1 / -1; margin: 0; }
+.inline-form .btn { justify-self: start; }
+.inline-form label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
+
+/* the payment request: the QR code is the one bright thing on the screen, on purpose (scanners need contrast) */
+.request { display: grid; grid-template-columns: minmax(160px, 220px) 1fr; gap: 20px; align-items: start; padding: 16px; border-radius: 12px; background: var(--night-2); }
+.request .qr { width: 100%; aspect-ratio: 1; border-radius: 6px; background: #fff; }
+.request-text { display: grid; gap: 8px; min-width: 0; }
+.request-text .kicker { margin: 0; }
+.request-text .addr { margin: 0; word-break: break-all; }
+@media (max-width: 720px) { .request { grid-template-columns: 1fr; } .request .qr { max-width: 240px; } }
+
+.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+.tbl th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.tbl td { padding: 7px 8px; border-bottom: 1px solid rgba(58, 52, 96, 0.5); vertical-align: top; }
+.tbl td.addr { font-family: var(--code); font-size: 12px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tbl .num { text-align: right; white-space: nowrap; }
+.tbl p { margin: 2px 0 0; }
+
+/* private payments: figures sit in the darker tone, the balance in the deepest shade */
+.private-head { display: flex; align-items: baseline; gap: 4px; }
+.private-head h3 { margin: 0; }
+.private-body { display: grid; gap: 14px; }
+.private-body > label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
+.private-figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; }
+.private-figures > div { padding: 14px 18px 16px; border-radius: 12px; background: var(--night-2); display: grid; gap: 2px; align-content: start; }
+.private-figures .shade { background: radial-gradient(140% 120% at 85% -10%, #2c2752 0%, #0f0d1f 62%); box-shadow: inset 0 0 0 1px var(--line); }
+.private-figures .shade .big { color: var(--flare); }
+.private-figures .muted { margin: 0; font-size: 13px; min-height: 1.3em; }
+.private-forms { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; align-items: start; }
+.private-forms form { display: grid; gap: 10px; padding: 16px 18px 18px; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--line); }
+.private-forms .kicker { color: var(--text); font-size: 14.5px; font-weight: 600; margin: 0; }
+.private-forms .btn { justify-self: start; }
+#p-address { font-family: var(--code); font-size: 12px; color: var(--penumbra); word-break: break-all; }
+#p-notes:has(tbody:empty) { display: none; }
+#p-msg:empty { display: none; }
+
+.notes, .contacts, .members, .proposals { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.notes li { padding: 10px 12px; border-left: 2px solid var(--corona); background: var(--night-2); border-radius: 0 8px 8px 0; }
+.notes p { margin: 0; }
+.note-text { font-family: var(--serif); font-size: 16px; }
+.contacts li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.contact { background: none; border: 0; padding: 4px 0; text-align: left; cursor: pointer; display: grid; color: var(--text); }
+.contact:hover b { color: var(--flare); }
+.contact .addr { font-family: var(--code); font-size: 12px; color: var(--muted); }
+
+.shared { display: grid; gap: 12px; padding: 16px; border-radius: 12px; background: var(--night-2); margin-bottom: 12px; }
+.shared-head p { margin: 0; }
+.shared-head .addr { font-family: var(--code); font-size: 12px; word-break: break-all; }
+.members li { font-family: var(--code); font-size: 12px; color: var(--muted); }
+.proposals li { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; display: grid; gap: 4px; }
+.proposals p { margin: 0; }
+.shared-forms { display: grid; gap: 18px; }
+
+.sec-block { margin: 0 0 28px; }
+.sec-block .inline-form { margin: 10px 0; }
+.phrase { counter-reset: w; columns: 4 8.5em; column-gap: 18px; padding: 16px 18px; margin: 8px 0; background: var(--night-2); border-radius: 12px; list-style: none; }
+.phrase li { counter-increment: w; font: 15px/2 var(--code); break-inside: avoid; }
+.phrase li::before { content: counter(w) "."; display: inline-block; width: 2.2em; color: var(--muted); font-size: 12px; }

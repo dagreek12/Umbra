@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * A Map with copy-on-write layers, for the ledger state.

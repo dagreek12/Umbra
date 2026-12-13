@@ -23,6 +23,13 @@ const { CoverTraffic } = require('../network/cover-traffic');
 const { ispView } = require('../network/isp-view');
 const { VpnController } = require('../vpn/controller');
 const { toMicro, fmt } = require('../core/engine');
+const { addWalletTools } = require('../core/wallet-tools');
+const { addShieldedWallet } = require('../core/shielded-wallet');
+const { addLightShielded } = require('./shielded');
+const SH = require('../core/shielded');
+const { ZkPool } = require('../zk/pool');
+const { fromPhrase, chooseAlg } = require('../core/phrase');
+const U = require('../core/upgrades');
 
 class LightEngine extends EventEmitter {
   constructor(dataDir, opts = {}) {
@@ -45,8 +52,13 @@ class LightEngine extends EventEmitter {
     this.reserve = null;
     this.webhosts = new Map(); // verified by proof
     this.sites = [];
-    this.pendingTx = new Map(); // id -> {nonce, t}
+    this.pendingTx = new Map(); // id -> {nonce, t, from}
     this.waiters = new Map();
+    this.others = new Map(); // receive addresses and shared accounts: address -> {b, s, n, k}, verified by proof
+    this.sharedRecs = new Map(); // shared account -> its record (null: none), verified by proof
+    this.upgradesLeaf = undefined; // active network features, verified by proof (x:upgrades)
+    this._otherAt = 0; // rotation through the extra addresses, a few per proof request
+    this._treeV2 = ((this.genesis.params || {}).stateTree ?? 1) === 2; // absence can be proven on this tree
   }
 
   get light() {
@@ -93,9 +105,26 @@ class LightEngine extends EventEmitter {
     return this.unlock(password);
   }
 
+  /** Re-make a wallet from its 24-word recovery phrase: { password, words, sig } (see core/phrase.js). */
+  restore({ password, words, sig } = {}) {
+    if (this.keystore.exists()) throw new Error('already set up');
+    const { seed, algs } = fromPhrase(words);
+    this.keystore.restore(password, seed, chooseAlg(algs, sig));
+    return this.unlock(password);
+  }
+
   unlock(password) {
     if (this.running) return this.status();
     this.wallet = this.keystore.unlock(password);
+    this._wtInit(); // receive addresses, contacts, shared accounts (core/wallet-tools.js)
+    this._shInit(); // keys for private payments (core/shielded-wallet.js)
+    this._lsInit(); // and how a light wallet follows them (light/shielded.js)
+    // a private payment's proof is made on a worker thread (started with the first one)
+    this.zkPool = new ZkPool({
+      seg: SH.SEG,
+      ringBits: SH.RING_BITS,
+      threads: this.net.zkThreads ?? this.opts.zkThreads ?? 1,
+    });
     let saved = null;
     try {
       saved = JSON.parse(fs.readFileSync(this.lightFile, 'utf8'));
@@ -226,6 +255,11 @@ class LightEngine extends EventEmitter {
     if (this.cover) this.cover.setEnabled(false);
     if (this.p2p) this.p2p.stop();
     if (this.vpn && this.vpn.enabled) this.vpn.disable();
+    if (this.zkPool) {
+      this.zkPool.close();
+      this.zkPool = null;
+    }
+    if (this._shDirty) this._shSave();
     this._save();
     this.running = false;
   }
@@ -248,28 +282,55 @@ class LightEngine extends EventEmitter {
     for (const p of this.p2p.peers.values()) p.send('getstatus', {});
     if ((best.height || 0) > this.lc.height)
       best.send('getheaders', { from: this.lc.height + 1, to: Math.min(best.height, this.lc.height + 200) });
-    else if (this._needProofs || Date.now() - (this.lastProof || 0) > 6000) this._askProofs(best);
+    else if (this._needProofs || Date.now() - (this.lastProof || 0) > 6000) {
+      // proofs from a peer that can also prove what doesn't exist, when one is up to date
+      const top = best.height || 0;
+      const able = [...this.p2p.peers.values()].filter(
+        (p) => p.ready && p.caps && p.caps.has('absent1') && (p.height || 0) >= top,
+      );
+      this._askProofs(able.length ? able[Math.floor(Math.random() * able.length)] : best);
+    }
     if (!this.sites.length || Date.now() - (this.lastSites || 0) > 300_000) {
       this.lastSites = Date.now();
       best.send('getsites', {});
     }
     const now = Date.now();
     for (const [id, x] of this.pendingTx) if (now - x.t > 120_000) this.pendingTx.delete(id);
+    this._lsTick(); // records of private payments this wallet hasn't looked at yet
   }
 
   _askProofs(peer) {
     this._needProofs = false;
     this.lastProof = Date.now();
     const keys = ['a:' + this.wallet.address, 'a:' + RESERVE_ADDRESS, 'w:' + this.wallet.address];
+    // the private pool's size: when it grows, the wallet reads the new payments (light/shielded.js).
+    // Asked from the first proof on, so that a new wallet learns where the pool stands as soon as it connects.
+    if (this._sh) keys.push('x:shielded');
     // The unbonding list and the webhost pay ledger are network-wide leaves that grow with
     // the network (every unstake, every tunnel receipt of the hour). Fetching them on every
     // poll from every wallet would load full nodes; once a minute is plenty for what the
     // wallet shows, and every poll while its own stake or unstake is waiting to settle.
     const now = Date.now();
-    if (now - (this.lastBig || 0) > 60_000 || this.pendingTx.size || this.unbonding.length) {
+    // (and until the first answer has arrived: an answer for a block that has just been passed is dropped)
+    if (
+      now - (this.lastBig || 0) > 60_000 ||
+      this.pendingTx.size ||
+      this.unbonding.length ||
+      this.upgradesLeaf === undefined
+    ) {
       this.lastBig = now;
-      keys.push('x:unbonding', 'x:service');
+      keys.push('x:unbonding', 'x:service', 'x:upgrades');
     }
+    // addresses being looked for (after a restore) first
+    if (this._probe) for (const a of this._probe) keys.push('a:' + a);
+    // receive addresses and followed shared accounts, up to 24 keys per request in turn
+    const extra = [];
+    for (const a of this._wtAddresses()) {
+      extra.push('a:' + a);
+      if (this.meta.shared.includes(a)) extra.push('m:' + a);
+    }
+    for (let i = 0; i < Math.min(24, extra.length); i++) keys.push(extra[(this._otherAt + i) % extra.length]);
+    this._otherAt = extra.length ? (this._otherAt + 24) % extra.length : 0;
     for (const p of this.p2p.peers.values())
       if (p.wallet && !keys.includes('w:' + p.wallet)) keys.push('w:' + p.wallet);
     // every webhost keeps 100,000 UMB staked, so it is in the validator set: check them all,
@@ -302,6 +363,7 @@ class LightEngine extends EventEmitter {
     if (n) {
       this._save();
       this._needProofs = true;
+      this._lsTick(); // records that were waiting for this header
     }
     return n;
   }
@@ -322,14 +384,17 @@ class LightEngine extends EventEmitter {
       } // headers will catch up first
       let m;
       try {
-        m = this.lc.verifyProofs(d);
+        // peers that can prove absence must: then nobody can hide an account by denying it exists
+        m = this.lc.verifyProofs(d, { strict: !!(p.caps && p.caps.has('absent1')) && this._treeV2 });
       } catch (e) {
         this._log('error', `Invalid proof from ${p.id.slice(0, 12)}: ${e.message}`);
         return p.close('sent an invalid proof');
       }
-      const a = m.get('a:' + this.wallet.address) || {};
-      this.account = { b: a.b || 0, s: a.s || 0, n: a.n || 0, p: a.p || 0, j: a.j, m: a.m || 0, k: !!a.k };
-      this.accountHeight = d.height;
+      if (m.has('a:' + this.wallet.address)) {
+        const a = m.get('a:' + this.wallet.address) || {};
+        this.account = { b: a.b || 0, s: a.s || 0, n: a.n || 0, p: a.p || 0, j: a.j, m: a.m || 0, k: !!a.k };
+        this.accountHeight = d.height;
+      } else this._needProofs = true; // not proven either way: ask again (another peer if need be)
       const r = m.get('a:' + RESERVE_ADDRESS);
       if (r) this.reserve = r.b || 0;
       // the network-wide leaves come every minute or so (see _askProofs): keep the last ones
@@ -338,12 +403,24 @@ class LightEngine extends EventEmitter {
         const ub = m.get('x:unbonding');
         this.unbonding = Array.isArray(ub) ? ub.filter((u) => u.address === this.wallet.address) : [];
       }
+      if (m.has('x:upgrades')) this.upgradesLeaf = m.get('x:upgrades') || {};
+      if (m.has('x:shielded')) this._lsSeen(d.height, m.get('x:shielded'));
       for (const [k, v] of m)
         if (k.startsWith('w:')) {
           if (v) this.webhosts.set(k.slice(2), v);
           else this.webhosts.delete(k.slice(2));
-        }
-      for (const [id, x] of this.pendingTx) if (x.nonce <= this.account.n) this.pendingTx.delete(id);
+        } else if (k.startsWith('a:') && k !== 'a:' + this.wallet.address && k !== 'a:' + RESERVE_ADDRESS) {
+          const x = v || {};
+          this.others.set(k.slice(2), { b: x.b || 0, s: x.s || 0, n: x.n || 0, k: !!x.k });
+        } else if (k.startsWith('m:')) this.sharedRecs.set(k.slice(2), v || null);
+      for (const [id, x] of this.pendingTx) {
+        const acct = !x.from || x.from === this.wallet.address ? this.account : this.others.get(x.from);
+        if (acct && x.nonce <= acct.n) this.pendingTx.delete(id);
+      }
+    } else if (t === 'notes') {
+      this._lsOnNotes(d, p);
+    } else if (t === 'noteenc') {
+      this._lsOnEnc(d, p);
     } else if (t === 'sites') {
       if (Array.isArray(d.sites))
         this.sites = d.sites.filter((u) => typeof u === 'string' && /^https?:\/\//.test(u)).slice(0, 5000);
@@ -358,12 +435,21 @@ class LightEngine extends EventEmitter {
 
   /* ---------- wallet actions ---------- */
   _submit(fields) {
+    return this._wtSubmitAs(this.wallet, fields);
+  }
+
+  /* ---------- hooks for core/wallet-tools.js ---------- */
+  /** Sign fields with a key pair (the wallet or one of its receive addresses) and send them. */
+  _wtSubmitAs(signer, fields) {
     if (!this.running) throw new Error('wallet locked');
     if (!this.p2p.peers.size) throw new Error('not connected to the network yet');
     if (this.accountHeight < 0) throw new Error('still checking your balance with the network, try again in a moment');
-    const nonce = Math.max(this.account.n, ...[...this.pendingTx.values()].map((x) => x.nonce)) + 1;
-    const tx = signTx({ ...fields, nonce, fee: fields.fee ?? PARAMS.MIN_FEE }, this.wallet, this.chainId, {
-      withPubKey: !this.account.k,
+    const acct = this._wtAccount(signer.address);
+    if (!acct) throw new Error('still checking that address with the network, try again in a moment');
+    const mine = [...this.pendingTx.values()].filter((x) => (x.from || this.wallet.address) === signer.address);
+    const nonce = Math.max(acct.n, ...mine.map((x) => x.nonce)) + 1;
+    const tx = signTx({ ...fields, nonce, fee: fields.fee ?? PARAMS.MIN_FEE }, signer, this.chainId, {
+      withPubKey: !acct.k,
     });
     // binary to nodes that take it (txin2: about 30% smaller and cheaper for them to read),
     // the JSON gossip message to older ones
@@ -371,13 +457,68 @@ class LightEngine extends EventEmitter {
     const takesBin = (p) => !!(bin && p.caps && p.caps.has('txin2'));
     for (const p of this.p2p.peers.values()) if (p.ready && takesBin(p)) p.sendTxBatch(encodeBatch([bin]));
     if ([...this.p2p.peers.values()].some((p) => !takesBin(p))) this.p2p.gossip('tx', tx, (p) => !takesBin(p));
-    this.pendingTx.set(tx.id, { nonce, t: Date.now() });
+    this.pendingTx.set(tx.id, { nonce, t: Date.now(), from: signer.address });
     this._log(
       'tx',
       `Submitted ${tx.type} ${tx.id.slice(0, 10)}... to the network (${sigBytes(tx)}-byte ${sigAlgOf(sigBytes(tx)) || 'ML-DSA'} signature, ${JSON.stringify(tx).length} bytes in all)`,
     );
-    return { id: tx.id };
+    return { id: tx.id, nonce };
   }
+  _wtAccount(addr) {
+    if (addr === this.wallet.address) return this.accountHeight < 0 ? null : this.account;
+    return this.others.get(addr) || null;
+  }
+  /** undefined: no such account; null: not checked yet. */
+  _wtShared(addr) {
+    return this.sharedRecs.has(addr) ? this.sharedRecs.get(addr) || undefined : null;
+  }
+  _wtFeature(name) {
+    // a light wallet sees which features are active (by proof); one that is only locked in
+    // counts once it activates
+    return !!(this.upgradesLeaf && this.upgradesLeaf[name] !== undefined);
+  }
+  _wtHeight() {
+    return this.lc ? this.lc.height : 0;
+  }
+  _wtIncoming() {
+    return null;
+  }
+  _wtWatch() {
+    this._needProofs = true;
+    this.lastBig = 0;
+  }
+  /** Ask the network for these addresses now and wait (up to 30 s) for the verified answer. */
+  async _wtCheck(addrs) {
+    this._probe = addrs.slice(0, 32);
+    this._needProofs = true;
+    const end = Date.now() + 30_000;
+    while (Date.now() < end) {
+      if (this._probe.every((a) => this.others.has(a))) break;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    const out = new Map(this._probe.map((a) => [a, this.others.get(a)]));
+    this._probe = null;
+    if ([...out.values()].some((x) => !x)) throw new Error('no verified answer from the network for those addresses');
+    return out;
+  }
+
+  /** Network upgrades: the features this wallet has proof are active. */
+  upgrades() {
+    const active = this.upgradesLeaf || {};
+    return {
+      height: this._wtHeight(),
+      light: true,
+      features: Object.entries(U.FEATURES).map(([name, f]) => ({
+        name,
+        title: f.title,
+        about: f.about,
+        experimental: !!f.experimental,
+        state: active[name] !== undefined ? 'active' : 'not active',
+        since: active[name],
+      })),
+    };
+  }
+
   send({ to, amount }) {
     const a = toMicro(amount);
     if (a + PARAMS.MIN_FEE > this.account.b) throw new Error('insufficient balance');
@@ -522,6 +663,10 @@ class LightEngine extends EventEmitter {
       })),
       sites: this.sites.map((url) => ({ url, addedBy: 'network', height: 0 })),
       mempool: this.pendingTx.size,
+      shielded: (() => {
+        const v = this.shieldedOverview();
+        return { on: v.on, available: v.available, balance: v.balance || 0, pending: v.pending || 0, pool: v.pool };
+      })(),
       storage: {
         bytes: (() => {
           try {
@@ -598,16 +743,20 @@ class LightEngine extends EventEmitter {
       return { ...base, txs: [], note: 'could not fetch a verified copy' };
     return {
       ...base,
-      txs: b.txs.map((t) => ({
-        id: t.id,
-        type: t.type,
-        from: t.from,
-        to: t.to,
-        amount: t.amount ? fmt(t.amount) : 0,
-        fee: fmt(t.fee),
-        nonce: t.nonce,
-        data: t.data && { url: t.data.url, endpoint: t.data.endpoint },
-      })),
+      txs: b.txs.map((t) =>
+        t.type === 'shielded'
+          ? SH.viewOf(t, fmt) // a private payment: only what it shows in public
+          : {
+              id: t.id,
+              type: t.type,
+              from: t.from,
+              to: t.to,
+              amount: t.amount ? fmt(t.amount) : 0,
+              fee: fmt(t.fee),
+              nonce: t.nonce,
+              data: t.data && { url: t.data.url, endpoint: t.data.endpoint },
+            },
+      ),
     };
   }
 
@@ -624,5 +773,13 @@ class LightEngine extends EventEmitter {
     this.emit('event', e);
   }
 }
+
+addWalletTools(LightEngine);
+addShieldedWallet(LightEngine); // private payments: the wallet (core/shielded-wallet.js)...
+addLightShielded(LightEngine); // ...and following them without the chain (light/shielded.js)
+// "check for updates" (only when asked; see core/updates.js)
+LightEngine.prototype.checkForUpdate = function checkForUpdate() {
+  return require('../core/updates').checkForUpdate({ url: this.opts.updateUrl }); // the address is fixed, never taken from the page
+};
 
 module.exports = { LightEngine };

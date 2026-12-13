@@ -1,0 +1,713 @@
+'use strict';
+/**
+ * Fuzzing: feed random and mutated input to everything that reads bytes or messages from
+ * the network or from users, and check that each one either refuses it with an ordinary
+ * error or returns something consistent. Finds crashes, hangs and inputs that parse into
+ * something different from what they encode.
+ *
+ *   node tools/fuzz.js [--seconds 20] [--seed 1234] [--only txcodec,applytx,...]
+ *
+ * Targets
+ *   txcodec      decodeTx / decodeBatch: mutated real encodings; anything accepted must
+ *                encode back to exactly the same bytes (when it has an exact form)
+ *   blockcodec   decodeBlock / decodeHeader on mutated block records
+ *   applytx      applyTx on mutated transactions of every type (shared accounts, notes and
+ *                private payments included): a refused one must leave the state exactly as
+ *                it was, an accepted one must move exactly its fee out of circulation (the
+ *                block pays it to the proposer)
+ *   p2p          a peer link before and after the handshake: random frames, random lengths
+ *   ws           the WebSocket framing under the disguised links
+ *   messages     a full node's replies to random requests (getproof, getblocks, getblock,
+ *                getnotes, getnoteenc...)
+ *   wallet       payment requests, recovery phrases, private notes, upgrade signals,
+ *                private addresses and the encrypted notes of private payments
+ *   records      a light wallet taking a node's answers about private payments: true
+ *                answers, changed. It must never throw, and whatever it keeps must be true
+ *                of the chain (its running hash one the chain had, its notes real ones)
+ *
+ * Exit code 1 with the failing input (hex) if any invariant breaks. "Unexpected" errors
+ * (TypeError, RangeError) are counted and listed: they are refusals too, but worth a look.
+ */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { EventEmitter } = require('events');
+const C = require('../src/core/crypto');
+
+const argv = require('../scripts/lib/cli').args();
+const SECONDS = +(argv.seconds || 20);
+let seed = argv.seed !== undefined ? +argv.seed >>> 0 : (Date.now() ^ (Math.random() * 2 ** 32)) >>> 0;
+const ONLY = argv.only ? new Set(String(argv.only).split(',')) : null;
+
+/* ---------- deterministic randomness (xorshift32), so a failure can be replayed with --seed ---------- */
+const startSeed = seed;
+const rnd = () => {
+  seed ^= seed << 13;
+  seed >>>= 0;
+  seed ^= seed >>> 17;
+  seed ^= seed << 5;
+  seed >>>= 0;
+  return seed / 2 ** 32;
+};
+const ri = (n) => Math.floor(rnd() * n);
+const pick = (a) => a[ri(a.length)];
+const bytes = (n) => {
+  const b = Buffer.alloc(n);
+  for (let i = 0; i < n; i++) b[i] = ri(256);
+  return b;
+};
+const INTERESTING = [0, 1, 0x7f, 0x80, 0xff, 0xfe];
+/** Mutate a buffer: flip bits, change bytes, insert, delete, splice, set lengths to extremes. */
+function mutate(buf) {
+  const b = Buffer.from(buf);
+  const out = [b];
+  const k = 1 + ri(4);
+  let cur = b;
+  for (let i = 0; i < k; i++) {
+    const op = ri(7);
+    if (!cur.length) cur = bytes(1 + ri(8));
+    const at = ri(cur.length);
+    if (op === 0) cur[at] ^= 1 << ri(8);
+    else if (op === 1) cur[at] = pick(INTERESTING);
+    else if (op === 2) cur = Buffer.concat([cur.subarray(0, at), bytes(1 + ri(16)), cur.subarray(at)]);
+    else if (op === 3) cur = Buffer.concat([cur.subarray(0, at), cur.subarray(Math.min(cur.length, at + 1 + ri(16)))]);
+    else if (op === 4) cur = cur.subarray(0, at);
+    else if (op === 5 && at + 4 <= cur.length)
+      cur.writeUInt32BE(pick([0, 1, 0xffffffff, 0x7fffffff, cur.length, ri(2 ** 32)]), at);
+    else if (op === 6 && at + 2 <= cur.length)
+      cur.writeUInt16BE(pick([0, 1, 0xffff, cur.length & 0xffff, ri(65536)]), at);
+  }
+  out[0] = cur;
+  return out[0];
+}
+/** Mutate a JSON-able value: change types, drop or add keys, huge numbers, long strings. */
+function mutateValue(v, depth = 0) {
+  const odd = [
+    null,
+    undefined,
+    0,
+    -1,
+    1.5,
+    NaN,
+    2 ** 53,
+    -(2 ** 60),
+    '',
+    'x'.repeat(ri(3000)),
+    [],
+    {},
+    true,
+    '__proto__',
+    'constructor',
+  ];
+  if (depth > 4 || rnd() < 0.15) return pick(odd);
+  if (Array.isArray(v)) {
+    const a = v.map((x) => (rnd() < 0.3 ? mutateValue(x, depth + 1) : x));
+    if (rnd() < 0.2) a.push(mutateValue(pick(a.length ? a : [0]), depth + 1));
+    if (rnd() < 0.2) a.splice(ri(a.length + 1), 1);
+    return a;
+  }
+  if (v && typeof v === 'object') {
+    const o = { ...v };
+    for (const k of Object.keys(o)) if (rnd() < 0.3) o[k] = mutateValue(o[k], depth + 1);
+    if (rnd() < 0.15) delete o[pick(Object.keys(o).length ? Object.keys(o) : ['x'])];
+    if (rnd() < 0.1) o[pick(['x', 'extra', '__proto__', 'constructor', 'id', 'sig'])] = pick(odd);
+    return o;
+  }
+  if (typeof v === 'number') return pick([v + 1, v - 1, -v, v * 1e9, 0, 0.5, NaN, Infinity]);
+  if (typeof v === 'string')
+    return pick([v.slice(0, ri(v.length + 1)), v + 'x', v.toUpperCase(), '', 'umb1' + '0'.repeat(40)]);
+  return pick(odd);
+}
+
+/* ---------- bookkeeping ---------- */
+const stats = {};
+const unexpected = new Map();
+function tally(target, kind, err) {
+  const s = (stats[target] = stats[target] || { runs: 0, accepted: 0, refused: 0 });
+  s.runs++;
+  if (kind === 'ok') s.accepted++;
+  else s.refused++;
+  if (err && !(err instanceof Error)) throw new Error(`${target}: threw a non-Error value: ${String(err)}`);
+  if (err && (err instanceof TypeError || err instanceof RangeError)) {
+    const key = `${target}: ${err.constructor.name}: ${err.message.slice(0, 120)}`;
+    unexpected.set(key, (unexpected.get(key) || 0) + 1);
+  }
+}
+function fail(target, msg, input) {
+  console.error(
+    `\nFAIL ${target}: ${msg}\n  seed ${startSeed}\n  input ${Buffer.isBuffer(input) ? input.toString('hex').slice(0, 4000) : JSON.stringify(input).slice(0, 4000)}`,
+  );
+  process.exit(1);
+}
+const SLOW_MS = 1000;
+function timed(target, fn, input, limit = SLOW_MS) {
+  const t = Date.now();
+  const r = fn();
+  if (Date.now() - t > limit) fail(target, `took ${Date.now() - t} ms on one input`, input);
+  return r;
+}
+
+(async () => {
+  await C.init();
+  const chainMod = require('../src/core/chain');
+  const { Chain, signTx, signVote, PARAMS, DECIMALS, __applyTx: applyTx, txId } = chainMod;
+  const { encodeTx, decodeTx, encodeBatch, decodeBatch } = require('../src/core/txcodec');
+  const { encodeBlock, decodeBlock, decodeHeader } = require('../src/storage/blockcodec');
+  const { newKeypair } = require('../src/core/wallet');
+  const { sharedAddress } = require('../src/core/shared');
+
+  /* a small chain with every feature on, some accounts, a shared account and real blocks */
+  const ks = [newKeypair(), newKeypair(), newKeypair()];
+  const g = Chain.buildGenesis({
+    chainId: 'fuzz',
+    timestamp: Date.now() - 1e7,
+    founder: ks[0].address,
+    founderPubKey: C.toHex(ks[0].publicKey),
+    bootstrap: ks.map((k) => ({ address: k.address, pubKey: C.toHex(k.publicKey) })),
+    sites: [],
+    params: { features: ['shared-accounts', 'memos', 'pay-holders', 'shielded'] },
+  });
+  const ch = new Chain(g);
+  let ts = g.timestamp;
+  const step = (txs) => {
+    for (const t of txs) ch.submitTx(t);
+    const signer = ks.find((k) => k.address === ch.expectedProposer(0));
+    const b = ch.buildProposal(signer, 0, (ts += 1000));
+    b.commit = {
+      round: 0,
+      sigs: ks.map((k) => ({ v: k.address, s: signVote(k, g.chainId, b.height, 0, 'precommit', b.hash).sig })),
+    };
+    ch.addBlock(b);
+    return b;
+  };
+  const users = [newKeypair(), newKeypair()];
+  const nonce = new Map();
+  const mk = (k, f) => {
+    const n = (nonce.get(k.address) ?? ch.nextNonce(k.address) - 1) + 1;
+    nonce.set(k.address, n);
+    return signTx({ fee: PARAMS.MIN_FEE, ...f, nonce: n }, k, g.chainId, { withPubKey: n === 1 });
+  };
+  const create = mk(ks[0], {
+    type: 'shared_create',
+    data: { members: [ks[0].address, users[0].address], need: 2 },
+    amount: 500 * DECIMALS,
+  });
+  const acct = sharedAddress(ks[0].address, create.nonce);
+  const blocks = [
+    step([
+      create,
+      mk(ks[0], { type: 'transfer', to: users[0].address, amount: 1000 * DECIMALS }),
+      mk(ks[0], {
+        type: 'multi_transfer',
+        data: {
+          outputs: [
+            [users[0].address, 5],
+            [users[1].address, 7],
+          ],
+        },
+        fee: PARAMS.MIN_FEE,
+      }),
+    ]),
+    step([mk(ks[0], { type: 'shared_propose', data: { account: acct, to: users[1].address, amount: 10 * DECIMALS } })]),
+  ];
+  // sample transactions of every kind, signed, to mutate
+  const samples = [
+    ...blocks.flatMap((b) => b.txs),
+    mk(users[0], { type: 'shared_approve', data: { account: acct, id: 1 } }),
+    mk(ks[0], { type: 'stake', amount: 5 }),
+    mk(ks[0], { type: 'unstake', amount: 5 }),
+    mk(ks[0], { type: 'register_site', data: { url: 'https://example.org' } }),
+    mk(ks[0], {
+      type: 'transfer',
+      to: users[1].address,
+      amount: 3,
+      data: { memo: Buffer.alloc(1300, 7).toString('base64') },
+    }),
+    mk(users[0], { type: 'shared_cancel', data: { account: acct, id: 1 } }),
+  ];
+  nonce.clear();
+  const encoded = samples.map((t) => encodeTx(t)).filter(Boolean);
+  /*
+   * Private payments (core/shielded.js): four real ones, each with a valid proof. One is
+   * in a block (a replay), one spends its note, two are fresh deposits (one of them with
+   * four places for notes). They are mutated less often than the rest: one that still has
+   * the right shape costs a proof check.
+   */
+  const SH = require('../src/core/shielded');
+  const Z = require('../src/zk/transfer');
+  const SW = require('../src/core/shielded-wallet');
+  const zkKeys = (() => {
+    const k = require('../src/core/hd').shieldedKeys({ seed: bytes(32), alg: 'ml-dsa-65' });
+    const sk = Buffer.from(k.spend);
+    return { sk, owner: Z.ownerOf(sk), kem: k.kem };
+  })();
+  const private_ = ({ signer, note, value, amount = 0, nIn = 2 }) => {
+    const st = ch.state;
+    const ref = SH.ringsFor(note ? note.i : Math.max(0, st.zk.sealed - 1), st.zk.sealed)[0] || [0, 0];
+    const fee = SH.minFee(nIn);
+    const plan = Z.planTransfer({
+      nIn,
+      inputs: note
+        ? [{ sk: zkKeys.sk, value: note.value, rho: note.rho, r: note.r, index: note.i - ref[0] * SH.STEP }]
+        : [],
+      outputs: [{ value, owner: zkKeys.owner }],
+    });
+    const data = {
+      nf: plan.nf.map((x) => x.toString('hex')),
+      cm: plan.cm.map((x) => x.toString('hex')),
+      rings: Array.from({ length: nIn }, () => ref),
+      enc: plan.notes.map((n) =>
+        SW.sealNote(zkKeys.kem.publicKey, n.cm, { value: n.value, r: n.r }).toString('base64'),
+      ),
+    };
+    const sg = signer || newKeypair({ sig: 'ml-dsa-44' });
+    const fields = { type: 'shielded', fee, nonce: ch.nextNonce(sg.address), timestamp: (ts += 1), data };
+    if (amount) fields.amount = amount;
+    const ring = SH.ringOf(st, ref[0], ref[1]);
+    data.proof = Z.proveTransfer(SH.stmt(nIn), {
+      inputs: plan.ins,
+      outputs: plan.outs,
+      rings: Array.from({ length: nIn }, () => ring),
+      pin: amount,
+      pout: fee,
+      message: SH.bindingOf({ ...fields, from: sg.address }, g.chainId),
+    }).proof.toString('base64');
+    const tx = signTx(fields, sg, g.chainId, { withPubKey: !ch.knowsKey(sg.address) });
+    return { tx, signer: sg, note: { ...plan.notes[0], i: st.zk.count } };
+  };
+  const dep = private_({ signer: ks[0], value: 50 * DECIMALS, amount: 50 * DECIMALS + SH.MIN_FEE });
+  blocks.push(step([dep.tx]));
+  const spend = private_({ note: dep.note, value: dep.note.value - SH.MIN_FEE });
+  const dep2 = private_({ signer: ks[0], value: 7 * DECIMALS, amount: 7 * DECIMALS + SH.MIN_FEE });
+  // and one with four places (a longer proof, a higher fee)
+  const dep4 = private_({ signer: ks[0], value: 9 * DECIMALS, amount: 9 * DECIMALS + SH.minFee(4), nIn: 4 });
+  const privateSamples = [dep, spend, dep2, dep4];
+  const privateEncoded = privateSamples.map((p) => encodeTx(p.tx)).filter(Boolean);
+  const sampleNote = SW.sealNote(zkKeys.kem.publicKey, bytes(32), { value: 5, r: bytes(32), memo: 'fuzz' });
+  const sampleAddress = SW.encodeAddress(zkKeys.owner, zkKeys.kem.publicKey);
+
+  const targets = {
+    txcodec() {
+      const src = rnd() < 0.01 ? pick(privateEncoded) : pick(encoded); // 200 KB each: now and then
+      const input = rnd() < 0.1 ? bytes(ri(400)) : mutate(src);
+      let tx;
+      try {
+        tx = timed('txcodec', () => decodeTx(input, g.chainId, { remember: pick([false, true, 'view']) }), input);
+      } catch (e) {
+        return tally('txcodec', 'refused', e);
+      }
+      tally('txcodec', 'ok');
+      if (!tx || typeof tx !== 'object') fail('txcodec', 'decoded to a non-object', input);
+      const again = encodeTx(tx);
+      // accepted bytes either are the exact encoding of what they decoded to, or have none
+      if (again && !again.equals(input)) {
+        const back = decodeTx(again, g.chainId);
+        if (txId(back) !== txId(tx)) fail('txcodec', 're-encoding changed the transaction', input);
+      }
+      // batches
+      const batch = mutate(encodeBatch(encoded.slice(0, 1 + ri(encoded.length))));
+      try {
+        timed('txcodec', () => decodeBatch(batch), batch);
+        tally('batch', 'ok');
+      } catch (e) {
+        tally('batch', 'refused', e);
+      }
+    },
+    blockcodec() {
+      const rec = encodeBlock(pick(blocks));
+      const input = rnd() < 0.1 ? bytes(ri(600)) : mutate(rec);
+      try {
+        timed('blockcodec', () => decodeBlock(input, { txId, maxTxs: 1000 }), input);
+        tally('blockcodec', 'ok');
+      } catch (e) {
+        tally('blockcodec', 'refused', e);
+      }
+      try {
+        timed('blockcodec', () => decodeHeader(input), input);
+        tally('header', 'ok');
+      } catch (e) {
+        tally('header', 'refused', e);
+      }
+    },
+    applytx() {
+      const priv = rnd() < 0.02 ? pick(privateSamples) : null;
+      const base = priv ? priv.tx : pick(samples);
+      let t =
+        priv && rnd() < 0.3
+          ? { ...base } // as it is: the replay is refused, the other two are accepted
+          : rnd() < 0.5
+            ? mutateValue(base)
+            : { ...base, data: mutateValue(base.data) };
+      if (!t || typeof t !== 'object') t = { ...base };
+      if (rnd() < 0.5) {
+        // re-sign so the mutation reaches the rules, not just the signature check
+        const k = (priv && priv.signer) || [...ks, ...users].find((x) => x.address === base.from) || ks[0];
+        const { sig: _s, id: _i, pubKey: _p, ...rest } = t;
+        try {
+          t = signTx({ ...rest, v: undefined }, k, g.chainId);
+        } catch (_) {
+          /* unsignable shape */
+        }
+      }
+      const s = ch.state.clone();
+      const before = s.root();
+      const supply = s.totalSupply();
+      try {
+        // a private payment may have its proof checked here: about 0.2 s, more on a busy machine
+        const fee = timed(
+          'applytx',
+          () => applyTx(s, t, ch.height + 1, g.chainId, ch.params),
+          t,
+          priv ? 8000 : SLOW_MS,
+        );
+        tally('applytx', 'ok');
+        // the fee leaves the sender here; the block hands it to its proposer
+        if (s.totalSupply() + fee !== supply) fail('applytx', 'an accepted transaction changed the total supply', t);
+      } catch (e) {
+        tally('applytx', 'refused', e);
+        if (s.root() !== before) fail('applytx', 'a refused transaction changed the state', t);
+      }
+    },
+    p2p() {
+      const { Peer } = require('../src/p2p/node');
+      const node = new EventEmitter();
+      Object.assign(node, {
+        chainId: g.chainId,
+        genesisHash: g.hash,
+        id: 'umb1' + 'aa'.repeat(20),
+        caps: ['shape1', 'txin2', 'blocks2'],
+        inflight: 0,
+        _hello: () => ({ v: 1 }),
+        _onClose: () => {},
+        _onMessage: () => {},
+      });
+      const sock = new EventEmitter();
+      Object.assign(sock, { remoteAddress: '127.0.0.1', write: () => true, destroy: () => {}, setNoDelay: () => {} });
+      const peer = new Peer(node, sock, rnd() < 0.5);
+      clearTimeout(peer.timer);
+      const chunks = [];
+      for (let i = 0, k = 1 + ri(6); i < k; i++) {
+        const body =
+          rnd() < 0.5
+            ? Buffer.from(
+                JSON.stringify(
+                  mutateValue({
+                    v: 1,
+                    chainId: g.chainId,
+                    genesis: g.hash,
+                    nodeId: 'x',
+                    dsaPub: 'ab',
+                    caps: ['txin2'],
+                  }),
+                ) ?? 'null',
+              )
+            : bytes(ri(200));
+        const len = Buffer.alloc(4);
+        len.writeUInt32BE(rnd() < 0.8 ? body.length : ri(2 ** 32), 0);
+        chunks.push(Buffer.concat([len, body]));
+      }
+      const input = Buffer.concat(chunks);
+      try {
+        // fed in random pieces, as TCP would
+        let o = 0;
+        while (o < input.length && !peer.closed) {
+          const n = 1 + ri(input.length - o);
+          timed('p2p', () => peer._data(input.subarray(o, o + n)), input);
+          o += n;
+        }
+        tally('p2p', peer.closed ? 'refused' : 'ok');
+      } catch (e) {
+        fail('p2p', `an exception escaped the link: ${e.stack}`, input);
+      }
+      // after the handshake: authenticated plaintext from a hostile peer
+      const pt =
+        rnd() < 0.5
+          ? Buffer.concat([Buffer.from([pick([1, 2, 3, 4, 5, 0x7b, 0])]), bytes(ri(100))])
+          : Buffer.from(JSON.stringify(mutateValue({ t: 'getproof', d: { keys: ['a:x'] } })) ?? 'null');
+      try {
+        peer.closed = false;
+        peer.caps = new Set(['txrelay2']);
+        timed('p2p', () => peer._plain(pt, pt.length + 16), pt);
+        tally('p2p-plain', 'ok');
+      } catch (e) {
+        tally('p2p-plain', 'refused', e);
+      }
+      peer.closed = true;
+    },
+    ws() {
+      const { WsSocket } = require('../src/p2p/ws');
+      const w = new WsSocket({ client: rnd() < 0.5, remoteAddress: '127.0.0.1' });
+      w.sock = { write: () => true, destroy: () => {}, end: () => {}, cork: () => {}, uncork: () => {} };
+      w.on('error', () => {});
+      w.on('data', () => {});
+      const frames = [];
+      for (let i = 0, k = 1 + ri(5); i < k; i++) {
+        const payload = bytes(ri(300));
+        const len = payload.length;
+        const hdr =
+          len < 126
+            ? Buffer.from([0x80 | pick([0, 1, 2, 8, 9, 10, 3, 15]), (rnd() < 0.5 ? 0x80 : 0) | len])
+            : Buffer.from([0x82, 126, len >> 8, len & 255]);
+        const mask = rnd() < 0.5 ? bytes(4) : Buffer.alloc(0);
+        frames.push(mutate(Buffer.concat([hdr, mask, payload])));
+      }
+      const input = Buffer.concat(frames);
+      try {
+        let o = 0;
+        while (o < input.length && !w.closed) {
+          const n = 1 + ri(input.length - o);
+          timed('ws', () => w._data(input.subarray(o, o + n)), input);
+          o += n;
+        }
+        tally('ws', w.closed ? 'refused' : 'ok');
+      } catch (e) {
+        fail('ws', `an exception escaped the WebSocket parser: ${e.stack}`, input);
+      }
+      w.closed = true;
+    },
+    wallet() {
+      const { parseRequest, makeRequest } = require('../src/core/payreq');
+      const { fromPhrase, WORDS } = require('../src/core/phrase');
+      const { openMemo } = require('../src/core/memo');
+      const U = require('../src/core/upgrades');
+      const req = makeRequest({
+        address: users[0].address,
+        chainId: 'fuzz',
+        amount: 1.5,
+        label: 'x',
+        kemPub: bytes(64),
+      });
+      const r =
+        rnd() < 0.5
+          ? mutate(Buffer.from(req)).toString('latin1')
+          : req.replace(/[?&=]/g, () => pick(['?', '&', '=', '%', '#', '']));
+      try {
+        timed('wallet', () => parseRequest(r, 'fuzz'), r);
+        tally('payreq', 'ok');
+      } catch (e) {
+        tally('payreq', 'refused', e);
+      }
+      const words = Array.from({ length: pick([23, 24, 24, 25]) }, () =>
+        rnd() < 0.9 ? pick(WORDS) : bytes(3).toString('hex'),
+      ).join(pick([' ', '  ', ',', '\n']));
+      try {
+        timed('wallet', () => fromPhrase(words), words);
+        tally('phrase', 'ok');
+      } catch (e) {
+        tally('phrase', 'refused', e);
+      }
+      const memo = rnd() < 0.5 ? bytes(ri(2000)).toString('base64') : mutateValue('x');
+      const k = C.provider().kem.keygen();
+      const out = timed('wallet', () => openMemo(k.secretKey, users[0].address, memo), memo);
+      if (out !== null) fail('wallet', 'random bytes opened as a note', memo);
+      tally('memo', 'refused');
+      // private addresses and encrypted notes: mutated ones are refused, never misread
+      const addr =
+        rnd() < 0.5
+          ? mutate(Buffer.from(sampleAddress)).toString('latin1')
+          : sampleAddress.slice(0, ri(sampleAddress.length));
+      try {
+        const d = timed('wallet', () => SW.decodeAddress(addr), addr);
+        if (addr.trim() !== sampleAddress && SW.encodeAddress(d.owner, d.kemPub) !== addr.trim())
+          fail('wallet', 'a changed private address was accepted as a different one', addr);
+        tally('address', 'ok');
+      } catch (e) {
+        tally('address', 'refused', e);
+      }
+      const enc = rnd() < 0.2 ? bytes(SH.ENC_BYTES) : mutate(sampleNote);
+      const opened = timed('wallet', () => SW.openNote(zkKeys.kem.secretKey, bytes(32), enc), enc);
+      if (opened !== null) fail('wallet', 'an encrypted note opened under another commitment', enc);
+      tally('note', 'refused');
+      const u = U.initial({});
+      const P = { upgradeWindow: 10, upgradeThreshold: 80, upgradeDelay: 5 };
+      for (let h = 1; h <= 30; h++) {
+        U.activateDue(u, h);
+        U.countBlock(u, { height: h, signal: mutateValue(7) }, P);
+      }
+      tally('signals', 'ok');
+    },
+  };
+
+  // messages: a full node (devnet engine) answering random requests from a peer
+  const { UmbraEngine } = require('../src/core/engine');
+  const edir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-fuzz-'));
+  const eng = new UmbraEngine(edir, { autostart: false });
+  await eng.init();
+  eng.setup('fuzzing passphrase!');
+  for (let i = 0; i < 3; i++) eng.tryProduce();
+  // a few private payments, so the node has records to send light wallets
+  for (const amount of [5, 3, 2]) {
+    await eng.shield({ amount });
+    eng.tryProduce();
+  }
+  eng.p2p = { peers: new Map(), gossip: () => {}, peerList: () => [], stop: () => {} }; // a devnet node has no links; requests may look at them
+  targets.messages = () => {
+    const t = pick([
+      'getstatus',
+      'getheaders',
+      'getproof',
+      'getsites',
+      'getblock',
+      'getblocks',
+      'gettxs',
+      'txs',
+      'blocks',
+      'status',
+      'getnotes',
+      'getnoteenc',
+      'nonsense',
+    ]);
+    const d = mutateValue(
+      pick([
+        { from: 1, to: 3 },
+        { keys: ['a:' + users[0].address, 'x:upgrades', 'x:shielded', 'r:0', 'm:' + acct] },
+        { height: 1, id: 'q' },
+        { ids: ['00'] },
+        { id: 4, chunk: 0, from: 1 },
+        { id: 5, from: 0, n: 2 },
+        {},
+      ]),
+    );
+    const sent = [];
+    const peer = {
+      id: 'fuzz-peer',
+      caps: new Set(),
+      send: (k, body) => sent.push([k, body]),
+      close: () => {},
+      sendRaw: () => {},
+      ready: true,
+    };
+    try {
+      timed('messages', () => eng._direct(t, d, peer), { t, d });
+      tally('messages', 'ok');
+    } catch (e) {
+      tally('messages', 'refused', e);
+    }
+  };
+
+  /*
+   * records: a light wallet (light/shielded.js) taking a node's answers about private
+   * payments. The answers start out true (from the engine above) and are then changed.
+   * Whatever arrives, the wallet must not throw, and what it holds afterwards must be
+   * true of the chain: its running hash one the chain really had, its notes real ones.
+   */
+  {
+    const { addShieldedWallet } = require('../src/core/shielded-wallet');
+    const { addLightShielded } = require('../src/light/shielded');
+    const { LightClient } = require('../src/light/client');
+    const { IDX } = require('../src/storage/notelog');
+    const total = eng.chain.state.zk.count / 2;
+    const st = eng.chain.state;
+    const lc = {
+      height: st.height,
+      headers: [{ timestamp: Date.now() }],
+      rootAt: (h) => (h === st.height ? st.root() : null),
+      verifyProofs: LightClient.prototype.verifyProofs,
+    };
+    class Wallet {
+      constructor() {
+        this.dir = edir;
+        this.genesis = { hash: eng.chain.genesis.hash, params: {} };
+        this.keystore = { publicInfo: () => ({ created: '2020-01-01T00:00:00.000Z', restored: true }) };
+        this.hd = eng.hd; // the engine's own wallet: all three notes are this wallet's
+        this.meta = {};
+        this.running = true;
+        this.upgradesLeaf = { shielded: 0 };
+        this._treeV2 = !!st.treeV2;
+        this.pendingTx = new Map();
+        this.account = { b: 0, n: 0, k: false };
+        this.accountHeight = 1;
+        this.wallet = { address: eng.wallet.address };
+        this.p2p = { peers: new Map(), gossip() {} };
+        this.lc = lc;
+        this._shInit();
+        this._lsInit();
+      }
+      _log() {}
+      _wtSaveMeta() {}
+    }
+    addShieldedWallet(Wallet);
+    addLightShielded(Wallet);
+    const ask = (type, body) => {
+      let out = null;
+      eng._shServe(type, body, { send: (t, d) => (out = JSON.parse(JSON.stringify(d))) });
+      return out;
+    };
+    // what is true: the running hash after each payment, and every commitment on the chain
+    const trueAcc = new Set([SH.chunkStart(0).toString('hex')]);
+    let acc = SH.chunkStart(0);
+    for (const r of eng.noteLog.read(0, total)) {
+      acc = SH.chunkNext(acc, r);
+      trueAcc.add(acc.toString('hex'));
+    }
+    const trueCm = new Set([...st.notes.values()]);
+    const changeB64 = (b64) => mutate(Buffer.from(b64, 'base64')).toString('base64');
+    targets.records = () => {
+      const w = new Wallet();
+      const peer = {
+        id: 'node',
+        ready: true,
+        caps: new Set(['notes1', 'absent1']),
+        height: st.height,
+        send() {},
+        close() {
+          w.p2p.peers.delete('node');
+        },
+      };
+      w.p2p.peers.set('node', peer);
+      w._lsSeen(st.height, { count: st.zk.count, pool: st.zk.pool }); // the wallet asks for chunk 0 from its start
+      // a true answer to that question, changed in one of several ways
+      const notes = ask('getnotes', { id: w._ls.req.id, chunk: 0, from: 0 });
+      const how = ri(6);
+      let d = notes;
+      if (how === 0) d = { ...notes, recs: changeB64(notes.recs) };
+      else if (how === 1) d = mutateValue(notes);
+      else if (how === 2) d = { ...notes, recs: notes.recs.slice(0, 4 * Math.ceil((ri(total) * IDX) / 3)) };
+      else if (how === 3) d = { ...notes, items: mutateValue(notes.items) };
+      else if (how === 4) d = { ...notes, height: mutateValue(notes.height) };
+      const input = { how, d };
+      try {
+        timed('records', () => w._lsOnNotes(d, peer), input);
+        // the true answer (how 5) moves on to the encrypted notes: those are changed instead
+        if (w._ls.req && w._ls.req.type === 'getnoteenc') {
+          const enc = ask('getnoteenc', { id: w._ls.req.id, from: w._ls.req.from, n: w._ls.req.n });
+          const e2 = rnd() < 0.5 ? { ...enc, enc: changeB64(enc.enc) } : rnd() < 0.5 ? mutateValue(enc) : enc;
+          timed('records', () => w._lsOnEnc(e2, peer), e2);
+        }
+      } catch (e) {
+        fail('records', `a light wallet threw on a node's answer: ${e && e.stack}`, input);
+      }
+      const m = w.meta.shielded;
+      for (const cs of Object.values((m.light || { chunks: {} }).chunks))
+        if (!trueAcc.has(cs.acc)) fail('records', 'a light wallet took records the chain does not hold', input);
+      for (const x of m.notes)
+        if (!trueCm.has(x.cm)) fail('records', 'a light wallet credited a note that is not on the chain', input);
+      if (m.count > st.zk.count) fail('records', 'a light wallet counted more notes than exist', input);
+      tally('records', m.count ? 'ok' : 'refused');
+    };
+  }
+
+  const names = Object.keys(targets).filter((x) => !ONLY || ONLY.has(x));
+  const per = (SECONDS * 1000) / names.length;
+  console.log(`fuzzing ${names.join(', ')} for ${SECONDS} s (seed ${startSeed})`);
+  for (const name of names) {
+    const end = Date.now() + per;
+    while (Date.now() < end) targets[name]();
+  }
+  eng.stop();
+  fs.rmSync(edir, { recursive: true, force: true });
+  for (const [k, s] of Object.entries(stats))
+    console.log(
+      `  ${k.padEnd(11)} ${String(s.runs).padStart(8)} inputs  ${String(s.accepted).padStart(7)} accepted  ${String(s.refused).padStart(8)} refused`,
+    );
+  if (unexpected.size) {
+    console.log('\nrefused with TypeError/RangeError (no invariant broke, but worth a look):');
+    for (const [k, n] of [...unexpected].sort((a, b) => b[1] - a[1]).slice(0, 25))
+      console.log(`  ${String(n).padStart(6)}x  ${k}`);
+  }
+  console.log('\nno invariant broke');
+  process.exit(0);
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

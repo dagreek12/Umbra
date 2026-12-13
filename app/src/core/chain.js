@@ -25,51 +25,12 @@
 const nodeCrypto = require('crypto');
 const C = require('./crypto');
 const M = require('./merkle');
-const { Tree } = require('./state-tree');
-const { LayerMap } = require('./layer-map');
 const { encodeTx, sigBytesOf } = require('./txcodec');
+const U = require('./upgrades');
+const SH = require('./shielded');
+const { applyShared } = require('./shared');
 
-const DECIMALS = 1_000_000; // 1 UMB = 1,000,000 micro-UMB (integers stay < 2^53)
-const UMB = (n) => Math.round(n * DECIMALS);
-
-const PARAMS = Object.freeze({
-  TOTAL_SUPPLY: UMB(1_000_000_000),
-  FOUNDER_ALLOCATION: UMB(100_000_000),
-  BOOTSTRAP_TOTAL: UMB(40_000_000),
-  BLOCK_REWARD: UMB(2),
-  MIN_FEE: UMB(0.001),
-  MIN_VALIDATOR_STAKE: UMB(100_000),
-  MIN_WEBHOST_STAKE: UMB(100_000),
-  UNBONDING_BLOCKS: 30,
-  MAX_TXS_PER_BLOCK: 25_000, // block weight: a batch payment counts once per recipient
-  MAX_BATCH_OUTPUTS: 500, // recipients in one batch payment (multi_transfer)
-  BATCH_OUTPUTS_PER_FEE: 4, // a batch pays at least MIN_FEE per 4 recipients
-  MAX_SITES: 5000,
-  MAX_TX_DATA_BYTES: 1024,
-  MAX_MEMPOOL: 50_000,
-  MAX_PENDING_PER_SENDER: 256, // waiting transactions per sender (a busy account can still reach ~64 tx/s)
-  SLASH_PERCENT: 5,
-  EVIDENCE_MAX_AGE: 10_000,
-  MAX_CLOCK_DRIFT_MS: 15_000,
-});
-
-/** Network rules a genesis may override in genesis.params. */
-const DEFAULT_LIVENESS = Object.freeze({
-  livenessWindow: 100, // blocks per review window
-  minSignedPercent: 50, // must sign at least this share of blocks in a window
-  downtimeSlashBps: 10, // 0.10% of stake when jailed for downtime
-  jailBlocks: 600, // blocks before an unjail tx is accepted
-  // block reward split: the rest of each reward goes to the webhost pool for that epoch
-  stakingRewardPercent: 60,
-  serviceEpoch: 900, // blocks per webhost payout period (1 hour at 4 s blocks)
-  serviceGrace: 90, // blocks after an epoch ends during which its receipts are still accepted
-  receiptMinBalanceUmb: 100, // a customer wallet must hold this much (liquid + staked) for its receipts to count
-  maxReceiptsPerClaim: 20,
-});
-const DEFAULT_PARAMS = DEFAULT_LIVENESS;
-// Measured in binary transaction size: about 9,900 transfers, ~2,475/s at one block every
-// 4 s, ~8 MB/s per validator. (Consensus rule: every validator must run the same limit.)
-const MAX_BLOCK_TX_BYTES = 80 * 1024 * 1024;
+const { DECIMALS, UMB, PARAMS, DEFAULT_LIVENESS, DEFAULT_PARAMS, MAX_BLOCK_TX_BYTES } = require('./params');
 const EARLY_MAX = 5000; // txs held because an earlier nonce from the same sender hasn't arrived yet
 const EARLY_TTL_MS = 60_000;
 
@@ -164,36 +125,7 @@ function txSigInputs(tx, knownPub) {
   }
 }
 
-/**
- * Deterministic JSON (sorted keys) so every node hashes identical bytes. Byte-for-byte the
- * same output as the original map/join version (checked by scripts/selftest), just without
- * the intermediate arrays: undefined object values are left out, and an array element that
- * JSON can't represent becomes empty, as Array.join does.
- */
-function canonical(v) {
-  if (v === null || typeof v !== 'object') return JSON.stringify(v);
-  if (Array.isArray(v)) {
-    let s = '[';
-    for (let i = 0; i < v.length; i++) {
-      if (i) s += ',';
-      const c = canonical(v[i]);
-      if (c !== undefined) s += c;
-    }
-    return s + ']';
-  }
-  const keys = Object.keys(v).sort();
-  let s = '{';
-  let first = true;
-  for (let i = 0; i < keys.length; i++) {
-    const k = keys[i];
-    const x = v[k];
-    if (x === undefined) continue;
-    if (!first) s += ',';
-    first = false;
-    s += JSON.stringify(k) + ':' + canonical(x);
-  }
-  return s + '}';
-}
+const { canonical } = require('./canonical');
 
 const stripSig = (o) => {
   const { sig, hash, id, ...rest } = o;
@@ -372,309 +304,7 @@ function checkCommit(vs, chainId, height, hash, commit) {
   return signers;
 }
 
-/* ------------------------------------------------------------------ state */
-const ACCOUNT_MAPS = ['balances', 'stakes', 'nonces', 'pubkeys', 'proposed', 'missed', 'jailed'];
-const KEYED_MAPS = { webhosts: 'w:', sites: 's:', locks: 'l:' };
-const STATE_MAPS = [...ACCOUNT_MAPS, ...Object.keys(KEYED_MAPS)];
-const SUM_MAPS = new Set(['balances', 'stakes']); // running totals for the supply check
-const leafPrefix = (k) => KEYED_MAPS[k] || 'a:';
-const SINGLE_LEAVES = ['x:unbonding', 'x:slashed', 'x:service'];
-
-/**
- * The ledger state. Its maps are copy-on-write layers (core/layer-map.js): a block runs on
- * a fork of the committed state (O(1) to make), and committing it merges the fork's
- * changes back (O(changes)). Values in the maps are never changed in place, only
- * replaced, so a fork and its base can share them.
- */
-class State {
-  constructor(empty = true) {
-    if (empty) for (const k of STATE_MAPS) this[k] = new LayerMap(null, null, SUM_MAPS.has(k));
-    // balances, stakes, nonces: address -> amount / count
-    // pubkeys: address -> ML-DSA public key hex     proposed: address -> blocks proposed
-    // missed: address -> blocks missed this liveness window     jailed: address -> unjail height
-    // webhosts: address -> {endpoint, kemPub, since, wg?}     sites: url -> {addedBy, height}
-    // locks: address -> {amount, endHeight}: linear vesting set at genesis
-    this.unbonding = []; // {address, amount, release}
-    this.slashed = new Set(); // "validator:height:round:type" already punished
-    this.service = {}; // epoch -> {pool, clients: {addr: [hosts]}, sids: {sid: 1}}
-    this.height = -1;
-    this.lastHash = '0'.repeat(64);
-    this.treeV2 = false; // genesis.params.stateTree === 2: incremental bucketed tree
-    this._t = null; // incremental tree, correct except for keys in _dirty
-    this._dirty = new Set();
-    if (empty) this._track(); // otherwise the caller sets the maps, then tracks them
-  }
-
-  /** Record which leaves change, so the incremental tree only rehashes those. */
-  _track() {
-    const dirty = this._dirty;
-    for (const k of STATE_MAPS) {
-      const p = leafPrefix(k);
-      this[k].onWrite = (key) => dirty.add(p + key);
-    }
-  }
-
-  /**
-   * A copy to run a block on: O(1) for the maps (layers), small copies of the rest.
-   * track: false for copies whose state root is never needed (the mempool's pending view):
-   * they skip recording which leaves changed.
-   */
-  clone({ track = true } = {}) {
-    const s = new State(false);
-    for (const k of STATE_MAPS) s[k] = this[k].fork();
-    s.unbonding = this.unbonding.map((u) => ({ ...u }));
-    s.slashed = new Set(this.slashed);
-    // the pay ledger: each epoch's object is new, its (possibly large) client and receipt
-    // lists are shared until this copy changes them (serviceEpochForWrite)
-    s.service = {};
-    for (const ep of Object.keys(this.service)) {
-      const L = this.service[ep];
-      s.service[ep] = { pool: L.pool, clients: L.clients, sids: L.sids };
-    }
-    s._svcOwn = new Set();
-    s.height = this.height;
-    s.lastHash = this.lastHash;
-    s.treeV2 = this.treeV2;
-    s._t = this._t; // trees are never changed in place, so sharing is safe
-    s._dirty = new Set(this._dirty);
-    if (track) s._track();
-    else for (const k of STATE_MAPS) s[k].onWrite = null;
-    return s;
-  }
-
-  /**
-   * Make this copy (a clone of the committed state) the committed state: its changes are
-   * merged into the shared maps. The state it was cloned from, and any other clone of it,
-   * are out of date afterwards; the chain discards them.
-   */
-  commitFork() {
-    for (const k of STATE_MAPS) if (this[k].base) this[k] = this[k].mergeIntoBase();
-    this._track();
-  }
-
-  toJSON() {
-    const o = {};
-    for (const k of STATE_MAPS) o[k] = [...this[k]];
-    return {
-      ...o,
-      unbonding: this.unbonding,
-      slashed: [...this.slashed],
-      service: this.service,
-      height: this.height,
-      lastHash: this.lastHash,
-    };
-  }
-
-  static fromJSON(o, treeV2 = false) {
-    const s = new State(false);
-    for (const k of STATE_MAPS) s[k] = new LayerMap(null, null, SUM_MAPS.has(k), o[k] || []);
-    s.unbonding = o.unbonding || [];
-    s.slashed = new Set(o.slashed || []);
-    s.service = o.service || {};
-    s.height = o.height;
-    s.lastHash = o.lastHash;
-    s.treeV2 = treeV2;
-    s._track();
-    return s;
-  }
-
-  bal(a) {
-    return this.balances.get(a) || 0;
-  }
-  /** Amount still locked by vesting at `height` (linear from genesis to endHeight). */
-  locked(a, height) {
-    const l = this.locks.get(a);
-    if (!l || height >= l.endHeight) return 0;
-    return Math.ceil((l.amount * (l.endHeight - height)) / l.endHeight);
-  }
-  stake(a) {
-    return this.stakes.get(a) || 0;
-  }
-  nonce(a) {
-    return this.nonces.get(a) || 0;
-  }
-  add(a, n) {
-    this.balances.set(a, this.bal(a) + n);
-  }
-
-  /** Value of one state leaf ("a:umb1...", "w:...", "x:service"...), undefined if absent. */
-  leafValue(key) {
-    const p = key.slice(0, 2);
-    const a = key.slice(2);
-    if (p === 'a:') {
-      const v = {
-        b: this.bal(a) || undefined,
-        s: this.stake(a) || undefined,
-        n: this.nonce(a) || undefined,
-        k: this.pubkeys.get(a),
-        p: this.proposed.get(a) || undefined,
-        m: this.missed.get(a) || undefined,
-        j: this.jailed.get(a),
-      };
-      return Object.values(v).some((x) => x !== undefined) ? v : undefined;
-    }
-    if (p === 'w:') return this.webhosts.get(a);
-    if (p === 's:') return this.sites.get(a);
-    if (p === 'l:') return this.locks.get(a);
-    if (key === 'x:unbonding') return this.unbonding.length ? this.unbonding : undefined;
-    if (key === 'x:slashed') return this.slashed.size ? [...this.slashed].sort() : undefined;
-    if (key === 'x:service') return Object.keys(this.service).length ? this.service : undefined;
-    return undefined;
-  }
-
-  /** Sorted [key, value] leaves of the state Merkle tree. */
-  leaves() {
-    const accts = new Set([
-      ...this.balances.keys(),
-      ...this.stakes.keys(),
-      ...this.nonces.keys(),
-      ...this.pubkeys.keys(),
-      ...this.proposed.keys(),
-      ...this.missed.keys(),
-      ...this.jailed.keys(),
-    ]);
-    const out = [];
-    for (const a of accts) {
-      const v = this.leafValue('a:' + a);
-      if (v) out.push(['a:' + a, v]);
-    }
-    for (const [a, w] of this.webhosts) out.push(['w:' + a, w]);
-    for (const [u, m] of this.sites) out.push(['s:' + u, m]);
-    if (this.unbonding.length) out.push(['x:unbonding', this.unbonding]);
-    if (this.slashed.size) out.push(['x:slashed', [...this.slashed].sort()]);
-    for (const [a, l] of this.locks) out.push(['l:' + a, l]);
-    if (Object.keys(this.service).length) out.push(['x:service', this.service]);
-    return out.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
-  }
-
-  /* ----- incremental tree (stateTree 2) ----- */
-  _syncTree() {
-    const changes = new Map();
-    const leafHash = (k) => {
-      const v = this.leafValue(k);
-      return v === undefined ? null : M.leafHash(canonical([k, v]));
-    };
-    if (!this._t) {
-      for (const [k, v] of this.leaves()) changes.set(k, M.leafHash(canonical([k, v])));
-    } else {
-      for (const k of this._dirty) changes.set(k, leafHash(k));
-      for (const k of SINGLE_LEAVES) changes.set(k, leafHash(k)); // arrays/objects changed in place
-    }
-    const t = new Tree(this._t);
-    t.apply(changes);
-    this._t = t;
-    this._dirty.clear();
-    return t;
-  }
-
-  /* ----- full rebuild (legacy chains) ----- */
-  /** Build the whole tree once; kept with this state so proofs don't rebuild it. */
-  _buildTree() {
-    const leaves = this.leaves();
-    const lv = leaves.length ? M.levels(leaves.map((l) => M.leafHash(canonical(l)))) : [[]];
-    const index = new Map();
-    leaves.forEach((l, i) => index.set(l[0], i));
-    this._tree = {
-      at: this.height + ':' + this.lastHash,
-      leaves,
-      lv,
-      index,
-      root: leaves.length ? lv[lv.length - 1][0] : M.EMPTY,
-    };
-    return this._tree;
-  }
-  root() {
-    return this.treeV2 ? this._syncTree().root : this._buildTree().root;
-  }
-
-  /** Merkle proofs for keys such as "a:umb1..." or "w:umb1..." (null where absent). */
-  proofs(keys) {
-    if (this.treeV2) {
-      const t = this._dirty.size || !this._t ? this._syncTree() : this._t;
-      return keys.map((key) => {
-        const p = t.proof(key);
-        return p ? { key, value: this.leafValue(key), proof: p } : null;
-      });
-    }
-    const t = this._tree && this._tree.at === this.height + ':' + this.lastHash ? this._tree : this._buildTree();
-    return keys.map((key) => {
-      const i = t.index.get(key);
-      return i === undefined ? null : { key, value: t.leaves[i][1], proof: M.proofAt(t.lv, i) };
-    });
-  }
-  proof(key) {
-    return this.proofs([key])[0];
-  }
-
-  totalSupply() {
-    let t = this.balances.sum + this.stakes.sum; // running totals, kept exactly (integers < 2^53)
-    for (const u of this.unbonding) t += u.amount;
-    for (const e of Object.values(this.service)) t += e.pool;
-    return t;
-  }
-
-  /**
-   * The active validator set, sorted by address. Cached: the cache is tied to the stake,
-   * key and jail maps' write counters (and to the map objects themselves), so any change
-   * to them recomputes it. Callers must not modify what is returned.
-   */
-  validators() {
-    const v = this.stakes.version + ':' + this.pubkeys.version + ':' + this.jailed.version;
-    const c = this._vals;
-    if (c && c.v === v && c.s === this.stakes && c.p === this.pubkeys && c.j === this.jailed) return c.list;
-    const list = [...this.stakes.entries()]
-      .filter(([a, st]) => st >= PARAMS.MIN_VALIDATOR_STAKE && this.pubkeys.has(a) && !this.jailed.has(a))
-      .sort(([a], [b]) => (a < b ? -1 : 1));
-    this._vals = { v, s: this.stakes, p: this.pubkeys, j: this.jailed, list };
-    return list;
-  }
-
-  valSet() {
-    const vals = this.validators();
-    if (this._vset && this._vset.list === vals) return this._vset.set;
-    const set = {
-      stakes: new Map(vals),
-      pubkeys: new Map(vals.map(([a]) => [a, this.pubkeys.get(a)])),
-      total: vals.reduce((t, [, st]) => t + st, 0),
-    };
-    this._vset = { list: vals, set };
-    return set;
-  }
-
-  /** Sum of active stake as a BigInt (proposer selection), cached with the validator list. */
-  stakeTotalBig() {
-    const vals = this.validators();
-    if (this._vtot && this._vtot.list === vals) return this._vtot.t;
-    const t = vals.reduce((x, [, st]) => x + BigInt(st), 0n);
-    this._vtot = { list: vals, t };
-    return t;
-  }
-
-  valHash() {
-    const vals = this.validators();
-    if (this._vh && this._vh.list === vals) return this._vh.h;
-    const h = valHashOf(vals.map(([a, st]) => [a, st, this.pubkeys.get(a)]));
-    this._vh = { list: vals, h };
-    return h;
-  }
-
-  eject(address, height) {
-    const rest = this.stake(address);
-    if (rest > 0) this.unbonding.push({ address, amount: rest, release: height + PARAMS.UNBONDING_BLOCKS });
-    this.stakes.set(address, 0);
-    this.webhosts.delete(address);
-  }
-}
-
-/** Validator list entries are [address, stake, pubKeyHex], sorted by address. */
-const valHashOf = (list) => C.hashHex(canonical(list));
-const valSetFromList = (list) => ({
-  stakes: new Map(list.map(([a, s]) => [a, s])),
-  pubkeys: new Map(list.map(([a, , k]) => [a, k])),
-  total: list.reduce((t, [, s]) => t + s, 0),
-});
-const verifyStateProof = (stateRoot, item) =>
-  item && Array.isArray(item.proof) && M.verify(M.leafHash(canonical([item.key, item.value])), item.proof, stateRoot);
+const { State, valHashOf, valSetFromList, verifyStateProof, verifyAbsence } = require('./state'); // the ledger's state and its Merkle tree
 
 /* ------------------------------------------------------------------ txs */
 function validateUrl(u) {
@@ -731,6 +361,21 @@ const WG_KEY_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$/; // 32-byte base64 Wi
  * checked, and its signature may have been removed to save space (see storage/blockstore).
  * Never set for new proposals or the mempool.
  */
+/*
+ * A transfer may carry data: up to MAX_TX_DATA_BYTES of it as before, or, once "memos" is
+ * on, an encrypted note as exactly {memo: base64} up to MAX_TX_DATA_BYTES + MEMO_ROOM
+ * (an ML-KEM-768 ciphertext alone is 1,088 bytes; see core/memo.js).
+ */
+const MEMO_ROOM = 1024;
+const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+function checkTransferData(d, state, height) {
+  if (JSON.stringify(d).length <= PARAMS.MAX_TX_DATA_BYTES) return;
+  if (!U.isOn(state.upgrades, 'memos', height)) throw new Error('tx data too large');
+  const keys = d && typeof d === 'object' && !Array.isArray(d) ? Object.keys(d) : [];
+  if (keys.length !== 1 || keys[0] !== 'memo' || typeof d.memo !== 'string' || !B64_RE.test(d.memo))
+    throw new Error('a payment note this long must be an encrypted memo ({memo: base64})');
+}
+
 function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = false) {
   // Every check comes before any change to `state`: a tx that throws leaves it untouched.
   const id = txId(tx);
@@ -756,12 +401,17 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
             ? 4096
             : tx.type === 'multi_transfer'
               ? 48 * 1024
-              : 0;
+              : tx.type === 'transfer'
+                ? MEMO_ROOM // only with "memos" on, and only as {memo}: checked below
+                : tx.type === 'shielded'
+                  ? SH.DATA_ROOM // a proof and two encrypted notes (core/shielded.js checks their exact sizes)
+                  : 0;
     if (tx.data !== undefined && JSON.stringify(tx.data).length > PARAMS.MAX_TX_DATA_BYTES + extra)
       throw new Error('tx data too large');
     if (tx.type === 'transfer' && !ADDR_RE.test(tx.to)) throw new Error('bad recipient');
     TX_STATIC.set(tx, id);
   }
+  if (tx.type === 'transfer' && tx.data !== undefined) checkTransferData(tx.data, state, height);
   if (tx.nonce !== state.nonce(tx.from) + 1) throw new Error(`bad nonce (expected ${state.nonce(tx.from) + 1})`);
   let pubHex;
   if (tx.pubKey !== undefined)
@@ -781,7 +431,8 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
   if (!Number.isSafeInteger(tx.fee) || tx.fee < PARAMS.MIN_FEE) throw new Error('fee too low');
   const amt = tx.amount || 0;
   if (!Number.isSafeInteger(amt) || amt < 0) throw new Error('bad amount');
-  if (state.bal(tx.from) < tx.fee) throw new Error('insufficient balance for fee');
+  // a private payment pays its fee out of the notes it spends, not from the sender's balance
+  if (tx.type !== 'shielded' && state.bal(tx.from) < tx.fee) throw new Error('insufficient balance for fee');
 
   switch (tx.type) {
     case 'transfer': // its recipient address was checked with the content-only checks above
@@ -911,6 +562,26 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
       }
       break;
     }
+    case 'shared_create':
+    case 'shared_propose':
+    case 'shared_approve':
+    case 'shared_cancel':
+      if (!U.isOn(state.upgrades, 'shared-accounts', height))
+        throw new Error('shared accounts are not switched on for this network yet');
+      applyShared(state, tx, height, (a) => state.bal(a) - state.locked(a, height));
+      break;
+    case 'shielded': {
+      if (!U.isOn(state.upgrades, 'shielded', height))
+        throw new Error('private payments are not switched on for this network yet');
+      const oneTime = SH.applyShielded(state, tx, id, height, chainId, (a) => state.bal(a) - state.locked(a, height));
+      // a sender made for this one payment leaves no account behind: the notes it spent can
+      // never be spent again, so the transaction can't be replayed without a nonce either
+      if (!oneTime) {
+        state.nonces.set(tx.from, tx.nonce);
+        if (!state.pubkeys.has(tx.from)) state.pubkeys.set(tx.from, pubHex);
+      }
+      return tx.fee;
+    }
     case 'unjail': {
       const until = state.jailed.get(tx.from);
       if (until === undefined) throw new Error('not jailed');
@@ -949,11 +620,21 @@ function signTx(unsigned, keypair, chainId, { withPubKey = true } = {}) {
 // A transaction's size for the block limit: its binary size, the bytes that actually travel
 // between nodes (txcodec), or its JSON size if it has no binary form (older formats).
 const TX_SIZE = new WeakMap();
-/** A transaction's weight towards the block limit: one per payment it makes. */
-const txWeight = (tx) =>
+/**
+ * A transaction's weight towards the block limit: one per payment it makes. A private
+ * payment that spends up to two notes weighs `shielded` (SH.WEIGHT unless the chain's blocks
+ * are small), one that spends more weighs more in step: a proof takes a thousand times a
+ * signature's work to check, or several thousand.
+ */
+const txWeight = (tx, shielded = SH.WEIGHT) =>
   tx && tx.type === 'multi_transfer' && tx.data && Array.isArray(tx.data.outputs)
     ? Math.max(1, tx.data.outputs.length)
-    : 1;
+    : tx && tx.type === 'shielded'
+      ? SH.weightOf(
+          tx.data && Array.isArray(tx.data.nf) && SH.SHAPES.includes(tx.data.nf.length) ? tx.data.nf.length : 2,
+          shielded,
+        )
+      : 1;
 const txBytes = (tx) => {
   let n = TX_SIZE.get(tx);
   if (n === undefined) {
@@ -1083,8 +764,11 @@ class Chain {
   constructor(genesis, { store = new MemoryStore(), snapshot = null } = {}) {
     this.genesis = genesis;
     this.chainId = genesis.chainId;
-    this.params = { ...DEFAULT_LIVENESS, ...(genesis.params || {}) };
+    this.params = { ...DEFAULT_LIVENESS, ...U.DEFAULTS, ...(genesis.params || {}) };
     const P = this.params;
+    U.checkParams(P);
+    this.noSignal = new Set(); // features this validator leaves out of its blocks' signal (setSignal)
+    this.alsoSignal = new Set(); // experimental features its operator asked it to signal for
     if (!Number.isInteger(P.stakingRewardPercent) || P.stakingRewardPercent < 0 || P.stakingRewardPercent > 100)
       throw new Error('stakingRewardPercent must be a whole number 0-100');
     if (
@@ -1121,6 +805,8 @@ class Chain {
     if (!Number.isInteger(this.maxTxsPerBlock) || this.maxTxsPerBlock < 100 || this.maxTxsPerBlock > 50_000)
       throw new Error('maxTxsPerBlock must be 100-50,000');
     this.maxMempool = Math.max(PARAMS.MAX_MEMPOOL, 2 * this.maxTxsPerBlock); // room for two full blocks
+    // six private payments fill a default block; on a chain with small blocks, two do
+    this.shieldedWeight = Math.min(SH.WEIGHT, this.maxTxsPerBlock >> 1);
     const treeV2 = P.stateTree === 2;
     this.store = store;
     this.mempool = new Map();
@@ -1136,6 +822,10 @@ class Chain {
       this.prevVals = snapshot.prevVals ? valSetFromList(snapshot.prevVals) : null;
       const b = store.get(this.state.height);
       if (!b || b.hash !== this.state.lastHash) throw new Error('snapshot does not match stored blocks');
+      if (!this.state.upgrades)
+        this.state.upgrades = U.rebuild(P, this.state.height, (h) =>
+          store.getHeader ? store.getHeader(h) : store.get(h),
+        );
       if (this.state.root() !== b.stateRoot) throw new Error('snapshot state root mismatch');
     }
     if (treeV2) this.state.root(); // build the tree once; later blocks only update it
@@ -1171,6 +861,7 @@ class Chain {
 
   _applyGenesis(g) {
     const s = this.state;
+    s.upgrades = U.initial(this.params);
     s.add(g.founder, PARAMS.FOUNDER_ALLOCATION);
     if (g.founderPubKey) {
       if (C.addressFromPub(C.fromHex(g.founderPubKey)) !== g.founder) throw new Error('founder key mismatch');
@@ -1265,6 +956,7 @@ class Chain {
   _beginBlock(block, base) {
     const s = base.clone();
     const h = block.height;
+    if (U.activateDue(s.upgrades, h)) s._dirty.add('x:upgrades'); // locked-in features whose time has come
     s.unbonding = s.unbonding.filter((u) => {
       if (u.release <= h) {
         s.add(u.address, u.amount);
@@ -1305,7 +997,13 @@ class Chain {
       const ep = (h - P.serviceGrace) / P.serviceEpoch - 1;
       const L = s.service[ep];
       if (L) {
-        const clients = Object.keys(L.clients).sort();
+        // with "pay-holders" on, a customer counts only if its wallet still holds the minimum
+        // now: at claim time the same coins could be moved from wallet to wallet and counted
+        // for each, but they can't be in two wallets in this one block
+        const minBal = U.isOn(s.upgrades, 'pay-holders', h) ? Math.round(P.receiptMinBalanceUmb * DECIMALS) : 0;
+        const clients = Object.keys(L.clients)
+          .sort()
+          .filter((c) => !minBal || s.bal(c) + s.stake(c) >= minBal);
         let paid = 0;
         if (clients.length) {
           const perClient = Math.floor(L.pool / clients.length);
@@ -1344,6 +1042,8 @@ class Chain {
       }
       s.missed.clear();
     }
+    U.countBlock(s.upgrades, block, P); // this block's upgrade signal; lock-ins at the end of a window
+    SH.sealNotes(s); // notes made in this block can be spent from the next one
     s.height = h;
     s.lastHash = block.hash;
     return { state: s, reward, fees, jailedNow, payouts, toStaking, toPool };
@@ -1374,6 +1074,8 @@ class Chain {
       valHash: '',
       txs,
     };
+    const signal = U.signalFor(this.state.upgrades, this.noSignal, this.alsoSignal); // upgrades this release is ready for
+    if (signal) block.signal = signal;
     const s = this._beginBlock(block, this.state);
     // Highest fee first, each sender's transactions in nonce order: one queue per sender and a
     // heap of the queues by the fee of their next transaction (see SenderHeap). Linear in the
@@ -1391,7 +1093,7 @@ class Chain {
       const tx = e.q[e.i];
       if (tx.nonce === s.nonce(tx.from) + 1) {
         const n = txBytes(tx);
-        const w = txWeight(tx);
+        const w = txWeight(tx, this.shieldedWeight);
         if (bytes + n <= maxBytes && weight + w <= maxWeight) {
           try {
             fees += applyTx(s, tx, height, this.chainId, this.params);
@@ -1463,7 +1165,7 @@ class Chain {
     for (const t of block.txs) {
       if (!t || typeof t !== 'object') throw new Error('bad tx list');
       size += txBytes(t);
-      weight += txWeight(t);
+      weight += txWeight(t, this.shieldedWeight);
     }
     if (size > this.maxBlockTxBytes) throw new Error('block too large'); // same measure the proposer used
     if (weight > this.maxTxsPerBlock) throw new Error('block has too many payments');
@@ -1480,11 +1182,34 @@ class Chain {
       checkCommit(this.prevVals, this.chainId, block.height - 1, this.state.lastHash, block.lastCommit);
     } else if (block.lastCommit) throw new Error('first block has no previous commit');
     const res = this._execute(block, this.state, allowPruned === true);
-    if (res.state.root() !== block.stateRoot) throw new Error('stateRoot mismatch');
+    if (res.state.root() !== block.stateRoot) throw new Error(this._rootMismatch(block.height));
     if (res.state.valHash() !== block.valHash) throw new Error('valHash mismatch');
     if (res.state.totalSupply() !== PARAMS.TOTAL_SUPPLY) throw new Error('supply invariant broken');
     this._rememberValid(block, res);
     return res;
+  }
+
+  /** The stateRoot mismatch error, saying so when an upgrade this release doesn't know has switched on. */
+  _rootMismatch(height) {
+    const P = this.params;
+    const due = Object.values(this.state.upgrades.foreign || {}).filter((at) => at + P.upgradeDelay <= height);
+    return due.length
+      ? `stateRoot mismatch: the network switched on an upgrade this release doesn't know (locked in at block ${Math.min(...due)}). Update Umbra to keep following the chain`
+      : 'stateRoot mismatch';
+  }
+
+  /* ---------- upgrades (core/upgrades.js) ---------- */
+  /** Whether a feature's rules apply to the next block (or to `height`). */
+  featureOn(name, height = this.height + 1) {
+    return U.isOn(this.state.upgrades, name, height);
+  }
+  /** Features this validator won't signal for: 'all', 'none'/'' or a list of names. */
+  setSignal(noSignal, also) {
+    this.noSignal = noSignal === 'none' ? new Set() : U.skipSet(noSignal);
+    if (also !== undefined) this.alsoSignal = U.alsoSet(also); // experimental features are signalled only when named
+  }
+  upgradeStatus() {
+    return U.status(this.state.upgrades, this.height, this.params, this.noSignal, this.alsoSignal);
   }
 
   verifyCommit(block) {
@@ -1559,6 +1284,7 @@ class Chain {
     const s = this.state.clone({ track: false }); // its root is never computed
     const h = this.height + 1;
     const counts = new Map();
+    let shielded = 0;
     // In the order they were accepted: each was checked against all the ones before it (a
     // payment received from another pending transaction included), and a sender's are in
     // nonce order. No sort needed; deleting the entry being visited is safe in a Map loop.
@@ -1566,11 +1292,12 @@ class Chain {
       try {
         applyTx(s, tx, h, this.chainId, this.params);
         counts.set(tx.from, (counts.get(tx.from) || 0) + 1);
+        if (tx.type === 'shielded') shielded++;
       } catch (_) {
         this.mempool.delete(tx.id);
       }
     }
-    this._pend = { state: s, height: h, counts };
+    this._pend = { state: s, height: h, counts, shielded };
     this._releaseEarly();
   }
 
@@ -1581,6 +1308,8 @@ class Chain {
     const p = this._pending();
     if ((p.counts.get(tx.from) || 0) >= PARAMS.MAX_PENDING_PER_SENDER)
       throw new Error('too many pending transactions from this sender');
+    if (tx.type === 'shielded' && p.shielded >= SH.MAX_PENDING)
+      throw new Error('too many private payments are waiting already, try again in a few blocks');
     try {
       applyTx(p.state, tx, p.height, this.chainId, this.params);
     } catch (e) {
@@ -1589,6 +1318,7 @@ class Chain {
       const want = p.state.nonce(tx.from) + 1;
       if (
         /^bad nonce/.test(e.message) &&
+        tx.type !== 'shielded' && // 200 KB each: a wallet resends rather than have nodes hold them
         Number.isInteger(tx.nonce) &&
         tx.nonce > want &&
         tx.nonce <= want + PARAMS.MAX_PENDING_PER_SENDER
@@ -1597,6 +1327,7 @@ class Chain {
       throw e;
     }
     p.counts.set(tx.from, (p.counts.get(tx.from) || 0) + 1);
+    if (tx.type === 'shielded') p.shielded++;
     this.mempool.set(tx.id, tx);
     if (this.onAccept) this.onAccept(tx); // e.g. announce it to peers
     this._releaseEarly(tx.from);
@@ -1730,5 +1461,6 @@ module.exports = {
   valHashOf,
   valSetFromList,
   verifyStateProof,
+  verifyAbsence,
   __applyTx: applyTx, // for benchmarks
 };

@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * Binary Merkle tree over SHA3-256 with domain separation (0x00 leaf, 0x01 node),

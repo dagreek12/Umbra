@@ -43,10 +43,70 @@ jobs:
         working-directory: dist/umbra-app
       - run: npm test
         working-directory: dist/umbra-app
+      # Code signing happens only when the certificates are stored as repository secrets
+      # (Settings > Secrets and variables > Actions); without them the installers are built
+      # unsigned, as before. See "Signed installers" in LAUNCH.md.
+      #   macOS:   CSC_LINK (base64 .p12 Developer ID Application), CSC_KEY_PASSWORD,
+      #            APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID (notarization)
+      #   Windows: WIN_CSC_LINK (base64 .pfx), WIN_CSC_KEY_PASSWORD
+      - name: Use code-signing certificates if they are configured
+        shell: bash
+        env:
+          HAS_MAC: ${{ secrets.CSC_LINK != '' }}
+          HAS_WIN: ${{ secrets.WIN_CSC_LINK != '' }}
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ] && [ "$HAS_MAC" = "true" ]; then echo "CSC_IDENTITY_AUTO_DISCOVERY=true" >> "$GITHUB_ENV"; echo "signing: macOS certificate found";
+          elif [ "$RUNNER_OS" = "Windows" ] && [ "$HAS_WIN" = "true" ]; then echo "CSC_IDENTITY_AUTO_DISCOVERY=true" >> "$GITHUB_ENV"; echo "signing: Windows certificate found";
+          else echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"; echo "signing: no certificate for $RUNNER_OS, building unsigned"; fi
       - name: Build and publish installers
         working-directory: dist/umbra-app
         run: npx electron-builder --publish always
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # No code-signing certificate yet: build unsigned installers.
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      - name: List this platform's installers with their SHA-256
+        shell: bash
+        working-directory: dist/umbra-app/dist
+        run: |
+          : > ../sums-${{ runner.os }}.txt
+          for f in *.dmg *.zip *.exe *.AppImage *.deb; do
+            [ -f "$f" ] || continue
+            if command -v sha256sum >/dev/null; then h=$(sha256sum "$f" | cut -d' ' -f1); else h=$(shasum -a 256 "$f" | cut -d' ' -f1); fi
+            s=$(wc -c < "$f" | tr -d ' ')
+            echo "$h  $f  $s" >> ../sums-${{ runner.os }}.txt
+          done
+          cat ../sums-${{ runner.os }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sums-${{ runner.os }}
+          path: dist/umbra-app/sums-${{ runner.os }}.txt
+
+  # One SHA256SUMS for the release (lines: sha256  name  size). The maintainer signs it
+  # offline with the release key (node scripts/release.js sign --sums SHA256SUMS ...) and
+  # attaches the resulting release-manifest.json; the app trusts only that signature.
+  sums:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sums-*
+          merge-multiple: true
+      - name: Attach SHA256SUMS to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat sums-*.txt > SHA256SUMS
+          cat SHA256SUMS
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then gh release upload "$tag" SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"; else echo "not a tag build: SHA256SUMS kept as a workflow artifact only"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS
+          path: SHA256SUMS

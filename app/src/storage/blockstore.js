@@ -30,6 +30,16 @@
  * leaves either the old segment or the complete new one. With `archive` set, nothing is
  * pruned.
  *
+ * Body pruning (keepBodies, off by default): segments older than that keep only their
+ * block headers (seg-<n>.h.log/.idx, JSON records), which is what light wallets, the
+ * explorer's block list and header checks need. Their blocks can't be served to nodes
+ * catching up from genesis any more; such nodes use an archive node or start from a
+ * checkpoint instead.
+ *
+ * Starting from a checkpoint (initBase): a node that synced its state from peers
+ * (scripts/lib/state-sync.js) stores blocks from the checkpoint height on. blocks/base.json
+ * holds that height and the genesis block; nothing below the checkpoint is stored.
+ *
  * A database in the oldest single-file layout (blocks.log + blocks.idx) is converted to
  * segments the first time it is opened; that is crash-safe too (built in blocks.tmp/,
  * then renamed).
@@ -52,10 +62,14 @@ class BlockStore {
    * archive: never remove signatures
    * syncWrites: make every block durable before append() returns (tests, tools)
    */
-  constructor(dir, { segmentSize = 1000, keepSignatures = 1000, archive = false, syncWrites = false } = {}) {
+  constructor(
+    dir,
+    { segmentSize = 1000, keepSignatures = 1000, keepBodies = 0, archive = false, syncWrites = false } = {},
+  ) {
     this.dir = dir;
     this.segmentSize = segmentSize;
     this.keepSignatures = keepSignatures;
+    this.keepBodies = keepBodies; // 0: keep every block's transactions
     this.archive = archive;
     this.syncWrites = syncWrites;
     this.blocksDir = path.join(dir, 'blocks');
@@ -76,7 +90,10 @@ class BlockStore {
 
   /* ---------- layout ---------- */
   _base(k, pruned) {
-    return path.join(this.blocksDir, `seg-${pad(k * this.segmentSize)}${pruned ? '.p' : ''}`);
+    return path.join(this.blocksDir, `seg-${pad(k * this.segmentSize)}${pruned === 'h' ? '.h' : pruned ? '.p' : ''}`);
+  }
+  _hasLog(k, kind) {
+    return fs.existsSync(this._base(k, kind) + '.log');
   }
 
   open() {
@@ -86,12 +103,23 @@ class BlockStore {
     // finish or undo an interrupted prune
     for (const f of fs.readdirSync(this.blocksDir))
       if (f.endsWith('.tmp')) fs.rmSync(path.join(this.blocksDir, f), { force: true });
+    this.baseInfo = null;
+    const baseFile = path.join(this.blocksDir, 'base.json');
+    if (fs.existsSync(baseFile)) this.baseInfo = JSON.parse(fs.readFileSync(baseFile, 'utf8'));
     const nums = new Set();
     for (const f of fs.readdirSync(this.blocksDir)) {
-      const m = /^seg-(\d{12})(\.p)?\.(log|idx)$/.exec(f);
+      const m = /^seg-(\d{12})(\.p|\.h)?\.(log|idx)$/.exec(f);
       if (m) nums.add(parseInt(m[1], 10) / this.segmentSize);
     }
     for (const k of nums) {
+      // a header-only copy, once complete, replaces everything else of its segment
+      const hb = this._base(k, 'h');
+      if (fs.existsSync(hb + '.idx') && fs.existsSync(hb + '.log')) {
+        for (const kind of [false, true])
+          for (const e of ['.log', '.idx']) fs.rmSync(this._base(k, kind) + e, { force: true });
+        continue;
+      }
+      for (const e of ['.log', '.idx']) fs.rmSync(hb + e, { force: true });
       const p = this._base(k, true);
       if (fs.existsSync(p + '.idx') && fs.existsSync(p + '.log')) {
         // complete: the original can go
@@ -101,24 +129,50 @@ class BlockStore {
       }
     }
     const ks = [...nums]
-      .filter((k) => fs.existsSync(this._base(k, false) + '.log') || fs.existsSync(this._base(k, true) + '.log'))
+      .filter((k) => this._hasLog(k, false) || this._hasLog(k, true) || this._hasLog(k, 'h'))
       .sort((a, b) => a - b);
-    for (let i = 0; i < ks.length; i++) if (ks[i] !== i) throw new Error(`block database is missing segment ${i}`);
-    this.nSegs = ks.length;
-    this.n = 0;
-    this.prunedSegs = 0;
-    while (this.prunedSegs < this.nSegs - 1 && fs.existsSync(this._base(this.prunedSegs, true) + '.log'))
-      this.prunedSegs++;
-    if (this.nSegs) {
+    this.first = this.baseInfo ? this.baseInfo.height / this.segmentSize : 0; // first segment stored
+    for (let i = 0; i < ks.length; i++)
+      if (ks[i] !== this.first + i) throw new Error(`block database is missing segment ${this.first + i}`);
+    this.nSegs = ks.length ? ks[ks.length - 1] + 1 : this.first;
+    this.n = this.first * this.segmentSize;
+    this.headerSegs = this.first; // segments below this hold headers only (or nothing, below a checkpoint)
+    while (this.headerSegs < this.nSegs - 1 && this._hasLog(this.headerSegs, 'h')) this.headerSegs++;
+    this.prunedSegs = this.headerSegs;
+    while (this.prunedSegs < this.nSegs - 1 && this._hasLog(this.prunedSegs, true)) this.prunedSegs++;
+    if (this.nSegs > this.first) {
       const last = this._seg(this.nSegs - 1, true);
       this._repairTail(last);
       this.n = (this.nSegs - 1) * this.segmentSize + last.n;
-      if (last.n === 0 && this.nSegs > 1) {
+      if (last.n === 0 && this.nSegs > this.first + 1) {
         this._closeSeg(this.nSegs - 1, true);
         this.nSegs--;
         this.n = this.nSegs * this.segmentSize;
       }
     }
+  }
+
+  /**
+   * Start an empty database at a checkpoint: `block` (at a segment boundary) becomes the
+   * first stored block; below it only the genesis block is kept (in base.json).
+   */
+  initBase(genesis, block) {
+    if (this.n !== 0 || this.nSegs !== 0) throw new Error('the block database is not empty');
+    if (!block || !Number.isInteger(block.height) || block.height <= 0 || block.height % this.segmentSize !== 0)
+      throw new Error(`a checkpoint must be at a multiple of ${this.segmentSize} blocks`);
+    this.baseInfo = { height: block.height, genesis };
+    const f = path.join(this.blocksDir, 'base.json');
+    fs.writeFileSync(f + '.tmp', JSON.stringify(this.baseInfo));
+    fs.renameSync(f + '.tmp', f);
+    this.first = this.headerSegs = this.prunedSegs = this.nSegs = block.height / this.segmentSize;
+    this.n = block.height;
+    this.append(block);
+    this.flushSync();
+  }
+
+  /** The lowest height whose transactions this database still has (0 = all). */
+  firstFullBlock() {
+    return this.headerSegs * this.segmentSize;
   }
 
   /** Oldest single-file layout -> segments (once). */
@@ -187,7 +241,8 @@ class BlockStore {
       this.segs.set(k, s);
       return s;
     }
-    const pruned = fs.existsSync(this._base(k, true) + '.log');
+    const headerOnly = this._hasLog(k, 'h');
+    const pruned = headerOnly ? 'h' : this._hasLog(k, true);
     const base = this._base(k, pruned);
     const rw = writable && !pruned;
     // read-write WITHOUT append mode: on Linux, append mode sends every positioned write to
@@ -196,7 +251,8 @@ class BlockStore {
     if (rw || fs.existsSync(base + '.log')) {
       s = {
         k,
-        pruned,
+        pruned: !!pruned,
+        headerOnly,
         logFd: fs.openSync(base + '.log', mode, 0o644),
         idxFd: fs.openSync(base + '.idx', mode, 0o644),
         pins: 0,
@@ -283,12 +339,21 @@ class BlockStore {
   }
 
   /* ---------- blocks ---------- */
+  _hasBody(h) {
+    return Number.isInteger(h) && h >= this.headerSegs * this.segmentSize && h < this.n;
+  }
   count() {
     return this.n;
   }
 
+  /** A stored block, or null (not stored, or only its header kept). */
   get(h) {
-    if (!Number.isInteger(h) || h < 0 || h >= this.n) return null;
+    if (h === 0 && this.baseInfo) return this.baseInfo.genesis;
+    if (h === 0 && this.headerSegs > 0) {
+      const { _txn, ...g } = this.getHeader(0); // genesis has no transactions: its header is all of it
+      return { ...g, txs: [] };
+    }
+    if (!this._hasBody(h)) return null;
     const c = this.cache.get(h);
     if (c) {
       this.cache.delete(h);
@@ -303,7 +368,7 @@ class BlockStore {
 
   /** The stored record, as it is on disk (sent as is to peers catching up). */
   getRaw(h) {
-    if (!Number.isInteger(h) || h < 0 || h >= this.n) return null;
+    if (!this._hasBody(h)) return null;
     return this._read(this._segFor(h), h % this.segmentSize);
   }
 
@@ -312,7 +377,7 @@ class BlockStore {
    * null. Its id is recomputed from its content.
    */
   getTx(h, i) {
-    if (!Number.isInteger(h) || h < 0 || h >= this.n) return null;
+    if (!this._hasBody(h)) return null;
     const c = this.cache.get(h);
     if (c) return (c.b.txs && c.b.txs[i]) || null;
     const s = this._segFor(h);
@@ -342,9 +407,20 @@ class BlockStore {
 
   /** The block without its transactions (_txn = their number): cheap, reads only the header. */
   getHeader(h) {
-    if (!Number.isInteger(h) || h < 0 || h >= this.n) return null;
+    if (h === 0 && this.baseInfo) {
+      const { txs, ...g } = this.baseInfo.genesis;
+      return { ...g, _txn: Array.isArray(txs) ? txs.length : 0 };
+    }
+    if (!Number.isInteger(h) || h < this.first * this.segmentSize || h >= this.n) return null;
     let hd = this.hcache.get(h);
     if (hd) return hd;
+    if (Math.floor(h / this.segmentSize) < this.headerSegs) {
+      hd = decodeHeader(this._read(this._segFor(h), h % this.segmentSize)); // header-only record (JSON)
+      hd._txn = hd.txCount || 0;
+      this.hcache.set(h, hd);
+      if (this.hcache.size > HEADER_CACHE_MAX) this.hcache.delete(this.hcache.keys().next().value);
+      return hd;
+    }
     const c = this.cache.get(h);
     if (c) {
       const { txs, ...rest } = c.b;
@@ -503,6 +579,7 @@ class BlockStore {
   pruneStep(tip, budgetBytes = 32 * 1024 * 1024) {
     if (this.archive || this.closed) return false;
     if (this.pruneJob && this.pruneJob.syncing) return true; // flushing in the background
+    if (!this.pruneJob && this._pruneBodies(tip)) return true;
     if (!this.pruneJob) {
       const limit = tip - this.keepSignatures;
       let k = -1;
@@ -594,6 +671,61 @@ class BlockStore {
     return true;
   }
 
+  /**
+   * keepBodies: replace the oldest segment that is entirely older than that with its
+   * headers only. One segment per call (about 1,000 small reads); true if one was done.
+   */
+  _pruneBodies(tip) {
+    if (!this.keepBodies || this.archive) return false;
+    const k = this.headerSegs;
+    if (k >= this.nSegs - 1 || (k + 1) * this.segmentSize > tip - this.keepBodies) return false;
+    const s = this._seg(k);
+    if (!s || s.pins) return false;
+    const base = this._base(k, 'h');
+    const logFd = fs.openSync(base + '.log.tmp', 'w');
+    const idxFd = fs.openSync(base + '.idx.tmp', 'w');
+    let size = 0;
+    let before = 0;
+    const ib = Buffer.allocUnsafe(8);
+    const lb = Buffer.allocUnsafe(4);
+    for (let i = 0; i < s.n; i++) {
+      const h = k * this.segmentSize + i;
+      const { _txn, ...hd } = this.getHeader(h);
+      if (h > 0) hd.txCount = hd.txCount ?? _txn;
+      else hd.txs = []; // genesis: kept whole (it has no transactions)
+      const rec = Buffer.from(JSON.stringify(hd));
+      before += 4 + this._len(s, this._offset(s, i));
+      lb.writeUInt32BE(rec.length, 0);
+      fs.writeSync(logFd, lb);
+      fs.writeSync(logFd, rec);
+      ib.writeBigUInt64BE(BigInt(size), 0);
+      fs.writeSync(idxFd, ib);
+      size += 4 + rec.length;
+    }
+    fs.fsyncSync(logFd);
+    fs.fsyncSync(idxFd);
+    fs.closeSync(logFd);
+    fs.closeSync(idxFd);
+    this._closeSeg(k, true);
+    fs.renameSync(base + '.log.tmp', base + '.log');
+    fs.renameSync(base + '.idx.tmp', base + '.idx'); // complete from here (see open())
+    for (const kind of [false, true])
+      for (const e of ['.log', '.idx']) fs.rmSync(this._base(k, kind) + e, { force: true });
+    for (let h = k * this.segmentSize; h < (k + 1) * this.segmentSize; h++) {
+      const c = this.cache.get(h);
+      if (c) {
+        this.cache.delete(h);
+        this.cacheBytes -= c.size;
+      }
+      this.hcache.delete(h);
+    }
+    this.headerSegs++;
+    if (this.prunedSegs < this.headerSegs) this.prunedSegs = this.headerSegs;
+    this.stats.bodiesPrunedSegments = (this.stats.bodiesPrunedSegments || 0) + 1;
+    this.stats.bytesFreed += Math.max(0, before - size);
+    return true;
+  }
+
   /* ---------- snapshots ---------- */
   /**
    * Save a state snapshot. The text is made at once (a consistent copy of the state); the
@@ -609,8 +741,10 @@ class BlockStore {
         .readdirSync(this.snapDir)
         .filter((f) => /^snap-\d+\.json$/.test(f))
         .sort();
+      // also kept: the 3 newest at a segment boundary, which other nodes can start from (state sync)
+      const boundary = all.filter((f) => parseInt(f.slice(5, 17), 10) % this.segmentSize === 0).slice(-3);
       for (const f of all.slice(0, Math.max(0, all.length - keep)))
-        fs.rmSync(path.join(this.snapDir, f), { force: true });
+        if (!boundary.includes(f)) fs.rmSync(path.join(this.snapDir, f), { force: true });
     };
     if (sync || this.syncWrites) {
       fs.writeFileSync(file + '.tmp', text);
@@ -631,6 +765,24 @@ class BlockStore {
       }
       this.snapWriting = false;
     });
+  }
+
+  /** The saved snapshot's text at exactly height h (for peers starting from a checkpoint), or null. */
+  snapshotText(h) {
+    try {
+      return fs.readFileSync(path.join(this.snapDir, `snap-${String(h).padStart(12, '0')}.json`), 'utf8');
+    } catch (_) {
+      return null;
+    }
+  }
+  /** Heights of saved snapshots at segment boundaries (checkpoints this node can serve). */
+  checkpointHeights() {
+    return fs
+      .readdirSync(this.snapDir)
+      .filter((f) => /^snap-\d+\.json$/.test(f))
+      .map((f) => parseInt(f.slice(5, 17), 10))
+      .filter((h) => h > 0 && h % this.segmentSize === 0 && h >= this.firstFullBlock())
+      .sort((a, b) => a - b);
   }
 
   latestSnapshot(maxHeight = Infinity) {

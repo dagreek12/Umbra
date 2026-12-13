@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * Binary wire encoding for transactions.
@@ -31,8 +32,15 @@ const TYPES = [
   'unjail',
   'service_claim',
   'multi_transfer',
+  // shared accounts (core/shared.js); new types only ever go at the end
+  'shared_create',
+  'shared_propose',
+  'shared_approve',
+  'shared_cancel',
+  'shielded', // private payments (core/shielded.js)
 ];
-const CODE = Object.fromEntries(TYPES.map((t, i) => [t, i]));
+// no prototype: `'constructor' in CODE` would otherwise be true and encode as type 0
+const CODE = Object.assign(Object.create(null), Object.fromEntries(TYPES.map((t, i) => [t, i])));
 const KNOWN = new Set([
   'v',
   'type',
@@ -229,6 +237,11 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}) {
  * remember: when the bytes are exactly what the transaction encodes to (checked field by
  * field below), keep a copy of them as its encoding (see ENC above); 'view' keeps the bytes
  * without copying them.
+ */
+/**
+ * @param {Buffer} b
+ * @param {string} chainId
+ * @param {{allowNoSig?: boolean, remember?: boolean | 'view'}} [opts]
  */
 function decodeTx(b, chainId, { allowNoSig = false, remember: keep = false } = {}) {
   // keep === 'view': remember b itself, not a copy (for a small frame that can live as long

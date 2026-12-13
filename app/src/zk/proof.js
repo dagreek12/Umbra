@@ -1,0 +1,564 @@
+// @ts-check
+'use strict';
+/**
+ * Zero-knowledge proofs from hash functions only: VOLE-in-the-head with a QuickSilver
+ * check, instantiated with SHAKE.
+ *
+ * What is proved: "I know bits w such that every constraint C_j(w) = 0", where the C_j are
+ * polynomials over F_2 of degree at most d (core/zk/transfer.js builds them for a
+ * private payment). The proof shows nothing else about w.
+ *
+ * How, in three steps (the papers are named in PRIVACY-DESIGN.md):
+ *
+ *  1. Commit. The prover builds TAU = 16 hash trees of 256 secret seeds each (GGM trees),
+ *     and stretches every seed into a long bit string with SHAKE128. From those it gets a
+ *     random mask u and, for every bit i it will commit to, a 128-bit tag v_i. It sends
+ *     the tree commitments and d = w XOR u.
+ *  2. Prove. A challenge Delta (128 bits, from the transcript hash) later opens all seeds
+ *     but one per tree. With those, anyone can compute q_i = v_i + w_i * Delta in
+ *     GF(2^128) for every committed bit, without learning w_i: the tag works as a one-time
+ *     MAC on the bit. Before Delta is known, the prover evaluates the constraints on the
+ *     values w_i + v_i * beta at d public points beta, and sends the (masked) results.
+ *  3. Verify. The verifier evaluates the same constraints once, on q_i / Delta = w_i +
+ *     v_i / Delta, and checks that this agrees with the polynomial the prover sent. If any
+ *     constraint is not satisfied, the two agree for at most d of the 2^128 values of
+ *     Delta.
+ *
+ * Everything is a hash: trees, stretching and challenges are SHAKE128/256. The prover
+ * and the verifier run the very same constraint code (step 2 at public points, step 3 at
+ * the secret one), so there is one implementation of each rule.
+ *
+ * Security level: 128 bits classically, NIST category 1 against quantum attacks
+ * (the parameters of FAEST-128f: 16 trees of 2^8 leaves, 128-bit seeds).
+ */
+const nodeCrypto = require('crypto');
+const G = require('./gf128');
+const K = require('./keccak');
+
+const TAU = 16; // trees (repetitions)
+const NLEAF = 256; // leaves per tree: one challenge byte each
+const SEED = 16; // seed bytes
+const COM = 32; // commitment bytes
+const MAGIC = Buffer.from('UZK1');
+const PDECOM = 8 * SEED + COM; // an opening: 8 sibling seeds and the hidden leaf's commitment
+
+const tag = (s) => Buffer.from(`umbra-zk1/${s}\0`);
+const T_ROOT = tag('root'),
+  T_NODE = tag('node'),
+  T_LEAF = tag('leaf'),
+  T_PRG = tag('prg'),
+  T_TREE = tag('tree'),
+  T_HCOM = tag('hcom'),
+  T_MU = tag('mu'),
+  T_RND = tag('rnd'),
+  T_C1 = tag('chall1'),
+  T_HV = tag('hv'),
+  T_C2 = tag('chall2'),
+  T_C3 = tag('chall3'),
+  T_COEF = tag('coef');
+
+const bytesOf = (a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength);
+/** n int32 words copied out of a buffer (into aligned memory). */
+function wordsOf(buf, off, n) {
+  const a = new Int32Array(n);
+  bytesOf(a).set(buf.subarray(off, off + 4 * n));
+  return a;
+}
+
+/* ---------------- GGM trees: commit to 256 seeds, later open all but one ---------------- */
+function treeNodes(prefix, idx, root) {
+  const nodes = Buffer.alloc(2 * NLEAF * SEED); // heap order: node 1 is the root
+  root.copy(nodes, SEED);
+  for (let i = 1; i < NLEAF; i++) {
+    idx.writeUInt16LE(i);
+    K.xof(128, [T_NODE, prefix, idx, nodes.subarray(i * SEED, (i + 1) * SEED)], 2 * SEED).copy(nodes, 2 * i * SEED);
+  }
+  return nodes;
+}
+/** Leaf j of a tree: its seed (16 bytes) and commitment (32 bytes) from its tree node. */
+function leafOf(prefix, idx, j, node) {
+  idx.writeUInt16LE(j);
+  return K.xof(128, [T_LEAF, prefix, idx, node], SEED + COM);
+}
+/** The long bit string of leaf j, from its seed. */
+function stretch(prefix, idx, j, sd, n) {
+  idx.writeUInt16LE(j);
+  return K.xof(128, [T_PRG, prefix, idx, sd], n);
+}
+
+/**
+ * 256 rows of W words -> the XOR of all rows (left in row 0) and, for each bit b of the
+ * row number, the XOR of the rows whose number has bit b set (added into cols).
+ */
+function fold(buf, W, cols, colBase) {
+  let n = NLEAF;
+  for (let b = 0; b < 8; b++, n >>= 1) {
+    const col = (colBase + b) * W;
+    for (let j = 0; j < n; j += 2) {
+      const e = j * W,
+        o = e + W,
+        dst = (j >> 1) * W;
+      for (let w = 0; w < W; w++) {
+        const x = buf[o + w];
+        cols[col + w] ^= x;
+        buf[dst + w] = buf[e + w] ^ x;
+      }
+    }
+  }
+}
+
+/** Prover: all trees. cols holds the 128 tag columns (W words each), us the mask of each tree. */
+function commit(iv, rootSeed, W) {
+  const nbytes = W * 4;
+  const cols = new Int32Array(128 * W);
+  const buf = new Int32Array(NLEAF * W),
+    bytes = bytesOf(buf);
+  const idx = Buffer.alloc(2);
+  const us = [],
+    trees = [],
+    coms = [],
+    hs = [];
+  for (let t = 0; t < TAU; t++) {
+    const prefix = Buffer.concat([iv, Buffer.from([t])]);
+    const nodes = treeNodes(prefix, idx, K.xof(128, [T_ROOT, prefix, rootSeed], SEED));
+    const com = Buffer.alloc(NLEAF * COM);
+    for (let j = 0; j < NLEAF; j++) {
+      const lf = leafOf(prefix, idx, j, nodes.subarray((NLEAF + j) * SEED, (NLEAF + j + 1) * SEED));
+      lf.copy(com, j * COM, SEED);
+      bytes.set(stretch(prefix, idx, j, lf.subarray(0, SEED), nbytes), j * nbytes);
+    }
+    hs.push(K.xof(256, [T_TREE, com], COM));
+    fold(buf, W, cols, t * 8);
+    us.push(buf.slice(0, W));
+    trees.push(nodes);
+    coms.push(com);
+  }
+  return { cols, us, trees, coms, hcom: K.xof(256, [T_HCOM, ...hs], COM) };
+}
+
+/** The opening of tree t for hidden leaf delta: the 8 sibling seeds on its path, and its commitment. */
+function open(c, t, delta) {
+  const out = Buffer.alloc(PDECOM);
+  for (let i = 0; i < 8; i++) {
+    const p = ((NLEAF + delta) >> i) ^ 1;
+    c.trees[t].copy(out, i * SEED, p * SEED, (p + 1) * SEED);
+  }
+  c.coms[t].copy(out, 8 * SEED, delta * COM, (delta + 1) * COM);
+  return out;
+}
+
+/**
+ * Verifier: rebuild every leaf but the hidden one from the openings; the columns that come
+ * out are Q = V + u * Delta (after the corrections that make every tree use the same u).
+ */
+function reconstruct(iv, deltas, proof, pdOff, corr, W) {
+  const nbytes = W * 4;
+  const cols = new Int32Array(128 * W);
+  const buf = new Int32Array(NLEAF * W),
+    bytes = bytesOf(buf);
+  const idx = Buffer.alloc(2);
+  const nodes = Buffer.alloc(2 * NLEAF * SEED),
+    known = new Uint8Array(2 * NLEAF),
+    com = Buffer.alloc(NLEAF * COM);
+  const hs = [];
+  for (let t = 0; t < TAU; t++) {
+    const prefix = Buffer.concat([iv, Buffer.from([t])]);
+    const delta = deltas[t],
+      pd = pdOff + t * PDECOM;
+    known.fill(0);
+    for (let i = 0; i < 8; i++) {
+      const p = ((NLEAF + delta) >> i) ^ 1;
+      proof.copy(nodes, p * SEED, pd + i * SEED, pd + (i + 1) * SEED);
+      known[p] = 1;
+    }
+    for (let i = 1; i < NLEAF; i++)
+      if (known[i]) {
+        idx.writeUInt16LE(i);
+        K.xof(128, [T_NODE, prefix, idx, nodes.subarray(i * SEED, (i + 1) * SEED)], 2 * SEED).copy(nodes, 2 * i * SEED);
+        known[2 * i] = known[2 * i + 1] = 1;
+      }
+    buf.fill(0, 0, W); // the hidden leaf lands on row 0: unknown, counted as zero
+    for (let j = 0; j < NLEAF; j++) {
+      if (j === delta) {
+        proof.copy(com, j * COM, pd + 8 * SEED, pd + PDECOM);
+        continue;
+      }
+      if (!known[NLEAF + j]) throw new Error('opening does not cover a leaf');
+      const lf = leafOf(prefix, idx, j, nodes.subarray((NLEAF + j) * SEED, (NLEAF + j + 1) * SEED));
+      lf.copy(com, j * COM, SEED);
+      bytes.set(stretch(prefix, idx, j, lf.subarray(0, SEED), nbytes), (j ^ delta) * nbytes);
+    }
+    hs.push(K.xof(256, [T_TREE, com], COM));
+    fold(buf, W, cols, t * 8);
+    if (t > 0)
+      for (let b = 0; b < 8; b++)
+        if ((delta >> b) & 1) {
+          const col = (t * 8 + b) * W,
+            c = (t - 1) * W;
+          for (let w = 0; w < W; w++) cols[col + w] ^= corr[c + w];
+        }
+  }
+  return { cols, hcom: K.xof(256, [T_HCOM, ...hs], COM) };
+}
+
+/* ---------------- the consistency check's universal hash ---------------- */
+/**
+ * A linear hash of a W-word bit string to 256 bits: its last 256 bits are added to two
+ * polynomial evaluations (at r and r2, over GF(2^128)) of the blocks before them. Two
+ * different strings collide with probability at most (blocks / 2^128)^2 over r, r2.
+ */
+const UH = new Int32Array(8);
+function uhash(tr, tr2, X, xo, W, out, oo) {
+  const nb = (W >> 2) - 2;
+  let a0 = 0,
+    a1 = 0,
+    a2 = 0,
+    a3 = 0,
+    b0 = 0,
+    b1 = 0,
+    b2 = 0,
+    b3 = 0;
+  const s = UH;
+  for (let i = 0, o = xo; i < nb; i++, o += 4) {
+    s[0] = a0 ^ X[o];
+    s[1] = a1 ^ X[o + 1];
+    s[2] = a2 ^ X[o + 2];
+    s[3] = a3 ^ X[o + 3];
+    s[4] = b0 ^ X[o];
+    s[5] = b1 ^ X[o + 1];
+    s[6] = b2 ^ X[o + 2];
+    s[7] = b3 ^ X[o + 3];
+    G.mulTab(tr, s, 0, s, 0);
+    G.mulTab(tr2, s, 4, s, 4);
+    a0 = s[0];
+    a1 = s[1];
+    a2 = s[2];
+    a3 = s[3];
+    b0 = s[4];
+    b1 = s[5];
+    b2 = s[6];
+    b3 = s[7];
+  }
+  const o = xo + 4 * nb;
+  out[oo] = a0 ^ X[o];
+  out[oo + 1] = a1 ^ X[o + 1];
+  out[oo + 2] = a2 ^ X[o + 2];
+  out[oo + 3] = a3 ^ X[o + 3];
+  out[oo + 4] = b0 ^ X[o + 4];
+  out[oo + 5] = b1 ^ X[o + 5];
+  out[oo + 6] = b2 ^ X[o + 6];
+  out[oo + 7] = b3 ^ X[o + 7];
+}
+
+/* ---------------- columns to rows ---------------- */
+/** In place: afterwards bit j of A[i] is what bit i of A[j] was (32 words). */
+function transpose32(A) {
+  let m = 0xffff0000 | 0;
+  for (let j = 16; j !== 0; j >>= 1, m ^= m >>> j)
+    for (let k = 0; k < 32; k = (k + j + 1) & ~j) {
+      const t = (A[k] ^ (A[k + j] << j)) & m;
+      A[k] ^= t;
+      A[k + j] ^= t >>> j;
+    }
+}
+const TA = new Int32Array(32);
+/** The first nRows rows (a 128-bit tag each, 4 words) of 128 bit columns of W words. */
+function rowsFromCols(cols, W, nRows) {
+  const rows = new Int32Array(nRows * 4);
+  for (let wi = 0; wi < nRows >> 5; wi++)
+    for (let g = 0; g < 4; g++) {
+      for (let j = 0; j < 32; j++) TA[j] = cols[(32 * g + j) * W + wi];
+      transpose32(TA);
+      for (let r = 0; r < 32; r++) rows[((wi << 5) + r) * 4 + g] = TA[r];
+    }
+  return rows;
+}
+
+/* ---------------- collecting constraints into one value ---------------- */
+/**
+ * Constraints are fed in one by one and combined with challenge coefficients, the same
+ * way by prover and verifier. Constraints that are polynomials over F_2 ("bit"
+ * constraints) are first packed 128 to a field element with the fixed weights X^0..X^127,
+ * which loses nothing: the packed constant term is zero only if all 128 are. Packed
+ * elements and field-valued constraints are then combined as r0 * P(s) + r1 * P(t), P
+ * being the polynomial with the constraints as coefficients: a violated constraint
+ * survives with probability about 2^-128 over (s, t, r0, r1).
+ */
+class Batch {
+  constructor(keys) {
+    this.s = keys[0];
+    this.t = keys[1];
+    this.r0 = keys[2];
+    this.r1 = keys[3];
+    this.a = new Int32Array(8);
+    this.p = new Int32Array(4);
+    this.n = 0;
+  }
+  bit(X, xi) {
+    const p = this.p;
+    G.mulX(p, 0);
+    p[0] ^= X[xi];
+    p[1] ^= X[xi + 1];
+    p[2] ^= X[xi + 2];
+    p[3] ^= X[xi + 3];
+    if (++this.n === 128) this.flush();
+  }
+  flush() {
+    if (!this.n) return;
+    this.n = 0;
+    this.field(this.p, 0);
+    this.p.fill(0);
+  }
+  field(X, xi) {
+    const a = this.a;
+    G.mul(a, 0, this.s, 0, a, 0);
+    G.mul(a, 4, this.t, 0, a, 4);
+    for (let w = 0; w < 4; w++) {
+      a[w] ^= X[xi + w];
+      a[4 + w] ^= X[xi + w];
+    }
+  }
+  done() {
+    this.flush();
+    const a = this.a,
+      out = new Int32Array(4);
+    G.mul(a, 0, this.r0, 0, a, 0);
+    G.mul(a, 4, this.r1, 0, a, 4);
+    for (let w = 0; w < 4; w++) out[w] = a[w] ^ a[4 + w];
+    return out;
+  }
+}
+
+/** Field elements derived from a challenge, in order. */
+function coefStream(seed) {
+  let ctr = 0,
+    buf = null,
+    pos = 0;
+  const c = Buffer.alloc(4);
+  return () => {
+    if (!buf || pos === buf.length) {
+      c.writeUInt32LE(ctr++);
+      buf = K.xof(256, [T_COEF, seed, c], 1024);
+      pos = 0;
+    }
+    pos += 16;
+    return G.fromBytes(buf, pos - 16);
+  };
+}
+
+/** Sizes that follow from a statement: witness bits padded to 128, tag rows, words per leaf string. */
+function shape(stmt) {
+  const d = stmt.degree;
+  if (!Number.isInteger(d) || d < 2 || d > 256) throw new Error('statement degree must be 2-256');
+  const Lpad = (stmt.L + 127) & ~127; // committed bits
+  const rowsN = Lpad + (d - 1) * 128; // plus d-1 masking elements of 128 bits
+  const W = (rowsN + 256) >> 5; // plus 256 bits that mask the consistency hash
+  const size = MAGIC.length + SEED + (TAU - 1) * W * 4 + 32 + Lpad / 8 + d * 16 + TAU * PDECOM + SEED;
+  return { d, Lpad, rowsN, W, size };
+}
+
+/** sum over t < 128 of X^t * (row base + t): 128 tagged bits as one tagged field element. */
+function packRows(rows, base, out, oo) {
+  const a = new Int32Array(4);
+  for (let t = 127; t >= 0; t--) {
+    G.mulX(a, 0);
+    G.add(a, 0, rows, (base + t) * 4);
+  }
+  out.set(a, oo);
+}
+
+function evalAll(stmt, N, prep, keys) {
+  const b = new Batch(keys);
+  stmt.eval(N, prep, b);
+  return b.done();
+}
+
+const muOf = (stmt, pub, msg) => {
+  const len = Buffer.alloc(4);
+  len.writeUInt32LE(msg.length);
+  return K.xof(256, [T_MU, stmt.id, Buffer.from([0]), stmt.digest(pub), len, msg], 64);
+};
+
+/**
+ * Prove that `wbits` (a Uint8Array of 0/1, stmt.L long) satisfies the statement for public
+ * input `pub`, bound to `msg`. Returns the proof bytes. Throws if the witness doesn't
+ * satisfy the statement (opts.unsafe skips that, for tests of the verifier).
+ */
+function prove(stmt, pub, wbits, msg, opts = {}) {
+  const { d, Lpad, rowsN, W, size } = shape(stmt);
+  const wW = new Int32Array(Lpad >> 5);
+  for (let i = 0; i < stmt.L; i++) if (wbits[i]) wW[i >> 5] |= 1 << (i & 31);
+  const mu = muOf(stmt, pub, msg);
+  // fresh seeds for every proof; hashing in the statement and witness keeps two different
+  // proofs apart even if the random source repeats
+  const rnd = K.xof(256, [T_RND, opts.entropy || nodeCrypto.randomBytes(32), mu, bytesOf(wW)], 2 * SEED);
+  const iv = rnd.subarray(0, SEED);
+  const c = commit(iv, rnd.subarray(SEED), W);
+  const u = c.us[0];
+  const corr = new Int32Array((TAU - 1) * W); // every other tree's mask, as a difference from tree 0's
+  for (let t = 1; t < TAU; t++) for (let w = 0; w < W; w++) corr[(t - 1) * W + w] = u[w] ^ c.us[t][w];
+  const chall1 = K.xof(256, [T_C1, mu, c.hcom, bytesOf(corr), iv], 32);
+  const tr = G.makeTable(G.fromBytes(chall1, 0), 0),
+    tr2 = G.makeTable(G.fromBytes(chall1, 16), 0);
+  const ut = new Int32Array(8),
+    vt = new Int32Array(128 * 8);
+  uhash(tr, tr2, u, 0, W, ut, 0);
+  for (let col = 0; col < 128; col++) uhash(tr, tr2, c.cols, col * W, W, vt, col * 8);
+  const hv = K.xof(256, [T_HV, bytesOf(vt)], 32);
+  const dW = new Int32Array(Lpad >> 5);
+  for (let w = 0; w < dW.length; w++) dW[w] = wW[w] ^ u[w];
+  const chall2 = K.xof(256, [T_C2, chall1, bytesOf(ut), hv, bytesOf(dW)], 32);
+
+  const rows = rowsFromCols(c.cols, W, rowsN); // v_i
+  const coef = coefStream(chall2);
+  const keys = [coef(), coef(), coef(), coef()];
+  const prep = stmt.prepare(pub, coef);
+  const N = new Int32Array(Lpad * 4);
+  if (!opts.unsafe) {
+    for (let i = 0; i < Lpad; i++) N[4 * i] = (wW[i >> 5] >>> (i & 31)) & 1;
+    if (!G.isZero(evalAll(stmt, N, prep, keys), 0)) throw new Error('the witness does not satisfy the statement');
+  }
+  // masking elements: u*_k is 128 mask bits read as a field element, v*_k their packed tags
+  const vstar = new Int32Array((d - 1) * 4);
+  for (let k = 0; k < d - 1; k++) packRows(rows, Lpad + 128 * k, vstar, 4 * k);
+  const ustar = u.subarray(Lpad >> 5, (Lpad >> 5) + 4 * (d - 1));
+
+  // R(beta) = sum of chi_j * C_j(w + v * beta) at beta = X^0 .. X^(d-1). R has no constant
+  // term when the witness is valid; S(beta) = R(beta) / beta + M(beta) is sent.
+  const VX = rows.slice(0, Lpad * 4); // v_i * beta
+  const beta = Int32Array.of(1, 0, 0, 0),
+    t1 = new Int32Array(4),
+    acc = new Int32Array(4);
+  const S = new Int32Array(d * 4);
+  for (let p = 0; p < d; p++) {
+    if (p > 0) {
+      for (let o = 0; o < Lpad * 4; o += 4) G.mulX(VX, o);
+      G.mulX(beta, 0);
+    }
+    N.set(VX);
+    for (let i = 0; i < Lpad; i++) N[4 * i] ^= (wW[i >> 5] >>> (i & 31)) & 1;
+    const R = evalAll(stmt, N, prep, keys);
+    G.inv(beta, 0, t1, 0);
+    G.mul(R, 0, t1, 0, S, 4 * p);
+    acc.fill(0); // M(beta) = sum_k beta^k (u*_k + v*_k beta)
+    for (let k = d - 2; k >= 0; k--) {
+      G.mul(acc, 0, beta, 0, acc, 0);
+      G.mul(vstar, 4 * k, beta, 0, t1, 0);
+      G.add(acc, 0, t1, 0);
+      G.add(acc, 0, ustar, 4 * k);
+    }
+    G.add(S, 4 * p, acc, 0);
+  }
+  const chall3 = K.xof(256, [T_C3, chall2, bytesOf(S)], SEED);
+  const parts = [MAGIC, iv, bytesOf(corr), bytesOf(ut), bytesOf(dW), bytesOf(S)];
+  for (let t = 0; t < TAU; t++) parts.push(open(c, t, chall3[t]));
+  parts.push(chall3);
+  const proof = Buffer.concat(parts);
+  if (proof.length !== size) throw new Error('internal: proof size');
+  return proof;
+}
+
+/** The value at `x` of the polynomial of degree < d that takes the values S at X^0..X^(d-1). */
+function lagrangeAt(S, d, x) {
+  const pts = new Int32Array(d * 4);
+  pts[0] = 1;
+  for (let p = 1; p < d; p++) {
+    pts.copyWithin(4 * p, 4 * (p - 1), 4 * p);
+    G.mulX(pts, 4 * p);
+  }
+  const out = new Int32Array(4),
+    num = new Int32Array(4),
+    den = new Int32Array(4),
+    t = new Int32Array(4);
+  for (let p = 0; p < d; p++) {
+    num.set([1, 0, 0, 0]);
+    den.set([1, 0, 0, 0]);
+    for (let j = 0; j < d; j++) {
+      if (j === p) continue;
+      for (let w = 0; w < 4; w++) t[w] = x[w] ^ pts[4 * j + w];
+      G.mul(num, 0, t, 0, num, 0);
+      for (let w = 0; w < 4; w++) t[w] = pts[4 * p + w] ^ pts[4 * j + w];
+      G.mul(den, 0, t, 0, den, 0);
+    }
+    G.inv(den, 0, den, 0);
+    G.mul(num, 0, den, 0, num, 0);
+    G.mul(num, 0, S, 4 * p, num, 0);
+    G.add(out, 0, num, 0);
+  }
+  return out;
+}
+
+function verifyInner(stmt, pub, proof, msg) {
+  const { d, Lpad, rowsN, W, size } = shape(stmt);
+  if (!Buffer.isBuffer(proof) || proof.length !== size || !proof.subarray(0, 4).equals(MAGIC)) return false;
+  let o = 4;
+  const iv = proof.subarray(o, (o += SEED));
+  const corrB = proof.subarray(o, (o += (TAU - 1) * W * 4));
+  const utB = proof.subarray(o, (o += 32));
+  const dB = proof.subarray(o, (o += Lpad / 8));
+  const SB = proof.subarray(o, (o += d * 16));
+  const pdOff = o;
+  o += TAU * PDECOM;
+  const chall3 = proof.subarray(o, o + SEED);
+  const Delta = G.fromBytes(chall3, 0);
+  if (G.isZero(Delta, 0)) return false;
+  const corr = wordsOf(corrB, 0, (TAU - 1) * W);
+  const mu = muOf(stmt, pub, msg);
+  const r = reconstruct(iv, chall3, proof, pdOff, corr, W);
+  // the same hashes the prover made, from what the verifier can compute
+  const chall1 = K.xof(256, [T_C1, mu, r.hcom, corrB, iv], 32);
+  const tr = G.makeTable(G.fromBytes(chall1, 0), 0),
+    tr2 = G.makeTable(G.fromBytes(chall1, 16), 0);
+  const ut = wordsOf(utB, 0, 8),
+    vt = new Int32Array(128 * 8);
+  for (let col = 0; col < 128; col++) {
+    uhash(tr, tr2, r.cols, col * W, W, vt, col * 8); // hash(Q col) = hash(V col) + Delta_col * hash(u)
+    if ((Delta[col >> 5] >>> (col & 31)) & 1) for (let w = 0; w < 8; w++) vt[col * 8 + w] ^= ut[w];
+  }
+  const hv = K.xof(256, [T_HV, bytesOf(vt)], 32);
+  const chall2 = K.xof(256, [T_C2, chall1, utB, hv, dB], 32);
+  if (!K.xof(256, [T_C3, chall2, SB], SEED).equals(chall3)) return false;
+
+  const rows = rowsFromCols(r.cols, W, rowsN); // q_i = v_i + u_i Delta
+  const dW = wordsOf(dB, 0, Lpad >> 5);
+  for (let i = 0; i < Lpad; i++) if ((dW[i >> 5] >>> (i & 31)) & 1) G.add(rows, 4 * i, Delta, 0); // now v_i + w_i Delta
+  const eps = new Int32Array(4);
+  G.inv(Delta, 0, eps, 0);
+  const te = G.makeTable(eps, 0);
+  const N = new Int32Array(Lpad * 4); // q_i / Delta = w_i + v_i * eps
+  for (let i = 0; i < Lpad * 4; i += 4) G.mulTab(te, rows, i, N, i);
+  const coef = coefStream(chall2);
+  const keys = [coef(), coef(), coef(), coef()];
+  const prep = stmt.prepare(pub, coef);
+  const R = evalAll(stmt, N, prep, keys);
+  // expected S(eps) = R(eps) / eps + M(eps), with M(eps) = sum_k q*_k eps^(k+1)
+  const want = new Int32Array(4),
+    q = new Int32Array(4);
+  for (let k = d - 2; k >= 0; k--) {
+    packRows(rows, Lpad + 128 * k, q, 0);
+    G.add(want, 0, q, 0);
+    G.mul(want, 0, eps, 0, want, 0);
+  }
+  G.mul(R, 0, Delta, 0, R, 0);
+  G.add(want, 0, R, 0);
+  return G.eq(lagrangeAt(wordsOf(SB, 0, d * 4), d, eps), 0, want, 0);
+}
+
+/** Whether `proof` shows the statement for `pub`, bound to `msg`. Never throws. */
+function verify(stmt, pub, proof, msg) {
+  try {
+    return verifyInner(stmt, pub, proof, msg);
+  } catch (_) {
+    return false;
+  }
+}
+
+module.exports = {
+  prove,
+  verify,
+  shape,
+  Batch,
+  TAU,
+  NLEAF,
+  _internals: { commit, reconstruct, rowsFromCols, transpose32, uhash, open, PDECOM },
+};
