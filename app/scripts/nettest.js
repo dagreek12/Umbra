@@ -450,12 +450,13 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     assert.ok(pv().notes.some((x) => x.memo === 'while the nodes lie'));
 
     // the same wallet restored from its 24 words on another device looks through the whole pool
-    const words = cust.recoveryPhrase({ password: PASS }).words.join(' ');
+    const phrase = cust.recoveryPhrase({ password: PASS });
+    const words = phrase.words.join(' ');
     const twin = new LightEngine(path.join(root, 'customer-restored'), {
       network: { genesis, seeds: [`127.0.0.1:${BASE}`], blockMs: FAST.blockMs, lightPollMs: 500, meshTickMs: 100000 },
     });
     await twin.init();
-    twin.restore({ password: PASS, words });
+    twin.restore({ password: PASS, words, sig: phrase.sig }); // one phrase in 256 fits both kinds of wallet
     await waitFor(() => twin.shieldedOverview().synced, 90000, 'a restored light wallet to look through the pool');
     const tv = twin.shieldedOverview();
     assert.deepEqual(
@@ -521,8 +522,39 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     assert.deepEqual([micro(p1.balance), p1.notes.length, p1.history.length], [23_700_000, 1, 5]);
     await assert.rejects(cli('send-private', v.address, '500'), /not enough private balance/);
     await assert.rejects(cli('send-private', 'uz1notanaddress', '1'), /incomplete|mistake|usage/);
+    {
+      // A recovery phrase that fits both kinds of wallet (one in 256 does): restore shows both
+      // addresses and makes nothing until told which, then restores that one.
+      const { toPhrase, fromPhrase } = require('../src/core/phrase');
+      const HD = require('../src/core/hd');
+      let seed;
+      do seed = new Uint8Array(require('crypto').randomBytes(32));
+      while (fromPhrase(toPhrase(seed, 'ml-dsa-65').join(' ')).algs.length !== 2);
+      const bothDir = path.join(root, 'cli-both');
+      const run = (...args) =>
+        new Promise((res) => {
+          execFile(
+            process.execPath,
+            [path.join(__dirname, 'wallet.js'), ...args, '--network', netFile, '--data', bothDir, '--json'],
+            {
+              env: { ...process.env, UMBRA_PASSPHRASE: PASS, UMBRA_PHRASE: toPhrase(seed, 'ml-dsa-65').join(' ') },
+              timeout: 60000,
+            },
+            (err, stdout, stderr) => res({ failed: !!err, stdout, stderr }),
+          );
+        });
+      const mine = HD.mainKey(seed, 'ml-dsa-65').address;
+      const asked = await run('restore');
+      assert.ok(asked.failed && /fits two kinds of wallet/.test(asked.stderr) && asked.stderr.includes(mine));
+      if (C.provider().quantumSafe) assert.ok(asked.stderr.includes(HD.mainKey(seed, 'ml-dsa-44').address));
+      assert.ok(!fs.existsSync(path.join(bothDir, 'founder.keystore.json')), 'nothing is made until the kind is named');
+      const done = await run('restore', '--sig', 'ml-dsa-65');
+      assert.equal(JSON.parse(done.stdout.trim().split('\n').pop()).address, mine);
+      const shown = JSON.parse((await run('phrase')).stdout.trim().split('\n').pop());
+      assert.deepEqual([shown.address, shown.sig, shown.fitsBoth], [mine, 'ML-DSA-65', true]);
+    }
     ok(
-      'the command-line wallet: private, shield, send-private (with a note the recipient read), unshield and combine, each waiting for its block; a payment it cannot cover is refused with the reason',
+      'the command-line wallet: private, shield, send-private (with a note the recipient read), unshield and combine, each waiting for its block; a payment it cannot cover is refused with the reason; a recovery phrase that fits both kinds of wallet is restored once the kind is named, with both addresses shown first',
     );
   }
 

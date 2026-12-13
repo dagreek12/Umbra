@@ -1770,7 +1770,8 @@ class Toy {
       assert.equal(e._shServe('getproof', {}, {}), false, 'other messages are left to the engine');
     }
     // the wallet's records are rebuilt from the store: after losing them, and after a restore from the 24 words
-    const words = e.recoveryPhrase({ password: PASS }).words.join(' ');
+    const phrase = e.recoveryPhrase({ password: PASS });
+    const words = phrase.words.join(' ');
     e.stop();
     fs.rmSync(path.join(dir, 'wallet-meta.json'));
     const reopen = async () => {
@@ -1855,7 +1856,7 @@ class Toy {
     const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-zk2-'));
     const e5 = new UmbraEngine(dir2, { autostart: false });
     await e5.init();
-    e5.restore({ password: 'another passphrase here', words });
+    e5.restore({ password: 'another passphrase here', words, sig: phrase.sig }); // one phrase in 256 fits both kinds of wallet
     assert.equal(e5.shieldedOverview().address, v.address);
     e5.stop();
     assert.equal(unpackIdx(Buffer.alloc(IDX)), null, 'an empty slot is not a record');

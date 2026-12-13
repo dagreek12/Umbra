@@ -24,6 +24,11 @@
         <div id="phrase-wrap" hidden>
           <label for="phrase-in">Recovery phrase (24 words)</label>
           <textarea id="phrase-in" rows="4" spellcheck="false" autocomplete="off"></textarea>
+          <fieldset id="phrase-kind" class="gate-kind" hidden>
+            <legend>These words fit two kinds of wallet (one phrase in 256 does). Which address is yours?</legend>
+            <div id="phrase-kind-list"></div>
+            <p>Not sure? A wallet has standard signatures unless "Smaller, faster signatures" was ticked when it was made.</p>
+          </fieldset>
         </div>
         <p class="form-error" id="gate-error" role="alert"></p>
         <button type="submit" class="btn btn-gold" id="gate-btn">Unlock</button>

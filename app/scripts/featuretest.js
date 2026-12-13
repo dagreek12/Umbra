@@ -467,8 +467,46 @@ function testChain({ params = {}, count = 4, noSignal = {} } = {}) {
     );
     assert.equal(restored.address, orig.address);
     fs.rmSync(d, { recursive: true, force: true });
+    // The rare phrase again, through a wallet. Restoring it without naming the kind of wallet is
+    // refused with the reason. The app and the command line therefore first ask which wallets
+    // the words can stand for, show both addresses, and restore the one the owner picks.
+    // (Tests that restore a wallet met such a phrase by chance once; this checks the case every time.)
+    {
+      const { UmbraEngine: Engine } = require('../src/core/engine');
+      const words = toPhrase(both.seed, 'ml-dsa-65').join(' ');
+      const dr = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-both-'));
+      const er = new Engine(dr, { autostart: false });
+      await er.init();
+      assert.throws(
+        () => er.restore({ password: 'a passphrase for this', words }),
+        /fits both ML-DSA-65 and ML-DSA-44/,
+      );
+      const choice = er.restoreChoices({ words }).wallets;
+      assert.deepEqual(
+        choice.map((w) => w.sig),
+        ['ML-DSA-65', 'ML-DSA-44'],
+      );
+      assert.equal(choice[0].address, HD.mainKey(both.seed, 'ml-dsa-65').address);
+      if (real) assert.ok(/^umb1[0-9a-f]{40}$/.test(choice[1].address) && choice[1].address !== choice[0].address);
+      // ordinary words stand for one wallet; words that are no phrase are refused as restore refuses them
+      assert.deepEqual(er.restoreChoices({ words: 'abandon '.repeat(23) + 'art' }).wallets, [
+        { sig: 'ML-DSA-65', address: HD.mainKey(new Uint8Array(32), 'ml-dsa-65').address },
+      ]);
+      assert.throws(
+        () => er.restoreChoices({ words: 'abandon '.repeat(23) + 'zzzz' }),
+        /not in the recovery-phrase word list/,
+      );
+      assert.throws(() => er.restoreChoices({}), /24 words/);
+      er.restore({ password: 'a passphrase for this', words, sig: choice[0].sig });
+      assert.equal(er.wallet.address, choice[0].address);
+      // when its phrase is shown, the wallet says that the kind has to be noted beside the words
+      const again = er.recoveryPhrase({ password: 'a passphrase for this' });
+      assert.deepEqual([again.sig, again.fitsBoth, again.words.join(' ')], ['ML-DSA-65', true, words]);
+      er.stop();
+      fs.rmSync(dr, { recursive: true, force: true });
+    }
     ok(
-      `recovery phrase: 24 BIP-39 words (standard word list and test vector), typos caught by the checksum, 4-letter prefixes accepted${real ? ', ML-DSA-65 and ML-DSA-44 told apart' : ''}; restoring gives the same address and the same receive addresses`,
+      `recovery phrase: 24 BIP-39 words (standard word list and test vector), typos caught by the checksum, 4-letter prefixes accepted${real ? ', ML-DSA-65 and ML-DSA-44 told apart' : ''}; restoring gives the same address and the same receive addresses; the one phrase in 256 that fits both kinds of wallet is offered as two addresses and restored as the one chosen`,
     );
   }
 
@@ -846,7 +884,8 @@ function testChain({ params = {}, count = 4, noSignal = {} } = {}) {
     const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-wt2-'));
     const e2 = new UmbraEngine(dir2, { autostart: false });
     await e2.init();
-    e2.restore({ password: 'a different passphrase', words: ph.words.join(' ') });
+    // (one phrase in 256 fits both kinds of wallet, so the restore names the kind, as the app does then)
+    e2.restore({ password: 'a different passphrase', words: ph.words.join(' '), sig: ph.sig });
     assert.equal(e2.wallet.address, e.wallet.address);
     e2.meta.receive.push({ i: 1, label: '', created: 0 });
     assert.equal(e2.receiveAddresses().addresses[1].address, req.address);

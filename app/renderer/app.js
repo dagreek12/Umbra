@@ -79,8 +79,67 @@ $('#restore-toggle').addEventListener('click', () => {
   $('#restore-toggle').textContent = S.restoring
     ? 'Make a new wallet instead'
     : 'Restore a wallet from its recovery phrase';
+  hidePhraseKinds();
   (S.restoring ? $('#phrase-in') : $('#pass')).focus();
 });
+
+/*
+ * One recovery phrase in 256 fits both kinds of wallet (see core/phrase.js). The words alone
+ * then don't say which wallet to restore, so the screen shows both addresses and the owner
+ * picks theirs.
+ */
+function showPhraseKinds(wallets) {
+  const kinds = {
+    'ML-DSA-65': 'standard signatures (ML-DSA-65)',
+    'ML-DSA-44': 'smaller, faster signatures (ML-DSA-44)',
+  };
+  $('#phrase-kind-list').replaceChildren(
+    ...wallets.map((w) => {
+      const label = document.createElement('label');
+      label.className = 'gate-check';
+      const input = document.createElement('input');
+      input.type = 'radio';
+      input.name = 'phrase-kind';
+      input.value = w.sig;
+      const text = document.createElement('span');
+      const addr = document.createElement('b');
+      addr.textContent = w.address || 'address not available in this build';
+      text.append(addr, kinds[w.sig] || w.sig);
+      label.append(input, text);
+      return label;
+    }),
+  );
+  $('#phrase-kind').hidden = false;
+}
+function hidePhraseKinds() {
+  $('#phrase-kind').hidden = true;
+  $('#phrase-kind-list').replaceChildren();
+}
+// other words: another wallet, so the choice starts over
+$('#phrase-in').addEventListener('input', hidePhraseKinds);
+
+/** Restore from the words on the first screen; asks which wallet when the words fit two. */
+async function restoreFromGate(password) {
+  const words = $('#phrase-in').value;
+  let sig;
+  if (!$('#phrase-kind').hidden) {
+    const picked = $('#phrase-kind input:checked');
+    if (!picked) throw new Error('Choose which of the two addresses is yours, then press Restore wallet.');
+    sig = picked.value;
+  } else {
+    const { wallets } = await api('restoreChoices', { words });
+    if (wallets.length > 1) {
+      showPhraseKinds(wallets);
+      throw new Error(
+        'These words fit two wallets. Choose the address that is yours, then press Restore wallet again.',
+      );
+    }
+    sig = wallets[0].sig;
+  }
+  await api('restore', { password, words, sig });
+  $('#phrase-in').value = '';
+  hidePhraseKinds();
+}
 
 function showFatal(msg) {
   $('#gate').hidden = false;
@@ -101,8 +160,7 @@ $('#gate-form').addEventListener('submit', async (ev) => {
       btn.disabled = true;
       if (S.restoring) {
         btn.textContent = 'Restoring…';
-        await api('restore', { password: p, words: $('#phrase-in').value });
-        $('#phrase-in').value = '';
+        await restoreFromGate(p);
       } else {
         btn.textContent = 'Generating ML-DSA keys…';
         const fast = !$('#sig-wrap').hidden && $('#sig44').checked;

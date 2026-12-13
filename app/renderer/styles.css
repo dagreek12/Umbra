@@ -42,6 +42,11 @@ button, input { font: inherit; color: inherit; }
 .gate-form input { width: 100%; margin-top: 4px; }
 .gate-form .gate-check { display: flex; gap: 10px; align-items: flex-start; line-height: 1.45; margin-top: 4px; }
 .gate-form .gate-check input { width: auto; margin: 2px 0 0; flex: none; }
+.gate-kind { border: 1px solid var(--line, rgba(255, 255, 255, .14)); border-radius: 10px; padding: 12px 14px; margin: 10px 0 0; display: grid; gap: 8px; }
+.gate-kind[hidden] { display: none; }
+.gate-kind legend, .gate-kind p { color: var(--muted); font-size: 13px; line-height: 1.45; padding: 0 4px; }
+.gate-kind .gate-check span { overflow-wrap: anywhere; }
+.gate-kind .gate-check b { display: block; font-weight: 500; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; color: var(--text, inherit); }
 .gate-note { color: var(--muted); font-size: 13px; margin-top: 20px; line-height: 1.55; }
 .form-error { color: var(--coral); min-height: 1.2em; margin: 4px 0; font-size: 14px; }
 

@@ -430,7 +430,13 @@ $('#phrase-form').addEventListener('submit', async (ev) => {
     $('#phrase-words').replaceChildren(...r.words.map((w) => el('li', { text: w })));
     $('#phrase-words').hidden = false;
     $('#phrase-hide').hidden = false;
-    say($('#phrase-msg'), `${r.sig} wallet ${short(r.address, 14)}. Write the words down in order, then hide them.`);
+    say(
+      $('#phrase-msg'),
+      `${r.sig} wallet ${short(r.address, 14)}. Write the words down in order, then hide them.` +
+        (r.fitsBoth
+          ? ` These words are among the few (1 in 256) that fit both kinds of wallet, so write "${r.sig}" beside them too: when you restore, Umbra will show two addresses and you choose this one.`
+          : ''),
+    );
   } catch (e) {
     say(
       $('#phrase-msg'),

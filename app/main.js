@@ -69,6 +69,7 @@ const METHODS = [
   'ispView',
   // 0.6.0: receiving privately, contacts, shared accounts, recovery phrase, upgrades, updates
   'restore',
+  'restoreChoices',
   'receiveAddresses',
   'newReceiveAddress',
   'paymentRequest',
@@ -212,7 +213,8 @@ app.whenReady().then(async () => {
     if (!METHODS.includes(method)) return { ok: false, error: 'unknown method' };
     if (initError) return { ok: false, error: initError };
     try {
-      if (method !== 'status' && method !== 'setup' && method !== 'restore' && method !== 'unlock' && !engine.running)
+      // (these are the calls of the first screen: there is no unlocked wallet yet)
+      if (!['status', 'setup', 'restore', 'restoreChoices', 'unlock'].includes(method) && !engine.running)
         throw new Error('wallet locked');
       if (method === 'vpnInstallHelper') return { ok: true, data: await installVpnHelper() };
       if (method === 'verifyDownload') {

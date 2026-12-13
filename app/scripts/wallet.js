@@ -188,11 +188,10 @@ async function waitFor(fn, ms, what) {
   if (cmd === 'restore') {
     if (ks.exists()) die(`a wallet already exists in ${dataDir}; move it aside first or use --data <new folder>`);
     const { fromPhrase, chooseAlg } = require('../src/core/phrase');
+    const typed = await secretLine(a, 'Recovery phrase (24 words, not shown): ', 'phrase-file', 'UMBRA_PHRASE');
     let parsed;
     try {
-      parsed = fromPhrase(
-        await secretLine(a, 'Recovery phrase (24 words, not shown): ', 'phrase-file', 'UMBRA_PHRASE'),
-      );
+      parsed = fromPhrase(typed);
     } catch (e) {
       die(e.message);
     }
@@ -200,7 +199,18 @@ async function waitFor(fn, ms, what) {
     try {
       sig = chooseAlg(parsed.algs, a.sig === true ? undefined : a.sig);
     } catch (e) {
-      die(e.message + ' (add --sig ml-dsa-65 or --sig ml-dsa-44)');
+      if (parsed.algs.length < 2) die(e.message);
+      // the phrase in 256 that fits both kinds of wallet: show both, the owner knows their address
+      const { phraseWallets } = require('../src/core/wallet-tools');
+      die(
+        [
+          'this phrase fits two kinds of wallet (one phrase in 256 does). Run restore again with the one that is yours:',
+          ...phraseWallets(typed).map(
+            (w) => `  --sig ${w.sig.toLowerCase()}   restores ${w.address || '(a wallet this build cannot make)'}`,
+          ),
+          'A wallet is ml-dsa-65 unless it was created with --sig ml-dsa-44 (or "Smaller, faster signatures" in the app).',
+        ].join('\n'),
+      );
     }
     const kp = ks.restore(await passphrase(a, 'New passphrase (10+ characters): ', true), parsed.seed, sig);
     return out(
@@ -245,9 +255,14 @@ async function waitFor(fn, ms, what) {
       switch (cmd) {
         case 'phrase': {
           const r = w.recoveryPhrase({ password: pass });
-          if (json) return out('', { words: r.words, sig: r.sig, address: r.address });
+          if (json) return out('', { words: r.words, sig: r.sig, address: r.address, fitsBoth: r.fitsBoth });
           console.log(`Recovery phrase for ${r.address} (${r.sig}). Write it on paper and keep it offline;`);
-          console.log('anyone who has these words has this wallet.\n');
+          console.log('anyone who has these words has this wallet.');
+          if (r.fitsBoth)
+            console.log(
+              `These words are among the few (1 in 256) that fit both kinds of wallet: write "${r.sig}" beside them,\nand restore with --sig ${r.sig.toLowerCase()}.`,
+            );
+          console.log('');
           r.words.forEach((wd, i) =>
             process.stdout.write(`${String(i + 1).padStart(2)}. ${wd.padEnd(10)}${i % 4 === 3 ? '\n' : '  '}`),
           );

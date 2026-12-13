@@ -22,7 +22,7 @@ const fs = require('fs');
 const path = require('path');
 const C = require('./crypto');
 const HD = require('./hd');
-const { toPhrase } = require('./phrase');
+const { toPhrase, fromPhrase } = require('./phrase');
 const { sealMemo, openMemo } = require('./memo');
 const { makeRequest, parseRequest } = require('./payreq');
 const QR = require('./qr');
@@ -101,7 +101,23 @@ const methods = {
     }
     const m = HD.masterOf(kp.secretKey);
     if (!m) this._wtNeedHd();
-    return { words: toPhrase(m.seed, m.alg), sig: m.alg.toUpperCase(), address: kp.address };
+    const words = toPhrase(m.seed, m.alg);
+    return {
+      words,
+      sig: m.alg.toUpperCase(),
+      address: kp.address,
+      // one phrase in 256 fits both kinds of wallet: its owner should note the kind beside the words
+      fitsBoth: fromPhrase(words.join(' ')).algs.length > 1,
+    };
+  },
+  /**
+   * Before restoring: the wallets these 24 words can stand for, each with its address.
+   * Nearly always one. For the phrase in 256 whose checksum fits both kinds of wallet it is
+   * two, and the owner picks theirs by its address (restore then takes its `sig`). Throws
+   * what restore would throw for words that are not a recovery phrase.
+   */
+  restoreChoices({ words } = {}) {
+    return { wallets: phraseWallets(words) };
   },
 
   /* ---------- receive addresses and payment requests ---------- */
@@ -441,4 +457,18 @@ class OfflineWallet {
 }
 addWalletTools(OfflineWallet);
 
-module.exports = { addWalletTools, OfflineWallet };
+/** The wallets a recovery phrase can stand for: [{ sig: 'ML-DSA-65', address }], one or two. */
+function phraseWallets(words) {
+  const { seed, algs } = fromPhrase(words);
+  return algs.map((alg) => {
+    let address = null;
+    try {
+      address = HD.mainKey(seed, alg).address;
+    } catch (_) {
+      /* this build's crypto has no keys of that kind */
+    }
+    return { sig: alg.toUpperCase(), address };
+  });
+}
+
+module.exports = { addWalletTools, OfflineWallet, phraseWallets };
