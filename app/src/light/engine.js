@@ -48,40 +48,91 @@ class LightEngine extends EventEmitter {
     this.waiters = new Map();
   }
 
-  get light() { return true; }
-  get founder() { return this.wallet; }
+  get light() {
+    return true;
+  }
+  get founder() {
+    return this.wallet;
+  }
 
-  async init() { await C.init(); fs.mkdirSync(this.dir, { recursive: true }); return this.status(); }
+  async init() {
+    await C.init();
+    fs.mkdirSync(this.dir, { recursive: true });
+    return this.status();
+  }
 
   status() {
     const P = C.provider();
     return {
       phase: !this.keystore.exists() ? 'setup' : this.running ? 'running' : 'locked',
-      edition: this.edition, mode: 'network', light: true, chainId: this.chainId, dataDir: this.dir,
+      edition: this.edition,
+      mode: 'network',
+      light: true,
+      chainId: this.chainId,
+      dataDir: this.dir,
       founder: this.keystore.publicInfo(),
-      crypto: { provider: P.name, quantumSafe: P.quantumSafe, sig: P.sigAlg, kem: P.kemAlg, hash: 'SHA3-256 (FIPS 202)', aead: 'AES-256-GCM', kdf: 'HKDF-SHA256 / scrypt' },
+      crypto: {
+        provider: P.name,
+        quantumSafe: P.quantumSafe,
+        sig: P.sigAlg,
+        kem: P.kemAlg,
+        hash: 'SHA3-256 (FIPS 202)',
+        aead: 'AES-256-GCM',
+        kdf: 'HKDF-SHA256 / scrypt',
+      },
     };
   }
 
-  setup(password) { if (this.keystore.exists()) throw new Error('already set up'); this.keystore.create(password); return this.unlock(password); }
+  setup(password) {
+    if (this.keystore.exists()) throw new Error('already set up');
+    this.keystore.create(password);
+    return this.unlock(password);
+  }
 
   unlock(password) {
     if (this.running) return this.status();
     this.wallet = this.keystore.unlock(password);
     let saved = null;
-    try { saved = JSON.parse(fs.readFileSync(this.lightFile, 'utf8')); } catch (_) { /* first run */ }
+    try {
+      saved = JSON.parse(fs.readFileSync(this.lightFile, 'utf8'));
+    } catch (_) {
+      /* first run */
+    }
     this.lc = new LightClient(this.genesis, saved);
     this._log('chain', `Light wallet: trusting header #${this.lc.height}; storing headers only`);
     // a CLI run can use a throwaway node identity, so it never collides with an app or
     // node that is using the same data folder at the same time
-    const nodeKey = this.opts.ephemeralNodeKey ? newKeypair() : fs.existsSync(this.nodeKeyFile) ? deserializePlain(JSON.parse(fs.readFileSync(this.nodeKeyFile, 'utf8'))) : (() => { const k = newKeypair(); fs.writeFileSync(this.nodeKeyFile, JSON.stringify(serializePlain(k)), { mode: 0o600 }); return k; })();
+    const nodeKey = this.opts.ephemeralNodeKey
+      ? newKeypair()
+      : fs.existsSync(this.nodeKeyFile)
+        ? deserializePlain(JSON.parse(fs.readFileSync(this.nodeKeyFile, 'utf8')))
+        : (() => {
+            const k = newKeypair();
+            fs.writeFileSync(this.nodeKeyFile, JSON.stringify(serializePlain(k)), { mode: 0o600 });
+            return k;
+          })();
     const via = this.opts.via || null; // a chosen webhost entrance (wss://… or host:port) for the VPN
     const seeds = [...new Set([...(this.net.seeds || []), ...(this.opts.extraSeeds || []), ...(via ? [via] : [])])];
-    this.p2p = new P2PNode({ chainId: this.chainId, genesisHash: this.genesis.hash, identity: nodeKey, wallet: this.wallet, listen: false, seeds, maxPeers: this.net.maxPeers || 8, getHeight: () => 0, ws: null, caps: ['light'] });
+    this.p2p = new P2PNode({
+      chainId: this.chainId,
+      genesisHash: this.genesis.hash,
+      identity: nodeKey,
+      wallet: this.wallet,
+      listen: false,
+      seeds,
+      maxPeers: this.net.maxPeers || 8,
+      getHeight: () => 0,
+      ws: null,
+      caps: ['light', 'shape1'],
+      relay: false,
+    }); // a leaf: passes nothing on
     this.cover = new CoverTraffic(() => this.sites);
     this.cover.on('event', (e) => this._log(e.kind, e.text));
     this.vpn = this.opts.vpnController || new VpnController({ helper: this.opts.vpnHelper });
-    this.vpn.on('status', (s) => { this.emit('vpn', s); if (s.state === 'error') this._log('error', `VPN: ${s.error}`); });
+    this.vpn.on('status', (s) => {
+      this.emit('vpn', s);
+      if (s.state === 'error') this._log('error', `VPN: ${s.error}`);
+    });
     const params = { ...DEFAULT_PARAMS, ...(this.genesis.params || {}) };
     this.params = params;
     const matchesVia = (p) => {
@@ -90,17 +141,40 @@ class LightEngine extends EventEmitter {
       const w = p.wallet && this.webhosts.get(p.wallet);
       return !!(w && w.endpoint === via);
     };
-    this.mesh = new NetMesh({ p2p: this.p2p, getWebhosts: () => this.webhosts, wallet: this.wallet, coverStats: () => this.cover.stats, vpn: this.vpn, tickMs: this.net.meshTickMs || 2500,
+    this.mesh = new NetMesh({
+      p2p: this.p2p,
+      getWebhosts: () => this.webhosts,
+      wallet: this.wallet,
+      coverStats: () => this.cover.stats,
+      vpn: this.vpn,
+      tickMs: this.net.meshTickMs || 2500,
       receiptInfo: () => ({ chainId: this.chainId, epoch: epochOf(this.lc.height + 1, params) }),
       keepHosts: () => seeds.map(hostOf).filter(Boolean),
-      prefer: via ? matchesVia : null });
+      prefer: via ? matchesVia : null,
+    });
     this.mesh.on('event', (e) => this._log(e.kind, e.text, e));
     this.mesh.on('tick', (t) => this.emit('mesh', t));
-    this.p2p.on('peer', (p) => { this._log('net', `Connected to full node ${p.id.slice(0, 14)}... at ${p.remoteHost} (post-quantum handshake ok)`); p.send('getstatus', {}); this._needProofs = true; });
+    this.p2p.on('peer', (p) => {
+      this._log('net', `Connected to full node ${p.id.slice(0, 14)}... at ${p.remoteHost} (post-quantum handshake ok)`);
+      p.send('getstatus', {});
+      this._needProofs = true;
+    });
     this.p2p.on('peer-gone', (p, why) => this._log('net', `Peer ${p.id.slice(0, 14)}... disconnected (${why})`));
     this.p2p.on('direct', (t, d, p) => this._direct(t, d, p));
     this.p2p.on('gossip', (kind, body) => {
-      if (kind === 'block' && body && body.height === this.lc.height + 1) this._applyHeaders([{ header: require('../core/chain').headerOf(body), hash: body.hash, sig: body.sig, commit: body.commit, vals: body.vals }], null);
+      if (kind === 'block' && body && body.height === this.lc.height + 1)
+        this._applyHeaders(
+          [
+            {
+              header: require('../core/chain').headerOf(body),
+              hash: body.hash,
+              sig: body.sig,
+              commit: body.commit,
+              vals: body.vals,
+            },
+          ],
+          null,
+        );
     });
     this.running = true;
     if (this.opts.autostart !== false) this.start();
@@ -115,14 +189,29 @@ class LightEngine extends EventEmitter {
   _dialWebhosts() {
     if (!this.vpn || !this.vpn.enabled || !this.p2p) return;
     const have = new Set([...this.p2p.peers.values()].flatMap((p) => [p.dialAddr, p.url, p.wallet]));
-    const want = [...this.webhosts.entries()].filter(([a, w]) => w.wg && w.endpoint && !have.has(a) && !have.has(w.endpoint) && (isWsUrl(w.endpoint) || /^[A-Za-z0-9.-]+:\d{1,5}$/.test(w.endpoint)));
-    for (const [, w] of want.sort(() => Math.random() - 0.5).slice(0, Math.max(0, (this.net.maxPeers || 8) - this.p2p.peers.size))) { this.p2p.book.add(w.endpoint); this.p2p.dial(w.endpoint); }
+    const want = [...this.webhosts.entries()].filter(
+      ([a, w]) =>
+        w.wg &&
+        w.endpoint &&
+        !have.has(a) &&
+        !have.has(w.endpoint) &&
+        (isWsUrl(w.endpoint) || /^[A-Za-z0-9.-]+:\d{1,5}$/.test(w.endpoint)),
+    );
+    for (const [, w] of want
+      .sort(() => Math.random() - 0.5)
+      .slice(0, Math.max(0, (this.net.maxPeers || 8) - this.p2p.peers.size))) {
+      this.p2p.book.add(w.endpoint);
+      this.p2p.dial(w.endpoint);
+    }
   }
 
   start() {
     this.webhostTimer = setInterval(() => this._dialWebhosts(), 10_000);
     this.mesh.start();
-    this.p2p.start().then(() => this._log('net', 'Light wallet connecting to full nodes')).catch((e) => this._log('error', e.message));
+    this.p2p
+      .start()
+      .then(() => this._log('net', 'Light wallet connecting to full nodes'))
+      .catch((e) => this._log('error', e.message));
     this.timer = setInterval(() => this._loop(), this.net.lightPollMs || 2000);
   }
 
@@ -137,17 +226,29 @@ class LightEngine extends EventEmitter {
     this.running = false;
   }
 
-  _save() { try { fs.writeFileSync(this.lightFile, JSON.stringify(this.lc.save())); } catch (_) { /* best effort */ } }
+  _save() {
+    try {
+      fs.writeFileSync(this.lightFile, JSON.stringify(this.lc.save()));
+    } catch (_) {
+      /* best effort */
+    }
+  }
 
-  _best() { return [...this.p2p.peers.values()].sort((a, b) => (b.height || 0) - (a.height || 0))[0]; }
+  _best() {
+    return [...this.p2p.peers.values()].sort((a, b) => (b.height || 0) - (a.height || 0))[0];
+  }
 
   _loop() {
     const best = this._best();
     if (!best) return;
     for (const p of this.p2p.peers.values()) p.send('getstatus', {});
-    if ((best.height || 0) > this.lc.height) best.send('getheaders', { from: this.lc.height + 1, to: Math.min(best.height, this.lc.height + 200) });
+    if ((best.height || 0) > this.lc.height)
+      best.send('getheaders', { from: this.lc.height + 1, to: Math.min(best.height, this.lc.height + 200) });
     else if (this._needProofs || Date.now() - (this.lastProof || 0) > 6000) this._askProofs(best);
-    if (!this.sites.length || Date.now() - (this.lastSites || 0) > 300_000) { this.lastSites = Date.now(); best.send('getsites', {}); }
+    if (!this.sites.length || Date.now() - (this.lastSites || 0) > 300_000) {
+      this.lastSites = Date.now();
+      best.send('getsites', {});
+    }
     const now = Date.now();
     for (const [id, x] of this.pendingTx) if (now - x.t > 120_000) this.pendingTx.delete(id);
   }
@@ -155,12 +256,22 @@ class LightEngine extends EventEmitter {
   _askProofs(peer) {
     this._needProofs = false;
     this.lastProof = Date.now();
-    const keys = ['a:' + this.wallet.address, 'a:' + RESERVE_ADDRESS, 'x:unbonding', 'x:service', 'w:' + this.wallet.address];
-    for (const p of this.p2p.peers.values()) if (p.wallet && !keys.includes('w:' + p.wallet)) keys.push('w:' + p.wallet);
+    const keys = [
+      'a:' + this.wallet.address,
+      'a:' + RESERVE_ADDRESS,
+      'x:unbonding',
+      'x:service',
+      'w:' + this.wallet.address,
+    ];
+    for (const p of this.p2p.peers.values())
+      if (p.wallet && !keys.includes('w:' + p.wallet)) keys.push('w:' + p.wallet);
     // every webhost keeps 100,000 UMB staked, so it is in the validator set: check them all,
     // so the wallet knows every webhost (and its HTTPS entrance), not just connected ones
     const vals = this.lc.trusted.valList.map(([a]) => 'w:' + a).sort(() => Math.random() - 0.5);
-    for (const k of vals) { if (keys.length >= 64) break; if (!keys.includes(k)) keys.push(k); }
+    for (const k of vals) {
+      if (keys.length >= 64) break;
+      if (!keys.includes(k)) keys.push(k);
+    }
     peer.send('getproof', { keys });
   }
 
@@ -168,40 +279,70 @@ class LightEngine extends EventEmitter {
     let n = 0;
     for (const item of list) {
       if (!item || !item.header || item.header.height !== this.lc.height + 1) continue;
-      try { this.lc.apply(item); n++; this.emit('block', this._summary(this.lc.headers[this.lc.headers.length - 1])); } catch (e) {
-        this._log('error', `Rejected header #${item.header.height}${from ? ' from ' + from.id.slice(0, 12) : ''}: ${e.message}`);
+      try {
+        this.lc.apply(item);
+        n++;
+        this.emit('block', this._summary(this.lc.headers[this.lc.headers.length - 1]));
+      } catch (e) {
+        this._log(
+          'error',
+          `Rejected header #${item.header.height}${from ? ' from ' + from.id.slice(0, 12) : ''}: ${e.message}`,
+        );
         if (from) from.close('sent an invalid header');
         break;
       }
     }
-    if (n) { this._save(); this._needProofs = true; }
+    if (n) {
+      this._save();
+      this._needProofs = true;
+    }
     return n;
   }
 
   _direct(t, d, p) {
     d = d || {};
-    if (t === 'status') { if (Number.isInteger(d.height)) p.height = d.height; }
-    else if (t === 'headers') {
+    if (t === 'status') {
+      if (Number.isInteger(d.height)) p.height = d.height;
+    } else if (t === 'headers') {
       if (!Array.isArray(d)) return;
       const n = this._applyHeaders(d, p);
-      if (n && (p.height || 0) > this.lc.height) p.send('getheaders', { from: this.lc.height + 1, to: Math.min(p.height, this.lc.height + 200) });
+      if (n && (p.height || 0) > this.lc.height)
+        p.send('getheaders', { from: this.lc.height + 1, to: Math.min(p.height, this.lc.height + 200) });
     } else if (t === 'proof') {
-      if (d.height !== this.lc.height) { this._needProofs = true; return; } // headers will catch up first
+      if (d.height !== this.lc.height) {
+        this._needProofs = true;
+        return;
+      } // headers will catch up first
       let m;
-      try { m = this.lc.verifyProofs(d); } catch (e) { this._log('error', `Invalid proof from ${p.id.slice(0, 12)}: ${e.message}`); return p.close('sent an invalid proof'); }
+      try {
+        m = this.lc.verifyProofs(d);
+      } catch (e) {
+        this._log('error', `Invalid proof from ${p.id.slice(0, 12)}: ${e.message}`);
+        return p.close('sent an invalid proof');
+      }
       const a = m.get('a:' + this.wallet.address) || {};
       this.account = { b: a.b || 0, s: a.s || 0, n: a.n || 0, p: a.p || 0, j: a.j, m: a.m || 0, k: !!a.k };
       this.accountHeight = d.height;
-      const r = m.get('a:' + RESERVE_ADDRESS); if (r) this.reserve = r.b || 0;
+      const r = m.get('a:' + RESERVE_ADDRESS);
+      if (r) this.reserve = r.b || 0;
       this.serviceLeaf = m.get('x:service') || {};
-      const ub = m.get('x:unbonding'); this.unbonding = Array.isArray(ub) ? ub.filter((u) => u.address === this.wallet.address) : [];
-      for (const [k, v] of m) if (k.startsWith('w:')) { if (v) this.webhosts.set(k.slice(2), v); else this.webhosts.delete(k.slice(2)); }
+      const ub = m.get('x:unbonding');
+      this.unbonding = Array.isArray(ub) ? ub.filter((u) => u.address === this.wallet.address) : [];
+      for (const [k, v] of m)
+        if (k.startsWith('w:')) {
+          if (v) this.webhosts.set(k.slice(2), v);
+          else this.webhosts.delete(k.slice(2));
+        }
       for (const [id, x] of this.pendingTx) if (x.nonce <= this.account.n) this.pendingTx.delete(id);
     } else if (t === 'sites') {
-      if (Array.isArray(d.sites)) this.sites = d.sites.filter((u) => typeof u === 'string' && /^https?:\/\//.test(u)).slice(0, 5000);
+      if (Array.isArray(d.sites))
+        this.sites = d.sites.filter((u) => typeof u === 'string' && /^https?:\/\//.test(u)).slice(0, 5000);
     } else if (t === 'block') {
       const w = this.waiters.get(d.id);
-      if (w) { this.waiters.delete(d.id); w(d.block); }
+      if (w) {
+        this.waiters.delete(d.id);
+        w(d.block);
+      }
     }
   }
 
@@ -211,32 +352,74 @@ class LightEngine extends EventEmitter {
     if (!this.p2p.peers.size) throw new Error('not connected to the network yet');
     if (this.accountHeight < 0) throw new Error('still checking your balance with the network, try again in a moment');
     const nonce = Math.max(this.account.n, ...[...this.pendingTx.values()].map((x) => x.nonce)) + 1;
-    const tx = signTx({ ...fields, nonce, fee: PARAMS.MIN_FEE }, this.wallet, this.chainId, { withPubKey: !this.account.k });
+    const tx = signTx({ ...fields, nonce, fee: fields.fee ?? PARAMS.MIN_FEE }, this.wallet, this.chainId, {
+      withPubKey: !this.account.k,
+    });
     this.p2p.gossip('tx', tx);
     this.pendingTx.set(tx.id, { nonce, t: Date.now() });
-    this._log('tx', `Submitted ${tx.type} ${tx.id.slice(0, 10)}... to the network (${sigBytes(tx)}-byte ML-DSA signature, ${JSON.stringify(tx).length} bytes in all)`);
+    this._log(
+      'tx',
+      `Submitted ${tx.type} ${tx.id.slice(0, 10)}... to the network (${sigBytes(tx)}-byte ML-DSA signature, ${JSON.stringify(tx).length} bytes in all)`,
+    );
     return { id: tx.id };
   }
-  send({ to, amount }) { const a = toMicro(amount); if (a + PARAMS.MIN_FEE > this.account.b) throw new Error('insufficient balance'); return this._submit({ type: 'transfer', to: String(to).trim(), amount: a }); }
-  stake({ amount }) { const a = toMicro(amount); if (a + PARAMS.MIN_FEE > this.account.b) throw new Error('insufficient balance'); return this._submit({ type: 'stake', amount: a }); }
-  unstake({ amount }) { return this._submit({ type: 'unstake', amount: toMicro(amount) }); }
-  unjail() { return this._submit({ type: 'unjail' }); }
+  send({ to, amount }) {
+    const a = toMicro(amount);
+    if (a + PARAMS.MIN_FEE > this.account.b) throw new Error('insufficient balance');
+    return this._submit({ type: 'transfer', to: String(to).trim(), amount: a });
+  }
+  /** Pay 2-500 recipients with one transaction (one signature): outputs [{ to, amount }]. */
+  sendMany({ outputs }) {
+    const b = require('../core/engine').batchPayment(outputs);
+    if (b.total + b.fee > this.account.b) throw new Error('insufficient balance');
+    return this._submit({ type: 'multi_transfer', data: b.data, fee: b.fee });
+  }
+  stake({ amount }) {
+    const a = toMicro(amount);
+    if (a + PARAMS.MIN_FEE > this.account.b) throw new Error('insufficient balance');
+    return this._submit({ type: 'stake', amount: a });
+  }
+  unstake({ amount }) {
+    return this._submit({ type: 'unstake', amount: toMicro(amount) });
+  }
+  unjail() {
+    return this._submit({ type: 'unjail' });
+  }
   /** endpoint: "host:port" or a disguised "wss://domain/secret"; wgPort: the node's --vpn-server port, to offer VPN tunnels. */
   registerWebhost({ endpoint, wgPort }) {
     const data = { endpoint: String(endpoint || 'node.umbra:7447'), kemPub: C.toHex(this.wallet.kemPublicKey) };
     if (wgPort !== undefined) data.wg = { port: +wgPort };
     return this._submit({ type: 'register_webhost', data });
   }
-  vpnEnable({ killSwitch } = {}) { const r = this.vpn.enable({ killSwitch }); setTimeout(() => this._dialWebhosts(), 500); return r; }
-  addSite({ url }) { return this._submit({ type: 'register_site', data: { url: String(url).trim() } }); }
-  setLiveCover({ enabled, intensity }) { this.cover.setEnabled(enabled, intensity); return { enabled: this.cover.enabled, intensity: this.cover.intensity }; }
+  vpnEnable({ killSwitch } = {}) {
+    const r = this.vpn.enable({ killSwitch });
+    setTimeout(() => this._dialWebhosts(), 500);
+    return r;
+  }
+  addSite({ url }) {
+    return this._submit({ type: 'register_site', data: { url: String(url).trim() } });
+  }
+  setLiveCover({ enabled, intensity }) {
+    this.cover.setEnabled(enabled, intensity);
+    return { enabled: this.cover.enabled, intensity: this.cover.intensity };
+  }
 
   /** The ISP-side model, fed with this device's measured decoy rate and VPN time. */
   ispView({ realPerHour = 30, target = 0.9 } = {}) {
     const r = this.cover.rate();
     const vpnShare = this.mesh && this.mesh.vpnShare ? this.mesh.vpnShare() : 0;
     const decoys = this.cover.enabled || r.visitsPerHour ? (r.visitsPerHour ?? r.target) : 0;
-    return { ...ispView({ realPerHour: +realPerHour, decoysPerHour: decoys, vpnShare, target: +target }), measured: { decoysPerHour: r.visitsPerHour, coverOn: this.cover.enabled, intensity: this.cover.intensity, hoursOn: r.hours, bytesPerHour: r.bytesPerHour, vpnShare } };
+    return {
+      ...ispView({ realPerHour: +realPerHour, decoysPerHour: decoys, vpnShare, target: +target }),
+      measured: {
+        decoysPerHour: r.visitsPerHour,
+        coverOn: this.cover.enabled,
+        intensity: this.cover.intensity,
+        hoursOn: r.hours,
+        bytesPerHour: r.bytesPerHour,
+        vpnShare,
+      },
+    };
   }
   requestFaucet() {
     if (!this.p2p.peers.size) throw new Error('not connected to any peers yet');
@@ -244,8 +427,12 @@ class LightEngine extends EventEmitter {
     this._log('tx', 'Asked the network faucet for test UMB; it arrives in the next block or two if a faucet is online');
     return { asked: true };
   }
-  async vpnStatus() { return { available: true, ...this.vpn.info(), probe: await this.vpn.probe() }; }
-  vpnDisable() { return this.vpn.disable(); }
+  async vpnStatus() {
+    return { available: true, ...this.vpn.info(), probe: await this.vpn.probe() };
+  }
+  vpnDisable() {
+    return this.vpn.disable();
+  }
 
   /* ---------- read models ---------- */
   overview() {
@@ -255,39 +442,124 @@ class LightEngine extends EventEmitter {
     const hs = this.lc.headers.slice(-60);
     const best = this._best();
     return {
-      chainId: this.chainId, edition: this.edition, mode: 'network', light: true,
-      height: this.lc.height, blockMs: this.net.blockMs || 4000,
-      supply: PARAMS.TOTAL_SUPPLY / DECIMALS, reserve: this.reserve === null ? null : fmt(this.reserve), totalStaked: fmt(total),
+      chainId: this.chainId,
+      edition: this.edition,
+      mode: 'network',
+      light: true,
+      height: this.lc.height,
+      blockMs: this.net.blockMs || 4000,
+      supply: PARAMS.TOTAL_SUPPLY / DECIMALS,
+      reserve: this.reserve === null ? null : fmt(this.reserve),
+      totalStaked: fmt(total),
       founder: {
-        address: f, balance: fmt(this.account.b), staked: fmt(this.account.s), unbonding: fmt(this.unbonding.reduce((t, u) => t + u.amount, 0)),
-        isValidator: vals.some(([a]) => a === f), isWebhost: this.webhosts.has(f), blocksProposed: this.account.p || 0,
-        isFounder: this.genesis.founder === f, jailedUntil: this.account.j ?? null, missed: this.account.m || 0,
-        nonce: this.account.n, pending: this.pendingTx.size, verifiedAt: this.accountHeight,
+        address: f,
+        balance: fmt(this.account.b),
+        staked: fmt(this.account.s),
+        unbonding: fmt(this.unbonding.reduce((t, u) => t + u.amount, 0)),
+        isValidator: vals.some(([a]) => a === f),
+        isWebhost: this.webhosts.has(f),
+        blocksProposed: this.account.p || 0,
+        isFounder: this.genesis.founder === f,
+        jailedUntil: this.account.j ?? null,
+        missed: this.account.m || 0,
+        nonce: this.account.n,
+        pending: this.pendingTx.size,
+        verifiedAt: this.accountHeight,
       },
-      allocation: [{ label: 'Founder wallet', value: 100_000_000 }, { label: 'Protocol reserve', value: 860_000_000 }, { label: 'Bootstrap validators', value: 40_000_000 }],
-      validators: vals.map(([a, s]) => ({ address: a, stake: fmt(s), share: s / total, you: a === f, webhost: this.webhosts.has(a), proposed: 0, missed: 0 })),
+      allocation: [
+        { label: 'Founder wallet', value: 100_000_000 },
+        { label: 'Protocol reserve', value: 860_000_000 },
+        { label: 'Bootstrap validators', value: 40_000_000 },
+      ],
+      validators: vals.map(([a, s]) => ({
+        address: a,
+        stake: fmt(s),
+        share: s / total,
+        you: a === f,
+        webhost: this.webhosts.has(a),
+        proposed: 0,
+        missed: 0,
+      })),
       jailed: [],
-      service: { stakingPercent: this.params.stakingRewardPercent, webhostPercent: 100 - this.params.stakingRewardPercent, epoch: epochOf(this.lc.height, this.params), epochBlocks: this.params.serviceEpoch, blocksLeft: this.params.serviceEpoch - (this.lc.height % this.params.serviceEpoch),
+      service: {
+        stakingPercent: this.params.stakingRewardPercent,
+        webhostPercent: 100 - this.params.stakingRewardPercent,
+        epoch: epochOf(this.lc.height, this.params),
+        epochBlocks: this.params.serviceEpoch,
+        blocksLeft: this.params.serviceEpoch - (this.lc.height % this.params.serviceEpoch),
         pool: fmt(((this.serviceLeaf || {})[epochOf(this.lc.height, this.params)] || {}).pool || 0),
-        customers: Object.keys((((this.serviceLeaf || {})[epochOf(this.lc.height, this.params)]) || {}).clients || {}).length,
-        myCustomers: Object.values((((this.serviceLeaf || {})[epochOf(this.lc.height, this.params)]) || {}).clients || {}).filter((h) => h.includes(this.wallet.address)).length, pendingReceipts: 0, earnings: { total: 0, last: null }, minBalance: this.params.receiptMinBalanceUmb, receiptsSigned: this.mesh.stats.receiptsSigned },
-      webhosts: [...this.webhosts.entries()].map(([a, w]) => ({ address: a, endpoint: w.endpoint, since: w.since, you: a === f, vpn: !!w.wg })),
+        customers: Object.keys(((this.serviceLeaf || {})[epochOf(this.lc.height, this.params)] || {}).clients || {})
+          .length,
+        myCustomers: Object.values(
+          ((this.serviceLeaf || {})[epochOf(this.lc.height, this.params)] || {}).clients || {},
+        ).filter((h) => h.includes(this.wallet.address)).length,
+        pendingReceipts: 0,
+        earnings: { total: 0, last: null },
+        minBalance: this.params.receiptMinBalanceUmb,
+        receiptsSigned: this.mesh.stats.receiptsSigned,
+      },
+      webhosts: [...this.webhosts.entries()].map(([a, w]) => ({
+        address: a,
+        endpoint: w.endpoint,
+        since: w.since,
+        you: a === f,
+        vpn: !!w.wg,
+      })),
       sites: this.sites.map((url) => ({ url, addedBy: 'network', height: 0 })),
       mempool: this.pendingTx.size,
-      storage: { bytes: (() => { try { return fs.statSync(this.lightFile).size; } catch (_) { return 0; } })() },
-      blockTimes: hs.slice(1).map((h, i) => ({ h: h.height, ms: h.timestamp - hs[i].timestamp, txs: h.txCount })),
-      liveCover: this.cover.enabled, coverStats: this.cover.stats,
-      network: {
-        nodeId: this.p2p.id, port: 0, listening: false, peers: this.p2p.peerList(), bestPeerHeight: Math.max(this.lc.height, best ? best.height || 0 : 0),
-        consensus: { height: this.lc.height + 1, round: 0, step: 'light', validator: false }, genesisHash: this.genesis.hash,
-        vpn: this.vpn.info(), vpnServer: null,
+      storage: {
+        bytes: (() => {
+          try {
+            return fs.statSync(this.lightFile).size;
+          } catch (_) {
+            return 0;
+          }
+        })(),
       },
-      params: { minValidatorStake: fmt(PARAMS.MIN_VALIDATOR_STAKE), minWebhostStake: fmt(PARAMS.MIN_WEBHOST_STAKE), blockReward: fmt(PARAMS.BLOCK_REWARD), minFee: fmt(PARAMS.MIN_FEE), unbonding: PARAMS.UNBONDING_BLOCKS },
+      blockTimes: hs.slice(1).map((h, i) => ({ h: h.height, ms: h.timestamp - hs[i].timestamp, txs: h.txCount })),
+      liveCover: this.cover.enabled,
+      coverStats: this.cover.stats,
+      network: {
+        nodeId: this.p2p.id,
+        port: 0,
+        listening: false,
+        peers: this.p2p.peerList(),
+        bestPeerHeight: Math.max(this.lc.height, best ? best.height || 0 : 0),
+        consensus: { height: this.lc.height + 1, round: 0, step: 'light', validator: false },
+        genesisHash: this.genesis.hash,
+        vpn: this.vpn.info(),
+        vpnServer: null,
+      },
+      params: {
+        minValidatorStake: fmt(PARAMS.MIN_VALIDATOR_STAKE),
+        minWebhostStake: fmt(PARAMS.MIN_WEBHOST_STAKE),
+        blockReward: fmt(PARAMS.BLOCK_REWARD),
+        minFee: fmt(PARAMS.MIN_FEE),
+        unbonding: PARAMS.UNBONDING_BLOCKS,
+      },
     };
   }
 
-  _summary(h) { return { height: h.height, hash: h.hash, prevHash: h.prevHash, proposer: h.proposer, timestamp: h.timestamp, txCount: h.txCount || 0, stateRoot: h.stateRoot, sigBytes: 0, commitSigs: h.commitSigs || 0, round: h.round || 0 }; }
-  blocks({ limit = 40 } = {}) { return this.lc.headers.slice(-limit).reverse().map((h) => this._summary(h)); }
+  _summary(h) {
+    return {
+      height: h.height,
+      hash: h.hash,
+      prevHash: h.prevHash,
+      proposer: h.proposer,
+      timestamp: h.timestamp,
+      txCount: h.txCount || 0,
+      stateRoot: h.stateRoot,
+      sigBytes: 0,
+      commitSigs: h.commitSigs || 0,
+      round: h.round || 0,
+    };
+  }
+  blocks({ limit = 40 } = {}) {
+    return this.lc.headers
+      .slice(-limit)
+      .reverse()
+      .map((h) => this._summary(h));
+  }
 
   /** Block details are fetched on demand and checked against the verified header. */
   async block({ height }) {
@@ -298,14 +570,38 @@ class LightEngine extends EventEmitter {
     const peer = this._best();
     if (!peer) return { ...base, txs: [], note: 'not connected' };
     const id = nodeCrypto.randomBytes(8).toString('hex');
-    const b = await new Promise((resolve) => { this.waiters.set(id, resolve); peer.send('getblock', { id, height }); setTimeout(() => { this.waiters.delete(id); resolve(null); }, 8000); });
+    const b = await new Promise((resolve) => {
+      this.waiters.set(id, resolve);
+      peer.send('getblock', { id, height });
+      setTimeout(() => {
+        this.waiters.delete(id);
+        resolve(null);
+      }, 8000);
+    });
     const { blockHash, txRootOf } = require('../core/chain');
-    if (!b || blockHash(b) !== h.hash || txRootOf(b.txs) !== b.txRoot) return { ...base, txs: [], note: 'could not fetch a verified copy' };
-    return { ...base, txs: b.txs.map((t) => ({ id: t.id, type: t.type, from: t.from, to: t.to, amount: t.amount ? fmt(t.amount) : 0, fee: fmt(t.fee), nonce: t.nonce, data: t.data && { url: t.data.url, endpoint: t.data.endpoint } })) };
+    if (!b || blockHash(b) !== h.hash || txRootOf(b.txs) !== b.txRoot)
+      return { ...base, txs: [], note: 'could not fetch a verified copy' };
+    return {
+      ...base,
+      txs: b.txs.map((t) => ({
+        id: t.id,
+        type: t.type,
+        from: t.from,
+        to: t.to,
+        amount: t.amount ? fmt(t.amount) : 0,
+        fee: fmt(t.fee),
+        nonce: t.nonce,
+        data: t.data && { url: t.data.url, endpoint: t.data.endpoint },
+      })),
+    };
   }
 
-  meshSnapshot() { return this.mesh.snapshot(); }
-  recentEvents() { return this.events.slice(-120); }
+  meshSnapshot() {
+    return this.mesh.snapshot();
+  }
+  recentEvents() {
+    return this.events.slice(-120);
+  }
   _log(kind, text, extra = {}) {
     const e = { t: Date.now(), kind, text, local: !!extra.local };
     this.events.push(e);

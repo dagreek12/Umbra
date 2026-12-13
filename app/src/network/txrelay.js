@@ -22,10 +22,20 @@ const MAX_IDS = 10_000; // per message
 const MAX_BATCH_BYTES = 6 * 1024 * 1024; // per binary frame (frames are capped at 16 MB)
 const KNOWN_PER_PEER = 60_000;
 
-class Known { // bounded set
-  constructor(max) { this.max = max; this.s = new Set(); }
-  has(x) { return this.s.has(x); }
-  add(x) { if (this.s.has(x)) return; this.s.add(x); if (this.s.size > this.max) this.s.delete(this.s.values().next().value); }
+class Known {
+  // bounded set
+  constructor(max) {
+    this.max = max;
+    this.s = new Set();
+  }
+  has(x) {
+    return this.s.has(x);
+  }
+  add(x) {
+    if (this.s.has(x)) return;
+    this.s.add(x);
+    if (this.s.size > this.max) this.s.delete(this.s.values().next().value);
+  }
 }
 
 class TxRelay {
@@ -41,26 +51,50 @@ class TxRelay {
     this.requested = new Map(); // id -> { peer, at, alt: [peers] }
     this.timer = null;
     this.stats = { announced: 0, requested: 0, served: 0, received: 0, retried: 0 };
+    p2p.on('peer', () => (this._pl = null));
+    p2p.on('peer-gone', () => (this._pl = null));
     this.sweep = setInterval(() => this._retry(), 500);
     this.sweep.unref?.();
   }
 
-  stop() { clearInterval(this.sweep); clearTimeout(this.timer); }
+  stop() {
+    clearInterval(this.sweep);
+    clearTimeout(this.timer);
+  }
 
   _st(p) {
     let st = this.peerState.get(p);
-    if (!st) { st = { known: new Known(KNOWN_PER_PEER), inv: [], want: [] }; this.peerState.set(p, st); }
+    if (!st) {
+      st = { known: new Known(KNOWN_PER_PEER), inv: [], want: [] };
+      this.peerState.set(p, st);
+    }
     return st;
   }
-  _peers() { return [...this.p2p.peers.values()].filter((p) => p.caps && p.caps.has('txrelay2')); }
-  _schedule() { if (!this.timer) this.timer = setTimeout(() => { this.timer = null; this._flush(); }, FLUSH_MS); }
+  /** Peers that take part in the relay (cached; rebuilt when a peer connects or leaves). */
+  _peers() {
+    if (!this._pl || this._plSize !== this.p2p.peers.size) {
+      this._pl = [...this.p2p.peers.values()].filter((p) => p.caps && p.caps.has('txrelay2'));
+      this._plSize = this.p2p.peers.size;
+    }
+    return this._pl;
+  }
+  _schedule() {
+    if (!this.timer)
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        this._flush();
+      }, FLUSH_MS);
+  }
 
   /** A transaction this node now holds: tell peers who might not have it. */
   announce(id, from = null) {
     if (from) this._st(from).known.add(id);
     for (const p of this._peers()) {
       const st = this._st(p);
-      if (!st.known.has(id)) { st.known.add(id); st.inv.push(id); }
+      if (!st.known.has(id)) {
+        st.known.add(id);
+        st.inv.push(id);
+      }
     }
     this.stats.announced++;
     this._schedule();
@@ -70,7 +104,11 @@ class TxRelay {
   request(ids, peer) {
     if (!peer || !peer.caps || !peer.caps.has('txrelay2')) return false;
     const st = this._st(peer);
-    for (const id of ids) if (!this.requested.has(id) && !this.have(id)) { this.requested.set(id, { peer, at: Date.now(), alt: [] }); st.want.push(id); }
+    for (const id of ids)
+      if (!this.requested.has(id) && !this.have(id)) {
+        this.requested.set(id, { peer, at: Date.now(), alt: [] });
+        st.want.push(id);
+      }
     this._schedule();
     return true;
   }
@@ -79,7 +117,11 @@ class TxRelay {
     for (const p of this._peers()) {
       const st = this._st(p);
       while (st.inv.length) p.send('inv', st.inv.splice(0, MAX_IDS));
-      while (st.want.length) { const ids = st.want.splice(0, MAX_IDS); this.stats.requested += ids.length; p.send('getdata', ids); }
+      while (st.want.length) {
+        const ids = st.want.splice(0, MAX_IDS);
+        this.stats.requested += ids.length;
+        p.send('getdata', ids);
+      }
     }
   }
 
@@ -87,11 +129,18 @@ class TxRelay {
     const now = Date.now();
     for (const [id, r] of this.requested) {
       if (now - r.at < RETRY_MS) continue;
-      if (this.have(id)) { this.requested.delete(id); continue; }
+      if (this.have(id)) {
+        this.requested.delete(id);
+        continue;
+      }
       const next = r.alt.find((p) => this.p2p.peers.get(p.id) === p);
-      if (!next) { this.requested.delete(id); continue; } // a later announcement can start again
+      if (!next) {
+        this.requested.delete(id);
+        continue;
+      } // a later announcement can start again
       r.alt = r.alt.filter((p) => p !== next);
-      r.peer = next; r.at = now;
+      r.peer = next;
+      r.at = now;
       this._st(next).want.push(id);
       this.stats.retried++;
     }
@@ -108,7 +157,10 @@ class TxRelay {
         st.known.add(id);
         if (this.have(id)) continue;
         const r = this.requested.get(id);
-        if (r) { if (r.peer !== peer && !r.alt.includes(peer)) r.alt.push(peer); continue; }
+        if (r) {
+          if (r.peer !== peer && !r.alt.includes(peer)) r.alt.push(peer);
+          continue;
+        }
         this.requested.set(id, { peer, at: Date.now(), alt: [] });
         st.want.push(id);
       }
@@ -118,17 +170,29 @@ class TxRelay {
     if (t === 'getdata') {
       if (!Array.isArray(d) || d.length > MAX_IDS) return true;
       const st = this._st(peer);
-      let bufs = []; let size = 0; const legacy = [];
-      const send = () => { if (bufs.length) { peer.sendTxBatch(encodeBatch(bufs)); bufs = []; size = 0; } };
+      let bufs = [];
+      let size = 0;
+      const legacy = [];
+      const send = () => {
+        if (bufs.length) {
+          peer.sendTxBatch(encodeBatch(bufs));
+          bufs = [];
+          size = 0;
+        }
+      };
       for (const id of d) {
         if (typeof id !== 'string' || !ID_RE.test(id)) continue;
         const tx = this.find(id);
         if (!tx) continue;
         st.known.add(id);
         const b = encodeTx(tx);
-        if (!b) { legacy.push(tx); continue; } // older formats go as JSON
+        if (!b) {
+          legacy.push(tx);
+          continue;
+        } // older formats go as JSON
         if (size + b.length > MAX_BATCH_BYTES) send();
-        bufs.push(b); size += b.length + 4;
+        bufs.push(b);
+        size += b.length + 4;
         this.stats.served++;
       }
       send();
@@ -141,11 +205,20 @@ class TxRelay {
   /** A binary batch arrived. */
   onBatch(peer, buf) {
     let parts;
-    try { parts = decodeBatch(buf); } catch (_) { return; }
+    try {
+      parts = decodeBatch(buf);
+    } catch (_) {
+      return;
+    }
     const st = this._st(peer);
     for (const b of parts) {
       let tx;
-      try { tx = decodeTx(b, this.chainId); tx.id = this.txId(tx); } catch (_) { continue; }
+      try {
+        tx = decodeTx(b, this.chainId);
+        tx.id = this.txId(tx);
+      } catch (_) {
+        continue;
+      }
       st.known.add(tx.id);
       this.requested.delete(tx.id);
       this.stats.received++;

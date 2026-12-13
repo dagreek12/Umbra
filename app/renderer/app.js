@@ -7,7 +7,8 @@ const nf = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 });
 const nf2 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const nf0 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
 const short = (a, n = 10) => (a && a.length > n + 6 ? a.slice(0, n) + '…' + a.slice(-4) : a || '');
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const esc = (s) =>
+  String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 async function api(method, args) {
@@ -21,7 +22,11 @@ const S = { status: null, overview: null, mesh: null, view: 'overview', selected
 /* ================= gate ================= */
 async function boot() {
   let st;
-  try { st = await api('status'); } catch (e) { return showFatal(e.message); }
+  try {
+    st = await api('status');
+  } catch (e) {
+    return showFatal(e.message);
+  }
   S.status = st;
   if (st.phase === 'running') return enterApp();
   const gate = $('#gate');
@@ -33,21 +38,24 @@ async function boot() {
     $('#confirm-wrap').hidden = false;
     $('#pass2').required = true;
     $('#gate-btn').textContent = 'Create wallet and connect';
-    $('#gate-note').textContent = `This creates a new wallet and connects to the ${st.chainId} network. To use a key you made with keygen instead, close Umbra and put its founder.keystore.json in ${st.dataDir}. Your passphrase can't be recovered if you lose it.`;
+    $('#gate-note').textContent =
+      `This creates a new wallet and connects to the ${st.chainId} network. To use a key you made with keygen instead, close Umbra and put its founder.keystore.json in ${st.dataDir}. Your passphrase can't be recovered if you lose it.`;
   } else if (st.phase === 'setup' && customer) {
     $('#gate-lede').textContent = 'Create your wallet';
     $('#pass-label').textContent = 'Choose a passphrase (10+ characters)';
     $('#confirm-wrap').hidden = false;
     $('#pass2').required = true;
     $('#gate-btn').textContent = 'Create wallet';
-    $('#gate-note').textContent = 'Umbra is in preview. This sets up a preview network on this computer and gives you 150,000 test UMB to try staking and running a webhost. Test UMB has no value. Your passphrase encrypts your key on this device, and it can\'t be recovered if you lose it.';
+    $('#gate-note').textContent =
+      "Umbra is in preview. This sets up a preview network on this computer and gives you 150,000 test UMB to try staking and running a webhost. Test UMB has no value. Your passphrase encrypts your key on this device, and it can't be recovered if you lose it.";
   } else if (st.phase === 'setup') {
     $('#gate-lede').textContent = 'Create the founder wallet';
     $('#pass-label').textContent = 'Choose a passphrase (10+ characters)';
     $('#confirm-wrap').hidden = false;
     $('#pass2').required = true;
     $('#gate-btn').textContent = 'Create wallet and genesis block';
-    $('#gate-note').textContent = 'This creates the 1,000,000,000 UMB genesis and puts 100,000,000 UMB in your wallet. The passphrase encrypts your key on this device. There is no recovery if you lose it.';
+    $('#gate-note').textContent =
+      'This creates the 1,000,000,000 UMB genesis and puts 100,000,000 UMB in your wallet. The passphrase encrypts your key on this device. There is no recovery if you lose it.';
   } else {
     $('#gate-note').textContent = st.founder ? 'Wallet ' + short(st.founder.address, 14) : '';
   }
@@ -69,18 +77,21 @@ $('#gate-form').addEventListener('submit', async (ev) => {
   const btn = $('#gate-btn');
   try {
     if (S.status.phase === 'setup') {
-      if (p !== $('#pass2').value) throw new Error('The passphrases don\'t match.');
-      btn.disabled = true; btn.textContent = 'Generating ML-DSA keys…';
+      if (p !== $('#pass2').value) throw new Error("The passphrases don't match.");
+      btn.disabled = true;
+      btn.textContent = 'Generating ML-DSA keys…';
       await api('setup', p);
     } else {
-      btn.disabled = true; btn.textContent = 'Unlocking…';
+      btn.disabled = true;
+      btn.textContent = 'Unlocking…';
       await api('unlock', p);
     }
-    $('#pass').value = ''; $('#pass2').value = '';
+    $('#pass').value = '';
+    $('#pass2').value = '';
     $('#gate').hidden = true;
     enterApp();
   } catch (e) {
-    err.textContent = e.message === 'wrong passphrase' ? 'That passphrase doesn\'t unlock this wallet.' : e.message;
+    err.textContent = e.message === 'wrong passphrase' ? "That passphrase doesn't unlock this wallet." : e.message;
     btn.disabled = false;
     btn.textContent = S.status.phase === 'setup' ? 'Create wallet and genesis block' : 'Unlock';
   }
@@ -96,7 +107,8 @@ async function enterApp() {
   }
   if (S.status.mode === 'network') {
     $('#peers-wrap').hidden = false;
-    $('#live-hint').textContent = 'Off: this device sends no decoy traffic. On: it really loads one listed site every 15–45 seconds and discards the page, so your own browsing blends in.';
+    $('#live-hint').textContent =
+      'Off: this device sends no decoy traffic. On: it really loads one listed site every 15–45 seconds and discards the page, so your own browsing blends in.';
   }
   renderSecurity();
   (await api('recentEvents')).forEach(addFeed);
@@ -116,19 +128,30 @@ function go(view) {
   $$('.nav').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
   $$('.view').forEach((v) => v.classList.toggle('on', v.id === 'view-' + view));
   if (view === 'ledger') renderLedger();
-  if (view === 'mesh') { renderMesh(); refreshVpn(); renderIsp(); }
+  if (view === 'mesh') {
+    renderMesh();
+    refreshVpn();
+    renderIsp();
+  }
 }
 
 async function refresh() {
-  try { S.overview = await api('overview'); } catch (_) { return; }
+  try {
+    S.overview = await api('overview');
+  } catch (_) {
+    return;
+  }
   const o = S.overview;
   $('#rail-height').textContent = 'Block ' + nf0.format(o.height);
   $('#rail-chain').textContent = o.chainId;
   if (o.network) {
     const n = o.network;
-    $('#rail-preview').textContent = n.bestPeerHeight > o.height + 1
-      ? `Syncing: block ${nf0.format(o.height)} of ${nf0.format(n.bestPeerHeight)}`
-      : o.light ? `Light wallet · ${n.peers.length} peer${n.peers.length === 1 ? '' : 's'}` : `${n.peers.length} peer${n.peers.length === 1 ? '' : 's'} · round ${Math.max(0, n.consensus.round)}`;
+    $('#rail-preview').textContent =
+      n.bestPeerHeight > o.height + 1
+        ? `Syncing: block ${nf0.format(o.height)} of ${nf0.format(n.bestPeerHeight)}`
+        : o.light
+          ? `Light wallet · ${n.peers.length} peer${n.peers.length === 1 ? '' : 's'}`
+          : `${n.peers.length} peer${n.peers.length === 1 ? '' : 's'} · round ${Math.max(0, n.consensus.round)}`;
     $('#faucet-panel').hidden = o.founder.isFounder || !/test|dev|preview/i.test(o.chainId || '');
     if (o.founder.isFounder) $('#ov-kicker').textContent = 'Founder wallet';
   }
@@ -137,12 +160,17 @@ async function refresh() {
     ? `${nf.format(o.founder.staked)} UMB staked · ${o.founder.isValidator ? 'validating' : 'below validator minimum'}`
     : 'Nothing staked yet';
   renderWallet();
-  if (S.view === 'mesh') { renderMesh(); renderIsp(); }
+  if (S.view === 'mesh') {
+    renderMesh();
+    renderIsp();
+  }
 }
 
 function onBlock(b) {
   const p = $('.pulse');
-  p.classList.remove('beat'); void p.offsetWidth; p.classList.add('beat');
+  p.classList.remove('beat');
+  void p.offsetWidth;
+  p.classList.add('beat');
   orbit.flare = performance.now();
   orbit.height = b.height;
   if (S.view === 'ledger') renderLedger(b.height);
@@ -170,14 +198,18 @@ function renderTunnel() {
     $('#ov-tunnel-text').textContent = me.tunnel.vpn
       ? `All your traffic is going through ${me.tunnel.hostId}, ${Math.ceil(me.tunnel.remaining / 1000)} s left.`
       : `Open through ${me.tunnel.hostId}, ${Math.ceil(me.tunnel.remaining / 1000)} s left. ${nf0.format(me.tunnel.bytes / 1024)} KB sent in padded frames.`;
-    if (!box.dataset.total || box.dataset.session !== me.tunnel.sessionId) { box.dataset.total = me.tunnel.remaining; box.dataset.session = me.tunnel.sessionId; }
-    $('#ov-tunnel-meter').style.width = (100 * me.tunnel.remaining / box.dataset.total).toFixed(1) + '%';
+    if (!box.dataset.total || box.dataset.session !== me.tunnel.sessionId) {
+      box.dataset.total = me.tunnel.remaining;
+      box.dataset.session = me.tunnel.sessionId;
+    }
+    $('#ov-tunnel-meter').style.width = ((100 * me.tunnel.remaining) / box.dataset.total).toFixed(1) + '%';
   } else {
     box.classList.remove('open');
     delete box.dataset.session;
-    $('#ov-tunnel-text').textContent = me && me.sessions
-      ? `Closed. Waiting for your cover node to meet a webhost again (${me.sessions} session${me.sessions > 1 ? 's' : ''} so far).`
-      : 'Waiting for your cover node to meet a webhost.';
+    $('#ov-tunnel-text').textContent =
+      me && me.sessions
+        ? `Closed. Waiting for your cover node to meet a webhost again (${me.sessions} session${me.sessions > 1 ? 's' : ''} so far).`
+        : 'Waiting for your cover node to meet a webhost.';
     $('#ov-tunnel-meter').style.width = '0%';
   }
 }
@@ -205,24 +237,33 @@ function renderWallet() {
   $('#w-proposed').textContent = nf0.format(o.founder.blocksProposed);
   if (!$('#alloc-bar').children.length) {
     const total = o.allocation.reduce((t, a) => t + a.value, 0);
-    $('#alloc-bar').innerHTML = o.allocation.map((a, i) => `<span style="width:${(100 * a.value / total).toFixed(2)}%;background:${ALLOC_COLORS[i]}"></span>`).join('');
-    $('#alloc-key').innerHTML = o.allocation.map((a, i) => `<li><i style="background:${ALLOC_COLORS[i]}"></i>${a.label} <b>${nf0.format(a.value)}</b></li>`).join('');
+    $('#alloc-bar').innerHTML = o.allocation
+      .map(
+        (a, i) => `<span style="width:${((100 * a.value) / total).toFixed(2)}%;background:${ALLOC_COLORS[i]}"></span>`,
+      )
+      .join('');
+    $('#alloc-key').innerHTML = o.allocation
+      .map((a, i) => `<li><i style="background:${ALLOC_COLORS[i]}"></i>${a.label} <b>${nf0.format(a.value)}</b></li>`)
+      .join('');
   }
   $('#stake-hint').textContent = o.founder.isValidator
     ? `You're a validator with ${(100 * (o.validators.find((v) => v.you) || { share: 0 }).share).toFixed(1)}% of stake. Unstaked UMB returns after ${o.params.unbonding} blocks.`
-    : `Stake at least ${nf0.format(o.params.minValidatorStake)} UMB to become a validator and earn ${o.service ? +(o.params.blockReward * o.service.stakingPercent / 100).toFixed(3) : o.params.blockReward} UMB per block you propose, plus fees.`;
+    : `Stake at least ${nf0.format(o.params.minValidatorStake)} UMB to become a validator and earn ${o.service ? +((o.params.blockReward * o.service.stakingPercent) / 100).toFixed(3) : o.params.blockReward} UMB per block you propose, plus fees.`;
   renderEarn(o);
   $('#wh-btn').textContent = o.founder.isWebhost ? 'Update endpoint' : 'Register webhost';
   const jail = o.founder.jailedUntil;
   $('#jail-box').hidden = jail === null || jail === undefined;
   if (jail !== null && jail !== undefined) {
     const left = jail - o.height;
-    $('#jail-text').textContent = left > 0
-      ? `Your validator is jailed for missing too many blocks, and lost 0.1% of its stake. You can unjail it in ${nf0.format(left)} blocks (block ${nf0.format(jail)}). Keep your node online to avoid this.`
-      : 'Your validator is jailed for missing too many blocks. You can unjail it now; make sure your node stays online first.';
+    $('#jail-text').textContent =
+      left > 0
+        ? `Your validator is jailed for missing too many blocks, and lost 0.1% of its stake. You can unjail it in ${nf0.format(left)} blocks (block ${nf0.format(jail)}). Keep your node online to avoid this.`
+        : 'Your validator is jailed for missing too many blocks. You can unjail it now; make sure your node stays online first.';
     $('#unjail-btn').disabled = left > 0;
   }
-  if (o.founder.isValidator && o.founder.missed) $('#stake-hint').textContent += ` You've missed ${o.founder.missed} block${o.founder.missed === 1 ? '' : 's'} in this ${o.liveness ? o.liveness.livenessWindow : 100}-block window.`;
+  if (o.founder.isValidator && o.founder.missed)
+    $('#stake-hint').textContent +=
+      ` You've missed ${o.founder.missed} block${o.founder.missed === 1 ? '' : 's'} in this ${o.liveness ? o.liveness.livenessWindow : 100}-block window.`;
   $('#live-cover').checked = o.liveCover;
 }
 
@@ -232,12 +273,22 @@ $$('form.panel').forEach((form) => {
     const action = ev.submitter && ev.submitter.value ? ev.submitter.value : form.dataset.action;
     const msg = $('.form-msg', form);
     const args = Object.fromEntries(new FormData(form));
-    msg.className = 'form-msg'; msg.textContent = 'Signing with ML-DSA…';
+    msg.className = 'form-msg';
+    msg.textContent = 'Signing with ML-DSA…';
     try {
       const r = await api(action, args);
-      const done = { send: 'Sent', stake: 'Staked', unstake: 'Unstaking', registerWebhost: 'Registered', addSite: 'Site added', requestFaucet: 'Requested' }[action];
+      const done = {
+        send: 'Sent',
+        stake: 'Staked',
+        unstake: 'Unstaking',
+        registerWebhost: 'Registered',
+        addSite: 'Site added',
+        requestFaucet: 'Requested',
+      }[action];
       msg.className = 'form-msg ok';
-      msg.textContent = r.id ? `${done}. Transaction ${r.id.slice(0, 10)}… will be in the next block.` : `${done}. If a faucet is online, test UMB arrives within a few blocks.`;
+      msg.textContent = r.id
+        ? `${done}. Transaction ${r.id.slice(0, 10)}… will be in the next block.`
+        : `${done}. If a faucet is online, test UMB arrives within a few blocks.`;
       form.reset();
     } catch (e) {
       msg.className = 'form-msg err';
@@ -255,28 +306,47 @@ $('#cover-intensity').addEventListener('change', async (e) => {
 
 async function renderIsp() {
   let v;
-  try { v = await api('ispView', { realPerHour: +$('#isp-real').value || 0, target: +$('#isp-target').value }); } catch (_) { return; }
+  try {
+    v = await api('ispView', { realPerHour: +$('#isp-real').value || 0, target: +$('#isp-target').value });
+  } catch (_) {
+    return;
+  }
   const pct = (x) => (x * 100).toFixed(x > 0.99 && x < 1 ? 1 : 0) + '%';
   $('#isp-hiding').textContent = v.exposedRealPerHour === 0 ? '100%' : pct(v.hiding);
   $('#isp-crowd').textContent = v.crowd === null ? 'not visible' : `${v.crowd.toFixed(1)} visits`;
   $('#isp-vpn').textContent = pct(v.measured.vpnShare);
-  $('#isp-used').textContent = v.measured.hoursOn ? `${((v.measured.bytesPerHour || 0) / 1e6).toFixed(0)} MB an hour` : 'cover traffic off';
+  $('#isp-used').textContent = v.measured.hoursOn
+    ? `${((v.measured.bytesPerHour || 0) / 1e6).toFixed(0)} MB an hour`
+    : 'cover traffic off';
   const st = $('#isp-need');
   st.className = 'vpn-state' + (v.hiding >= v.target ? ' on' : '');
-  if (v.exposedRealPerHour === 0) st.textContent = 'Your real visits are all inside the system VPN, so the ISP sees none of them as site visits. The only cost is about ' + v.vpnOverheadPercent.toFixed(0) + '% tunnel overhead.';
-  else st.textContent = `To keep ${pct(v.target)} of what your ISP sees as decoys you need about ${Math.ceil(v.decoysNeededPerHour)} decoy visits an hour: roughly ${(v.mbPerHourNeeded / 1000).toFixed(2)} GB an hour, ${v.gbPerDayNeeded.toFixed(0)} GB a day if left on all day (at a median page of ${v.pageMB.toFixed(1)} MB). ${v.hiding >= v.target ? 'You are there now.' : `Right now you're at ${pct(v.hiding)}.`} Turning on the system VPN lowers what's needed.`;
+  if (v.exposedRealPerHour === 0)
+    st.textContent =
+      'Your real visits are all inside the system VPN, so the ISP sees none of them as site visits. The only cost is about ' +
+      v.vpnOverheadPercent.toFixed(0) +
+      '% tunnel overhead.';
+  else
+    st.textContent = `To keep ${pct(v.target)} of what your ISP sees as decoys you need about ${Math.ceil(v.decoysNeededPerHour)} decoy visits an hour: roughly ${(v.mbPerHourNeeded / 1000).toFixed(2)} GB an hour, ${v.gbPerDayNeeded.toFixed(0)} GB a day if left on all day (at a median page of ${v.pageMB.toFixed(1)} MB). ${v.hiding >= v.target ? 'You are there now.' : `Right now you're at ${pct(v.hiding)}.`} Turning on the system VPN lowers what's needed.`;
 }
 
 $('#live-cover').addEventListener('change', async (e) => {
   await api('setLiveCover', { enabled: e.target.checked, intensity: $('#cover-intensity').value });
   renderIsp();
-  toast(e.target.checked ? 'Live cover traffic is on. This device now loads a listed site every 15–45 seconds.' : 'Live cover traffic is off.');
+  toast(
+    e.target.checked
+      ? 'Live cover traffic is on. This device now loads a listed site every 15–45 seconds.'
+      : 'Live cover traffic is off.',
+  );
 });
 
 function toast(text) {
   const t = $('#toast');
-  t.textContent = text; t.hidden = false;
-  clearTimeout(toast.h); toast.h = setTimeout(() => { t.hidden = true; }, 4200);
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toast.h);
+  toast.h = setTimeout(() => {
+    t.hidden = true;
+  }, 4200);
 }
 
 /* ================= reward split ================= */
@@ -286,47 +356,65 @@ function renderEarn(o) {
   $('#split-stake').style.width = v.stakingPercent + '%';
   $('#split-host').style.width = v.webhostPercent + '%';
   const r = o.params.blockReward;
-  $('#split-text').textContent = `Every block pays ${r} UMB from the reserve: ${+(r * v.stakingPercent / 100).toFixed(3)} UMB (${v.stakingPercent}%) to the validator who made it, and ${+(r * v.webhostPercent / 100).toFixed(3)} UMB (${v.webhostPercent}%) into the webhost pool. Each period of ${nf0.format(v.epochBlocks)} blocks, the pool is shared between webhosts by the customers they served: every customer whose wallet holds at least ${nf0.format(v.minBalance)} UMB counts once, split across the webhosts it used. Customers sign a receipt automatically when a tunnel closes. ${nf0.format(v.blocksLeft)} blocks left in this period.`;
+  $('#split-text').textContent =
+    `Every block pays ${r} UMB from the reserve: ${+((r * v.stakingPercent) / 100).toFixed(3)} UMB (${v.stakingPercent}%) to the validator who made it, and ${+((r * v.webhostPercent) / 100).toFixed(3)} UMB (${v.webhostPercent}%) into the webhost pool. Each period of ${nf0.format(v.epochBlocks)} blocks, the pool is shared between webhosts by the customers they served: every customer whose wallet holds at least ${nf0.format(v.minBalance)} UMB counts once, split across the webhosts it used. Customers sign a receipt automatically when a tunnel closes. ${nf0.format(v.blocksLeft)} blocks left in this period.`;
   $('#e-pool').textContent = v.pool === null ? 'full nodes only' : nf.format(v.pool) + ' UMB';
   $('#e-cust').textContent = v.customers === null ? '–' : nf0.format(v.customers);
-  $('#e-mine').textContent = o.founder.isWebhost ? `${nf0.format(v.myCustomers)}${v.pendingReceipts ? ` (+${v.pendingReceipts} to claim)` : ''}` : 'not a webhost';
+  $('#e-mine').textContent = o.founder.isWebhost
+    ? `${nf0.format(v.myCustomers)}${v.pendingReceipts ? ` (+${v.pendingReceipts} to claim)` : ''}`
+    : 'not a webhost';
   $('#e-last').textContent = v.earnings && v.earnings.last ? `${nf.format(v.earnings.last.amount)} UMB` : '–';
 }
 
 /* ================= system-wide VPN ================= */
 async function refreshVpn() {
-  try { renderVpn(await api('vpnStatus')); } catch (e) { renderVpn({ available: false, reason: e.message }); }
+  try {
+    renderVpn(await api('vpnStatus'));
+  } catch (e) {
+    renderVpn({ available: false, reason: e.message });
+  }
 }
 
 function renderVpn(v) {
   if (!v) return;
-  const st = $('#vpn-state'), on = $('#vpn-on'), hint = $('#vpn-hint'), inst = $('#vpn-install');
+  const st = $('#vpn-state'),
+    on = $('#vpn-on'),
+    hint = $('#vpn-hint'),
+    inst = $('#vpn-install');
   st.className = 'vpn-state';
   if (v.available === false) {
-    on.disabled = true; $('#vpn-kill').disabled = true; inst.hidden = true;
+    on.disabled = true;
+    $('#vpn-kill').disabled = true;
+    inst.hidden = true;
     st.textContent = 'Available on a live network';
-    hint.textContent = v.reason || 'The system VPN routes your traffic through real webhost servers, so it needs network mode.';
+    hint.textContent =
+      v.reason || 'The system VPN routes your traffic through real webhost servers, so it needs network mode.';
     return;
   }
   if (v.supported === false) {
-    on.disabled = true; $('#vpn-kill').disabled = true;
+    on.disabled = true;
+    $('#vpn-kill').disabled = true;
     st.textContent = 'Not available on this operating system yet';
     hint.textContent = 'The system-wide VPN works on Linux and macOS in this version. Chance tunnels still run.';
     return;
   }
-  on.disabled = false; $('#vpn-kill').disabled = !!v.enabled;
+  on.disabled = false;
+  $('#vpn-kill').disabled = !!v.enabled;
   on.checked = !!v.enabled;
   $('#vpn-kill').checked = !!v.killSwitch;
   const missing = v.probe && v.probe.helper === false;
   inst.hidden = !missing;
-  if (missing) hint.textContent = 'The VPN helper is not installed yet. It needs WireGuard tools (Ubuntu: sudo apt install wireguard-tools · macOS: brew install wireguard-tools), then your administrator password once.';
-  const text = {
-    off: 'Off. Your traffic goes out directly.',
-    waiting: 'On. Waiting for your node to meet a webhost…',
-    connected: `All traffic is going through ${v.via || 'a webhost'}${v.since ? ' since ' + new Date(v.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}.`,
-    blocked: 'Kill switch: internet is blocked until the next tunnel opens.',
-    error: `Problem: ${v.error || 'unknown'}`,
-  }[v.state] || 'Off.';
+  if (missing)
+    hint.textContent =
+      'The VPN helper is not installed yet. It needs WireGuard tools (Ubuntu: sudo apt install wireguard-tools · macOS: brew install wireguard-tools), then your administrator password once.';
+  const text =
+    {
+      off: 'Off. Your traffic goes out directly.',
+      waiting: 'On. Waiting for your node to meet a webhost…',
+      connected: `All traffic is going through ${v.via || 'a webhost'}${v.since ? ' since ' + new Date(v.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}.`,
+      blocked: 'Kill switch: internet is blocked until the next tunnel opens.',
+      error: `Problem: ${v.error || 'unknown'}`,
+    }[v.state] || 'Off.';
   st.textContent = text;
   if (v.state === 'connected') st.classList.add('on');
   if (v.state === 'error') st.classList.add('bad');
@@ -334,9 +422,12 @@ function renderVpn(v) {
 
 $('#vpn-on').addEventListener('change', async (e) => {
   const msg = $('#vpn-msg');
-  msg.className = 'form-msg'; msg.textContent = '';
+  msg.className = 'form-msg';
+  msg.textContent = '';
   try {
-    renderVpn(e.target.checked ? await api('vpnEnable', { killSwitch: $('#vpn-kill').checked }) : await api('vpnDisable'));
+    renderVpn(
+      e.target.checked ? await api('vpnEnable', { killSwitch: $('#vpn-kill').checked }) : await api('vpnDisable'),
+    );
     refreshVpn();
   } catch (err) {
     e.target.checked = false;
@@ -348,40 +439,74 @@ $('#vpn-on').addEventListener('change', async (e) => {
 
 $('#vpn-install').addEventListener('click', async () => {
   const msg = $('#vpn-msg');
-  msg.className = 'form-msg'; msg.textContent = 'Waiting for your administrator password…';
-  try { await api('vpnInstallHelper'); msg.className = 'form-msg ok'; msg.textContent = 'VPN helper installed. You can turn the system VPN on now.'; }
-  catch (err) { msg.className = 'form-msg err'; msg.textContent = err.message; }
+  msg.className = 'form-msg';
+  msg.textContent = 'Waiting for your administrator password…';
+  try {
+    await api('vpnInstallHelper');
+    msg.className = 'form-msg ok';
+    msg.textContent = 'VPN helper installed. You can turn the system VPN on now.';
+  } catch (err) {
+    msg.className = 'form-msg err';
+    msg.textContent = err.message;
+  }
   refreshVpn();
 });
 
 $('#unjail-btn').addEventListener('click', async () => {
-  try { const r = await api('unjail'); toast(`Unjail sent. Transaction ${r.id.slice(0, 10)}… will be in the next block.`); } catch (e) { toast(e.message); }
+  try {
+    const r = await api('unjail');
+    toast(`Unjail sent. Transaction ${r.id.slice(0, 10)}… will be in the next block.`);
+  } catch (e) {
+    toast(e.message);
+  }
 });
 
 /* ================= mesh tables ================= */
 function renderMesh() {
-  const m = S.mesh, o = S.overview;
+  const m = S.mesh,
+    o = S.overview;
   if (!o) return;
   if (o.network) {
-    const vals = new Set(o.validators.map((v) => v.address)), hosts = new Set(o.webhosts.map((w) => w.address));
-    $('#peer-count').textContent = `${o.network.peers.length} connected · your node ${short(o.network.nodeId, 12)} ${o.network.listening ? 'listening on port ' + o.network.port : 'connects out only'}`;
-    $('#t-peers').innerHTML = o.network.peers.length ? o.network.peers.map((p) => {
-      const role = [vals.has(p.wallet) && 'validator', hosts.has(p.wallet) && 'webhost'].filter(Boolean).join(', ') || (p.wallet ? 'wallet' : 'node');
-      return `<tr><td class="code">${esc(short(p.id, 12))}</td><td>${esc(p.host)}${p.port ? ':' + p.port : ''}</td><td class="num">${nf0.format(p.height || 0)}</td><td>${esc(role)}</td><td>${p.inbound ? 'inbound' : 'outbound'}</td></tr>`;
-    }).join('') : '<tr><td colspan="5" class="muted">No peers yet. Check the seeds in network.json and your internet connection.</td></tr>';
+    const vals = new Set(o.validators.map((v) => v.address)),
+      hosts = new Set(o.webhosts.map((w) => w.address));
+    $('#peer-count').textContent =
+      `${o.network.peers.length} connected · your node ${short(o.network.nodeId, 12)} ${o.network.listening ? 'listening on port ' + o.network.port : 'connects out only'}`;
+    $('#t-peers').innerHTML = o.network.peers.length
+      ? o.network.peers
+          .map((p) => {
+            const role =
+              [vals.has(p.wallet) && 'validator', hosts.has(p.wallet) && 'webhost'].filter(Boolean).join(', ') ||
+              (p.wallet ? 'wallet' : 'node');
+            return `<tr><td class="code">${esc(short(p.id, 12))}</td><td>${esc(p.host)}${p.port ? ':' + p.port : ''}</td><td class="num">${nf0.format(p.height || 0)}</td><td>${esc(role)}</td><td>${p.inbound ? 'inbound' : 'outbound'}</td></tr>`;
+          })
+          .join('')
+      : '<tr><td colspan="5" class="muted">No peers yet. Check the seeds in network.json and your internet connection.</td></tr>';
   }
   if (!m) return;
-  $('#t-hosts').innerHTML = m.hosts.map((h) => {
-    const you = h.address === o.founder.address;
-    return `<tr class="${you ? 'me' : ''}"><td>${esc(h.id)}${you ? '<span class="tag">you</span>' : ''}</td><td class="code">${esc(h.endpoint)}</td><td class="num">${h.peers}</td><td class="num">${h.encounters}</td></tr>`;
-  }).join('');
-  $('#t-clients').innerHTML = m.clients.map((c) => `<tr class="${c.local ? 'me' : ''}"><td>${c.id}${c.local ? '<span class="tag">you</span>' : ''}</td><td>${c.coverId}</td>
-    <td>${c.tunnel ? `<span class="tun-open">via ${c.tunnel.hostId}, ${Math.ceil(c.tunnel.remaining / 1000)} s</span>` : '<span class="tun-idle">waiting</span>'}</td><td class="num">${c.sessions}</td></tr>`).join('');
+  $('#t-hosts').innerHTML = m.hosts
+    .map((h) => {
+      const you = h.address === o.founder.address;
+      return `<tr class="${you ? 'me' : ''}"><td>${esc(h.id)}${you ? '<span class="tag">you</span>' : ''}</td><td class="code">${esc(h.endpoint)}</td><td class="num">${h.peers}</td><td class="num">${h.encounters}</td></tr>`;
+    })
+    .join('');
+  $('#t-clients').innerHTML = m.clients
+    .map(
+      (
+        c,
+      ) => `<tr class="${c.local ? 'me' : ''}"><td>${c.id}${c.local ? '<span class="tag">you</span>' : ''}</td><td>${c.coverId}</td>
+    <td>${c.tunnel ? `<span class="tun-open">via ${c.tunnel.hostId}, ${Math.ceil(c.tunnel.remaining / 1000)} s</span>` : '<span class="tun-idle">waiting</span>'}</td><td class="num">${c.sessions}</td></tr>`,
+    )
+    .join('');
   const sites = o.sites;
   $('#site-count').textContent = `${sites.length} sites`;
   if ($('#sites').dataset.n !== String(sites.length)) {
     $('#sites').dataset.n = sites.length;
-    $('#sites').innerHTML = sites.map((s) => `<li>${esc(s.url.replace(/^https?:\/\//, ''))}${s.addedBy !== 'genesis' ? `<small>block ${s.height}</small>` : ''}</li>`).join('');
+    $('#sites').innerHTML = sites
+      .map(
+        (s) =>
+          `<li>${esc(s.url.replace(/^https?:\/\//, ''))}${s.addedBy !== 'genesis' ? `<small>block ${s.height}</small>` : ''}</li>`,
+      )
+      .join('');
   }
 }
 
@@ -389,16 +514,19 @@ function renderMesh() {
 async function renderLedger(freshHeight) {
   const blocks = await api('blocks', { limit: 40 });
   const now = Date.now();
-  $('#l-meta').textContent = S.overview && S.overview.light
-    ? `Light wallet: ${nf0.format(S.overview.height)} headers verified · ${(S.overview.storage.bytes / 1024).toFixed(0)} KB stored`
-    : `${S.overview ? nf0.format(S.overview.height + 1) : ''} blocks · one every ${S.overview ? S.overview.blockMs / 1000 : 4} s · ${S.overview ? S.overview.mempool : 0} waiting · ${S.overview ? (S.overview.storage.bytes / 1048576).toFixed(1) : 0} MB database${S.overview && S.overview.storage.signaturesRemovedBelow ? ` · signatures removed below #${nf0.format(S.overview.storage.signaturesRemovedBelow)}` : ''}`;
-  $('#t-blocks').innerHTML = blocks.map((b) => {
-    const you = S.overview && b.proposer === S.overview.founder.address;
-    return `<tr data-h="${b.height}" class="${b.height === S.selectedBlock ? 'sel' : ''} ${b.height === freshHeight ? 'fresh' : ''} ${you ? 'me' : ''}">
+  $('#l-meta').textContent =
+    S.overview && S.overview.light
+      ? `Light wallet: ${nf0.format(S.overview.height)} headers verified · ${(S.overview.storage.bytes / 1024).toFixed(0)} KB stored`
+      : `${S.overview ? nf0.format(S.overview.height + 1) : ''} blocks · one every ${S.overview ? S.overview.blockMs / 1000 : 4} s · ${S.overview ? S.overview.mempool : 0} waiting · ${S.overview ? (S.overview.storage.bytes / 1048576).toFixed(1) : 0} MB database${S.overview && S.overview.storage.signaturesRemovedBelow ? ` · signatures removed below #${nf0.format(S.overview.storage.signaturesRemovedBelow)}` : ''}`;
+  $('#t-blocks').innerHTML = blocks
+    .map((b) => {
+      const you = S.overview && b.proposer === S.overview.founder.address;
+      return `<tr data-h="${b.height}" class="${b.height === S.selectedBlock ? 'sel' : ''} ${b.height === freshHeight ? 'fresh' : ''} ${you ? 'me' : ''}">
       <td class="num">${nf0.format(b.height)}</td><td class="code">${b.hash.slice(0, 16)}…</td>
       <td class="code">${b.proposer === 'genesis' ? 'genesis' : short(b.proposer, 12)}${you ? '<span class="tag">you</span>' : ''}</td>
       <td class="num">${b.txCount}</td><td class="num">${Math.max(0, Math.round((now - b.timestamp) / 1000))} s</td></tr>`;
-  }).join('');
+    })
+    .join('');
   $$('#t-blocks tr').forEach((tr) => tr.addEventListener('click', () => showBlock(+tr.dataset.h)));
   if (S.selectedBlock == null && blocks.length) showBlock(blocks[0].height);
 }
@@ -407,9 +535,14 @@ async function showBlock(h) {
   S.selectedBlock = h;
   $$('#t-blocks tr').forEach((tr) => tr.classList.toggle('sel', +tr.dataset.h === h));
   const b = await api('block', { height: h });
-  const txs = b.txs.length ? b.txs.map((t) => `<div class="tx"><b>${esc(t.type.replace('_', ' '))}</b>
+  const txs = b.txs.length
+    ? b.txs
+        .map(
+          (t) => `<div class="tx"><b>${esc(t.type.replace('_', ' '))}</b>
       <span class="muted">from ${esc(short(t.from, 14))}${t.to ? ' to ' + esc(short(t.to, 14)) : ''}</span>
-      <span>${t.amount ? nf.format(t.amount) + ' UMB · ' : ''}fee ${t.fee} · nonce ${t.nonce}${t.data && t.data.url ? ' · ' + esc(t.data.url) : ''}${t.data && t.data.endpoint ? ' · ' + esc(t.data.endpoint) : ''}</span></div>`).join('')
+      <span>${t.amount ? nf.format(t.amount) + ' UMB · ' : ''}fee ${t.fee} · nonce ${t.nonce}${t.data && t.data.url ? ' · ' + esc(t.data.url) : ''}${t.data && t.data.endpoint ? ' · ' + esc(t.data.endpoint) : ''}</span></div>`,
+        )
+        .join('')
     : '<p class="muted">No transactions in this block.</p>';
   $('#block-detail').innerHTML = `<h3>Block ${nf0.format(b.height)}</h3>
     <dl><dt>Hash</dt><dd>${b.hash}</dd><dt>Previous</dt><dd>${b.prevHash}</dd><dt>Proposer</dt><dd>${esc(b.proposer)}</dd>
@@ -422,9 +555,20 @@ async function showBlock(h) {
 function renderSecurity() {
   const c = S.status.crypto;
   $('#suite').innerHTML = [
-    ['Signatures', c.sig], ['Key exchange', c.kem], ['Hashing', c.hash], ['Encryption', c.aead], ['Key derivation', c.kdf], ['Library', c.provider === 'noble' ? '@noble/post-quantum, @noble/hashes' : c.provider],
-  ].map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join('');
-  if (!c.quantumSafe) { const w = $('#sec-warning'); w.hidden = false; w.textContent = 'Running with TEST classical crypto. This build is not quantum safe. Run npm install and restart.'; }
+    ['Signatures', c.sig],
+    ['Key exchange', c.kem],
+    ['Hashing', c.hash],
+    ['Encryption', c.aead],
+    ['Key derivation', c.kdf],
+    ['Library', c.provider === 'noble' ? '@noble/post-quantum, @noble/hashes' : c.provider],
+  ]
+    .map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`)
+    .join('');
+  if (!c.quantumSafe) {
+    const w = $('#sec-warning');
+    w.hidden = false;
+    w.textContent = 'Running with TEST classical crypto. This build is not quantum safe. Run npm install and restart.';
+  }
 }
 
 /* ================= orbit canvas ================= */
@@ -433,32 +577,47 @@ const orbit = { contacts: [], flare: 0, height: 0 };
 function startOrbit() {
   const cv = $('#orbit');
   const ctx = cv.getContext('2d');
-  let W = 0, H = 0, dpr = 1;
+  let W = 0,
+    H = 0,
+    dpr = 1;
   const resize = () => {
     dpr = window.devicePixelRatio || 1;
     const r = cv.getBoundingClientRect();
-    W = r.width; H = r.height;
-    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    W = r.width;
+    H = r.height;
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
   };
   new ResizeObserver(resize).observe(cv);
   resize();
   orbit.height = S.overview ? S.overview.height : 0;
 
-  const GOLD = '232,184,92', FLARE = '245,212,140', LILAC = '169,155,214';
+  const GOLD = '232,184,92',
+    FLARE = '245,212,140',
+    LILAC = '169,155,214';
 
   function frame(now) {
     requestAnimationFrame(frame);
     if (S.view !== 'overview' || !W) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
-    const cx = W / 2, cy = H / 2 - 10, size = Math.min(W, H);
-    const R0 = size * 0.1, R1 = size * 0.25, R2 = size * 0.4;
+    const cx = W / 2,
+      cy = H / 2 - 10,
+      size = Math.min(W, H);
+    const R0 = size * 0.1,
+      R1 = size * 0.25,
+      R2 = size * 0.4;
     const spin = reduceMotion ? 0 : now;
 
     // orbits
     ctx.setLineDash([2, 6]);
     ctx.lineWidth = 1;
-    for (const r of [R1, R2]) { ctx.strokeStyle = `rgba(${LILAC},0.16)`; ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke(); }
+    for (const r of [R1, R2]) {
+      ctx.strokeStyle = `rgba(${LILAC},0.16)`;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     ctx.setLineDash([]);
 
     // central eclipse: chain heartbeat
@@ -467,10 +626,17 @@ function startOrbit() {
     g.addColorStop(0, `rgba(${FLARE},${0.85 + f * 0.15})`);
     g.addColorStop(0.18, `rgba(${GOLD},${0.35 + f * 0.3})`);
     g.addColorStop(1, `rgba(${GOLD},0)`);
-    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, R0 * 2.4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R0 * 2.4, 0, Math.PI * 2);
+    ctx.fill();
     const d = ctx.createLinearGradient(cx - R0, cy - R0, cx + R0, cy + R0);
-    d.addColorStop(0, '#2e2852'); d.addColorStop(1, '#110f22');
-    ctx.fillStyle = d; ctx.beginPath(); ctx.arc(cx + R0 * 0.06, cy - R0 * 0.06, R0 * 0.93, 0, Math.PI * 2); ctx.fill();
+    d.addColorStop(0, '#2e2852');
+    d.addColorStop(1, '#110f22');
+    ctx.fillStyle = d;
+    ctx.beginPath();
+    ctx.arc(cx + R0 * 0.06, cy - R0 * 0.06, R0 * 0.93, 0, Math.PI * 2);
+    ctx.fill();
     ctx.fillStyle = 'rgba(236,230,245,0.92)';
     ctx.textAlign = 'center';
     ctx.font = `${Math.round(R0 * 0.36)}px "Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif`;
@@ -482,36 +648,57 @@ function startOrbit() {
     const m = S.mesh;
     if (!m) return;
     const pos = new Map();
-    m.hosts.forEach((h, i) => { const a = (i / m.hosts.length) * Math.PI * 2 - Math.PI / 2 + spin * 0.00002; pos.set(h.id, [cx + Math.cos(a) * R1, cy + Math.sin(a) * R1, a]); });
-    m.cover.forEach((n, i) => { const a = (i / m.cover.length) * Math.PI * 2 - Math.PI / 2 - spin * 0.000035; pos.set(n.id, [cx + Math.cos(a) * R2, cy + Math.sin(a) * R2, a]); });
-    m.clients.forEach((c) => { const p = pos.get(c.coverId); if (p) pos.set(c.id, [cx + Math.cos(p[2]) * (R2 + 22), cy + Math.sin(p[2]) * (R2 + 22), p[2]]); });
+    m.hosts.forEach((h, i) => {
+      const a = (i / m.hosts.length) * Math.PI * 2 - Math.PI / 2 + spin * 0.00002;
+      pos.set(h.id, [cx + Math.cos(a) * R1, cy + Math.sin(a) * R1, a]);
+    });
+    m.cover.forEach((n, i) => {
+      const a = (i / m.cover.length) * Math.PI * 2 - Math.PI / 2 - spin * 0.000035;
+      pos.set(n.id, [cx + Math.cos(a) * R2, cy + Math.sin(a) * R2, a]);
+    });
+    m.clients.forEach((c) => {
+      const p = pos.get(c.coverId);
+      if (p) pos.set(c.id, [cx + Math.cos(p[2]) * (R2 + 22), cy + Math.sin(p[2]) * (R2 + 22), p[2]]);
+    });
 
     // random contacts, fading
     orbit.contacts = orbit.contacts.filter((c) => now - c.born < 1100);
     ctx.lineWidth = 1;
     for (const c of orbit.contacts) {
-      const a = pos.get(c.a), b = pos.get(c.b);
+      const a = pos.get(c.a),
+        b = pos.get(c.b);
       if (!a || !b) continue;
       const k = 1 - (now - c.born) / 1100;
       ctx.strokeStyle = `rgba(${LILAC},${0.4 * k})`;
-      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(a[0], a[1]);
+      ctx.lineTo(b[0], b[1]);
+      ctx.stroke();
     }
 
     // tunnels: curved gold paths client -> host with a travelling frame
     for (const c of m.clients) {
       if (!c.tunnel) continue;
-      const a = pos.get(c.id), b = pos.get(c.tunnel.hostId);
+      const a = pos.get(c.id),
+        b = pos.get(c.tunnel.hostId);
       if (!a || !b) continue;
-      const qx = (a[0] + b[0]) / 2 * 0.6 + cx * 0.4, qy = (a[1] + b[1]) / 2 * 0.6 + cy * 0.4;
+      const qx = ((a[0] + b[0]) / 2) * 0.6 + cx * 0.4,
+        qy = ((a[1] + b[1]) / 2) * 0.6 + cy * 0.4;
       ctx.strokeStyle = `rgba(${FLARE},${c.local ? 0.95 : 0.55})`;
       ctx.lineWidth = c.local ? 2.2 : 1.4;
-      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.quadraticCurveTo(qx, qy, b[0], b[1]); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(a[0], a[1]);
+      ctx.quadraticCurveTo(qx, qy, b[0], b[1]);
+      ctx.stroke();
       if (!reduceMotion) {
         for (const off of [0, 0.5]) {
-          const t = ((now / 1400) + off + c.id.length * 0.13) % 1;
+          const t = (now / 1400 + off + c.id.length * 0.13) % 1;
           const x = (1 - t) ** 2 * a[0] + 2 * (1 - t) * t * qx + t * t * b[0];
           const y = (1 - t) ** 2 * a[1] + 2 * (1 - t) * t * qy + t * t * b[1];
-          ctx.fillStyle = `rgba(255,241,201,0.95)`; ctx.beginPath(); ctx.arc(x, y, 2.2, 0, Math.PI * 2); ctx.fill();
+          ctx.fillStyle = `rgba(255,241,201,0.95)`;
+          ctx.beginPath();
+          ctx.arc(x, y, 2.2, 0, Math.PI * 2);
+          ctx.fill();
         }
       }
     }
@@ -520,14 +707,18 @@ function startOrbit() {
     for (const n of m.cover) {
       const [x, y] = pos.get(n.id);
       ctx.fillStyle = `rgba(${LILAC},${n.local ? 1 : 0.75})`;
-      ctx.beginPath(); ctx.arc(x, y, n.local ? 4.5 : 3.2, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath();
+      ctx.arc(x, y, n.local ? 4.5 : 3.2, 0, Math.PI * 2);
+      ctx.fill();
     }
     for (const c of m.clients) {
       const p = pos.get(c.id);
       if (!p) continue;
       ctx.strokeStyle = c.tunnel ? `rgba(${FLARE},0.95)` : `rgba(${LILAC},0.45)`;
       ctx.lineWidth = 1.2;
-      ctx.beginPath(); ctx.arc(p[0], p[1], 3, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(p[0], p[1], 3, 0, Math.PI * 2);
+      ctx.stroke();
     }
 
     // webhosts
@@ -535,9 +726,16 @@ function startOrbit() {
     for (const h of m.hosts) {
       const [x, y] = pos.get(h.id);
       const glow = ctx.createRadialGradient(x, y, 0, x, y, 16);
-      glow.addColorStop(0, `rgba(${GOLD},0.55)`); glow.addColorStop(1, `rgba(${GOLD},0)`);
-      ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(x, y, 16, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = `rgb(${FLARE})`; ctx.beginPath(); ctx.arc(x, y, 5.5, 0, Math.PI * 2); ctx.fill();
+      glow.addColorStop(0, `rgba(${GOLD},0.55)`);
+      glow.addColorStop(1, `rgba(${GOLD},0)`);
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(x, y, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = `rgb(${FLARE})`;
+      ctx.beginPath();
+      ctx.arc(x, y, 5.5, 0, Math.PI * 2);
+      ctx.fill();
       ctx.fillStyle = 'rgba(236,230,245,0.75)';
       ctx.fillText(h.id, x, y + 24);
     }
@@ -546,8 +744,11 @@ function startOrbit() {
     const me = m.cover.find((n) => n.local);
     if (me) {
       const [x, y, a] = pos.get(me.id);
-      ctx.strokeStyle = 'rgba(236,230,245,0.9)'; ctx.lineWidth = 1.2;
-      ctx.beginPath(); ctx.arc(x, y, 9, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = 'rgba(236,230,245,0.9)';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(x, y, 9, 0, Math.PI * 2);
+      ctx.stroke();
       ctx.fillStyle = 'rgba(236,230,245,0.95)';
       ctx.font = 'italic 14px "Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif';
       ctx.fillText('you', cx + Math.cos(a) * (R2 + 46), cy + Math.sin(a) * (R2 + 46) + 4);

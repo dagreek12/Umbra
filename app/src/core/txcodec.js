@@ -11,69 +11,280 @@
  * null and travels as JSON, so no transaction can ever be altered by the encoding.
  *
  * Layout (big-endian):
- *   u8  version (2)      u8  type code         u8  flags (1 = to, 2 = pubKey, 4 = data)
+ *   u8  version (2)      u8  type code         u8  flags (1 = to, 2 = pubKey, 4 = data, 8 = amount,
+ *                                                         16 = no signature: removed from an old block;
+ *                                                         only accepted when reading stored or synced
+ *                                                         blocks, never on the relay;
+ *                                                         32 = batch outputs, binary: data is exactly
+ *                                                         {outputs: [[address, amount], ...]})
  *   20B from             [20B to]               f64 amount   f64 fee   f64 nonce   f64 timestamp
- *   [u16 len + pubKey]   [u32 len + data JSON]  u16 len + signature
+ *   [u16 len + pubKey]   [u32 len + data JSON | u16 n + n x (20B address + f64 amount)]   [u16 len + signature]
  * chainId is not sent: a link only ever carries one chain.
  */
-const TYPES = ['transfer', 'stake', 'unstake', 'register_webhost', 'register_site', 'evidence', 'unjail', 'service_claim'];
+const TYPES = [
+  'transfer',
+  'stake',
+  'unstake',
+  'register_webhost',
+  'register_site',
+  'evidence',
+  'unjail',
+  'service_claim',
+  'multi_transfer',
+];
 const CODE = Object.fromEntries(TYPES.map((t, i) => [t, i]));
-const KNOWN = new Set(['v', 'type', 'chainId', 'from', 'to', 'amount', 'fee', 'nonce', 'timestamp', 'data', 'pubKey', 'sig', 'id']);
+const KNOWN = new Set([
+  'v',
+  'type',
+  'chainId',
+  'from',
+  'to',
+  'amount',
+  'fee',
+  'nonce',
+  'timestamp',
+  'data',
+  'pubKey',
+  'sig',
+  'id',
+]);
 const ADDR = /^umb1[0-9a-f]{40}$/;
 
 const num = (x) => typeof x === 'number' && Number.isFinite(x);
+/** A batch payment's data in exactly the shape that has a binary form (28 bytes per recipient instead of ~60 as JSON). */
+function batchOutputs(tx) {
+  const d = tx.data;
+  if (tx.type !== 'multi_transfer' || !d || typeof d !== 'object' || Array.isArray(d)) return null;
+  const keys = Object.keys(d);
+  if (keys.length !== 1 || keys[0] !== 'outputs' || !Array.isArray(d.outputs) || d.outputs.length > 65535) return null;
+  for (const o of d.outputs)
+    if (
+      !Array.isArray(o) ||
+      o.length !== 2 ||
+      typeof o[0] !== 'string' ||
+      !ADDR.test(o[0]) ||
+      !num(o[1]) ||
+      Object.is(o[1], -0)
+    )
+      return null;
+  return d.outputs;
+}
+
+/*
+ * A transaction is encoded several times on its way through a node: for its size when a
+ * block is built or checked, for each peer that fetches it, and for the block store. The
+ * encoding is remembered per object together with the exact values it was made from
+ * (compared by identity; data by content); if anything in the object changed, the values
+ * differ and it is simply encoded again. The block store forgets the transactions it has
+ * written (forgetEncoded), so what is held is about one mempool's worth.
+ * The returned buffer is shared: callers copy from it and never modify it.
+ */
+const ENC = new WeakMap();
+function encodedHit(tx, c) {
+  if (
+    tx.sig !== c.sig ||
+    tx.from !== c.from ||
+    tx.to !== c.to ||
+    tx.type !== c.type ||
+    tx.v !== c.v ||
+    tx.pubKey !== c.pubKey ||
+    !Object.is(tx.amount, c.amount) ||
+    !Object.is(tx.fee, c.fee) ||
+    !Object.is(tx.nonce, c.nonce) ||
+    !Object.is(tx.timestamp, c.timestamp)
+  )
+    return false;
+  if ((tx.data !== undefined || c.dj !== undefined) && (tx.data === undefined || JSON.stringify(tx.data) !== c.dj))
+    return false;
+  let n = 0;
+  for (const k in tx) {
+    if (!KNOWN.has(k)) return false;
+    n++;
+  }
+  return n === c.n;
+}
+function remember(tx, b) {
+  let n = 0;
+  for (const k in tx) n++;
+  const { sig, from, to, type, v, pubKey, amount, fee, nonce, timestamp } = tx;
+  const dj = tx.data === undefined ? undefined : JSON.stringify(tx.data);
+  ENC.set(tx, { sig, from, to, type, v, pubKey, amount, fee, nonce, timestamp, dj, n, b });
+}
+/** Drop the remembered encodings of transactions that are done with (written to a block). */
+function forgetEncoded(txs) {
+  if (Array.isArray(txs)) for (const t of txs) if (t && typeof t === 'object') ENC.delete(t);
+}
 
 /** Encode a v2 transaction, or null when it can't be represented exactly. */
-function encodeTx(tx) {
-  if (!tx || tx.v !== 2 || !(tx.type in CODE) || !ADDR.test(tx.from) || typeof tx.sig !== 'string') return null;
+function encodeTx(tx, opts) {
+  if (tx && typeof tx === 'object' && typeof tx.sig === 'string') {
+    const c = ENC.get(tx);
+    if (c && encodedHit(tx, c)) return c.b;
+    const b = encodeTxFresh(tx, opts);
+    if (b) remember(tx, b);
+    return b;
+  }
+  return encodeTxFresh(tx, opts);
+}
+
+function encodeTxFresh(tx, { allowNoSig = false } = {}) {
+  const noSig = tx && tx.sig === undefined && allowNoSig;
+  if (!tx || tx.v !== 2 || !(tx.type in CODE) || !ADDR.test(tx.from) || (!noSig && typeof tx.sig !== 'string'))
+    return null;
   for (const k of Object.keys(tx)) if (!KNOWN.has(k)) return null;
   if (![tx.amount ?? 0, tx.fee, tx.nonce, tx.timestamp].every(num)) return null;
   if (tx.amount === undefined && tx.type === 'transfer') return null;
   if (tx.to !== undefined && !ADDR.test(tx.to)) return null;
   if (tx.pubKey !== undefined && typeof tx.pubKey !== 'string') return null;
-  const sig = Buffer.from(tx.sig, 'base64');
-  if (sig.toString('base64') !== tx.sig) return null;
+  const sig = noSig ? null : Buffer.from(tx.sig, 'base64');
+  if (sig && sig.toString('base64') !== tx.sig) return null;
   let pub = null;
-  if (tx.pubKey !== undefined) { pub = Buffer.from(tx.pubKey, 'base64'); if (pub.toString('base64') !== tx.pubKey) return null; }
-  const data = tx.data === undefined ? null : Buffer.from(JSON.stringify(tx.data), 'utf8');
+  if (tx.pubKey !== undefined) {
+    pub = Buffer.from(tx.pubKey, 'base64');
+    if (pub.toString('base64') !== tx.pubKey) return null;
+  }
+  const outs = batchOutputs(tx);
+  const data = tx.data === undefined || outs ? null : Buffer.from(JSON.stringify(tx.data), 'utf8');
   if (data && JSON.stringify(JSON.parse(data.toString('utf8'))) !== data.toString('utf8')) return null;
   const hasAmount = tx.amount !== undefined;
-  const flags = (tx.to !== undefined ? 1 : 0) | (pub ? 2 : 0) | (data ? 4 : 0) | (hasAmount ? 8 : 0);
-  const size = 3 + 20 + (flags & 1 ? 20 : 0) + 32 + (pub ? 2 + pub.length : 0) + (data ? 4 + data.length : 0) + 2 + sig.length;
+  const flags =
+    (tx.to !== undefined ? 1 : 0) |
+    (pub ? 2 : 0) |
+    (data ? 4 : 0) |
+    (hasAmount ? 8 : 0) |
+    (sig ? 0 : 16) |
+    (outs ? 32 : 0);
+  const size =
+    3 +
+    20 +
+    (flags & 1 ? 20 : 0) +
+    32 +
+    (pub ? 2 + pub.length : 0) +
+    (data ? 4 + data.length : 0) +
+    (outs ? 2 + 28 * outs.length : 0) +
+    (sig ? 2 + sig.length : 0);
   const b = Buffer.allocUnsafe(size);
   let o = 0;
-  b[o++] = 2; b[o++] = CODE[tx.type]; b[o++] = flags;
-  b.write(tx.from.slice(4), o, 'hex'); o += 20;
-  if (flags & 1) { b.write(tx.to.slice(4), o, 'hex'); o += 20; }
-  b.writeDoubleBE(hasAmount ? tx.amount : 0, o); o += 8;
-  b.writeDoubleBE(tx.fee, o); o += 8;
-  b.writeDoubleBE(tx.nonce, o); o += 8;
-  b.writeDoubleBE(tx.timestamp, o); o += 8;
-  if (pub) { b.writeUInt16BE(pub.length, o); o += 2; pub.copy(b, o); o += pub.length; }
-  if (data) { b.writeUInt32BE(data.length, o); o += 4; data.copy(b, o); o += data.length; }
-  b.writeUInt16BE(sig.length, o); o += 2; sig.copy(b, o); o += sig.length;
+  b[o++] = 2;
+  b[o++] = CODE[tx.type];
+  b[o++] = flags;
+  b.write(tx.from.slice(4), o, 'hex');
+  o += 20;
+  if (flags & 1) {
+    b.write(tx.to.slice(4), o, 'hex');
+    o += 20;
+  }
+  b.writeDoubleBE(hasAmount ? tx.amount : 0, o);
+  o += 8;
+  b.writeDoubleBE(tx.fee, o);
+  o += 8;
+  b.writeDoubleBE(tx.nonce, o);
+  o += 8;
+  b.writeDoubleBE(tx.timestamp, o);
+  o += 8;
+  if (pub) {
+    b.writeUInt16BE(pub.length, o);
+    o += 2;
+    pub.copy(b, o);
+    o += pub.length;
+  }
+  if (data) {
+    b.writeUInt32BE(data.length, o);
+    o += 4;
+    data.copy(b, o);
+    o += data.length;
+  }
+  if (outs) {
+    b.writeUInt16BE(outs.length, o);
+    o += 2;
+    for (const [addr, amount] of outs) {
+      b.write(addr.slice(4), o, 'hex');
+      o += 20;
+      b.writeDoubleBE(amount, o);
+      o += 8;
+    }
+  }
+  if (sig) {
+    b.writeUInt16BE(sig.length, o);
+    o += 2;
+    sig.copy(b, o);
+    o += sig.length;
+  }
   return b;
 }
 
 /** Decode one transaction for this chain. Throws on anything malformed. */
-function decodeTx(b, chainId) {
+function decodeTx(b, chainId, { allowNoSig = false } = {}) {
   let o = 0;
-  const need = (n) => { if (o + n > b.length) throw new Error('truncated transaction'); };
+  const need = (n) => {
+    if (o + n > b.length) throw new Error('truncated transaction');
+  };
   need(3);
-  const v = b[o++]; const code = b[o++]; const flags = b[o++];
-  if (v !== 2 || code >= TYPES.length || flags > 15) throw new Error('bad transaction encoding');
-  need(20); const from = 'umb1' + b.toString('hex', o, o + 20); o += 20;
+  const v = b[o++];
+  const code = b[o++];
+  const flags = b[o++];
+  if (v !== 2 || code >= TYPES.length || flags > 63 || (flags & 16 && !allowNoSig) || (flags & 4 && flags & 32))
+    throw new Error('bad transaction encoding');
+  need(20);
+  const from = 'umb1' + b.toString('hex', o, o + 20);
+  o += 20;
   let to;
-  if (flags & 1) { need(20); to = 'umb1' + b.toString('hex', o, o + 20); o += 20; }
+  if (flags & 1) {
+    need(20);
+    to = 'umb1' + b.toString('hex', o, o + 20);
+    o += 20;
+  }
   need(32);
-  const amount = b.readDoubleBE(o); o += 8; const fee = b.readDoubleBE(o); o += 8;
-  const nonce = b.readDoubleBE(o); o += 8; const timestamp = b.readDoubleBE(o); o += 8;
-  let pubKey; let data;
-  if (flags & 2) { need(2); const n = b.readUInt16BE(o); o += 2; need(n); pubKey = b.toString('base64', o, o + n); o += n; }
-  if (flags & 4) { need(4); const n = b.readUInt32BE(o); o += 4; need(n); data = JSON.parse(b.toString('utf8', o, o + n)); o += n; }
-  need(2); const n = b.readUInt16BE(o); o += 2; need(n); const sig = b.toString('base64', o, o + n); o += n;
+  const amount = b.readDoubleBE(o);
+  o += 8;
+  const fee = b.readDoubleBE(o);
+  o += 8;
+  const nonce = b.readDoubleBE(o);
+  o += 8;
+  const timestamp = b.readDoubleBE(o);
+  o += 8;
+  let pubKey;
+  let data;
+  if (flags & 2) {
+    need(2);
+    const n = b.readUInt16BE(o);
+    o += 2;
+    need(n);
+    pubKey = b.toString('base64', o, o + n);
+    o += n;
+  }
+  if (flags & 4) {
+    need(4);
+    const n = b.readUInt32BE(o);
+    o += 4;
+    need(n);
+    data = JSON.parse(b.toString('utf8', o, o + n));
+    o += n;
+  }
+  if (flags & 32) {
+    need(2);
+    const n = b.readUInt16BE(o);
+    o += 2;
+    need(28 * n);
+    const outputs = new Array(n);
+    for (let i = 0; i < n; i++) {
+      outputs[i] = ['umb1' + b.toString('hex', o, o + 20), b.readDoubleBE(o + 20)];
+      o += 28;
+    }
+    data = { outputs };
+  }
+  let sig;
+  if (!(flags & 16)) {
+    need(2);
+    const n = b.readUInt16BE(o);
+    o += 2;
+    need(n);
+    sig = b.toString('base64', o, o + n);
+    o += n;
+  }
   if (o !== b.length) throw new Error('trailing bytes in transaction');
-  const tx = { type: TYPES[code], v: 2, chainId, from, nonce, fee, timestamp, sig };
+  const tx = { type: TYPES[code], v: 2, chainId, from, nonce, fee, timestamp };
+  if (sig !== undefined) tx.sig = sig;
   if (to !== undefined) tx.to = to;
   if (flags & 8) tx.amount = amount;
   if (pubKey !== undefined) tx.pubKey = pubKey;
@@ -87,7 +298,12 @@ function encodeBatch(bufs) {
   const b = Buffer.allocUnsafe(total);
   b.writeUInt32BE(bufs.length, 0);
   let o = 4;
-  for (const x of bufs) { b.writeUInt32BE(x.length, o); o += 4; x.copy(b, o); o += x.length; }
+  for (const x of bufs) {
+    b.writeUInt32BE(x.length, o);
+    o += 4;
+    x.copy(b, o);
+    o += x.length;
+  }
   return b;
 }
 function decodeBatch(b, max = 20_000) {
@@ -98,12 +314,14 @@ function decodeBatch(b, max = 20_000) {
   let o = 4;
   for (let i = 0; i < n; i++) {
     if (o + 4 > b.length) throw new Error('truncated batch');
-    const len = b.readUInt32BE(o); o += 4;
+    const len = b.readUInt32BE(o);
+    o += 4;
     if (o + len > b.length) throw new Error('truncated batch');
-    out.push(b.subarray(o, o + len)); o += len;
+    out.push(b.subarray(o, o + len));
+    o += len;
   }
   if (o !== b.length) throw new Error('trailing bytes in batch');
   return out;
 }
 
-module.exports = { encodeTx, decodeTx, encodeBatch, decodeBatch };
+module.exports = { encodeTx, decodeTx, encodeBatch, decodeBatch, forgetEncoded };

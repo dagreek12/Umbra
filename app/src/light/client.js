@@ -28,12 +28,31 @@ class LightClient {
     } else {
       const g = new Chain(genesis);
       const vals = g.state.validators().map(([a, s]) => [a, s, g.state.pubkeys.get(a)]);
-      this.trusted = { height: 0, hash: genesis.hash, stateRoot: g.state.root(), valList: vals, timestamp: genesis.timestamp };
-      this.headers = [{ height: 0, hash: genesis.hash, timestamp: genesis.timestamp, proposer: 'genesis', txCount: 0, stateRoot: this.trusted.stateRoot, round: 0, commitSigs: 0 }];
+      this.trusted = {
+        height: 0,
+        hash: genesis.hash,
+        stateRoot: g.state.root(),
+        valList: vals,
+        timestamp: genesis.timestamp,
+      };
+      this.headers = [
+        {
+          height: 0,
+          hash: genesis.hash,
+          timestamp: genesis.timestamp,
+          proposer: 'genesis',
+          txCount: 0,
+          stateRoot: this.trusted.stateRoot,
+          round: 0,
+          commitSigs: 0,
+        },
+      ];
     }
   }
 
-  get height() { return this.trusted.height; }
+  get height() {
+    return this.trusted.height;
+  }
 
   /** item = {header, sig, commit, vals?} - header is the block without txs. Throws if invalid. */
   apply(item) {
@@ -44,7 +63,8 @@ class LightClient {
     const hash = blockHash({ ...h, txs: [] });
     if (hash !== item.hash) throw new Error('header hash mismatch');
     const pub = C.fromHex(h.proposerPub);
-    if (C.addressFromPub(pub) !== h.proposer || !C.provider().dsa.verify(pub, C.fromHex(hash), C.fromHex(item.sig))) throw new Error('bad proposer signature');
+    if (C.addressFromPub(pub) !== h.proposer || !C.provider().dsa.verify(pub, C.fromHex(hash), C.fromHex(item.sig)))
+      throw new Error('bad proposer signature');
     const vs = valSetFromList(t.valList);
     if (!vs.stakes.has(h.proposer)) throw new Error('proposer is not a validator');
     checkCommit(vs, this.chainId, h.height, hash, item.commit);
@@ -54,11 +74,25 @@ class LightClient {
       next = item.vals;
     } else if (valHashOf(t.valList) !== h.valHash) throw new Error('validator set changed but was not provided');
     this.trusted = { height: h.height, hash, stateRoot: h.stateRoot, valList: next, timestamp: h.timestamp };
-    this.headers.push({ height: h.height, hash, prevHash: h.prevHash, timestamp: h.timestamp, proposer: h.proposer, txCount: h.txCount, stateRoot: h.stateRoot, round: h.round, commitSigs: item.commit.sigs.length, txRoot: h.txRoot });
+    this.headers.push({
+      height: h.height,
+      hash,
+      prevHash: h.prevHash,
+      timestamp: h.timestamp,
+      proposer: h.proposer,
+      txCount: h.txCount,
+      stateRoot: h.stateRoot,
+      round: h.round,
+      commitSigs: item.commit.sigs.length,
+      txRoot: h.txRoot,
+    });
     if (this.headers.length > KEEP) this.headers.splice(0, this.headers.length - KEEP);
   }
 
-  rootAt(height) { const x = this.headers.find((hh) => hh.height === height); return x ? x.stateRoot : null; }
+  rootAt(height) {
+    const x = this.headers.find((hh) => hh.height === height);
+    return x ? x.stateRoot : null;
+  }
 
   /** Verify a proof bundle {height, items:[{key, value, proof} | {key, absent:true}]}. Returns Map key->value (absent = null). */
   verifyProofs(bundle) {
@@ -66,14 +100,19 @@ class LightClient {
     if (!root) throw new Error('no trusted header at that height');
     const out = new Map();
     for (const it of bundle.items || []) {
-      if (it.absent) { out.set(it.key, null); continue; } // absence is not proven; treated as "nothing yet"
+      if (it.absent) {
+        out.set(it.key, null);
+        continue;
+      } // absence is not proven; treated as "nothing yet"
       if (!verifyStateProof(root, it)) throw new Error(`proof for ${it.key} is invalid`);
       out.set(it.key, it.value);
     }
     return out;
   }
 
-  save() { return { genesisHash: this.genesis.hash, trusted: this.trusted, headers: this.headers.slice(-KEEP) }; }
+  save() {
+    return { genesisHash: this.genesis.hash, trusted: this.trusted, headers: this.headers.slice(-KEEP) };
+  }
 }
 
 module.exports = { LightClient };

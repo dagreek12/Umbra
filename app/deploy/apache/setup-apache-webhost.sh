@@ -50,6 +50,21 @@ systemctl reload apache2
 certbot --apache --non-interactive --agree-tos -m "$EMAIL" -d "$DOMAIN" --redirect
 
 command -v ufw >/dev/null && { ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; } || true
+# Post-quantum TLS: X25519MLKEM768 is the key exchange current browsers offer first. With
+# Apache's OpenSSL 3.5 or newer the outer HTTPS layer then uses it as well (Umbra links are
+# already post-quantum inside). Older OpenSSL: Apache keeps the classic exchange.
+if openssl version | awk '{split($2,v,"."); exit !((v[1]>3)||(v[1]==3&&v[2]>=5))}'; then
+  cat > /etc/apache2/conf-available/umbra-pq-tls.conf <<'CONF'
+<IfModule mod_ssl.c>
+    SSLOpenSSLConfCmd Groups X25519MLKEM768:X25519:secp256r1:secp384r1
+</IfModule>
+CONF
+  a2enconf -q umbra-pq-tls >/dev/null
+  if apache2ctl configtest >/dev/null 2>&1; then systemctl reload apache2; echo "Post-quantum TLS on (X25519MLKEM768 first)."
+  else a2disconf -q umbra-pq-tls >/dev/null; echo "Apache's TLS library refused X25519MLKEM768; kept the classic key exchange."; fi
+else
+  echo "OpenSSL $(openssl version | awk '{print $2}') has no ML-KEM; HTTPS uses the classic key exchange (Umbra's own layer is post-quantum regardless)."
+fi
 
 cat <<DONE
 

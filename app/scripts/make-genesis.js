@@ -49,29 +49,43 @@ const { args, die } = require('./lib/cli');
     if (seen.has(pub.address)) die(`validator ${pub.address} listed twice`);
     seen.add(pub.address);
     return {
-      address: pub.address, pubKey: pub.pubKey,
+      address: pub.address,
+      pubKey: pub.pubKey,
       stake: v.stakeUmb ? Math.round(v.stakeUmb * DECIMALS) : undefined,
       webhost: v.webhost ? { endpoint: String(v.webhost), kemPub: pub.kemPub } : undefined,
     };
   });
   const given = bootstrap.filter((b) => b.stake);
   if (given.length && given.length !== bootstrap.length) die('give stakeUmb for every validator or for none');
-  if (given.length && given.reduce((t, b) => t + b.stake, 0) !== PARAMS.BOOTSTRAP_TOTAL) die('validator stakes must total exactly 40,000,000 UMB');
+  if (given.length && given.reduce((t, b) => t + b.stake, 0) !== PARAMS.BOOTSTRAP_TOTAL)
+    die('validator stakes must total exactly 40,000,000 UMB');
   const genesis = Chain.buildGenesis({
     chainId: cfg.chainId,
     timestamp: cfg.startTime ? Date.parse(cfg.startTime) : Date.now(),
-    founder: founder.address, founderPubKey: founder.pubKey,
-    bootstrap, sites: cfg.sites || DEFAULT_SITES,
+    founder: founder.address,
+    founderPubKey: founder.pubKey,
+    bootstrap,
+    sites: cfg.sites || DEFAULT_SITES,
     params: cfg.params || undefined,
-    founderLock: cfg.founderLock ? { amount: Math.round(cfg.founderLock.amountUmb * DECIMALS), endHeight: Math.round(cfg.founderLock.vestingBlocks) } : undefined,
+    founderLock: cfg.founderLock
+      ? {
+          amount: Math.round(cfg.founderLock.amountUmb * DECIMALS),
+          endHeight: Math.round(cfg.founderLock.vestingBlocks),
+        }
+      : undefined,
   });
   new Chain(genesis); // full validation
   fs.writeFileSync(a.out, JSON.stringify(genesis, null, 2));
   console.log(`Wrote ${a.out}`);
   console.log(`chainId:      ${genesis.chainId}`);
   console.log(`founder:      ${genesis.founder}  (100,000,000 UMB)`);
-  console.log(`validators:   ${genesis.bootstrap.length}  (${genesis.bootstrap.map((b) => (b.stake / DECIMALS).toLocaleString('en-US')).join(', ')} UMB)`);
-  if (genesis.founderLock) console.log(`founder lock: ${(genesis.founderLock.amount / DECIMALS).toLocaleString('en-US')} UMB vesting linearly over ${genesis.founderLock.endHeight.toLocaleString('en-US')} blocks`);
+  console.log(
+    `validators:   ${genesis.bootstrap.length}  (${genesis.bootstrap.map((b) => (b.stake / DECIMALS).toLocaleString('en-US')).join(', ')} UMB)`,
+  );
+  if (genesis.founderLock)
+    console.log(
+      `founder lock: ${(genesis.founderLock.amount / DECIMALS).toLocaleString('en-US')} UMB vesting linearly over ${genesis.founderLock.endHeight.toLocaleString('en-US')} blocks`,
+    );
   console.log(`genesis hash: ${genesis.hash}`);
   console.log('\nEvery operator must see this same hash before starting their node.');
 })().catch((e) => die(e.message));

@@ -10,7 +10,7 @@ This is the app your users download. It differs from your founder app in three w
 
 The only file that makes this the customer app is `edition.json` (`{"edition": "customer"}`). Everything else is the same code as the founder app. The customer app keeps its data in a separate folder (`umbra-wallet`), so both apps can be installed on the same computer without clashing.
 
-**Why a preview network?** Computers can't talk to each other on Umbra until the peer-to-peer layer is built. Until then, each customer runs the whole network locally: the chain, staking, webhosts and real post-quantum tunnels, using test coins. The founder allocation on each preview network belongs to a throwaway local faucet key, so your real 100M is never involved.
+**Why a preview network?** It lets anyone try everything before your public network is up: staking, running a webhost and real post-quantum tunnels, all on their own computer with test coins and nothing to set up. The founder allocation on each preview network belongs to a throwaway local faucet key, so your real 100M is never involved. Ship `network.json` (below) and the same app joins your real network instead.
 
 ## Switching customers to the real network
 
@@ -32,6 +32,10 @@ On Linux (.deb) and macOS, the Mesh page has the **System-wide VPN** switch. The
 
 Existing preview wallets aren't affected. Network data is kept in its own folder.
 
+## Cover traffic
+
+The Mesh page's **Live cover** switch makes the app load real decoy websites in the background, so a user's own browsing blends in. The intensity runs from **Low** (about 30 visits an hour) through Medium and High to **Spam** (about 1,800 an hour, meant for webhosts, which also meet more random contacts and send more decoy messages on their links). The website's cover meter shows how much of the network's traffic is cover and whether the network as a whole is covered.
+
 ## Command-line wallet
 
 Users without a desktop, such as on servers or over SSH, can use the wallet from a terminal inside this folder:
@@ -41,6 +45,7 @@ node scripts/wallet.js create              # new wallet
 node scripts/wallet.js balance
 node scripts/wallet.js faucet              # test networks only
 node scripts/wallet.js send umb1… 25
+node scripts/wallet.js send-many payroll.csv  # 2-500 "address,amount" lines, one transaction
 node scripts/wallet.js stake 100000
 node scripts/wallet.js vpn on --kill-switch   # system VPN until Ctrl+C (Linux/macOS, helper installed)
 ```
@@ -55,7 +60,7 @@ Customers sign a receipt automatically each time a tunnel closes. Webhosts are p
 
 ```bash
 npm install
-npm test     # 13 checks, including the customer edition
+npm test     # 23 checks, including the customer edition
 npm start
 ```
 

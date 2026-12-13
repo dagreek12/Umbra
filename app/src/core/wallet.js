@@ -33,7 +33,9 @@ class Keystore {
     this.file = path.join(dir, 'founder.keystore.json');
   }
 
-  exists() { return fs.existsSync(this.file); }
+  exists() {
+    return fs.existsSync(this.file);
+  }
 
   publicInfo() {
     if (!this.exists()) return null;
@@ -43,7 +45,8 @@ class Keystore {
 
   create(password) {
     if (this.exists()) throw new Error('keystore already exists');
-    if (typeof password !== 'string' || password.length < 10) throw new Error('passphrase must be at least 10 characters');
+    if (typeof password !== 'string' || password.length < 10)
+      throw new Error('passphrase must be at least 10 characters');
     const kp = newKeypair();
     const kem = C.provider().kem.keygen(); // used if the owner runs a webhost
     kp.kemPublicKey = kem.publicKey;
@@ -70,8 +73,16 @@ class Keystore {
     try {
       sk = C.decryptWithPassword(password, j.crypto);
       kemSk = C.decryptWithPassword(password, j.kemCrypto);
-    } catch (_) { throw new Error('wrong passphrase'); }
-    return { address: j.address, publicKey: C.fromHex(j.publicKey), secretKey: sk, kemPublicKey: C.fromHex(j.kemPublicKey), kemSecretKey: kemSk };
+    } catch (_) {
+      throw new Error('wrong passphrase');
+    }
+    return {
+      address: j.address,
+      publicKey: C.fromHex(j.publicKey),
+      secretKey: sk,
+      kemPublicKey: C.fromHex(j.kemPublicKey),
+      kemSecretKey: kemSk,
+    };
   }
 }
 

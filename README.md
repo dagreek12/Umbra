@@ -1,62 +1,132 @@
 # Umbra
 
-A privacy network that hides browsing in decoy traffic and opens VPN tunnels only when nodes meet by chance. It is a proof-of-stake blockchain secured with the NIST post-quantum standards ML-DSA-65 and ML-KEM-768.
+**A privacy network that hides your browsing in a crowd of decoys, on a post-quantum proof-of-stake blockchain.**
 
-## What's in this repository
+[![tests](https://github.com/dagreek12/umbra/actions/workflows/test.yml/badge.svg)](https://github.com/dagreek12/umbra/actions/workflows/test.yml)
 
-| Folder | What it is |
+Umbra mixes three things:
+
+- **Cover traffic.** Nodes visit ordinary websites from an on-chain list, the way a browser does, so your real visits are one among many.
+- **Chance tunnels.** Your node meets webhosts at random. When it does, a VPN tunnel can open through that webhost. The tunnel rides inside an ordinary HTTPS connection to the webhost's real website, behind Apache2.
+- **A blockchain that pays for it.** Validators secure the chain and webhosts are paid by the customers they carry. Every signature, key exchange and link uses the NIST post-quantum standards.
+
+```mermaid
+flowchart LR
+  subgraph device["Your computer"]
+    app["Umbra app or CLI wallet<br/>(light client)"]
+  end
+  sites[("Websites on the<br/>on-chain list")]
+  subgraph webhost["Webhost server"]
+    apache["Apache2<br/>real website on 443"] --> node1["Umbra node"]
+  end
+  vals["Validators<br/>BFT proof of stake"]
+  net(("Internet"))
+  app -. "decoy visits" .-> sites
+  app == "HTTPS to the website<br/>(ML-KEM + ML-DSA inside,<br/>padded, with chaff)" ==> apache
+  node1 -- "your traffic leaves here<br/>(WireGuard)" --> net
+  node1 --- vals
+```
+
+To your internet provider, a tunnel is a visit to a website: the same port and the same TLS, with traffic padded to fixed sizes and kept busy with chaff. Decoy visits are real page loads.
+
+## Performance
+
+These numbers were measured with real ML-DSA-65 signatures. Each transaction entered the network the way a wallet's would. Everything ran on one 2-core test machine (Intel Xeon, 2.1 GHz), load generator included.
+
+| | Result |
 |---|---|
-| `app/` | All the code: chain, consensus, P2P network, light client, VPN, the Electron app, the headless node (`scripts/node.js`), the command-line wallet (`scripts/wallet.js`), deploy files and tests. Also the launch guides `LAUNCH.md` and `MAINNET.md`. |
-| `editions/customer/` | The few files that turn `app/` into the customer desktop app. |
-| `editions/wallet-cli/` | The few files that make the standalone command-line wallet. |
-| `website/` | The website: front page with the live traffic map and explorer, and the setup guide. |
-| `scripts/build.sh` | Assembles the three download packages into `dist/` and their zips into `website/downloads/`. |
+| One validator, default network (32 MB blocks, one every 4 s) | **2,477 transactions/s**, every block full |
+| One validator, 96 MB test network | **about 3,700 transactions/s**, limited by the 2-core machine |
+| Batch payments, 100 recipients each | **12,500 payments/s** |
+| CPU per transaction per validator | **0.31 ms** (was 1.32 ms) |
+| Bytes each validator receives per payment | 4,800 single, **107** in a batch |
 
-The code lives once, in `app/`; the editions only add their own `package.json`, README and a marker file.
+Where the time goes per transaction: about 170 µs to check its ML-DSA signature, spread over worker threads on every core, and about 100 µs on the main thread for networking, mempool, block building and storage. On a validator with its own cores, the 4-second block size is what limits throughput. That limit is a genesis setting.
 
-## Run it
+Reproduce:
 
-Needs Node.js 22 or newer; use **Node.js 24** for validators and webhosts, where ML-DSA and ML-KEM are built in and about 15× faster to verify.
+```bash
+cd app
+node tools/loadtest.js --validators 1 --senders 1000 --per 60 --rate 3000 --verbose
+node tools/loadtest.js --validators 1 --senders 2000 --per 40 --rate 4000 --block-mb 96 --block-txs 40000
+node tools/loadtest.js --validators 1 --senders 1000 --per 6 --batch 100 --rate 500 --block-mb 96 --block-txs 50000
+```
+
+How it got there is described in [app/README.md](app/README.md#performance-design).
+
+## Quick start
+
+Umbra needs Node.js 22 or newer. Use **Node.js 24** for validators and webhosts: its OpenSSL 3.5 has ML-DSA and ML-KEM built in, about 15 times faster than the JavaScript fallback.
 
 ```bash
 cd app
 npm install
-npm start                 # desktop app (founder edition)
-node scripts/node.js      # headless validator or webhost; see LAUNCH.md
-node scripts/wallet.js    # command-line wallet
+npm start                 # the desktop app (a local preview network until you join a real one)
+node scripts/wallet.js    # command-line wallet: balance, send, send-many, stake, vpn on, ...
+node scripts/node.js      # headless validator or webhost (see app/LAUNCH.md)
 ```
 
-On Linux, after `npm install`, the desktop app needs `sudo chown root:root node_modules/electron/dist/chrome-sandbox && sudo chmod 4755 node_modules/electron/dist/chrome-sandbox`.
+On Linux the desktop app also needs, once: `sudo chown root:root node_modules/electron/dist/chrome-sandbox && sudo chmod 4755 node_modules/electron/dist/chrome-sandbox`.
 
-## Test it
+## Run a validator or a webhost
+
+[app/LAUNCH.md](app/LAUNCH.md) walks through servers, keys, the genesis ceremony, Apache2 webhosts, the system-wide VPN and the public API. [app/MAINNET.md](app/MAINNET.md) is the mainnet checklist. The flags you'll reach for most:
+
+| Flag | What it does |
+|---|---|
+| `--verify-threads <n>` | Worker threads that check signatures (default: cores − 1) |
+| `--cover off\|low\|medium\|high\|spam` | This node's cover traffic. `spam` is for webhosts adding a lot: about 1,800 decoy visits an hour, plus four times the random contacts and chaff. |
+| `--keep-signatures <n>` | Keep transaction signatures for the newest n blocks (default 2,000); older blocks keep their commits |
+| `--archive` | Never remove signatures (for explorers and audits) |
+| `--ws-listen`, `--ws-path`, `--public-url` | The disguised HTTPS entrance behind Apache2 (`deploy/apache/setup-apache-webhost.sh` prints these) |
+| `--vpn-server <udp port>` | Offer the system-wide VPN as a webhost |
+| `--region <CC>` | Country shown on the website's traffic map |
+
+## Security
+
+| Purpose | Algorithm |
+|---|---|
+| Transaction, block, vote and handshake signatures | ML-DSA-65 (FIPS 204) |
+| Key exchange for peer links and tunnels | ML-KEM-768 (FIPS 203) |
+| Outer HTTPS layer (client side, and Apache2 where its OpenSSL allows) | X25519MLKEM768 hybrid |
+| Link and tunnel encryption | AES-256-GCM with per-direction counters |
+| Hashes, addresses, Merkle and state roots | SHA3-256 |
+| Keystores | scrypt + AES-256-GCM |
+
+Consensus is Tendermint-style BFT: a block is final once validators holding more than two thirds of the stake have signed it. Each block's commit is checked before any of its transactions run. Old blocks may drop their transactions' signatures and are then accepted on the strength of that commit. Every signature that decides validity uses OpenSSL's ML-DSA, not a homemade implementation.
+
+What Umbra does not hide: that you run Umbra, your total traffic volume and timing, DNS lookups made outside the tunnel, and anything you reveal by signing in to a site. A Node.js TLS hello also can't match a browser's byte for byte. Have the protocol independently audited before anyone holds real value on it.
+
+## Repository layout
+
+| Folder | What it is |
+|---|---|
+| [`app/`](app) | All the code: chain, consensus, P2P network, storage, light client, VPN, the Electron app, the headless node, the CLI wallet, deploy files, tests and tools. [Code guide](app/README.md). |
+| [`editions/customer/`](editions/customer) | The few files that turn `app/` into the customer desktop app. |
+| [`editions/wallet-cli/`](editions/wallet-cli) | The few files that make the standalone command-line wallet. |
+| [`website/`](website) | The website: live traffic map, cover meter, explorer and setup guide. |
+| [`scripts/build.sh`](scripts/build.sh) | Assembles the three download packages and their zips. |
+
+## Tests
 
 ```bash
 cd app
-node scripts/selftest.js      # chain, consensus, wallet, VPN helper
-node scripts/nettest.js       # 4 validators, light wallet, WebSocket entrance, VPN relay
-node scripts/vpntest.js       # CLI wallet VPN through Apache2-style HTTPS webhosts
-node scripts/traffictest.js   # traffic reports behind the website map
+node scripts/selftest.js      # 23 checks: chain, storage, pruning, batch payments, state layers, wallet, VPN helper
+node scripts/nettest.js       # 18 checks: 4 validators, sync, light wallet, link shaping, VPN relay, slashing, API
+node scripts/vpntest.js       #  8 checks: CLI wallet VPN through Apache2-style HTTPS webhosts
+node scripts/traffictest.js   # traffic and cover reports behind the website
 ```
 
-Set `UMBRA_TEST_CRYPTO=1` to run them with fast stand-in crypto during development. They run with the real post-quantum crypto on every push (`.github/workflows/test.yml`).
+`UMBRA_TEST_CRYPTO=1` swaps in fast stand-in crypto while developing. CI runs every suite with the real post-quantum crypto on Node 22 and 24 on each push. The code is formatted with Prettier (`app/.prettierrc.json`).
 
-## Build the downloads
+## Build the downloads and release
 
 ```bash
-bash scripts/build.sh
+bash scripts/build.sh                      # website/downloads/: umbra-app.zip, umbra-wallet.zip, umbra-node.zip, SHA256SUMS.txt
+git tag v0.1.0 && git push origin v0.1.0   # GitHub builds macOS, Windows and Linux installers
 ```
 
-This writes `umbra-app.zip`, `umbra-wallet.zip`, `umbra-node.zip` and `SHA256SUMS.txt` to `website/downloads/`. The zips are build output and are not committed.
-
-## Release installers
-
-Push a version tag and GitHub builds the macOS, Windows and Linux installers and attaches them to a release (`.github/workflows/release.yml`):
-
-```bash
-git tag v0.1.0 && git push origin v0.1.0
-```
-
-They're unsigned until you add code-signing certificates. Before the first release, replace `CHANGE-ME@example.com` in `editions/customer/package.json` with your contact address.
+The installers are unsigned until you add code-signing certificates. Before the first release, replace `CHANGE-ME@example.com` in `editions/customer/package.json`.
 
 ## Never commit
 

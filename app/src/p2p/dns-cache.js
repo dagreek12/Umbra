@@ -15,7 +15,10 @@ const cache = new Map(); // hostname -> address
 const MAX = 1000;
 
 function lookup(hostname, options, cb) {
-  if (typeof options === 'function') { cb = options; options = {}; }
+  if (typeof options === 'function') {
+    cb = options;
+    options = {};
+  }
   const all = !!(options && typeof options === 'object' && options.all);
   const reply = (err, address) => (all ? cb(err, err ? undefined : [{ address, family: 4 }]) : cb(err, address, 4));
   if (net.isIPv4(hostname)) return process.nextTick(reply, null, hostname);
@@ -37,7 +40,13 @@ const resolve4 = (host) => new Promise((resolve, reject) => lookup(host, {}, (e,
 /** Host part of "host:port", "wss://host/path" or a bare host. */
 function hostOf(addr) {
   if (typeof addr !== 'string' || !addr) return null;
-  if (/^wss?:\/\//.test(addr)) { try { return new URL(addr).hostname; } catch (_) { return null; } }
+  if (/^wss?:\/\//.test(addr)) {
+    try {
+      return new URL(addr).hostname;
+    } catch (_) {
+      return null;
+    }
+  }
   return addr.split(/:(?=\d+$)/)[0] || null;
 }
 

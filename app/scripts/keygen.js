@@ -28,7 +28,14 @@ const { args, passphrase, die } = require('./lib/cli');
   const pass = await passphrase(a, 'Choose a passphrase (10+ characters): ', true);
   const kp = ks.create(pass);
   const rec = JSON.parse(fs.readFileSync(ks.file, 'utf8'));
-  const pub = { address: kp.address, pubKey: rec.publicKey, kemPub: rec.kemPublicKey, alg: rec.alg, kemAlg: rec.kemAlg, created: rec.created };
+  const pub = {
+    address: kp.address,
+    pubKey: rec.publicKey,
+    kemPub: rec.kemPublicKey,
+    alg: rec.alg,
+    kemAlg: rec.kemAlg,
+    created: rec.created,
+  };
   fs.writeFileSync(path.join(out, 'public.json'), JSON.stringify(pub, null, 2));
   console.log(`\nAddress:   ${kp.address}`);
   console.log(`Keystore:  ${ks.file}   (secret - back it up, never share it)`);

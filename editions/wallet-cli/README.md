@@ -11,7 +11,7 @@ It verifies every block's validator signatures and checks your balance with a cr
 
 ## Install (once)
 
-You need Node.js 20 or newer (`node -v`).
+You need Node.js 20 or newer (`node -v`). Node.js 24 is faster: its OpenSSL has ML-DSA built in, so checking each block's validator signatures takes a fraction of the time.
 
 ```bash
 cd umbra-wallet
@@ -43,6 +43,7 @@ For the local test network on your laptop, use this `network.json`:
 ./umbra-wallet balance
 ./umbra-wallet faucet                  # test networks only
 ./umbra-wallet send umb1... 25
+./umbra-wallet send-many payroll.csv   # up to 500 payments in one transaction
 ./umbra-wallet stake 100000
 ./umbra-wallet help                    # every command and option
 ```
@@ -53,6 +54,20 @@ To run it from anywhere as just `umbra-wallet`:
 npm link            # or: sudo npm link
 umbra-wallet balance
 ```
+
+## Paying many people at once
+
+`send-many` pays 2 to 500 recipients with one transaction and one signature. Give it a file with one `address,amount` line per recipient (`address amount` works too):
+
+```
+umb1f3c9a0…,25
+umb17be210…,12.5
+```
+
+* Each address may appear once.
+* The fee is 0.001 UMB for every 4 recipients, so 100 payments cost 0.025 UMB instead of 0.1 UMB.
+* On the network a batch costs about 107 bytes per payment instead of about 4,800. That is how the network reaches 12,500 payments a second.
+* Either every payment in the file goes through or none does.
 
 ## Which wallet it opens
 
@@ -108,6 +123,8 @@ Webhosts set up with `setup-apache-webhost.sh` look like ordinary HTTPS websites
 - When the tunnel moves to another webhost, routes are updated before the old ones are removed, so nothing slips out unprotected during the switch.
 
 `vpn on` shows how each tunnel runs, for example: `connected via peer-3a9f01, inside HTTPS to 203.0.113.7 (looks like a website visit)`.
+
+Inside that HTTPS connection, every message is padded up to one of a few fixed sizes and the link carries decoy messages when it's idle. Your provider sees the same packet sizes and timing whether you're browsing, downloading or doing nothing.
 
 ### Running a webhost behind Apache2
 

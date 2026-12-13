@@ -25,7 +25,7 @@
  */
 
 // Median mobile home page in July 2025 (HTTP Archive, 2025 Web Almanac): 2,362 KB.
-const MEDIAN_PAGE_MB = 2.362 * 1024 * 1024 / 1e6;
+const MEDIAN_PAGE_MB = (2.362 * 1024 * 1024) / 1e6;
 // WireGuard + WebSocket/TLS + Umbra link framing on ~1,400-byte packets.
 const TUNNEL_OVERHEAD = 0.11;
 
@@ -34,7 +34,7 @@ function ispView({ realPerHour = 30, decoysPerHour = 0, vpnShare = 0, pageMB = M
   const exposed = Math.max(0, realPerHour) * (1 - share);
   const p = exposed > 0 ? exposed / (exposed + Math.max(0, decoysPerHour)) : 0;
   const t = Math.min(0.999, Math.max(0, target));
-  const need = exposed * t / (1 - t);
+  const need = (exposed * t) / (1 - t);
   return {
     exposedRealPerHour: exposed,
     guessChance: p, // the ISP's odds of picking a real visit out of what it sees

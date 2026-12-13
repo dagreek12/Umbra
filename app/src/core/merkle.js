@@ -6,21 +6,40 @@
  *
  * Used for the state root (one leaf per account / webhost / site) and the tx root,
  * so a light wallet can check a balance with a short proof instead of the whole state.
+ *
+ * Hashes are hex strings at the interface. Internally a node hash is written straight
+ * into one reused 65-byte buffer (no hex-to-Buffer copies, no concatenation): a full
+ * block needs tens of thousands of these.
  */
 const C = require('./crypto');
 
 const EMPTY = '0'.repeat(64);
 const B0 = Buffer.from([0]);
 const B1 = Buffer.from([1]);
-const leafHash = (data) => C.hashHex(Buffer.concat([B0, Buffer.from(data, 'utf8')]));
-const nodeHash = (l, r) => C.hashHex(Buffer.concat([B1, Buffer.from(l, 'hex'), Buffer.from(r, 'hex')]));
+
+// UTF-8 of U+0000 is the single byte 0x00, so '\u0000' + data hashes exactly the bytes
+// 0x00 || utf8(data)
+const leafHash = (data) =>
+  typeof data === 'string' ? C.hashHex('\u0000' + data) : C.hashHex(Buffer.concat([B0, Buffer.from(data)]));
+
+const SCRATCH = Buffer.alloc(65);
+SCRATCH[0] = 1;
+function nodeHash(l, r) {
+  // hex decoding stops at the first non-hex pair, so 32 bytes from 64 characters means
+  // every character was hex
+  if (l.length === 64 && r.length === 64 && SCRATCH.write(l, 1, 'hex') === 32 && SCRATCH.write(r, 33, 'hex') === 32) {
+    return C.hashHex(SCRATCH);
+  }
+  return C.hashHex(Buffer.concat([B1, Buffer.from(l, 'hex'), Buffer.from(r, 'hex')])); // anything unusual: the original form
+}
 
 function levels(leaves) {
   const out = [leaves];
   while (out[out.length - 1].length > 1) {
     const cur = out[out.length - 1];
-    const next = [];
-    for (let i = 0; i < cur.length; i += 2) next.push(i + 1 < cur.length ? nodeHash(cur[i], cur[i + 1]) : cur[i]);
+    const next = new Array((cur.length + 1) >> 1);
+    for (let i = 0, j = 0; i < cur.length; i += 2, j++)
+      next[j] = i + 1 < cur.length ? nodeHash(cur[i], cur[i + 1]) : cur[i];
     out.push(next);
   }
   return out;
@@ -28,22 +47,19 @@ function levels(leaves) {
 
 function root(leafHashes) {
   if (!leafHashes.length) return EMPTY;
-  const lv = levels(leafHashes);
-  return lv[lv.length - 1][0];
+  let cur = leafHashes;
+  while (cur.length > 1) {
+    const next = new Array((cur.length + 1) >> 1);
+    for (let i = 0, j = 0; i < cur.length; i += 2, j++)
+      next[j] = i + 1 < cur.length ? nodeHash(cur[i], cur[i + 1]) : cur[i];
+    cur = next;
+  }
+  return cur[0];
 }
 
 /** Proof for leaf `index`: list of [side, hash] where side 'L' means the sibling is on the left. */
 function proof(leafHashes, index) {
-  const lv = levels(leafHashes);
-  const path = [];
-  let i = index;
-  for (let d = 0; d < lv.length - 1; d++) {
-    const level = lv[d];
-    const sib = i ^ 1;
-    if (sib < level.length) path.push([i % 2 ? 'L' : 'R', level[sib]]);
-    i = Math.floor(i / 2);
-  }
-  return path;
+  return proofAt(levels(leafHashes), index);
 }
 
 /** Same as proof() but from levels already computed with levels(). */

@@ -9,17 +9,22 @@
  * request. Visits are spaced by random (Poisson) gaps so their timing has no
  * pattern; the rate is set by the chosen intensity.
  *
- * It only ever starts from sites on the registry, one visit at a time, so it stays
- * a polite browser-like load and never becomes a flood against any site.
+ * It only ever starts from sites on the registry, and no site gets more than
+ * PER_SITE_HOURLY decoy visits an hour from one machine, so even the "spam" level
+ * (meant for webhosts that want to add a lot of cover) stays a polite browser-like
+ * load spread over many sites, never a flood against any one of them.
  */
 const { EventEmitter } = require('events');
 
-const INTENSITY = { low: 30, medium: 120, high: 360 }; // decoy page visits per hour
+const INTENSITY = { low: 30, medium: 120, high: 360, spam: 1800 }; // decoy page visits per hour
+const LOOPS = { low: 1, medium: 1, high: 1, spam: 3 }; // visits in progress at once
+const PER_SITE_HOURLY = 12;
 const MAX_PAGE_BYTES = 4 * 1024 * 1024;
 const MAX_SUBRESOURCES = 40;
 const PARALLEL = 6;
 const TIMEOUT_MS = 12_000;
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 /** Same-page resources a browser would fetch: images, scripts, stylesheets, icons. */
 function subresources(html, base) {
@@ -32,7 +37,9 @@ function subresources(html, base) {
     try {
       const u = new URL(m[1].trim(), base);
       if (u.protocol === 'https:' || u.protocol === 'http:') out.add(u.href);
-    } catch (_) { /* not a URL */ }
+    } catch (_) {
+      /* not a URL */
+    }
   }
   return [...out];
 }
@@ -43,7 +50,8 @@ class CoverTraffic extends EventEmitter {
     this.getSites = getSites;
     this.enabled = false;
     this.intensity = 'medium';
-    this.timer = null;
+    this.timers = [];
+    this.siteHits = new Map(); // host -> visit times in the last hour (politeness cap)
     this.stats = { loads: 0, bytes: 0, requests: 0, failures: 0, onMs: 0, onSince: null };
   }
 
@@ -51,30 +59,82 @@ class CoverTraffic extends EventEmitter {
     if (intensity && INTENSITY[intensity]) this.intensity = intensity;
     const was = this.enabled;
     this.enabled = !!on;
-    clearTimeout(this.timer);
+    for (const t of this.timers) clearTimeout(t);
+    this.timers = [];
+    this.loopGen = (this.loopGen || 0) + 1; // visits still running from an older setting stop rescheduling
     if (this.enabled && !was) this.stats.onSince = Date.now();
-    if (!this.enabled && was && this.stats.onSince) { this.stats.onMs += Date.now() - this.stats.onSince; this.stats.onSince = null; }
-    if (this.enabled) this._schedule(2000);
-    this.emit('event', { kind: 'cover-live', text: on ? `Live cover traffic ON (${this.intensity}: about ${INTENSITY[this.intensity]} decoy visits an hour)` : 'Live cover traffic OFF' });
+    if (!this.enabled && was && this.stats.onSince) {
+      this.stats.onMs += Date.now() - this.stats.onSince;
+      this.stats.onSince = null;
+    }
+    if (this.enabled) for (let i = 0; i < LOOPS[this.intensity]; i++) this._schedule(2000 + i * 700, this.loopGen);
+    this.emit('event', {
+      kind: 'cover-live',
+      text: on
+        ? `Live cover traffic ON (${this.intensity}: about ${INTENSITY[this.intensity]} decoy visits an hour)`
+        : 'Live cover traffic OFF',
+    });
   }
 
   /** Measured decoy visits per hour and bytes per hour while switched on. */
   rate() {
     const ms = this.stats.onMs + (this.stats.onSince ? Date.now() - this.stats.onSince : 0);
     const hours = ms / 3_600_000;
-    return { hours, visitsPerHour: hours > 0.01 ? this.stats.loads / hours : null, bytesPerHour: hours > 0.01 ? this.stats.bytes / hours : null, target: INTENSITY[this.intensity] };
+    return {
+      hours,
+      visitsPerHour: hours > 0.01 ? this.stats.loads / hours : null,
+      bytesPerHour: hours > 0.01 ? this.stats.bytes / hours : null,
+      target: INTENSITY[this.intensity],
+    };
   }
 
-  _schedule(ms) {
-    this.timer = setTimeout(() => this._visit().finally(() => {
-      if (!this.enabled) return;
-      const mean = 3_600_000 / INTENSITY[this.intensity];
-      this._schedule(Math.min(mean * 6, -Math.log(1 - Math.random()) * mean)); // exponential gaps
-    }), ms);
+  _schedule(ms, gen) {
+    const t = setTimeout(() => {
+      this.timers = this.timers.filter((x) => x !== t);
+      this._visit().finally(() => {
+        if (!this.enabled || gen !== this.loopGen) return;
+        const mean = (3_600_000 / INTENSITY[this.intensity]) * LOOPS[this.intensity]; // each loop's share of the rate
+        this._schedule(Math.min(mean * 6, -Math.log(1 - Math.random()) * mean), gen); // exponential gaps
+      });
+    }, ms);
+    t.unref?.();
+    this.timers.push(t);
+  }
+
+  /** A random registry site that hasn't had its hourly share of decoy visits yet. */
+  _pick(sites) {
+    const now = Date.now();
+    for (let tries = 0; tries < 12; tries++) {
+      const url = sites[Math.floor(Math.random() * sites.length)];
+      let host;
+      try {
+        host = new URL(url).host;
+      } catch (_) {
+        continue;
+      }
+      const hits = (this.siteHits.get(host) || []).filter((t) => now - t < 3_600_000);
+      if (hits.length >= PER_SITE_HOURLY) {
+        this.siteHits.set(host, hits);
+        continue;
+      }
+      hits.push(now);
+      this.siteHits.set(host, hits);
+      if (this.siteHits.size > 10_000) this.siteHits.delete(this.siteHits.keys().next().value);
+      return url;
+    }
+    return null; // every site tried has had enough for this hour
   }
 
   async _get(url, budget, signal) {
-    const res = await fetch(url, { signal, redirect: 'follow', headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml,image/avif,image/webp,*/*;q=0.8', 'Accept-Language': 'en-US,en;q=0.9' } });
+    const res = await fetch(url, {
+      signal,
+      redirect: 'follow',
+      headers: {
+        'User-Agent': UA,
+        Accept: 'text/html,application/xhtml+xml,image/avif,image/webp,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    });
     let bytes = 0;
     const chunks = [];
     const wantText = /text\/html/.test(res.headers.get('content-type') || '');
@@ -85,42 +145,70 @@ class CoverTraffic extends EventEmitter {
         if (done) break;
         bytes += value.length;
         if (wantText && bytes < 1_500_000) chunks.push(value);
-        if (bytes >= budget) { try { await reader.cancel(); } catch (_) { /* fine */ } break; }
+        if (bytes >= budget) {
+          try {
+            await reader.cancel();
+          } catch (_) {
+            /* fine */
+          }
+          break;
+        }
       }
     }
     this.stats.requests++;
-    return { status: res.status, bytes, html: wantText ? Buffer.concat(chunks).toString('utf8') : '', url: res.url || url };
+    return {
+      status: res.status,
+      bytes,
+      html: wantText ? Buffer.concat(chunks).toString('utf8') : '',
+      url: res.url || url,
+    };
   }
 
   async _visit() {
     const sites = this.getSites().filter((u) => /^https?:\/\//.test(u));
     if (!sites.length) return;
-    const url = sites[Math.floor(Math.random() * sites.length)];
+    const url = this._pick(sites);
+    if (!url) return;
     const ctl = new AbortController();
     const to = setTimeout(() => ctl.abort(), TIMEOUT_MS * 3);
     const started = Date.now();
-    let total = 0, count = 0;
+    let total = 0,
+      count = 0;
     try {
       const page = await this._get(url, MAX_PAGE_BYTES, ctl.signal);
-      total += page.bytes; count++;
+      total += page.bytes;
+      count++;
       const subs = subresources(page.html, page.url);
       let i = 0;
       const worker = async () => {
         while (i < subs.length && total < MAX_PAGE_BYTES) {
           const u = subs[i++];
-          try { const r = await this._get(u, MAX_PAGE_BYTES - total, ctl.signal); total += r.bytes; count++; } catch (_) { /* one missing asset is normal */ }
+          try {
+            const r = await this._get(u, MAX_PAGE_BYTES - total, ctl.signal);
+            total += r.bytes;
+            count++;
+          } catch (_) {
+            /* one missing asset is normal */
+          }
         }
       };
       await Promise.all(Array.from({ length: PARALLEL }, worker));
-      this.stats.loads++; this.stats.bytes += total;
-      this.emit('event', { kind: 'cover-live', text: `Decoy visit: ${new URL(url).host} -> HTTP ${page.status}, ${count} requests, ${(total / 1024).toFixed(0)} KB in ${Date.now() - started} ms` });
+      this.stats.loads++;
+      this.stats.bytes += total;
+      this.emit('event', {
+        kind: 'cover-live',
+        text: `Decoy visit: ${new URL(url).host} -> HTTP ${page.status}, ${count} requests, ${(total / 1024).toFixed(0)} KB in ${Date.now() - started} ms`,
+      });
     } catch (e) {
       this.stats.failures++;
-      this.emit('event', { kind: 'cover-live', text: `Decoy visit to ${new URL(url).host} failed (${e.name === 'AbortError' ? 'timeout' : e.message})` });
+      this.emit('event', {
+        kind: 'cover-live',
+        text: `Decoy visit to ${new URL(url).host} failed (${e.name === 'AbortError' ? 'timeout' : e.message})`,
+      });
     } finally {
       clearTimeout(to);
     }
   }
 }
 
-module.exports = { CoverTraffic, INTENSITY, subresources };
+module.exports = { CoverTraffic, INTENSITY, PER_SITE_HOURLY, subresources };

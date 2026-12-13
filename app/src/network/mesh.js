@@ -23,7 +23,8 @@ const C = require('../core/crypto');
 const FRAME_SIZE = 1024; // every tunnel frame padded to this many bytes
 const rand = (a, b) => a + Math.random() * (b - a);
 const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
-const overlayIp = () => `10.${(Math.random() * 255) | 0}.${(Math.random() * 255) | 0}.${1 + ((Math.random() * 253) | 0)}`;
+const overlayIp = () =>
+  `10.${(Math.random() * 255) | 0}.${(Math.random() * 255) | 0}.${1 + ((Math.random() * 253) | 0)}`;
 
 class Mesh extends EventEmitter {
   constructor({ getSites, getWebhosts, getKemSecret, coverNodes = 18, clients = 10, tickMs = 600 }) {
@@ -37,16 +38,40 @@ class Mesh extends EventEmitter {
     this.clients = [];
     this.hosts = new Map(); // address -> host
     this.byIp = new Map();
-    this.stats = { coverLoads: 0, coverBytes: 0, dials: 0, encounters: 0, tunnelsOpened: 0, tunnelBytes: 0, framesVerified: 0, frameFailures: 0 };
+    this.stats = {
+      coverLoads: 0,
+      coverBytes: 0,
+      dials: 0,
+      encounters: 0,
+      tunnelsOpened: 0,
+      tunnelBytes: 0,
+      framesVerified: 0,
+      frameFailures: 0,
+    };
     this.timer = null;
 
     for (let i = 0; i < coverNodes; i++) {
-      const n = { id: `cover-${String(i).padStart(2, '0')}`, role: 'cover', ip: this._ip(), peers: new Set(), loads: 0, local: i === 0 };
+      const n = {
+        id: `cover-${String(i).padStart(2, '0')}`,
+        role: 'cover',
+        ip: this._ip(),
+        peers: new Set(),
+        loads: 0,
+        local: i === 0,
+      };
       this.cover.push(n);
       this.byIp.set(n.ip, n);
     }
     for (let i = 0; i < clients; i++) {
-      this.clients.push({ id: `client-${String(i).padStart(2, '0')}`, role: 'client', coverId: this.cover[i].id, tunnel: null, bytes: 0, sessions: 0, local: i === 0 });
+      this.clients.push({
+        id: `client-${String(i).padStart(2, '0')}`,
+        role: 'client',
+        coverId: this.cover[i].id,
+        tunnel: null,
+        bytes: 0,
+        sessions: 0,
+        local: i === 0,
+      });
     }
     this.syncWebhosts();
     // seed peer books: every cover node knows a few random overlay peers
@@ -54,14 +79,29 @@ class Mesh extends EventEmitter {
     for (const n of this.cover) for (let k = 0; k < 4; k++) n.peers.add(pick(ips));
   }
 
-  _ip() { let ip; do ip = overlayIp(); while (this.byIp.has(ip)); return ip; }
+  _ip() {
+    let ip;
+    do ip = overlayIp();
+    while (this.byIp.has(ip));
+    return ip;
+  }
 
   /** Pick up webhosts registered (or removed) on-chain. */
   syncWebhosts() {
     const onChain = this.getWebhosts();
     for (const [addr, w] of onChain) {
       if (this.hosts.has(addr)) continue;
-      const h = { id: 'host-' + addr.slice(4, 10), role: 'webhost', address: addr, endpoint: w.endpoint, kemPub: C.fromHex(w.kemPub), ip: this._ip(), peers: new Set(), log: [], encounters: 0 };
+      const h = {
+        id: 'host-' + addr.slice(4, 10),
+        role: 'webhost',
+        address: addr,
+        endpoint: w.endpoint,
+        kemPub: C.fromHex(w.kemPub),
+        ip: this._ip(),
+        peers: new Set(),
+        log: [],
+        encounters: 0,
+      };
       this.hosts.set(addr, h);
       this.byIp.set(h.ip, h);
       // a new host learns a handful of peers from existing hosts
@@ -70,12 +110,21 @@ class Mesh extends EventEmitter {
       this.emit('event', { kind: 'host-join', text: `Webhost ${h.id} joined at ${h.ip}` });
     }
     for (const [addr, h] of this.hosts) {
-      if (!onChain.has(addr)) { this.hosts.delete(addr); this.byIp.delete(h.ip); this.emit('event', { kind: 'host-leave', text: `Webhost ${h.id} left (stake withdrawn)` }); }
+      if (!onChain.has(addr)) {
+        this.hosts.delete(addr);
+        this.byIp.delete(h.ip);
+        this.emit('event', { kind: 'host-leave', text: `Webhost ${h.id} left (stake withdrawn)` });
+      }
     }
   }
 
-  start() { if (!this.timer) this.timer = setInterval(() => this.tick(), this.tickMs); }
-  stop() { clearInterval(this.timer); this.timer = null; }
+  start() {
+    if (!this.timer) this.timer = setInterval(() => this.tick(), this.tickMs);
+  }
+  stop() {
+    clearInterval(this.timer);
+    this.timer = null;
+  }
 
   tick() {
     const now = Date.now();
@@ -87,8 +136,14 @@ class Mesh extends EventEmitter {
     for (const n of this.cover) {
       if (sites.length && Math.random() < this.p.coverLoad) {
         const bytes = Math.round(rand(20e3, 900e3));
-        n.loads++; this.stats.coverLoads++; this.stats.coverBytes += bytes;
-        if (Math.random() < 0.15) this.emit('event', { kind: 'cover', text: `${n.id} loaded ${pick(sites).replace(/^https?:\/\//, '')} (${(bytes / 1024).toFixed(0)} KB decoy)` });
+        n.loads++;
+        this.stats.coverLoads++;
+        this.stats.coverBytes += bytes;
+        if (Math.random() < 0.15)
+          this.emit('event', {
+            kind: 'cover',
+            text: `${n.id} loaded ${pick(sites).replace(/^https?:\/\//, '')} (${(bytes / 1024).toFixed(0)} KB decoy)`,
+          });
       }
       if (n.peers.size && Math.random() < this.p.coverDial) {
         const target = this.byIp.get(pick([...n.peers]));
@@ -114,7 +169,10 @@ class Mesh extends EventEmitter {
         if (target && target !== h) {
           this.stats.dials++;
           contacts.push([h.id, target.id]);
-          if (target.role === 'cover') { target.peers.add(h.ip); this._maybeEncounter(target, h); }
+          if (target.role === 'cover') {
+            target.peers.add(h.ip);
+            this._maybeEncounter(target, h);
+          }
         }
       }
       if (hosts.length > 1 && Math.random() < this.p.gossip) {
@@ -131,7 +189,10 @@ class Mesh extends EventEmitter {
       if (!t) continue;
       if (now > t.expires || !this.hosts.has(t.hostAddress)) {
         c.tunnel = null;
-        this.emit('event', { kind: 'tunnel-close', text: `${c.id} tunnel via ${t.hostId} closed after ${((now - t.opened) / 1000).toFixed(0)}s (${(t.bytes / 1024).toFixed(0)} KB)` });
+        this.emit('event', {
+          kind: 'tunnel-close',
+          text: `${c.id} tunnel via ${t.hostId} closed after ${((now - t.opened) / 1000).toFixed(0)}s (${(t.bytes / 1024).toFixed(0)} KB)`,
+        });
         continue;
       }
       const frames = 1 + ((Math.random() * 6) | 0);
@@ -152,7 +213,11 @@ class Mesh extends EventEmitter {
       client.tunnel = this._openTunnel(client, host);
       client.sessions++;
       this.stats.tunnelsOpened++;
-      this.emit('event', { kind: 'tunnel-open', local: client.local, text: `${coverNode.id} met ${host.id} - ${client.id} VPN tunnel opened (ML-KEM-768, session ${client.tunnel.sessionId.slice(0, 8)})` });
+      this.emit('event', {
+        kind: 'tunnel-open',
+        local: client.local,
+        text: `${coverNode.id} met ${host.id} - ${client.id} VPN tunnel opened (ML-KEM-768, session ${client.tunnel.sessionId.slice(0, 8)})`,
+      });
     } catch (e) {
       this.emit('event', { kind: 'error', text: `Handshake with ${host.id} failed: ${e.message}` });
     }
@@ -170,8 +235,15 @@ class Mesh extends EventEmitter {
     const ck = P.hkdf(sharedSecret, salt, 'umbra/tunnel/c2s/' + sessionId, 32);
     const hk = P.hkdf(hostSecret, salt, 'umbra/tunnel/c2s/' + sessionId, 32);
     return {
-      sessionId, hostId: host.id, hostAddress: host.address, hostIp: host.ip,
-      clientKey: ck, hostKey: hk, opened: Date.now(), expires: Date.now() + rand(15e3, 45e3), bytes: 0,
+      sessionId,
+      hostId: host.id,
+      hostAddress: host.address,
+      hostIp: host.ip,
+      clientKey: ck,
+      hostKey: hk,
+      opened: Date.now(),
+      expires: Date.now() + rand(15e3, 45e3),
+      bytes: 0,
       ctBytes: cipherText.length,
     };
   }
@@ -199,9 +271,29 @@ class Mesh extends EventEmitter {
   snapshot() {
     return {
       cover: this.cover.map((n) => ({ id: n.id, ip: n.ip, loads: n.loads, peers: n.peers.size, local: n.local })),
-      hosts: [...this.hosts.values()].map((h) => ({ id: h.id, ip: h.ip, address: h.address, endpoint: h.endpoint, peers: h.peers.size, encounters: h.encounters })),
-      clients: this.clients.map((c) => ({ id: c.id, coverId: c.coverId, local: c.local, sessions: c.sessions, bytes: c.bytes,
-        tunnel: c.tunnel ? { hostId: c.tunnel.hostId, sessionId: c.tunnel.sessionId.slice(0, 12), remaining: Math.max(0, c.tunnel.expires - Date.now()), bytes: c.tunnel.bytes } : null })),
+      hosts: [...this.hosts.values()].map((h) => ({
+        id: h.id,
+        ip: h.ip,
+        address: h.address,
+        endpoint: h.endpoint,
+        peers: h.peers.size,
+        encounters: h.encounters,
+      })),
+      clients: this.clients.map((c) => ({
+        id: c.id,
+        coverId: c.coverId,
+        local: c.local,
+        sessions: c.sessions,
+        bytes: c.bytes,
+        tunnel: c.tunnel
+          ? {
+              hostId: c.tunnel.hostId,
+              sessionId: c.tunnel.sessionId.slice(0, 12),
+              remaining: Math.max(0, c.tunnel.expires - Date.now()),
+              bytes: c.tunnel.bytes,
+            }
+          : null,
+      })),
       stats: { ...this.stats },
     };
   }

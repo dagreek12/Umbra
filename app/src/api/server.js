@@ -17,40 +17,90 @@
 const http = require('http');
 
 const LIMIT_PER_MIN = 240;
+// Answers are reused for up to a second, and only while the chain height is the same, so a
+// busy website (every viewer polls) costs the node one answer per second per question, not
+// one per viewer: the validator's time goes to transactions.
+const CACHE_MS = 1000;
+const CACHE_MAX = 2000;
+
+/** [status code, body] for one GET request. */
+function route(engine, url) {
+  if (url.pathname === '/api/status') return [200, engine.publicStatus()];
+  if (url.pathname === '/api/blocks') {
+    const limit = Math.min(50, Math.max(1, +url.searchParams.get('limit') || 20));
+    const before = url.searchParams.has('before') ? +url.searchParams.get('before') : null;
+    return [200, engine.publicBlocks(limit, before)];
+  }
+  const m = /^\/api\/block\/(\d{1,12})$/.exec(url.pathname);
+  if (m) {
+    const b = engine.publicBlock(+m[1]);
+    return b ? [200, b] : [404, { error: 'no such block' }];
+  }
+  if (url.pathname === '/api/validators') return [200, engine.publicValidators()];
+  if (url.pathname === '/api/traffic') {
+    const t = engine.publicTraffic();
+    return t ? [200, t] : [404, { error: 'traffic reports need a network node' }];
+  }
+  let x = /^\/api\/address\/(umb1[0-9a-f]{40})$/.exec(url.pathname);
+  if (x) return [200, engine.publicAddress(x[1])];
+  x = /^\/api\/tx\/([0-9a-f]{64})$/.exec(url.pathname);
+  if (x) {
+    const t = engine.publicTx(x[1]);
+    return t ? [200, t] : [404, { error: "transaction not found in this node's index" }];
+  }
+  if (url.pathname === '/api/search')
+    return [200, engine.publicSearch((url.searchParams.get('q') || '').slice(0, 100))];
+  return [404, { error: 'not found' }];
+}
 
 function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
   const hits = new Map();
+  const cache = new Map(); // path + query -> { at, height, code, body }
   setInterval(() => hits.clear(), 60_000).unref();
   const server = http.createServer((req, res) => {
     const ip = req.socket.remoteAddress;
     hits.set(ip, (hits.get(ip) || 0) + 1);
-    const send = (code, body) => {
-      res.writeHead(code, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-      res.end(JSON.stringify(body));
+    const sendText = (code, text) => {
+      res.writeHead(code, {
+        'Content-Type': 'application/json',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(text);
     };
+    const send = (code, body) => sendText(code, JSON.stringify(body));
     if (hits.get(ip) > LIMIT_PER_MIN) return send(429, { error: 'too many requests' });
-    if (req.method === 'OPTIONS') { res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET' }); return res.end(); }
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET' });
+      return res.end();
+    }
     if (req.method !== 'GET') return send(405, { error: 'read-only API' });
     let url;
-    try { url = new URL(req.url, 'http://x'); } catch (_) { return send(400, { error: 'bad url' }); }
     try {
-      if (url.pathname === '/api/status') return send(200, engine.publicStatus());
-      if (url.pathname === '/api/blocks') {
-        const limit = Math.min(50, Math.max(1, +url.searchParams.get('limit') || 20));
-        const before = url.searchParams.has('before') ? +url.searchParams.get('before') : null;
-        return send(200, engine.publicBlocks(limit, before));
-      }
-      const m = /^\/api\/block\/(\d{1,12})$/.exec(url.pathname);
-      if (m) { const b = engine.publicBlock(+m[1]); return b ? send(200, b) : send(404, { error: 'no such block' }); }
-      if (url.pathname === '/api/validators') return send(200, engine.publicValidators());
-      if (url.pathname === '/api/traffic') { const t = engine.publicTraffic(); return t ? send(200, t) : send(404, { error: 'traffic reports need a network node' }); }
-      let x = /^\/api\/address\/(umb1[0-9a-f]{40})$/.exec(url.pathname);
-      if (x) return send(200, engine.publicAddress(x[1]));
-      x = /^\/api\/tx\/([0-9a-f]{64})$/.exec(url.pathname);
-      if (x) { const t = engine.publicTx(x[1]); return t ? send(200, t) : send(404, { error: 'transaction not found in this node\'s index' }); }
-      if (url.pathname === '/api/search') return send(200, engine.publicSearch((url.searchParams.get('q') || '').slice(0, 100)));
-      return send(404, { error: 'not found' });
-    } catch (e) { return send(500, { error: 'internal error' }); }
+      url = new URL(req.url, 'http://x');
+    } catch (_) {
+      return send(400, { error: 'bad url' });
+    }
+    const key = url.pathname + url.search;
+    const height = engine.chain ? engine.chain.height : 0;
+    const now = Date.now();
+    const c = cache.get(key);
+    if (c && c.height === height && now - c.at < CACHE_MS) return sendText(c.code, c.body);
+    let code;
+    let text;
+    try {
+      const [k, body] = route(engine, url);
+      code = k;
+      text = JSON.stringify(body);
+    } catch (e) {
+      return send(500, { error: 'internal error' });
+    }
+    if (key.length <= 256) {
+      if (cache.size >= CACHE_MAX) cache.clear();
+      cache.set(key, { at: now, height, code, body: text });
+    }
+    sendText(code, text);
   });
   server.listen(port, host);
   return server;

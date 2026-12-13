@@ -15,25 +15,44 @@
  */
 const C = require('./crypto');
 const M = require('./merkle');
+const { LayerMap } = require('./layer-map');
+
+const MAX_LAYERS = 8; // a new tree is a layer over the last; every 8th is flattened
 
 const BITS = 16;
 let EMPTY_AT = null; // hash of an empty subtree at each level (computed once crypto is ready)
 function emptyAt(d) {
-  if (!EMPTY_AT) { EMPTY_AT = [M.EMPTY]; for (let i = 1; i <= BITS; i++) EMPTY_AT[i] = M.nodeHash(EMPTY_AT[i - 1], EMPTY_AT[i - 1]); }
+  if (!EMPTY_AT) {
+    EMPTY_AT = [M.EMPTY];
+    for (let i = 1; i <= BITS; i++) EMPTY_AT[i] = M.nodeHash(EMPTY_AT[i - 1], EMPTY_AT[i - 1]);
+  }
   return EMPTY_AT[d];
 }
 
-const bucketOf = (key) => { const h = C.hash(key); return (h[0] << 8) | h[1]; };
+const bucketOf = (key) => {
+  const h = C.hash(key);
+  return (h[0] << 8) | h[1];
+};
 const nodeKey = (d, i) => d * 65536 + i;
 
 class Tree {
-  /** Copy-on-write: a new tree shares bucket objects with `from` until they change. */
+  /**
+   * Copy-on-write: a new tree is a layer over `from` (core/layer-map.js), so making one
+   * costs nothing up front; every MAX_LAYERS-th is flattened into a plain copy to keep
+   * lookups short. Older trees stay valid either way (proofs may still be served from them).
+   */
   constructor(from) {
-    this.buckets = from ? new Map(from.buckets) : new Map(); // bucket -> {keys: sorted [], hashes: Map key->leafHash}
-    this.nodes = from ? new Map(from.nodes) : new Map(); // level*65536+index -> hash (missing = empty)
+    const layer = (m) => (m.depth >= MAX_LAYERS ? new LayerMap(null, null, false, m.entries()) : m.fork());
+    this.buckets = from ? layer(from.buckets) : new LayerMap(); // bucket -> {keys: sorted [], hashes: Map key->leafHash}
+    this.nodes = from ? layer(from.nodes) : new LayerMap(); // level*65536+index -> hash (missing = empty)
   }
-  node(d, i) { const h = this.nodes.get(nodeKey(d, i)); return h === undefined ? emptyAt(d) : h; }
-  get root() { return this.node(BITS, 0); }
+  node(d, i) {
+    const h = this.nodes.get(nodeKey(d, i));
+    return h === undefined ? emptyAt(d) : h;
+  }
+  get root() {
+    return this.node(BITS, 0);
+  }
 
   /** changes: Map key -> leafHash, or null to remove. */
   apply(changes) {
@@ -48,7 +67,10 @@ class Tree {
       }
       const had = nb.hashes.has(key);
       if (h === null) {
-        if (had) { nb.hashes.delete(key); nb.keys.splice(sortedIndex(nb.keys, key), 1); }
+        if (had) {
+          nb.hashes.delete(key);
+          nb.keys.splice(sortedIndex(nb.keys, key), 1);
+        }
       } else {
         if (!had) nb.keys.splice(sortedIndex(nb.keys, key), 0, key);
         nb.hashes.set(key, h);
@@ -56,9 +78,11 @@ class Tree {
     }
     let dirty = new Set();
     for (const [b, nb] of touched) {
-      if (nb.keys.length) this.buckets.set(b, nb); else this.buckets.delete(b);
+      if (nb.keys.length) this.buckets.set(b, nb);
+      else this.buckets.delete(b);
       const r = nb.keys.length ? M.root(nb.keys.map((k) => nb.hashes.get(k))) : M.EMPTY;
-      if (r === M.EMPTY) this.nodes.delete(nodeKey(0, b)); else this.nodes.set(nodeKey(0, b), r);
+      if (r === M.EMPTY) this.nodes.delete(nodeKey(0, b));
+      else this.nodes.set(nodeKey(0, b), r);
       dirty.add(b);
     }
     for (let d = 1; d <= BITS; d++) {
@@ -66,7 +90,8 @@ class Tree {
       for (const i of dirty) up.add(i >> 1);
       for (const i of up) {
         const h = M.nodeHash(this.node(d - 1, 2 * i), this.node(d - 1, 2 * i + 1));
-        if (h === emptyAt(d)) this.nodes.delete(nodeKey(d, i)); else this.nodes.set(nodeKey(d, i), h);
+        if (h === emptyAt(d)) this.nodes.delete(nodeKey(d, i));
+        else this.nodes.set(nodeKey(d, i), h);
       }
       dirty = up;
     }
@@ -88,8 +113,13 @@ class Tree {
 }
 
 function sortedIndex(arr, key) {
-  let lo = 0, hi = arr.length;
-  while (lo < hi) { const mid = (lo + hi) >> 1; if (arr[mid] < key) lo = mid + 1; else hi = mid; }
+  let lo = 0,
+    hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arr[mid] < key) lo = mid + 1;
+    else hi = mid;
+  }
   return lo;
 }
 

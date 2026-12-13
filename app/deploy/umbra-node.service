@@ -8,6 +8,7 @@
 #   sudo chown -R umbra:umbra /var/lib/umbra /etc/umbra
 #   sudo cp deploy/umbra-node.service /etc/systemd/system/ && sudo systemctl enable --now umbra-node
 #   journalctl -u umbra-node -f
+# Use Node.js 24 (/usr/bin/node -v): its built-in ML-DSA and ML-KEM are about 15x faster than the fallback.
 [Unit]
 Description=Umbra node
 After=network-online.target

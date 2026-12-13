@@ -32,6 +32,27 @@ What it shows and what it doesn't:
 
 `assets/d3-geo.min.js` is a small bundle of d3-geo (ISC licence) used to draw it.
 
+## The cover meter (front page, "Cover")
+
+The meter answers one question: is the private traffic hidden in a crowd? It splits what nodes send into three parts:
+
+- **Cover:** decoy website visits, plus the padding and decoy messages on disguised links.
+- **Chain:** blocks, transactions and votes.
+- **Private:** traffic inside VPN tunnels.
+
+The verdict compares cover with private traffic over the last minute:
+
+| Verdict | When |
+|---|---|
+| Covered | at least as much cover as private traffic, or cover flowing with no private traffic |
+| Partly covered | cover is a quarter to all of the private traffic |
+| Not covered | less cover than a quarter of the private traffic |
+| Quiet right now | neither was reported |
+
+Below it, a chart shows cover against all traffic over the last two hours (hover or tap for the figures at any minute), with 24-hour totals. Webhost operators raise cover with `--cover high` or `--cover spam` on their nodes.
+
+It reads the `cover` block and `history` from `/api/traffic`, the same endpoint as the map, every 15 seconds. The `cover` fields are `coverBps`, `decoyBps`, `chaffBps`, `privateBps`, `chainBps`, `totalBps`, `share`, `perPrivate`, `status`, `reporting` (how many nodes include cover in their reports; older versions don't) and the 24-hour totals `coverDay` and `totalDay`. Without an API it shows sample figures, labelled as such.
+
 ## One-click installers (optional)
 
 When you have built installers (`npm run dist` in the app folder, on each system), copy them into `downloads/` with exactly these names:

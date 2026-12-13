@@ -21,16 +21,26 @@ function args(argv = process.argv.slice(2)) {
 async function passphrase(opts, prompt = 'Passphrase: ', confirm = false) {
   if (opts['passphrase-file']) return fs.readFileSync(opts['passphrase-file'], 'utf8').replace(/\r?\n$/, '');
   if (process.env.UMBRA_PASSPHRASE) return process.env.UMBRA_PASSPHRASE;
-  const ask = (q) => new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-    rl._writeToOutput = (s) => { if (s.includes(q)) rl.output.write(q); };
-    rl.question(q, (ans) => { rl.close(); process.stdout.write('\n'); resolve(ans); });
-  });
+  const ask = (q) =>
+    new Promise((resolve) => {
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+      rl._writeToOutput = (s) => {
+        if (s.includes(q)) rl.output.write(q);
+      };
+      rl.question(q, (ans) => {
+        rl.close();
+        process.stdout.write('\n');
+        resolve(ans);
+      });
+    });
   const p = await ask(prompt);
   if (confirm && (await ask('Repeat passphrase: ')) !== p) throw new Error('passphrases do not match');
   return p;
 }
 
-function die(msg) { console.error('error: ' + msg); process.exit(1); }
+function die(msg) {
+  console.error('error: ' + msg);
+  process.exit(1);
+}
 
 module.exports = { args, passphrase, die };

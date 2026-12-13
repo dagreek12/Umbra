@@ -52,13 +52,26 @@ class Tendermint extends EventEmitter {
       for (const m of (this.mine || []).slice(-6)) this.send({ ...m, resend: Math.random() });
     }, this.resendMs);
   }
-  stop() { this.running = false; clearInterval(this.resender); for (const t of this.timers) clearTimeout(t); this.timers.clear(); }
+  stop() {
+    this.running = false;
+    clearInterval(this.resender);
+    for (const t of this.timers) clearTimeout(t);
+    this.timers.clear();
+  }
 
   /** Called when a block arrived by sync instead of through our own consensus. */
-  onExternalCommit() { if (this.running && this.chain.height + 1 !== this.h) this._newHeight(0); }
+  onExternalCommit() {
+    if (this.running && this.chain.height + 1 !== this.h) this._newHeight(0);
+  }
 
   info() {
-    return { height: this.h, round: this.round, step: this.step, validator: this._isValidator(), lockedRound: this.lockedRound };
+    return {
+      height: this.h,
+      round: this.round,
+      step: this.step,
+      validator: this._isValidator(),
+      lockedRound: this.lockedRound,
+    };
   }
 
   /* ---------------------------------------------------------- state machine */
@@ -67,15 +80,20 @@ class Tendermint extends EventEmitter {
     // the time spent building, voting and storing a block doesn't stretch the interval.
     if (delay === undefined) {
       const tip = this.chain.tip;
-      delay = tip && Number.isFinite(tip.timestamp) ? Math.min(this.commitDelayMs, Math.max(0, tip.timestamp + this.commitDelayMs - Date.now())) : this.commitDelayMs;
+      delay =
+        tip && Number.isFinite(tip.timestamp)
+          ? Math.min(this.commitDelayMs, Math.max(0, tip.timestamp + this.commitDelayMs - Date.now()))
+          : this.commitDelayMs;
     }
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
     this.h = this.chain.height + 1;
     this.round = -1;
     this.step = 'new-height';
-    this.lockedValue = null; this.lockedRound = -1;
-    this.validValue = null; this.validRound = -1;
+    this.lockedValue = null;
+    this.lockedRound = -1;
+    this.validValue = null;
+    this.validRound = -1;
     this.proposals = new Map(); // round -> {block, validRound}
     this.votes = new Map(); // "round:type" -> Map(validator -> vote)
     this.valid = new Map(); // block hash -> true/false
@@ -94,9 +112,19 @@ class Tendermint extends EventEmitter {
     });
   }
 
-  _isValidator() { return !!(this.signer && this.vals && this.vals.has(this.signer.address)); }
-  _proposer(round) { return this.chain.expectedProposer(round); }
-  _later(ms, fn) { const t = setTimeout(() => { this.timers.delete(t); if (this.running) fn(); }, ms); this.timers.add(t); }
+  _isValidator() {
+    return !!(this.signer && this.vals && this.vals.has(this.signer.address));
+  }
+  _proposer(round) {
+    return this.chain.expectedProposer(round);
+  }
+  _later(ms, fn) {
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      if (this.running) fn();
+    }, ms);
+    this.timers.add(t);
+  }
 
   _startRound(r) {
     this.round = r;
@@ -111,26 +139,50 @@ class Tendermint extends EventEmitter {
     if (this._isValidator() && this._proposer(r) === this.signer.address) {
       let block = this.validValue && this.validValue.height === this.h ? this.validValue : null;
       if (!block) {
-        try { block = this.chain.buildProposal(this.signer, r); } catch (e) { this.emit('log', `could not build proposal: ${e.message}`); }
+        try {
+          block = this.chain.buildProposal(this.signer, r);
+        } catch (e) {
+          this.emit('log', `could not build proposal: ${e.message}`);
+        }
       }
       if (block) {
         const vr = this.validValue ? this.validRound : -1;
-        const sig = C.toHex(C.provider().dsa.sign(this.signer.secretKey, proposalBytes(this.chain.chainId, this.h, r, vr, block.hash)));
-        this._broadcast({ kind: 'proposal', height: this.h, round: r, validRound: vr, block, proposer: this.signer.address, sig });
+        const sig = C.toHex(
+          C.provider().dsa.sign(this.signer.secretKey, proposalBytes(this.chain.chainId, this.h, r, vr, block.hash)),
+        );
+        this._broadcast({
+          kind: 'proposal',
+          height: this.h,
+          round: r,
+          validRound: vr,
+          block,
+          proposer: this.signer.address,
+          sig,
+        });
       }
     }
     if (this.h === h) this._check();
   }
 
-  _broadcast(msg) { this.mine.push(msg); this.send(msg); this.handle(msg); }
+  _broadcast(msg) {
+    this.mine.push(msg);
+    this.send(msg);
+    this.handle(msg);
+  }
 
   _vote(type, hash) {
     if (!this._isValidator()) return;
     const v = signVote(this.signer, this.chain.chainId, this.h, this.round, type, hash);
     this._broadcast({ kind: 'vote', ...v });
   }
-  _prevote(hash) { this.step = 'prevote'; this._vote('prevote', hash); }
-  _precommit(hash) { this.step = 'precommit'; this._vote('precommit', hash); }
+  _prevote(hash) {
+    this.step = 'prevote';
+    this._vote('prevote', hash);
+  }
+  _precommit(hash) {
+    this.step = 'precommit';
+    this._vote('precommit', hash);
+  }
 
   /* ---------------------------------------------------------- inbound */
   handle(msg) {
@@ -151,14 +203,35 @@ class Tendermint extends EventEmitter {
     if (m.proposer !== this._proposer(m.round)) return;
     const pub = this.chain.validatorPub(m.proposer);
     if (!pub || !m.block || typeof m.sig !== 'string') return;
-    if (!verifySig(C.fromHex(pub), proposalBytes(this.chain.chainId, m.height, m.round, m.validRound, m.block.hash), C.fromHex(m.sig))) return;
+    if (
+      !verifySig(
+        C.fromHex(pub),
+        proposalBytes(this.chain.chainId, m.height, m.round, m.validRound, m.block.hash),
+        C.fromHex(m.sig),
+      )
+    )
+      return;
     this.proposals.set(m.round, { block: m.block, validRound: Number.isInteger(m.validRound) ? m.validRound : -1 });
   }
 
   _onVote(v) {
-    if (!['prevote', 'precommit'].includes(v.type) || !Number.isInteger(v.round) || v.round < 0) return;
+    // rounds are bounded like proposals' (a validator signing votes for millions of rounds
+    // could otherwise grow this height's vote table without limit)
+    if (!['prevote', 'precommit'].includes(v.type) || !Number.isInteger(v.round) || v.round < 0 || v.round > 10_000)
+      return;
     if (!this.vals.has(v.validator)) return;
-    const vote = { type: v.type, height: v.height, round: v.round, hash: v.hash || null, validator: v.validator, sig: v.sig };
+    if (!this.votes.has(`${v.round}:${v.type}`) && this.votes.size >= 4096) return;
+    const held = this.votes.get(`${v.round}:${v.type}`);
+    const same = held && held.get(v.validator);
+    if (same && same.sig === v.sig && (same.hash || null) === (v.hash || null)) return; // the vote we already hold: no need to check it again
+    const vote = {
+      type: v.type,
+      height: v.height,
+      round: v.round,
+      hash: v.hash || null,
+      validator: v.validator,
+      sig: v.sig,
+    };
     if (!verifyVote(this.chain.validatorPub(v.validator), this.chain.chainId, vote)) return;
     const key = `${v.round}:${v.type}`;
     if (!this.votes.has(key)) this.votes.set(key, new Map());
@@ -176,22 +249,34 @@ class Tendermint extends EventEmitter {
     const box = this.votes.get(`${round}:${type}`);
     if (!box) return 0;
     let p = 0;
-    for (const v of box.values()) if (hash === undefined || (v.hash || NIL) === (hash || NIL)) p += this.vals.get(v.validator) || 0;
+    for (const v of box.values())
+      if (hash === undefined || (v.hash || NIL) === (hash || NIL)) p += this.vals.get(v.validator) || 0;
     return p;
   }
-  _q(round, type, hash) { return isQuorum(this._power(round, type, hash), this.total); }
+  _q(round, type, hash) {
+    return isQuorum(this._power(round, type, hash), this.total);
+  }
 
   _isValid(block) {
     if (!block || typeof block.hash !== 'string') return false;
     if (!this.valid.has(block.hash)) {
       let ok = false;
-      try { this.chain.validateProposal(block); ok = true; } catch (e) { this.emit('log', `rejected proposal ${String(block.hash).slice(0, 10)}: ${e.message}`); }
+      try {
+        this.chain.validateProposal(block);
+        ok = true;
+      } catch (e) {
+        this.emit('log', `rejected proposal ${String(block.hash).slice(0, 10)}: ${e.message}`);
+      }
       this.valid.set(block.hash, ok);
     }
     return this.valid.get(block.hash);
   }
 
-  _once(key) { if (this.fired.has(key)) return false; this.fired.add(key); return true; }
+  _once(key) {
+    if (this.fired.has(key)) return false;
+    this.fired.add(key);
+    return true;
+  }
 
   /* ---------------------------------------------------------- the rules (line numbers from the paper) */
   _check() {
@@ -211,43 +296,71 @@ class Tendermint extends EventEmitter {
 
     // L22: fresh proposal
     if (p && this.step === 'propose' && p.validRound === -1) {
-      const ok = this._isValid(p.block) && (this.lockedRound === -1 || (this.lockedValue && this.lockedValue.hash === p.block.hash));
+      const ok =
+        this._isValid(p.block) &&
+        (this.lockedRound === -1 || (this.lockedValue && this.lockedValue.hash === p.block.hash));
       this._prevote(ok ? p.block.hash : null);
       return;
     }
     // L28: re-proposal backed by a polka from an earlier round
-    if (p && this.step === 'propose' && p.validRound >= 0 && p.validRound < r && this._q(p.validRound, 'prevote', p.block.hash)) {
-      const ok = this._isValid(p.block) && (this.lockedRound <= p.validRound || (this.lockedValue && this.lockedValue.hash === p.block.hash));
+    if (
+      p &&
+      this.step === 'propose' &&
+      p.validRound >= 0 &&
+      p.validRound < r &&
+      this._q(p.validRound, 'prevote', p.block.hash)
+    ) {
+      const ok =
+        this._isValid(p.block) &&
+        (this.lockedRound <= p.validRound || (this.lockedValue && this.lockedValue.hash === p.block.hash));
       this._prevote(ok ? p.block.hash : null);
       return;
     }
     // L34: any 2/3 prevotes -> start prevote timeout
     if (this.step === 'prevote' && this._q(r, 'prevote') && this._once(`L34:${r}`)) {
       const h = this.h;
-      this._later(this.t.prevote + r * this.t.delta, () => { if (this.h === h && this.round === r && this.step === 'prevote') this._precommit(null); });
+      this._later(this.t.prevote + r * this.t.delta, () => {
+        if (this.h === h && this.round === r && this.step === 'prevote') this._precommit(null);
+      });
     }
     // L36: polka for the proposal -> lock and precommit
-    if (p && (this.step === 'prevote' || this.step === 'precommit') && this._q(r, 'prevote', p.block.hash) && this._isValid(p.block) && this._once(`L36:${r}`)) {
+    if (
+      p &&
+      (this.step === 'prevote' || this.step === 'precommit') &&
+      this._q(r, 'prevote', p.block.hash) &&
+      this._isValid(p.block) &&
+      this._once(`L36:${r}`)
+    ) {
       // record the valid value before voting: the precommit may decide the block and move
       // to the next height, and this height's block must not leak into it
-      this.validValue = p.block; this.validRound = r;
+      this.validValue = p.block;
+      this.validRound = r;
       if (this.step === 'prevote') {
-        this.lockedValue = p.block; this.lockedRound = r;
+        this.lockedValue = p.block;
+        this.lockedRound = r;
         this._precommit(p.block.hash);
       }
       return;
     }
     // L44: polka for nil
-    if (this.step === 'prevote' && this._q(r, 'prevote', null)) { this._precommit(null); return; }
+    if (this.step === 'prevote' && this._q(r, 'prevote', null)) {
+      this._precommit(null);
+      return;
+    }
     if (moved()) return;
     // L47: any 2/3 precommits -> start precommit timeout
     if (this._q(r, 'precommit') && this._once(`L47:${r}`)) {
       const h = this.h;
-      this._later(this.t.precommit + r * this.t.delta, () => { if (this.h === h && this.round === r) this._startRound(r + 1); });
+      this._later(this.t.precommit + r * this.t.delta, () => {
+        if (this.h === h && this.round === r) this._startRound(r + 1);
+      });
     }
     // L49: decision - a proposal from any round with 2/3 precommits for it
     for (const [pr, prop] of this.proposals) {
-      if (this._q(pr, 'precommit', prop.block.hash) && this._isValid(prop.block)) { this._decide(pr, prop.block); return; }
+      if (this._q(pr, 'precommit', prop.block.hash) && this._isValid(prop.block)) {
+        this._decide(pr, prop.block);
+        return;
+      }
     }
     if (moved()) return;
     // L55: f+1 of stake is already in a later round -> skip ahead
@@ -259,8 +372,12 @@ class Tendermint extends EventEmitter {
       for (const v of box.keys()) later.get(rr).add(v);
     }
     for (const [rr, who] of [...later].sort((a, b) => a[0] - b[0])) {
-      let pw = 0; for (const a of who) pw += this.vals.get(a) || 0;
-      if (pw * 3 > this.total) { this._startRound(rr); return; }
+      let pw = 0;
+      for (const a of who) pw += this.vals.get(a) || 0;
+      if (pw * 3 > this.total) {
+        this._startRound(rr);
+        return;
+      }
     }
   }
 

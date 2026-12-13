@@ -53,7 +53,7 @@ header .btn{min-height:42px;padding:0 20px;font-size:15px}
 <header>
   <div class="wrap">
     <a class="brand" href="#top"><svg width="36" height="36" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="30" fill="#e8b85c" opacity=".22"/><circle cx="32" cy="32" r="21" fill="none" stroke="#e0a73a" stroke-width="2.4"/><circle cx="34" cy="30" r="19" fill="#1f1a3c"/><circle cx="17" cy="47" r="2.6" fill="#fff1c9"/></svg>Umbra</a>
-    <nav aria-label="Main"><a href="#network">Network</a><a href="#live">Explorer</a><a href="#how">How it works</a><a href="#isp">Privacy</a><a href="#token">Token</a><a href="setup.html">Setup</a></nav>
+    <nav aria-label="Main"><a href="#network">Network</a><a href="#cover">Cover</a><a href="#live">Explorer</a><a href="#how">How it works</a><a href="#isp">Privacy</a><a href="#token">Token</a><a href="setup.html">Setup</a></nav>
     <a class="btn gold" href="#download" style="min-height:44px;padding:0 20px;font-size:15px">Download</a>
   </div>
 </header>
@@ -364,6 +364,78 @@ header .btn{min-height:42px;padding:0 20px;font-size:15px}
   </div>
 </section>
 
+<section class="band alt" id="cover" aria-labelledby="cover-title">
+  <div class="wrap">
+    <div class="live-head">
+      <div class="head" style="margin:0"><h2 id="cover-title">Is the network covered?</h2><p class="lede">Private traffic only hides if there is much more of everything else. Umbra nodes make that on purpose: decoy visits to ordinary websites, and padding and chaff on every disguised link, so a tunnel looks like an idle connection and both look like a visit to a website. This is how much of what the network sends is cover.</p></div>
+      <span class="feed" id="cm-feed" data-state="loading"><i></i><span>Connecting…</span></span>
+    </div>
+    <div class="cm" id="cm" data-tone="idle">
+      <div class="cm-verdict">
+        <div class="cm-strata" role="group" aria-label="What the network sends right now">
+          <span data-k="cover"><b>–</b><em>Cover</em></span>
+          <span data-k="chain"><b>–</b><em>Chain</em></span>
+          <span data-k="private"><b>–</b><em>Private</em></span>
+        </div>
+        <div>
+          <p class="cm-word" id="cm-word" aria-live="polite">–</p>
+          <p class="cm-say" id="cm-say"></p>
+        </div>
+      </div>
+      <div class="cm-history">
+        <svg id="cm-chart" viewBox="0 0 600 220" role="img" aria-label="Traffic over the last two hours"></svg>
+        <p class="cm-read" id="cm-read"></p>
+        <p class="cm-legend"><span class="k-cover">Cover: decoy visits, padding and chaff</span><span class="k-chain">Chain: blocks, transactions, votes</span><span class="k-private">Private: VPN tunnels</span></p>
+      </div>
+    </div>
+    <dl class="cm-figs">
+      <div><dt>Cover now</dt><dd id="cm-f-cover">–</dd></div>
+      <div><dt>Private traffic now</dt><dd id="cm-f-private">–</dd></div>
+      <div><dt>All traffic now</dt><dd id="cm-f-total">–</dd></div>
+      <div><dt id="cm-f-day-label">of the last 24 hours was cover</dt><dd id="cm-f-day">–</dd></div>
+    </dl>
+    <p class="rail-note" id="cm-note"></p>
+  </div>
+</section>
+
+<style>
+.cm{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:24px;align-items:stretch}
+@media (max-width:920px){.cm{grid-template-columns:minmax(0,1fr)}}
+.cm-verdict{display:grid;grid-template-columns:88px minmax(0,1fr);gap:26px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:26px}
+.cm-strata{display:flex;flex-direction:column;gap:3px;border-radius:14px;overflow:hidden;height:280px}
+.cm-strata span{display:flex;flex-direction:column;justify-content:center;align-items:center;flex:1 1 0;min-height:24px;transition:flex-grow .9s cubic-bezier(.2,.7,.2,1);font-size:12px;line-height:1.15;text-align:center;padding:3px}
+.cm-strata span b{font:400 21px/1 var(--serif);font-variant-numeric:tabular-nums}
+.cm-strata span em{font-style:normal;opacity:.85}
+.cm-strata span.thin em{display:none}.cm-strata span.thin b{font-size:13px}
+.cm-strata [data-k=cover]{background:repeating-linear-gradient(135deg,#e8b85c 0 7px,#eec27a 7px 14px);color:#2a1d03}
+.cm-strata [data-k=chain]{background:#d9d5ec;color:var(--ink)}
+.cm-strata [data-k=private]{background:#2c2266;color:#fff}
+.cm.still .cm-strata span{transition:none}
+.cm-word{font:400 clamp(44px,5.6vw,70px)/.95 var(--serif);letter-spacing:-.015em;margin:0 0 14px}
+.cm[data-tone=partly] .cm-word{color:#975a00}
+.cm[data-tone=uncovered] .cm-word{color:#a3261e}
+.cm[data-tone=idle] .cm-word{color:var(--muted)}
+.cm[data-tone=covered] .cm-word{text-decoration:underline;text-decoration-color:var(--gold);text-decoration-thickness:5px;text-underline-offset:9px}
+.cm-say{color:var(--soft);font-size:17px;max-width:26em;margin:0}
+.cm-history{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:18px 18px 14px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.cm-history svg{width:100%;height:auto;display:block;touch-action:pan-y;cursor:crosshair}
+.cm-a-cover{fill:#e8b85c;fill-opacity:.55}.cm-a-chain{fill:#d9d5ec}.cm-a-private{fill:#2c2266;fill-opacity:.92}
+.cm-l-cover{fill:none;stroke:#e39b22;stroke-width:1.6}.cm-l-private{fill:none;stroke:#2c2266;stroke-width:1.2}
+.cm-grid{stroke:var(--line);stroke-width:1}
+.cm-tick{font:11px "Instrument Sans",system-ui,sans-serif;fill:var(--muted);paint-order:stroke;stroke:#fff;stroke-width:3px;stroke-linejoin:round}
+.cm-guide{stroke:var(--ink);stroke-width:1;stroke-dasharray:3 3}
+.cm-empty{font:14px "Instrument Sans",system-ui,sans-serif;fill:var(--muted)}
+.cm-read{font-size:13px;color:var(--soft);min-height:1.4em;font-variant-numeric:tabular-nums;margin:0}
+.cm-legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;color:var(--muted);margin:0}
+.cm-legend span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.cm-legend .k-cover::before{background:#e8b85c}.cm-legend .k-chain::before{background:#d9d5ec}.cm-legend .k-private::before{background:#2c2266}
+.cm-figs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:20px;margin:28px 0 14px}
+@media (max-width:720px){.cm-figs{grid-template-columns:repeat(2,minmax(0,1fr))}.cm-verdict{grid-template-columns:64px minmax(0,1fr);gap:18px}.cm-strata{height:230px}}
+.cm-figs div{display:flex;flex-direction:column-reverse;justify-content:flex-end;gap:4px}
+.cm-figs dt{font-size:13px;color:var(--muted);line-height:1.35}
+.cm-figs dd{margin:0;font:400 clamp(26px,3vw,34px)/1.1 var(--serif);font-variant-numeric:tabular-nums}
+</style>
+
 <section class="band" id="isp" aria-labelledby="isp-title">
   <div class="wrap">
     <div class="head"><h2 id="isp-title">What your internet provider sees</h2><p class="lede">Your provider sees which sites your device connects to. Umbra hides your real visits in two ways: decoy visits that look like real browsing, and tunnels that look like ordinary HTTPS visits to a webhost's website. Webhosts run behind Apache2, so the tunnel entrance is a hidden page on a real site, on port 443 like everything else.</p></div>
@@ -530,7 +602,7 @@ input[type=range]{width:100%;accent-color:var(--gold);height:44px}
     <details><summary>How do webhosts get paid?</summary><p>40% of every block reward goes into a webhost pool. When one of your tunnels closes, the app signs a small receipt for the webhost that carried it. Webhosts submit receipts, and every hour the pool is shared out: each customer wallet holding at least 100 UMB counts once, split between the webhosts it used. Receipts can't be forged without the customer's key, and each one is counted only once.</p></details>
     <details><summary>Do I have to download the whole blockchain?</summary><p>No. The app is a light wallet: it checks each block's validator signatures and verifies your balance with a short cryptographic proof, so it stores only a few hundred kilobytes.</p></details>
     <details><summary>Are the 150,000 UMB in the app real?</summary><p>No. They're test coins on your private preview network and have no value. They exist so you can try staking and running a webhost before the public network launches.</p></details>
-    <details><summary>Will cover traffic use my bandwidth?</summary><p>Only if you turn it on. Live cover traffic is off by default. When it's on, your computer loads one listed site every 15 to 45 seconds and reads at most 2 MB of each page.</p></details>
+    <details><summary>Will cover traffic use my bandwidth?</summary><p>Only if you turn it on. Live cover traffic is off by default. When it's on, your computer visits listed sites the way a browser does, from about 30 to about 360 pages an hour depending on the level you pick, and reads at most 4 MB of each page. Webhosts can choose a "spam" level (about 1,800 visits an hour, plus four times the contacts and chaff) to add a lot of cover to the network; even then no single site gets more than 12 decoy visits an hour from one node.</p></details>
     <details><summary>Why does the founder hold 100 million UMB?</summary><p>The founder allocation is 10% of the supply and pays for building and running the network. It's written into the genesis block for anyone to see, next to the 860 million reserve and the 40 million staked by the first validators.</p></details>
     <details><summary>What happens if I forget my passphrase?</summary><p>Your wallet key is encrypted with it and stored only on your computer, so nobody can recover it for you. Write the passphrase down somewhere safe.</p></details>
     <details><summary>Has Umbra been audited?</summary><p>Not yet. The cryptography libraries it uses have been independently audited, and the Umbra protocol itself will be reviewed before the main network launches.</p></details>
@@ -548,6 +620,7 @@ input[type=range]{width:100%;accent-color:var(--gold);height:44px}
 
 <script src="assets/d3-geo.min.js"></script>
 <script src="assets/traffic-map.js"></script>
+<script src="assets/cover-meter.js"></script>
 <script>
 {
 const $ = (s) => document.querySelector(s);
@@ -797,7 +870,7 @@ async function loadVals() {
 }
 const num = (v) => new Intl.NumberFormat('en-US', { maximumFractionDigits: 6 }).format(+v || 0);
 const q = (v, label) => `<button type="button" class="q" data-q="${esc(v)}">${esc(label || v)}</button>`;
-const TX_NAMES = { transfer: 'Transfer', stake: 'Stake', unstake: 'Unstake', register_webhost: 'Webhost sign-up', register_site: 'Site added', evidence: 'Double-sign proof', unjail: 'Unjail', service_claim: 'Webhost pay claim', faucet: 'Faucet' };
+const TX_NAMES = { transfer: 'Transfer', stake: 'Stake', unstake: 'Unstake', register_webhost: 'Webhost sign-up', register_site: 'Site added', evidence: 'Double-sign proof', unjail: 'Unjail', service_claim: 'Webhost pay claim', multi_transfer: 'Batch payment', faucet: 'Faucet' };
 const txName = (t) => TX_NAMES[t] || String(t).replace(/_/g, ' ');
 function panel(html) { $('#bdetail').innerHTML = html; }
 function setHash(h) { if (location.hash !== h) history.replaceState(null, '', h); }
@@ -892,6 +965,17 @@ if (window.UmbraTrafficMap) {
     ui: { statusBox: id('map-status'), status: id('map-status').querySelector('span'), scope: id('map-scope'), clear: id('map-clear'), now: id('map-now'), nowLabel: id('map-now-label'),
       f1: id('map-f1'), f1Label: id('map-f1-label'), f2: id('map-f2'), f2Label: id('map-f2-label'), f3: id('map-f3'), f3Label: id('map-f3-label'),
       spark: id('map-spark'), sparkLabel: id('map-spark-label'), list: id('map-list'), pause: id('map-pause'), note: id('map-note') },
+  });
+}
+
+/* ---------- cover meter ---------- */
+if (window.UmbraCoverMeter) {
+  const id = (x) => document.getElementById(x);
+  const strata = {};
+  for (const s of document.querySelectorAll('#cm .cm-strata span')) strata[s.dataset.k] = s;
+  window.UmbraCoverMeter.start({
+    api: /yourdomain/.test(API_URL) ? null : API_URL, // no node connected yet: sample figures, labelled as such
+    el: { root: id('cm'), word: id('cm-word'), say: id('cm-say'), strata, chart: id('cm-chart'), read: id('cm-read'), fCover: id('cm-f-cover'), fPrivate: id('cm-f-private'), fTotal: id('cm-f-total'), fDay: id('cm-f-day'), fDayLabel: id('cm-f-day-label'), feed: id('cm-feed'), feedText: id('cm-feed').querySelector('span'), note: id('cm-note') },
   });
 }
 

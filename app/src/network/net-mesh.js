@@ -37,43 +37,106 @@ class NetMesh extends EventEmitter {
    * keepHosts(): hosts of other Umbra nodes whose links should stay outside the VPN.
    * prefer(peer): if set, VPN tunnels only open with peers it accepts (wallet --via).
    */
-  constructor({ p2p, getWebhosts, wallet, coverStats = null, vpn = null, vpnServer = null, tickMs = 2500, receiptInfo = null, keepHosts = null, prefer = null }) {
+  constructor({
+    p2p,
+    getWebhosts,
+    wallet,
+    coverStats = null,
+    vpn = null,
+    vpnServer = null,
+    tickMs = 2500,
+    receiptInfo = null,
+    keepHosts = null,
+    prefer = null,
+  }) {
     super();
-    Object.assign(this, { p2p, getWebhosts, wallet, coverStats, vpn, vpnServer, tickMs, receiptInfo, keepHosts, prefer });
+    Object.assign(this, {
+      p2p,
+      getWebhosts,
+      wallet,
+      coverStats,
+      vpn,
+      vpnServer,
+      tickMs,
+      receiptInfo,
+      keepHosts,
+      prefer,
+    });
     this.closedSids = new Map(); // sid -> {peerId, at}: receipts may arrive just after close
     this.startedAt = Date.now();
     this.vpnMs = 0; // time all traffic was inside a tunnel
     this.tunnel = null;
+    this.coverBoost = 1; // random contacts per tick and cover frames per tunnel tick (the node's --cover level)
     this.hosting = new Map();
     this.sessions = 0;
-    this.stats = { coverLoads: 0, coverBytes: 0, dials: 0, encounters: 0, tunnelsOpened: 0, tunnelBytes: 0, framesVerified: 0, frameFailures: 0, hosted: 0, vpnSessions: 0, receiptsSigned: 0, receiptsReceived: 0 };
+    this.stats = {
+      coverLoads: 0,
+      coverBytes: 0,
+      dials: 0,
+      encounters: 0,
+      tunnelsOpened: 0,
+      tunnelBytes: 0,
+      framesVerified: 0,
+      frameFailures: 0,
+      hosted: 0,
+      vpnSessions: 0,
+      receiptsSigned: 0,
+      receiptsReceived: 0,
+    };
     p2p.on('binary', (peer, buf) => this._binary(peer, buf));
     p2p.on('direct', (t, d, peer) => {
-      Promise.resolve(this._direct(t, d, peer)).catch((e) => this.emit('event', { kind: 'error', text: `Tunnel message from ${peer.id.slice(0, 12)} rejected: ${e.message}` }));
+      Promise.resolve(this._direct(t, d, peer)).catch((e) =>
+        this.emit('event', {
+          kind: 'error',
+          text: `Tunnel message from ${peer.id.slice(0, 12)} rejected: ${e.message}`,
+        }),
+      );
     });
   }
 
-  start() { if (!this.timer) this.timer = setInterval(() => this.tick(), this.tickMs); }
-  stop() { clearInterval(this.timer); this.timer = null; }
+  start() {
+    if (!this.timer) this.timer = setInterval(() => this.tick(), this.tickMs);
+  }
+  stop() {
+    clearInterval(this.timer);
+    this.timer = null;
+  }
   syncWebhosts() {}
 
-  _isWebhost(addr) { return !!addr && this.getWebhosts().has(addr); }
+  _isWebhost(addr) {
+    return !!addr && this.getWebhosts().has(addr);
+  }
 
   tick() {
     const now = Date.now();
     const peers = [...this.p2p.peers.values()];
     const contacts = [];
-    if (this.coverStats) { const cs = this.coverStats(); this.stats.coverLoads = cs.loads; this.stats.coverBytes = cs.bytes; }
+    if (this.coverStats) {
+      const cs = this.coverStats();
+      this.stats.coverLoads = cs.loads;
+      this.stats.coverBytes = cs.bytes;
+    }
     const eager = this.vpn && this.vpn.enabled && !this.tunnel; // VPN mode: look harder for the next tunnel
     // VPN mode looks among webhosts that offer a VPN (and, with --via, only the chosen one)
-    const vpnHosts = eager ? peers.filter((x) => { const w = this._isWebhost(x.wallet) && this.getWebhosts().get(x.wallet); return w && w.wg && (!this.prefer || this.prefer(x)); }) : [];
+    const vpnHosts = eager
+      ? peers.filter((x) => {
+          const w = this._isWebhost(x.wallet) && this.getWebhosts().get(x.wallet);
+          return w && w.wg && (!this.prefer || this.prefer(x));
+        })
+      : [];
     const pool = eager && (vpnHosts.length || this.prefer) ? vpnHosts : peers;
-    if (pool.length && Math.random() < (eager ? 1 : 0.6)) {
+    for (let k = 0; k < Math.max(1, Math.round(this.coverBoost)); k++) {
+      if (!pool.length || Math.random() >= (eager ? 1 : 0.6)) continue;
       const p = pool[(Math.random() * pool.length) | 0];
       this.stats.dials++;
       contacts.push(['you', 'peer-' + p.id.slice(4, 10)]);
       p.send('ping', { t: now });
-      if (this._isWebhost(p.wallet) && p.wallet !== this.wallet.address && !this.tunnel && Math.random() < (vpnHosts.length ? 0.8 : 0.5)) {
+      if (
+        this._isWebhost(p.wallet) &&
+        p.wallet !== this.wallet.address &&
+        !this.tunnel &&
+        Math.random() < (vpnHosts.length ? 0.8 : 0.5)
+      ) {
         this.stats.encounters++;
         this._open(p);
       }
@@ -88,23 +151,49 @@ class NetMesh extends EventEmitter {
         if (t.ok && this.receiptInfo && t.hostAddr && (t.bytes > 0 || now - t.opened > 10_000)) {
           try {
             const info = this.receiptInfo();
-            const r = signReceipt(this.wallet, { chainId: info.chainId, host: t.hostAddr, sid: t.sid, epoch: info.epoch, bytes: t.bytes });
+            const r = signReceipt(this.wallet, {
+              chainId: info.chainId,
+              host: t.hostAddr,
+              sid: t.sid,
+              epoch: info.epoch,
+              bytes: t.bytes,
+            });
             if (this.p2p.sendTo(t.peerId, 'tun-receipt', { receipt: r })) this.stats.receiptsSigned++;
-          } catch (_) { /* best effort */ }
+          } catch (_) {
+            /* best effort */
+          }
         }
         this.p2p.sendTo(t.peerId, 'tun-close', { sid: t.sid });
-        if (t.ok) this.emit('event', { kind: 'tunnel-close', local: true, text: `Your tunnel via ${t.label} closed after ${((now - t.opened) / 1000).toFixed(0)} s (${(t.bytes / 1024).toFixed(0)} KB)` });
-        if (t.ok && t.vpn && this.vpn) { this.vpn.onTunnelClosed(); this.vpnMs += now - (t.vpnSince || now); }
-        if (t.relay) { try { t.relay.close(); } catch (_) { /* closed */ } }
+        if (t.ok)
+          this.emit('event', {
+            kind: 'tunnel-close',
+            local: true,
+            text: `Your tunnel via ${t.label} closed after ${((now - t.opened) / 1000).toFixed(0)} s (${(t.bytes / 1024).toFixed(0)} KB)`,
+          });
+        if (t.ok && t.vpn && this.vpn) {
+          this.vpn.onTunnelClosed();
+          this.vpnMs += now - (t.vpnSince || now);
+        }
+        if (t.relay) {
+          try {
+            t.relay.close();
+          } catch (_) {
+            /* closed */
+          }
+        }
         this.tunnel = null;
       } else if (t.ok) {
-        const n = 1 + ((Math.random() * 3) | 0);
-        for (let i = 0; i < n; i++) this.p2p.sendTo(t.peerId, 'tun-frame', { sid: t.sid, box: this._seal(t.c2s, t.sid) });
+        const n = (1 + ((Math.random() * 3) | 0)) * Math.max(1, Math.round(this.coverBoost));
+        for (let i = 0; i < n; i++)
+          this.p2p.sendTo(t.peerId, 'tun-frame', { sid: t.sid, box: this._seal(t.c2s, t.sid) });
         t.bytes += n * FRAME_SIZE;
         this.stats.tunnelBytes += n * FRAME_SIZE;
       }
     }
-    for (const [sid, s] of this.hosting) if (now > s.expires + 10_000) { this._closeHosted(sid, s); }
+    for (const [sid, s] of this.hosting)
+      if (now > s.expires + 10_000) {
+        this._closeHosted(sid, s);
+      }
     for (const [sid, c] of this.closedSids) if (now - c.at > 600_000) this.closedSids.delete(sid);
     this.emit('tick', { contacts, snapshot: this.snapshot() });
   }
@@ -118,18 +207,37 @@ class NetMesh extends EventEmitter {
     const vpnOn = !!(this.vpn && this.vpn.enabled);
     const life = vpnOn ? rand(120e3, 360e3) : rand(15e3, 45e3);
     this.tunnel = {
-      sid, peerId: peer.id, host: peer.remoteHost, hostAddr: peer.wallet, label: 'peer-' + peer.id.slice(4, 10), ok: false, opened: Date.now(), expires: Date.now() + life, bytes: 0, vpn: false,
-      c2s: P.hkdf(sharedSecret, salt, 'umbra/tunnel/c2s/' + sid, 32), s2c: P.hkdf(sharedSecret, salt, 'umbra/tunnel/s2c/' + sid, 32),
+      sid,
+      peerId: peer.id,
+      host: peer.remoteHost,
+      hostAddr: peer.wallet,
+      label: 'peer-' + peer.id.slice(4, 10),
+      ok: false,
+      opened: Date.now(),
+      expires: Date.now() + life,
+      bytes: 0,
+      vpn: false,
+      c2s: P.hkdf(sharedSecret, salt, 'umbra/tunnel/c2s/' + sid, 32),
+      s2c: P.hkdf(sharedSecret, salt, 'umbra/tunnel/s2c/' + sid, 32),
       psk: vpnOn ? wg.pskFrom(sharedSecret, salt, sid) : null,
     };
     const msg = { sid, salt: salt.toString('hex'), ct: C.toHex(cipherText), life: Math.round(life) };
-    if (vpnOn) { msg.wgPub = this.vpn.keys.publicKey; msg.relay = true; } // WireGuard rides inside this (disguised) link
+    if (vpnOn) {
+      msg.wgPub = this.vpn.keys.publicKey;
+      msg.relay = true;
+    } // WireGuard rides inside this (disguised) link
     peer.send('tun-open', msg);
   }
 
   _closeHosted(sid, s) {
     this.hosting.delete(sid);
-    if (s.udp) { try { s.udp.close(); } catch (_) { /* closed */ } }
+    if (s.udp) {
+      try {
+        s.udp.close();
+      } catch (_) {
+        /* closed */
+      }
+    }
     this.closedSids.set(sid, { peerId: s.peerId, at: Date.now() });
     if (this.vpnServer) this.vpnServer.removePeer(sid);
   }
@@ -149,30 +257,55 @@ class NetMesh extends EventEmitter {
       if (pt.length !== FRAME_SIZE || pt.readUInt16BE(0) > FRAME_SIZE - 2) throw new Error('bad frame');
       this.stats.framesVerified++;
       return true;
-    } catch (_) { this.stats.frameFailures++; return false; }
+    } catch (_) {
+      this.stats.frameFailures++;
+      return false;
+    }
   }
 
   async _direct(t, d, peer) {
     if (!d || typeof d !== 'object') return;
     if (t === 'tun-open') {
       if (!this._isWebhost(this.wallet.address) || !this.wallet.kemSecretKey) return;
-      if (this.hosting.size > 256 || typeof d.sid !== 'string' || !/^[0-9a-f]{32}$/.test(d.sid) || this.hosting.has(d.sid)) return;
+      if (
+        this.hosting.size > 256 ||
+        typeof d.sid !== 'string' ||
+        !/^[0-9a-f]{32}$/.test(d.sid) ||
+        this.hosting.has(d.sid)
+      )
+        return;
       const P = C.provider();
       const ss = P.kem.decapsulate(C.fromHex(d.ct), this.wallet.kemSecretKey);
       const salt = Buffer.from(String(d.salt), 'hex');
       const life = Math.min(Math.max(+d.life || 30_000, 5_000), 600_000);
-      const session = { peerId: peer.id, c2s: P.hkdf(ss, salt, 'umbra/tunnel/c2s/' + d.sid, 32), s2c: P.hkdf(ss, salt, 'umbra/tunnel/s2c/' + d.sid, 32), expires: Date.now() + life };
+      const session = {
+        peerId: peer.id,
+        c2s: P.hkdf(ss, salt, 'umbra/tunnel/c2s/' + d.sid, 32),
+        s2c: P.hkdf(ss, salt, 'umbra/tunnel/s2c/' + d.sid, 32),
+        expires: Date.now() + life,
+      };
       this.hosting.set(d.sid, session);
       const reply = { sid: d.sid };
       if (d.wgPub && this.vpnServer && this.vpnServer.up) {
         try {
-          reply.wg = { ...(await this.vpnServer.addPeer(d.sid, d.wgPub, wg.pskFrom(ss, salt, d.sid), life)), relay: !!d.relay };
+          reply.wg = {
+            ...(await this.vpnServer.addPeer(d.sid, d.wgPub, wg.pskFrom(ss, salt, d.sid), life)),
+            relay: !!d.relay,
+          };
           this.stats.vpnSessions++;
-        } catch (e) { this.emit('event', { kind: 'error', text: `Could not add VPN client: ${e.message}` }); }
+        } catch (e) {
+          this.emit('event', { kind: 'error', text: `Could not add VPN client: ${e.message}` });
+        }
       }
       this.stats.hosted++;
       peer.send('tun-ok', reply);
-      this.emit('event', { kind: 'tunnel-open', text: `Your webhost opened a ${reply.wg ? 'system VPN' : ''} tunnel for peer ${peer.id.slice(0, 12)}...`.replace('a  tunnel', 'a tunnel') });
+      this.emit('event', {
+        kind: 'tunnel-open',
+        text: `Your webhost opened a ${reply.wg ? 'system VPN' : ''} tunnel for peer ${peer.id.slice(0, 12)}...`.replace(
+          'a  tunnel',
+          'a tunnel',
+        ),
+      });
     } else if (t === 'tun-ok') {
       const tun = this.tunnel;
       if (!tun || tun.sid !== d.sid || tun.peerId !== peer.id || tun.ok) return;
@@ -180,7 +313,14 @@ class NetMesh extends EventEmitter {
       this.sessions++;
       this.stats.tunnelsOpened++;
       const w = d.wg;
-      const wgOk = w && wg.isKey(w.pub) && Number.isInteger(w.port) && w.port > 0 && w.port < 65536 && wg.isIPv4(w.ip) && (!w.dns || wg.isIPv4(w.dns));
+      const wgOk =
+        w &&
+        wg.isKey(w.pub) &&
+        Number.isInteger(w.port) &&
+        w.port > 0 &&
+        w.port < 65536 &&
+        wg.isIPv4(w.ip) &&
+        (!w.dns || wg.isIPv4(w.dns));
       if (tun.psk && this.vpn && this.vpn.enabled && wgOk) {
         tun.vpn = true;
         tun.vpnSince = Date.now();
@@ -190,22 +330,32 @@ class NetMesh extends EventEmitter {
           tun.relay = dgram.createSocket('udp4');
           tun.relay.on('message', (pkt, rinfo) => {
             tun.wgPort = rinfo.port;
-            this.p2p.peers.get(tun.peerId)?.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(tun.sid, 'hex'), pkt]));
+            this.p2p.peers
+              .get(tun.peerId)
+              ?.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(tun.sid, 'hex'), pkt]));
             this.stats.relayOut = (this.stats.relayOut || 0) + 1;
           });
           tun.relay.on('error', () => {});
           await new Promise((r) => tun.relay.bind(0, '127.0.0.1', r));
           relayEndpoint = `127.0.0.1:${tun.relay.address().port}`;
         }
-        const keep = [...this.p2p.peerList().map((x) => x.host), ...(this.keepHosts ? this.keepHosts() : [])].filter((h) => h && h !== tun.host);
+        const keep = [...this.p2p.peerList().map((x) => x.host), ...(this.keepHosts ? this.keepHosts() : [])].filter(
+          (h) => h && h !== tun.host,
+        );
         await this.vpn.onTunnel({ label: tun.label, host: tun.host, wgInfo: w, psk: tun.psk, relayEndpoint, keep });
       }
-      this.emit('event', { kind: 'tunnel-open', local: true, text: `You met webhost ${tun.label} - ${tun.vpn ? 'all traffic now routed through it (WireGuard + ML-KEM key)' : 'VPN tunnel opened (ML-KEM-768)'}, session ${d.sid.slice(0, 8)}` });
+      this.emit('event', {
+        kind: 'tunnel-open',
+        local: true,
+        text: `You met webhost ${tun.label} - ${tun.vpn ? 'all traffic now routed through it (WireGuard + ML-KEM key)' : 'VPN tunnel opened (ML-KEM-768)'}, session ${d.sid.slice(0, 8)}`,
+      });
     } else if (t === 'tun-frame') {
       const s = this.hosting.get(d.sid);
-      if (s && s.peerId === peer.id && this._openFrame(s.c2s, d.sid, d.box)) peer.send('tun-back', { sid: d.sid, box: this._seal(s.s2c, d.sid) });
+      if (s && s.peerId === peer.id && this._openFrame(s.c2s, d.sid, d.box))
+        peer.send('tun-back', { sid: d.sid, box: this._seal(s.s2c, d.sid) });
     } else if (t === 'tun-back') {
-      if (this.tunnel && this.tunnel.sid === d.sid && this._openFrame(this.tunnel.s2c, d.sid, d.box)) this.tunnel.bytes += FRAME_SIZE;
+      if (this.tunnel && this.tunnel.sid === d.sid && this._openFrame(this.tunnel.s2c, d.sid, d.box))
+        this.tunnel.bytes += FRAME_SIZE;
     } else if (t === 'tun-close') {
       const s = this.hosting.get(d.sid);
       if (s && s.peerId === peer.id) this._closeHosted(d.sid, s);
@@ -226,7 +376,8 @@ class NetMesh extends EventEmitter {
     const sid = buf.subarray(1, 17).toString('hex');
     const pkt = buf.subarray(17);
     const t = this.tunnel;
-    if (t && t.sid === sid && t.peerId === peer.id && t.relay) { // client: hand to local WireGuard
+    if (t && t.sid === sid && t.peerId === peer.id && t.relay) {
+      // client: hand to local WireGuard
       if (t.wgPort) t.relay.send(pkt, t.wgPort, '127.0.0.1');
       this.stats.relayIn = (this.stats.relayIn || 0) + 1;
       return;
@@ -235,7 +386,9 @@ class NetMesh extends EventEmitter {
     if (!s || s.peerId !== peer.id || !this.vpnServer || !this.vpnServer.up) return;
     if (!s.udp) {
       s.udp = dgram.createSocket('udp4');
-      s.udp.on('message', (reply) => peer.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(sid, 'hex'), reply])));
+      s.udp.on('message', (reply) =>
+        peer.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(sid, 'hex'), reply])),
+      );
       s.udp.on('error', () => {});
       s.udp.bind(0, '127.0.0.1');
     }
@@ -257,10 +410,41 @@ class NetMesh extends EventEmitter {
     const t = this.tunnel;
     const me = { id: 'you', ip: 'this device', loads: this.stats.coverLoads, peers: peers.length, local: true };
     return {
-      cover: [me, ...peers.filter((p) => !this._isWebhost(p.wallet)).map((p) => ({ id: 'peer-' + p.id.slice(4, 10), ip: p.host, loads: 0, peers: 0, local: false }))],
-      hosts: peers.filter((p) => this._isWebhost(p.wallet)).map((p) => ({ id: 'peer-' + p.id.slice(4, 10), ip: p.host, address: p.wallet, endpoint: (wh.get(p.wallet) || {}).endpoint || '', peers: 0, encounters: 0 })),
-      clients: [{ id: 'client-you', coverId: 'you', local: true, sessions: this.sessions, bytes: 0,
-        tunnel: t && t.ok ? { hostId: t.label, sessionId: t.sid.slice(0, 12), remaining: Math.max(0, t.expires - Date.now()), bytes: t.bytes, vpn: t.vpn } : null }],
+      cover: [
+        me,
+        ...peers
+          .filter((p) => !this._isWebhost(p.wallet))
+          .map((p) => ({ id: 'peer-' + p.id.slice(4, 10), ip: p.host, loads: 0, peers: 0, local: false })),
+      ],
+      hosts: peers
+        .filter((p) => this._isWebhost(p.wallet))
+        .map((p) => ({
+          id: 'peer-' + p.id.slice(4, 10),
+          ip: p.host,
+          address: p.wallet,
+          endpoint: (wh.get(p.wallet) || {}).endpoint || '',
+          peers: 0,
+          encounters: 0,
+        })),
+      clients: [
+        {
+          id: 'client-you',
+          coverId: 'you',
+          local: true,
+          sessions: this.sessions,
+          bytes: 0,
+          tunnel:
+            t && t.ok
+              ? {
+                  hostId: t.label,
+                  sessionId: t.sid.slice(0, 12),
+                  remaining: Math.max(0, t.expires - Date.now()),
+                  bytes: t.bytes,
+                  vpn: t.vpn,
+                }
+              : null,
+        },
+      ],
       stats: { ...this.stats },
       vpn: this.vpn ? this.vpn.info() : null,
       vpnServer: this.vpnServer ? this.vpnServer.info() : null,

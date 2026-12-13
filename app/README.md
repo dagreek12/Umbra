@@ -1,132 +1,229 @@
-# Umbra
+# Umbra: code guide
 
-A privacy-first proof-of-stake blockchain with a desktop wallet and node, built on Electron.
+This folder holds all of Umbra: the ledger, BFT consensus, the post-quantum P2P network, block storage, the light client, cover traffic, the system-wide VPN, the Electron app, the headless node and the command-line wallet. This guide explains how the code fits together. The repository's [front page](../README.md) covers what Umbra is, and [LAUNCH.md](LAUNCH.md) explains how to run a network.
 
-Umbra has three cooperating parts:
+- [Run it](#run-it)
+- [How the pieces fit](#how-the-pieces-fit)
+- [The life of a transaction](#the-life-of-a-transaction)
+- [Module guide](#module-guide)
+- [Data formats](#data-formats)
+- [Performance design](#performance-design)
+- [Configuration](#configuration)
+- [Where data lives](#where-data-lives)
+- [Development](#development)
+- [What this build is and isn't](#what-this-build-is-and-isnt)
 
-1. **Cover nodes.** These load random sites from an on-chain list, so real traffic hides among constant decoy traffic. They also dial random peers from their peer book.
-2. **Webhosts.** These are staked operators. They curate the site list, log the peers that contact them, share those logs with other webhosts, and dial random peers from them.
-3. **VPN clients.** Each client is paired with a cover node. A client's tunnel opens only when its cover node happens to meet a webhost by random chance. The tunnel key is agreed with ML-KEM-768. Every frame is sealed with AES-256-GCM and padded to 1,024 bytes.
-
-## Quick start
+## Run it
 
 ```bash
-npm install            # fetches Electron and the post-quantum crypto libraries
-npm test               # single-machine self-test (16 checks)
-npm run test:network   # real nodes on localhost: consensus, sync, light wallet, system VPN, API, slashing (15 checks)
-npm start              # launches the app
-npm run dist           # builds an installer for your OS (electron-builder)
+npm install                 # Electron, plus the JavaScript post-quantum fallback (noble)
+npm start                   # the desktop app
+node scripts/node.js --help # headless validator / webhost
+node scripts/wallet.js help # command-line light wallet
 ```
 
-**To launch the network:**
-* [LAUNCH.md](LAUNCH.md) covers the testnet: servers, keys, the genesis ceremony, the system VPN and the public API.
-* [MAINNET.md](MAINNET.md) is the mainnet genesis checklist.
-
-**No display?** `node scripts/wallet.js` does everything the app's wallet does from the command line:
-* `balance`, `send`, `stake`, `unstake` and `unjail`
-* `register-webhost`, `add-site` and `faucet`
-* `peers`, `watch`
-* `vpn on`, which runs the system VPN until you press Ctrl+C
-
-It's a light wallet, using the same `network.json` and wallet folder as the app. Run `node scripts/wallet.js help` for details.
+Use Node.js 24 for servers. Its OpenSSL 3.5 provides ML-DSA and ML-KEM natively, and `src/core/crypto.js` uses them automatically. The JavaScript fallback is there for runtimes without them (Electron's BoringSSL, Node 22) and for keys stored in the older expanded format. Both produce and accept identical keys and signatures (`scripts/interoptest.js`).
 
 The app runs in one of two modes:
 
-* **Devnet** (the default): the whole network runs on this computer.
-* **Network:** if a `network.json` (see `deploy/network.example.json`) and a `genesis.json` sit next to the app or in its data folder, the app joins that real network instead. With `"light": true` it runs as a light wallet. Without it, it runs as a full node with the block database.
+* **Devnet** (no `network.json`): a preview network on this computer, with the other validators simulated.
+* **Network:** a `network.json` (see `deploy/network.example.json`) and a `genesis.json` next to the app or in its data folder. `"light": true` makes it a light wallet; otherwise it's a full node.
 
-On first launch you choose a passphrase. Umbra then creates your founder wallet and the genesis block.
+## How the pieces fit
 
-## Tokenomics (fixed supply, no inflation)
+```mermaid
+flowchart TB
+  subgraph ui["Interfaces"]
+    app["Electron app<br/>main.js, renderer/"]
+    cli["CLI wallet<br/>scripts/wallet.js"]
+    srv["Headless node<br/>scripts/node.js"]
+  end
+  subgraph engines["Engines"]
+    full["UmbraEngine<br/>core/engine.js"]
+    light["LightEngine<br/>light/engine.js"]
+  end
+  subgraph core["Ledger"]
+    chain["Chain, State, applyTx<br/>core/chain.js"]
+    layers["copy-on-write state<br/>core/layer-map.js"]
+    tree["state tree / Merkle<br/>core/state-tree.js, merkle.js"]
+    pool["signature workers<br/>core/verify-pool.js"]
+  end
+  cons["BFT consensus<br/>consensus/tendermint.js"]
+  store["block store<br/>storage/blockstore.js + blockcodec.js"]
+  p2p["P2P transport<br/>p2p/node.js, ws.js"]
+  relay["tx relay<br/>network/txrelay.js"]
+  mesh["mesh, tunnels, cover<br/>network/net-mesh.js, cover-traffic.js"]
+  vpn["system VPN<br/>vpn/"]
+  api["public API<br/>api/server.js"]
+  app --> full & light
+  cli --> light
+  srv --> full
+  full --> chain & cons & store & p2p & relay & mesh & api & pool
+  light --> p2p & mesh
+  chain --> layers & tree
+  mesh --> vpn
+  relay --> p2p
+  cons --> chain
+```
 
-| Allocation | UMB | Notes |
-|---|---|---|
-| Founder wallet | 100,000,000 | Yours. The key is stored encrypted with your passphrase. |
-| Protocol reserve | 860,000,000 | Pays block rewards: 2 UMB per block, split 60% to the validator who made the block and 40% to a webhost pool. It has no private key, so nobody can spend it directly. |
-| Bootstrap validators | 40,000,000 | Staked at genesis so the chain can start. Split between the genesis validators (4 × 10M on the devnet). |
-| **Total** | **1,000,000,000** | Every block checks this as an invariant. |
+## The life of a transaction
 
-* **Webhost pool:** each hour (900 blocks), the pool is shared between webhosts by the customers they served.
-  * When a tunnel closes, the customer signs a receipt, and the webhost submits it in a `service_claim` transaction.
-  * Each customer wallet holding at least 100 UMB counts once per hour, split across the webhosts it used.
-  * Unclaimed pool money returns to the reserve.
-  * The split, period and minimum balance can all be set in the genesis.
-* **Validators:** stake at least 100,000 UMB. The proposer for each slot is chosen at random, weighted by stake and seeded by the previous block hash.
-* **Unstaking:** unstaked UMB returns after 30 blocks.
-* **Webhosts:** need 100,000 UMB staked. Only webhosts can add sites to the decoy list.
-* **Fees:** the minimum fee is 0.001 UMB and goes to the block proposer.
+```mermaid
+sequenceDiagram
+  participant W as Wallet
+  participant N as Node (main thread)
+  participant P as Signature workers
+  participant C as Chain
+  participant V as Other validators
+  W->>N: gossip 'tx' (encrypted frame)
+  N->>N: dedup (SHA-256 of the bytes), tx ID (SHA3 of canonical JSON)
+  N->>P: check: decode key + signature, key matches sender, ML-DSA verify
+  P-->>N: valid (answers come back in submission order)
+  N->>C: submitTx: rules checked against the pending state (1.6 µs)
+  N->>V: announce its ID ('inv'); peers fetch what they lack as a binary batch
+  Note over N,C: when this validator proposes
+  C->>C: buildProposal: choose, execute and sign in one pass
+  N->>V: proposal as a list of tx IDs (peers rebuild it from their mempools)
+  V-->>N: prevotes, precommits (ML-DSA)
+  N->>C: addBlock: commit checked first, earlier execution reused, state fork merged
+  C->>C: block store: binary record, made durable in the background
+```
 
-## Cryptography
+Every transaction is executed **once per node per block**. It is checked against the pending state when it arrives, then executed in the block, either by the proposer building it or by each validator validating it. That result is reused when the block commits.
 
-| Purpose | Algorithm | Standard |
-|---|---|---|
-| Transaction and block signatures | ML-DSA-65 (Dilithium) | NIST FIPS 204 |
-| Tunnel key exchange | ML-KEM-768 (Kyber) | NIST FIPS 203 |
-| Hashing, addresses, state roots | SHA3-256 | FIPS 202 |
-| Tunnel and keystore encryption | AES-256-GCM | ~128-bit security against Grover's algorithm |
-| Key derivation | HKDF-SHA256, scrypt | |
+## Module guide
 
-The implementations come from `@noble/post-quantum` and `@noble/hashes`, which are audited pure-JavaScript libraries.
+| File | Responsibility |
+|---|---|
+| `src/core/crypto.js` | Crypto provider: native OpenSSL ML-DSA-65 / ML-KEM-768 with a noble fallback; SHA3 (one-shot), HKDF, AES-GCM, scrypt keystores. |
+| `src/core/chain.js` | The ledger: genesis, `applyTx` (every transaction rule), block building and validation, commits, the mempool and its pending state. |
+| `src/core/layer-map.js` | Copy-on-write maps behind the state: a block runs on an O(1) fork, and committing merges O(changes). |
+| `src/core/state-tree.js`, `merkle.js` | The incremental state tree (65,536 buckets): roots cost per change, not per account. Merkle proofs for light wallets. |
+| `src/core/txcodec.js` | Binary form of a transaction (about 30% smaller than JSON; 28 bytes per batch recipient). Exact round trip, or JSON. |
+| `src/core/verify-pool.js`, `verify-worker.js`, `sig-check.js` | Signature checks on worker threads, with decoding included, results in order, and refusal rather than inline checks when overloaded. |
+| `src/core/engine.js` | `UmbraEngine`, a full node: wires the chain, consensus, store, P2P, relay, mesh, VPN, API and explorer together; sync. |
+| `src/consensus/tendermint.js` | BFT consensus (propose, prevote, precommit, rounds, locking), with double-sign evidence. |
+| `src/storage/blockstore.js`, `blockcodec.js` | Segmented block database: binary records with the header first, a byte-bounded cache, durability off the main thread, and signature pruning. |
+| `src/p2p/node.js` | Post-quantum handshake (ML-KEM + ML-DSA), AES-GCM frames, gossip, capabilities, link shaping, rate and memory limits. |
+| `src/p2p/ws.js` | WebSocket transport for links that hide inside HTTPS behind Apache2. Uses browser-ordered TLS with X25519MLKEM768. |
+| `src/network/txrelay.js` | Announce-then-fetch relay: each node downloads each transaction about once. |
+| `src/network/net-mesh.js` | Random contacts, chance tunnels, WireGuard relay, service receipts. |
+| `src/network/cover-traffic.js` | Decoy website visits (low to spam), with a per-site hourly cap. |
+| `src/network/traffic.js` | Signed per-minute traffic and cover reports behind the website's map and cover meter. |
+| `src/light/` | Light client (headers by commit, balances by Merkle proof) and `LightEngine` for customers. |
+| `src/vpn/` | The system-wide VPN: WireGuard keys, the client controller and helper, and the webhost server. |
+| `src/api/server.js` | Read-only public API for the website; each answer is reused for a second within a block. |
+| `scripts/` | `node.js`, `wallet.js`, key and genesis tools, the VPN helper and the four test suites. |
+| `tools/` | `loadtest.js` (real network, real crypto) and `bench.js`. |
 
-Some older post-quantum designs are no longer safe to use. SIDH/SIKE was broken in 2022. NewHope was not standardised. Umbra uses only the final NIST standards.
+## Data formats
 
-## Project layout
+**Transaction (v2).** JSON fields: `v, type, chainId, from, to?, amount?, fee, nonce, timestamp, pubKey?, data?, sig`.
+
+- The ID is SHA3-256 of the canonical JSON (sorted keys), without `sig` and `id`.
+- `pubKey` and `sig` are base64. `pubKey` is only needed on an address's first transaction.
+- Types: `transfer`, `multi_transfer` (a batch payment: `data.outputs` = 2 to 500 `[address, amount]` pairs, with a fee of at least 0.001 UMB per 4 recipients), `stake`, `unstake`, `register_webhost`, `register_site`, `service_claim`, `evidence`, `unjail`.
+
+**Binary transaction** (`txcodec.js`), used between nodes and in storage:
 
 ```
-main.js / preload.js       Electron main process + locked-down IPC bridge
-src/core/crypto.js         PQ crypto provider (ML-DSA, ML-KEM, SHA3, AEAD, scrypt)
-src/core/chain.js          Ledger, transactions, PoS proposer selection, validation
-src/core/wallet.js         Encrypted founder keystore
-src/core/engine.js         Ties chain + wallet + mesh together; the API the UI calls
-src/consensus/tendermint.js  BFT consensus: propose / prevote / precommit, rounds, locking
-src/core/merkle.js         Merkle trees for the state root and tx root
-src/storage/blockstore.js  block database: append-only log, index, snapshots, crash repair
-src/light/                 light wallet: header verification, Merkle proofs, light engine
-src/vpn/                   system-wide VPN: WireGuard keys, client controller, webhost server
-src/api/server.js          read-only public API for the website explorer
-src/p2p/node.js            Post-quantum P2P transport, gossip, peer exchange
-src/network/net-mesh.js    Chance tunnels between real machines (network mode)
-src/network/mesh.js        Simulated mesh for the devnet / preview
-src/network/cover-traffic.js  Optional real decoy page loads from this device
-renderer/                  UI (HTML/CSS/JS, no framework)
-assets/logo.svg, icon.png  Logo and app icon
-scripts/selftest.js        single-machine test (16 checks)
-scripts/nettest.js         multi-node network test (15 checks)
-scripts/keygen.js          offline wallet / validator key generation
-scripts/make-genesis.js    genesis ceremony
-scripts/verify-genesis.js  check a genesis (add --mainnet for launch checks)
-scripts/vpn-helper.js      root helper that switches traffic into WireGuard (installed once)
-scripts/node.js            headless server node
-scripts/wallet.js          command-line light wallet (no display needed)
-deploy/                    systemd units, Dockerfile, Caddyfile, VPN helper installers, testnet/mainnet configs
+u8 version  u8 type  u8 flags(1 to, 2 pubKey, 4 data, 8 amount, 16 no signature, 32 batch outputs)
+20B from  [20B to]  f64 amount  f64 fee  f64 nonce  f64 timestamp
+[u16 + pubKey]  [u32 + data JSON | u16 n + n x (20B address + f64 amount)]  [u16 + signature]
 ```
+
+**Block record** (`blockcodec.js`):
+
+```
+u8 1 | u32 header length | u32 tx count | header JSON | (n+1) x u32 tx offsets | transactions
+```
+
+The header comes first, so summaries never read transactions, and the offset table lets one transaction be read alone. Blocks with older-format transactions are stored as JSON.
+
+**Block store layout:** `db/blocks/seg-<first height>.log|.idx` holds 1,000 blocks per segment. A `.p` segment is one whose signatures were removed. `db/snapshots/` holds the state snapshots.
+
+## Performance design
+
+Measured on a 2-core test machine with real ML-DSA. Each row includes the rows above it.
+
+| Change | Effect |
+|---|---|
+| Native OpenSSL ML-DSA, verification on worker threads | Verify 170 µs instead of about 2.5 ms; uses every core |
+| Announce-then-fetch relay, binary transactions | Each node downloads each transaction about once, 30% smaller |
+| Execute each block once (content-keyed reuse, single-pass build) | Proposer ran each block 4 times, others twice |
+| One-shot SHA3/SHA-256, Merkle hashing without hex round trips | About half the cost per hash; 40,000+ hashes per full block |
+| Identity-checked caches for transaction IDs, keys and static checks | No repeated canonical JSON, key decoding or regexes |
+| Decoding moved to the workers; answers in order; no inline fallback when busy | Main thread free; nonce order kept under overload |
+| Copy-on-write state, running supply totals | Fork 0.2 ms instead of 1.24 s at a million accounts; supply check O(1) |
+| Binary block records, durability off the main thread, byte-bounded cache | No 30 MB fsync stalls; bounded memory |
+| Linear frame assembly; gossip serialized once, deduplicated by SHA-256 of bytes | No quadratic copies; no per-peer JSON |
+| Chunked binary catch-up sync; commit checked first; synced signatures checked on the workers | Blocks of any size sync; junk is rejected cheaply |
+| Batch payments | One signature for up to 500 payments: 107 bytes and 15 µs per payment |
+| Each transaction encoded once per node (remembered until its block is written) | Block writes 2.5x cheaper; peers fetching it reuse the same bytes |
+| Blocks built from a heap of per-sender queues; pending state rebuilt in acceptance order | Linear in the mempool: 3x faster when fees rise with the nonce, rebuild 2x faster |
+| Verify queue without front splices; validator set, stake totals and pay ledger shared until changed | No O(queue) or O(accounts) work per transaction or block |
+| API answers reused for a second per block; explorer entries packed; snapshot and size scans off the hot path | Website viewers and housekeeping don't take time from transactions |
+
+Results: 2,477 TPS at the default 32 MB blocks (every block full), about 3,700 TPS on a 96 MB test network (3,653 and 3,771 in two runs; the 2-core machine is the limit), 12,500 payments/s with batches. CPU per transaction per validator fell from 1.32 ms to 0.31 ms.
+
+## Configuration
+
+**Node flags** (`node scripts/node.js --help`): `--data`, `--genesis`, `--port`, `--host`, `--seeds`, `--block-ms`, `--verify-threads`, `--cover off|low|medium|high|spam`, `--keep-signatures`, `--archive`, `--region`, `--api-port`, `--api-host`, `--ws-listen`, `--ws-path`, `--public-url`, `--vpn-server`, `--create-wallet`, `--passphrase-file`.
+
+**Genesis parameters** (`genesis.params`). These are network rules, so every validator uses the same values:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `maxBlockTxBytes` | 32 MB | Transaction bytes per block (binary size); 1 to 128 MB |
+| `maxTxsPerBlock` | 20,000 | Payments per block (a batch counts once per recipient); 100 to 50,000 |
+| `stakingRewardPercent` | 60 | Block reward share for the proposer; the rest goes to the webhost pool |
+| `serviceEpoch`, `serviceGrace` | 900, 90 | Webhost pay period and receipt grace, in blocks |
+| `livenessWindow`, `minSignedPercent`, `downtimeSlashBps`, `jailBlocks` | 100, 50, 10, 600 | Downtime rules |
+| `stateTree` | 2 | Incremental state tree (new networks) |
+
+## Where data lives
+
+Everything is in the app's data folder, or in `--data` for a server:
+
+* `founder.keystore.json`: your wallet key, encrypted with your passphrase (scrypt + AES-256-GCM). Back it up together with the passphrase; neither can be recovered.
+* `node-key.json`: the node's P2P identity.
+* `db/blocks/`, `db/snapshots/`: the block database and state snapshots.
+* `devnet-validators.json` (devnet only): the local preview network, including its simulated validators' keys. Never reuse those keys on a real network.
+
+## Development
+
+```bash
+node scripts/selftest.js      # single process: ledger, storage, pruning, batches, layers, wallet
+node scripts/nettest.js       # real nodes on localhost: consensus, sync, light wallet, shaping, VPN, API
+node scripts/vpntest.js       # CLI wallet VPN through Apache2-style HTTPS webhosts
+node scripts/traffictest.js   # traffic and cover reports
+node scripts/interoptest.js   # native and noble crypto agree (needs npm install)
+UMBRA_TEST_CRYPTO=1 node scripts/selftest.js   # fast stand-in crypto while developing
+```
+
+* **Load and profile:** `node tools/loadtest.js --help` covers the options (`--validators`, `--rate`, `--batch`, `--block-mb`, `--profile`). `--profile` writes a CPU profile of a validator.
+* **Formatting:** Prettier with `.prettierrc.json` (120 columns, single quotes). Run `npx prettier --write "src/**/*.js" "scripts/**/*.js" "tools/**/*.js"`.
+* **Conventions:**
+  * Every rule a block must follow lives in `chain.js`.
+  * Anything changing what a valid block is counts as a consensus change. Note it in LAUNCH.md, because every validator must upgrade together.
+  * New wire features go behind a handshake capability (`CAPS` in `p2p/node.js`), so old and new nodes keep working together.
 
 ## What this build is and isn't
 
-This is a **working devnet**, not yet a public network.
+* **Real and tested:**
+  * the ledger, consensus, P2P network, sync, storage and pruning;
+  * light wallets;
+  * downtime and double-sign penalties;
+  * the system-wide VPN on Linux and macOS;
+  * Apache2 webhosts with link shaping;
+  * cover traffic;
+  * the public API.
+* **Still before mainnet:**
+  * the Windows VPN helper;
+  * an independent security audit;
+  * the items marked "you" in [MAINNET.md](MAINNET.md).
 
-* **Real:** the ledger, PoS selection, signatures, state roots, the supply invariant, the encrypted keystore, and the ML-KEM handshake and AES-GCM framing on every tunnel. Live cover traffic also does real page loads when you switch it on.
-* **Simulated on your machine:** the other validators, webhosts, cover nodes and clients. The 4 bootstrap validator keys are stored unencrypted in `devnet-validators.json`. Never reuse them on a public network.
-* **Network mode:** the following are built and tested:
-  * peer-to-peer networking with post-quantum handshakes
-  * BFT finality, sync and the block database
-  * light wallets
-  * downtime and double-sign penalties
-  * the system-wide VPN on Linux and macOS
-  * the public API
+**Safety scope.**
 
-  Still left before mainnet: the Windows VPN helper, the audit, and the items marked "you" in MAINNET.md.
-
-**Safety scope.** Nodes only dial peers that joined the overlay network. Nothing scans or connects to arbitrary internet addresses. Live cover traffic only loads sites on the registry, one page every 15 to 45 seconds.
-
-Before anyone holds real value on Umbra, have the protocol independently audited. Also check the legal side in your jurisdiction: a founder allocation of a token you sell or list can raise securities questions.
-
-## Data location
-
-Everything lives in the app's user-data folder, under `umbra-data/`:
-
-* `founder.keystore.json` holds your encrypted founder key.
-* `chain.jsonl` holds one block per line. The whole chain is re-verified every time you unlock.
-* `devnet-validators.json` holds the local devnet validator keys.
-
-Back up `founder.keystore.json` and your passphrase. Without both, the 100M UMB can't be recovered.
+* Nodes only dial peers that joined the overlay network; nothing scans the internet.
+* Decoy visits only go to sites on the on-chain registry, at most 12 an hour per site from one node.

@@ -10,7 +10,14 @@ const { LightEngine } = require('./src/light/engine');
 // edition.json decides which app this is: "founder" (owner wallet with the 100M
 // allocation) or "customer" (personal wallet on a preview network).
 let EDITION = 'founder';
-try { EDITION = JSON.parse(fs.readFileSync(path.join(__dirname, 'edition.json'), 'utf8')).edition === 'customer' ? 'customer' : 'founder'; } catch (_) { /* founder */ }
+try {
+  EDITION =
+    JSON.parse(fs.readFileSync(path.join(__dirname, 'edition.json'), 'utf8')).edition === 'customer'
+      ? 'customer'
+      : 'founder';
+} catch (_) {
+  /* founder */
+}
 
 // network.json switches the app from the local devnet/preview to a real network.
 // Looked for first in the user's data folder (so a released app can be pointed at a
@@ -32,14 +39,36 @@ let engine = null;
 let initError = null;
 
 // Only these engine methods are reachable from the UI.
-const METHODS = ['status', 'setup', 'unlock', 'overview', 'blocks', 'block', 'meshSnapshot', 'recentEvents',
-  'send', 'stake', 'unstake', 'unjail', 'registerWebhost', 'addSite', 'setLiveCover', 'requestFaucet',
-  'vpnStatus', 'vpnEnable', 'vpnDisable', 'vpnInstallHelper', 'ispView'];
+const METHODS = [
+  'status',
+  'setup',
+  'unlock',
+  'overview',
+  'blocks',
+  'block',
+  'meshSnapshot',
+  'recentEvents',
+  'send',
+  'stake',
+  'unstake',
+  'unjail',
+  'registerWebhost',
+  'addSite',
+  'setLiveCover',
+  'requestFaucet',
+  'vpnStatus',
+  'vpnEnable',
+  'vpnDisable',
+  'vpnInstallHelper',
+  'ispView',
+];
 
 // Files for the VPN helper live outside the app archive so a root installer can read them.
 function vpnFiles() {
   const base = app.isPackaged ? path.join(process.resourcesPath, 'vpn') : path.join(__dirname, 'deploy', 'vpn');
-  const helper = app.isPackaged ? path.join(process.resourcesPath, 'vpn', 'vpn-helper.js') : path.join(__dirname, 'scripts', 'vpn-helper.js');
+  const helper = app.isPackaged
+    ? path.join(process.resourcesPath, 'vpn', 'vpn-helper.js')
+    : path.join(__dirname, 'scripts', 'vpn-helper.js');
   return { base, helper };
 }
 
@@ -48,13 +77,35 @@ function installVpnHelper() {
   const { base, helper } = vpnFiles();
   const user = os.userInfo().username;
   return new Promise((resolve, reject) => {
-    const done = (err, stdout, stderr) => (err ? reject(new Error(String(stderr || stdout || err.message).trim().split('\n').pop())) : resolve({ installed: true }));
+    const done = (err, stdout, stderr) =>
+      err
+        ? reject(
+            new Error(
+              String(stderr || stdout || err.message)
+                .trim()
+                .split('\n')
+                .pop(),
+            ),
+          )
+        : resolve({ installed: true });
     if (process.platform === 'linux') {
-      execFile('pkexec', ['bash', path.join(base, 'install-helper-linux.sh'), process.execPath, helper, user], { timeout: 180_000 }, done);
+      execFile(
+        'pkexec',
+        ['bash', path.join(base, 'install-helper-linux.sh'), process.execPath, helper, user],
+        { timeout: 180_000 },
+        done,
+      );
     } else if (process.platform === 'darwin') {
       const q = (x) => "'" + String(x).replace(/'/g, "'\\''") + "'";
-      const cmd = ['bash', q(path.join(base, 'install-helper-macos.sh')), q(process.execPath), q(helper), q(user)].join(' ');
-      execFile('osascript', ['-e', `do shell script ${JSON.stringify(cmd)} with administrator privileges`], { timeout: 180_000 }, done);
+      const cmd = ['bash', q(path.join(base, 'install-helper-macos.sh')), q(process.execPath), q(helper), q(user)].join(
+        ' ',
+      );
+      execFile(
+        'osascript',
+        ['-e', `do shell script ${JSON.stringify(cmd)} with administrator privileges`],
+        { timeout: 180_000 },
+        done,
+      );
     } else {
       reject(new Error('The system-wide VPN works on Linux and macOS in this version'));
     }
@@ -67,7 +118,10 @@ function send(channel, payload) {
 
 function createWindow() {
   win = new BrowserWindow({
-    width: 1380, height: 880, minWidth: 1080, minHeight: 700,
+    width: 1380,
+    height: 880,
+    minWidth: 1080,
+    minHeight: 700,
     backgroundColor: '#1b1830',
     title: 'Umbra',
     icon: path.join(__dirname, 'assets', 'icon.png'),
@@ -83,7 +137,10 @@ function createWindow() {
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   // never navigate the app window away; open external links in the OS browser
   win.webContents.on('will-navigate', (e) => e.preventDefault());
-  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https:\/\//.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
 }
 
 app.whenReady().then(async () => {
@@ -92,9 +149,10 @@ app.whenReady().then(async () => {
     const dataDir = net
       ? path.join(app.getPath('userData'), 'network-' + net.genesis.chainId)
       : path.join(app.getPath('userData'), EDITION === 'customer' ? 'umbra-wallet' : 'umbra-data');
-    engine = net && net.light
-      ? new LightEngine(dataDir, { edition: EDITION, network: net })
-      : new UmbraEngine(dataDir, net ? { edition: EDITION, mode: 'network', network: net } : { edition: EDITION });
+    engine =
+      net && net.light
+        ? new LightEngine(dataDir, { edition: EDITION, network: net })
+        : new UmbraEngine(dataDir, net ? { edition: EDITION, mode: 'network', network: net } : { edition: EDITION });
   } catch (err) {
     initError = 'Could not read network settings: ' + err.message;
     engine = new UmbraEngine(path.join(app.getPath('userData'), 'umbra-data'), { edition: EDITION });
@@ -103,13 +161,20 @@ app.whenReady().then(async () => {
   engine.on('vpn', (v) => send('umbra:vpn', v));
   engine.on('event', (e) => send('umbra:event', e));
   let last = 0;
-  engine.on('mesh', (t) => { const now = Date.now(); if (now - last > 250) { last = now; send('umbra:mesh', t); } });
+  engine.on('mesh', (t) => {
+    const now = Date.now();
+    if (now - last > 250) {
+      last = now;
+      send('umbra:mesh', t);
+    }
+  });
 
   ipcMain.handle('umbra:invoke', async (_e, method, args) => {
     if (!METHODS.includes(method)) return { ok: false, error: 'unknown method' };
     if (initError) return { ok: false, error: initError };
     try {
-      if (method !== 'status' && method !== 'setup' && method !== 'unlock' && !engine.running) throw new Error('wallet locked');
+      if (method !== 'status' && method !== 'setup' && method !== 'unlock' && !engine.running)
+        throw new Error('wallet locked');
       if (method === 'vpnInstallHelper') return { ok: true, data: await installVpnHelper() };
       return { ok: true, data: await engine[method](args || {}) };
     } catch (err) {
@@ -124,7 +189,9 @@ app.whenReady().then(async () => {
     console.error(err);
   }
   createWindow();
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
 });
 
 app.on('window-all-closed', () => {

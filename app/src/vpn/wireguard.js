@@ -26,16 +26,23 @@ function pskFrom(sharedSecret, salt, sid) {
 }
 
 const isKey = (k) => typeof k === 'string' && KEY_RE.test(k);
-const isIPv4 = (s) => typeof s === 'string' && /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(s) && s.split('.').every((x) => +x <= 255);
-const isCidr4 = (s) => typeof s === 'string' && /^[\d.]+\/\d{1,2}$/.test(s) && isIPv4(s.split('/')[0]) && +s.split('/')[1] <= 32;
-const isHostPort = (s) => typeof s === 'string' && /^[A-Za-z0-9.\-]{1,253}:\d{1,5}$/.test(s) && +s.split(':').pop() <= 65535;
+const isIPv4 = (s) =>
+  typeof s === 'string' &&
+  /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.test(s) &&
+  s.split('.').every((x) => +x <= 255);
+const isCidr4 = (s) =>
+  typeof s === 'string' && /^[\d.]+\/\d{1,2}$/.test(s) && isIPv4(s.split('/')[0]) && +s.split('/')[1] <= 32;
+const isHostPort = (s) =>
+  typeof s === 'string' && /^[A-Za-z0-9.\-]{1,253}:\d{1,5}$/.test(s) && +s.split(':').pop() <= 65535;
 
 /**
  * Routes for "everything except this one IPv4 address": 32 CIDRs covering 0.0.0.0/0
  * minus host/32, plus all of IPv6. Needed when WireGuard runs through the disguised
  * link: the link's own connection to the webhost must stay outside the tunnel.
  */
-function allowedExcluding(host) { return allowedExcludingAll([host]); }
+function allowedExcluding(host) {
+  return allowedExcludingAll([host]);
+}
 
 /**
  * AllowedIPs covering every IPv4 address except the given ones (plus all of IPv6).
@@ -44,7 +51,10 @@ function allowedExcluding(host) { return allowedExcludingAll([host]); }
  */
 const MAX_EXCLUDED = 12;
 function allowedExcludingAll(hosts) {
-  const ips = [...new Set((hosts || []).filter(isIPv4))].slice(0, MAX_EXCLUDED).map((h) => h.split('.').reduce((n, o) => (n << 8 >>> 0) + +o, 0) >>> 0).sort((x, y) => x - y);
+  const ips = [...new Set((hosts || []).filter(isIPv4))]
+    .slice(0, MAX_EXCLUDED)
+    .map((h) => h.split('.').reduce((n, o) => ((n << 8) >>> 0) + +o, 0) >>> 0)
+    .sort((x, y) => x - y);
   if (!ips.length) return ['0.0.0.0/0', '::/0'];
   const out = [];
   const fmt = (n, len) => `${[24, 16, 8, 0].map((sh) => (n >>> sh) & 255).join('.')}/${len}`;
@@ -53,8 +63,16 @@ function allowedExcludingAll(hosts) {
     if (len === 32) return undefined; // an excluded address
     const half = 2 ** (31 - len);
     const mid = (base + half) >>> 0;
-    walk(base, len + 1, list.filter((ip) => ip < mid));
-    walk(mid, len + 1, list.filter((ip) => ip >= mid));
+    walk(
+      base,
+      len + 1,
+      list.filter((ip) => ip < mid),
+    );
+    walk(
+      mid,
+      len + 1,
+      list.filter((ip) => ip >= mid),
+    );
     return undefined;
   };
   walk(0, 0, ips);
@@ -64,15 +82,37 @@ function allowedExcludingAll(hosts) {
 
 /** Hands out 10.77.x.y/32 addresses to clients from a /16. */
 class AddressPool {
-  constructor(base = '10.77') { this.base = base; this.used = new Set(); this.next = 2; }
+  constructor(base = '10.77') {
+    this.base = base;
+    this.used = new Set();
+    this.next = 2;
+  }
   take() {
     for (let i = 0; i < 65000; i++) {
-      const n = this.next; this.next = this.next >= 65000 ? 2 : this.next + 1;
-      if (!this.used.has(n)) { this.used.add(n); return `${this.base}.${Math.floor(n / 256)}.${n % 256}`; }
+      const n = this.next;
+      this.next = this.next >= 65000 ? 2 : this.next + 1;
+      if (!this.used.has(n)) {
+        this.used.add(n);
+        return `${this.base}.${Math.floor(n / 256)}.${n % 256}`;
+      }
     }
     throw new Error('address pool exhausted');
   }
-  release(ip) { const p = ip.split('.'); this.used.delete(+p[2] * 256 + +p[3]); }
+  release(ip) {
+    const p = ip.split('.');
+    this.used.delete(+p[2] * 256 + +p[3]);
+  }
 }
 
-module.exports = { genKeypair, pskFrom, isKey, isIPv4, isCidr4, isHostPort, AddressPool, allowedExcluding, allowedExcludingAll, MAX_EXCLUDED };
+module.exports = {
+  genKeypair,
+  pskFrom,
+  isKey,
+  isIPv4,
+  isCidr4,
+  isHostPort,
+  AddressPool,
+  allowedExcluding,
+  allowedExcludingAll,
+  MAX_EXCLUDED,
+};

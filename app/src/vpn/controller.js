@@ -9,30 +9,39 @@
  *                    without it, take the interface down so traffic goes direct
  */
 const net = require('net');
-const dns = require('dns').promises;
 const { EventEmitter } = require('events');
 const wg = require('./wireguard');
 const { resolve4 } = require('../p2p/dns-cache');
 
-const DEFAULT_SOCK = process.env.UMBRA_VPN_SOCK || (process.platform === 'darwin' ? '/var/run/umbra-vpn.sock' : '/run/umbra-vpn.sock');
+const DEFAULT_SOCK =
+  process.env.UMBRA_VPN_SOCK || (process.platform === 'darwin' ? '/var/run/umbra-vpn.sock' : '/run/umbra-vpn.sock');
 
 class SocketHelper {
-  constructor(sockPath = DEFAULT_SOCK) { this.sockPath = sockPath; }
+  constructor(sockPath = DEFAULT_SOCK) {
+    this.sockPath = sockPath;
+  }
   handle(cmd) {
     return new Promise((resolve, reject) => {
       const s = net.connect(this.sockPath);
       let buf = '';
-      const t = setTimeout(() => { s.destroy(); reject(new Error('VPN helper did not answer')); }, 25_000);
+      const t = setTimeout(() => {
+        s.destroy();
+        reject(new Error('VPN helper did not answer'));
+      }, 25_000);
       s.on('connect', () => s.write(JSON.stringify(cmd) + '\n'));
       s.on('data', (d) => {
         buf += d;
         const i = buf.indexOf('\n');
         if (i < 0) return;
-        clearTimeout(t); s.end();
+        clearTimeout(t);
+        s.end();
         const r = JSON.parse(buf.slice(0, i));
         r.ok ? resolve(r) : reject(new Error(r.error));
       });
-      s.on('error', (e) => { clearTimeout(t); reject(e.code === 'ENOENT' || e.code === 'ECONNREFUSED' ? new Error('helper-missing') : e); });
+      s.on('error', (e) => {
+        clearTimeout(t);
+        reject(e.code === 'ENOENT' || e.code === 'ECONNREFUSED' ? new Error('helper-missing') : e);
+      });
     });
   }
 }
@@ -48,11 +57,18 @@ class VpnController extends EventEmitter {
     this.status = { state: 'off', via: null, since: null, error: null };
   }
 
-  platformSupported() { return process.platform === 'linux' || process.platform === 'darwin'; }
+  platformSupported() {
+    return process.platform === 'linux' || process.platform === 'darwin';
+  }
 
   async probe() {
     if (!this.platformSupported()) return { helper: false, reason: 'unsupported-os' };
-    try { await this.helper.handle({ op: 'status' }); return { helper: true }; } catch (e) { return { helper: false, reason: e.message }; }
+    try {
+      await this.helper.handle({ op: 'status' });
+      return { helper: true };
+    } catch (e) {
+      return { helper: false, reason: e.message };
+    }
   }
 
   async enable({ killSwitch = false } = {}) {
@@ -67,7 +83,11 @@ class VpnController extends EventEmitter {
 
   async disable() {
     this.enabled = false;
-    try { await this.helper.handle({ op: 'down' }); } catch (_) { /* already down */ }
+    try {
+      await this.helper.handle({ op: 'down' });
+    } catch (_) {
+      /* already down */
+    }
     this._set({ state: 'off', via: null, since: null, error: null });
     return this.info();
   }
@@ -84,7 +104,14 @@ class VpnController extends EventEmitter {
       // keep = other Umbra nodes (seeds, peers): their links stay outside the tunnel so
       // the wallet can always reach the next webhost, even with the kill switch on
       const others = [];
-      for (const h of keep) { try { const x = await resolve4(h); if (x !== ip && !others.includes(x)) others.push(x); } catch (_) { /* skip */ } }
+      for (const h of keep) {
+        try {
+          const x = await resolve4(h);
+          if (x !== ip && !others.includes(x)) others.push(x);
+        } catch (_) {
+          /* skip */
+        }
+      }
       const exclude = [ip, ...others].slice(0, wg.MAX_EXCLUDED);
       const peer = relayEndpoint
         ? { publicKey: wgInfo.pub, psk, endpoint: relayEndpoint, allowed: wg.allowedExcludingAll(exclude) }
@@ -92,8 +119,24 @@ class VpnController extends EventEmitter {
       this.excluded = relayEndpoint ? exclude : [ip];
       const st = await this.helper.handle({ op: 'status' });
       if (st.up) await this.helper.handle({ op: 'set-peer', peer });
-      else await this.helper.handle({ op: 'up', privateKey: this.keys.privateKey, address: wgInfo.ip, dns: wgInfo.dns || this.dnsServer, peer, killSwitch: this.killSwitch });
-      this._set({ state: 'connected', via: label, since: Date.now(), error: null, disguised: !!relayEndpoint, webhostIp: ip, outside: this.excluded.length });
+      else
+        await this.helper.handle({
+          op: 'up',
+          privateKey: this.keys.privateKey,
+          address: wgInfo.ip,
+          dns: wgInfo.dns || this.dnsServer,
+          peer,
+          killSwitch: this.killSwitch,
+        });
+      this._set({
+        state: 'connected',
+        via: label,
+        since: Date.now(),
+        error: null,
+        disguised: !!relayEndpoint,
+        webhostIp: ip,
+        outside: this.excluded.length,
+      });
     } catch (e) {
       this._set({ state: 'error', via: null, since: null, error: e.message });
     }
@@ -105,11 +148,24 @@ class VpnController extends EventEmitter {
       if (this.killSwitch) await this.helper.handle({ op: 'clear-peer' });
       else await this.helper.handle({ op: 'down' });
       this._set({ state: this.killSwitch ? 'blocked' : 'waiting', via: null, since: null, error: null });
-    } catch (e) { this._set({ state: 'error', via: null, since: null, error: e.message }); }
+    } catch (e) {
+      this._set({ state: 'error', via: null, since: null, error: e.message });
+    }
   }
 
-  _set(s) { this.status = s; this.emit('status', this.info()); }
-  info() { return { enabled: this.enabled, killSwitch: this.killSwitch, supported: this.platformSupported(), publicKey: this.keys.publicKey, ...this.status }; }
+  _set(s) {
+    this.status = s;
+    this.emit('status', this.info());
+  }
+  info() {
+    return {
+      enabled: this.enabled,
+      killSwitch: this.killSwitch,
+      supported: this.platformSupported(),
+      publicKey: this.keys.publicKey,
+      ...this.status,
+    };
+  }
 }
 
 module.exports = { VpnController, SocketHelper, DEFAULT_SOCK };

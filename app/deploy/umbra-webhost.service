@@ -3,6 +3,8 @@
 # Server needs:  sudo apt install wireguard-tools iptables
 # Disguised (recommended): run deploy/apache/setup-apache-webhost.sh first, then keep the --ws-* flags below
 # with the values it prints. VPN traffic then rides inside HTTPS on 443 and UDP 51820 can stay closed.
+# More cover: add --cover high, or --cover spam (about 1,800 decoy visits an hour, more random contacts and
+# more decoy messages on links). Use Node.js 24 (/usr/bin/node -v): its built-in ML-DSA is about 15x faster.
 [Unit]
 Description=Umbra webhost node (with system VPN)
 After=network-online.target

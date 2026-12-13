@@ -21,10 +21,66 @@ const { EventEmitter } = require('events');
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 20 * 1024 * 1024;
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const NOT_FOUND = '<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head>\n<title>404 Not Found</title>\n</head><body>\n<h1>Not Found</h1>\n<p>The requested URL was not found on this server.</p>\n</body></html>\n';
-const accept = (key) => nodeCrypto.createHash('sha1').update(key + GUID).digest('base64');
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const NOT_FOUND =
+  '<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head>\n<title>404 Not Found</title>\n</head><body>\n<h1>Not Found</h1>\n<p>The requested URL was not found on this server.</p>\n</body></html>\n';
+const accept = (key) =>
+  nodeCrypto
+    .createHash('sha1')
+    .update(key + GUID)
+    .digest('base64');
 const isLoopback = (a) => /^(127\.|::1$|::ffff:127\.)/.test(String(a || ''));
+
+/*
+ * TLS for the client side, set up the way current browsers order things (AEAD suites
+ * only, ECDHE only) and with the post-quantum hybrid key exchange X25519MLKEM768 first
+ * where the TLS library has it (OpenSSL 3.5+; browsers offer it too), so the outer
+ * HTTPS layer is quantum-safe as well and the hello looks like a browser's in its
+ * choices. A Node TLS hello can't match a browser's byte for byte (extensions differ).
+ */
+const tlsLib = require('tls');
+const TLS_CIPHERS = [
+  'TLS_AES_128_GCM_SHA256',
+  'TLS_AES_256_GCM_SHA384',
+  'TLS_CHACHA20_POLY1305_SHA256',
+  'ECDHE-ECDSA-AES128-GCM-SHA256',
+  'ECDHE-RSA-AES128-GCM-SHA256',
+  'ECDHE-ECDSA-AES256-GCM-SHA384',
+  'ECDHE-RSA-AES256-GCM-SHA384',
+  'ECDHE-ECDSA-CHACHA20-POLY1305',
+  'ECDHE-RSA-CHACHA20-POLY1305',
+].join(':');
+const TLS_SIGALGS =
+  'ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512';
+const TLS_OPTS = (() => {
+  const base = { minVersion: 'TLSv1.2', ciphers: TLS_CIPHERS, ALPNProtocols: ['http/1.1'] };
+  for (const extra of [
+    { sigalgs: TLS_SIGALGS, ecdhCurve: 'X25519MLKEM768:X25519:P-256:P-384' },
+    { sigalgs: TLS_SIGALGS, ecdhCurve: 'X25519:P-256:P-384' },
+    {},
+  ]) {
+    try {
+      tlsLib.createSecureContext({ ...base, ...extra });
+      return { ...base, ...extra };
+    } catch (_) {
+      /* this TLS library lacks something: try less */
+    }
+  }
+  return {};
+})();
+const postQuantumTls = () => /MLKEM/.test(TLS_OPTS.ecdhCurve || '');
+
+/** XOR with the 4-byte WebSocket mask, 4 bytes at a time (RFC 6455 masking). */
+function maskInto(out, src, mask) {
+  const len = src.length;
+  const m = mask.readUInt32LE(0);
+  const words = len >>> 2;
+  let i = 0;
+  for (let w = 0; w < words; w++, i += 4) out.writeUInt32LE((src.readUInt32LE(i) ^ m) >>> 0, i);
+  for (; i < len; i++) out[i] = src[i] ^ mask[i & 3];
+  return out;
+}
 
 class WsSocket extends EventEmitter {
   constructor({ client, remoteAddress }) {
@@ -33,9 +89,28 @@ class WsSocket extends EventEmitter {
     this.remoteAddress = remoteAddress;
     this.sock = null;
     this.queue = [];
-    this.buf = Buffer.alloc(0);
+    this.chunks = [];
+    this.have = 0; // received bytes not yet parsed (joined once per message)
     this.frag = null;
     this.closed = false;
+    this.pingMs = client ? 25_000 : 0;
+  }
+
+  /** Keepalive pings (client side): ms on average, randomised; 0 = none (shaped links send chaff instead). */
+  setPing(ms) {
+    this.pingMs = ms;
+    clearTimeout(this.ping);
+    if (ms && this.sock) this._pingLater();
+  }
+  _pingLater() {
+    this.ping = setTimeout(
+      () => {
+        this._send(0x9, Buffer.alloc(0));
+        this._pingLater();
+      },
+      this.pingMs * (0.6 + Math.random() * 0.8),
+    );
+    this.ping.unref?.();
   }
 
   _attach(sock, head) {
@@ -49,78 +124,138 @@ class WsSocket extends EventEmitter {
     for (const q of this.queue) sock.write(q);
     this.queue = [];
     if (head && head.length) this._data(head);
-    if (this.client) this.ping = setInterval(() => this._send(0x9, Buffer.alloc(0)), 25_000); // keep proxies from idling us out
+    if (this.client && this.pingMs) this._pingLater(); // keep proxies from idling us out
     this.emit('connect');
   }
 
   setNoDelay() {}
 
-  write(payload) { this._send(0x2, Buffer.from(payload)); return true; }
+  write(payload) {
+    this._send(0x2, Buffer.isBuffer(payload) ? payload : Buffer.from(payload));
+    return true;
+  }
 
   _send(opcode, payload) {
     if (this.closed) return;
     const len = payload.length;
-    const hdr = [0x80 | opcode];
     const maskBit = this.client ? 0x80 : 0;
-    let ext;
-    if (len < 126) hdr.push(maskBit | len);
-    else if (len < 65536) { hdr.push(maskBit | 126); ext = Buffer.alloc(2); ext.writeUInt16BE(len); }
-    else { hdr.push(maskBit | 127); ext = Buffer.alloc(8); ext.writeBigUInt64BE(BigInt(len)); }
-    const parts = [Buffer.from(hdr)];
-    if (ext) parts.push(ext);
+    const hdr = Buffer.allocUnsafe(len < 126 ? 2 : len < 65536 ? 4 : 10);
+    hdr[0] = 0x80 | opcode;
+    if (len < 126) hdr[1] = maskBit | len;
+    else if (len < 65536) {
+      hdr[1] = maskBit | 126;
+      hdr.writeUInt16BE(len, 2);
+    } else {
+      hdr[1] = maskBit | 127;
+      hdr.writeBigUInt64BE(BigInt(len), 2);
+    }
+    let frame;
     if (this.client) {
+      // clients mask every byte (RFC 6455); done 4 bytes at a time
       const mask = nodeCrypto.randomBytes(4);
-      const masked = Buffer.allocUnsafe(len);
-      for (let i = 0; i < len; i++) masked[i] = payload[i] ^ mask[i & 3];
-      parts.push(mask, masked);
-    } else parts.push(payload);
-    const frame = Buffer.concat(parts);
-    if (this.sock) this.sock.write(frame); else this.queue.push(frame);
+      frame = Buffer.allocUnsafe(hdr.length + 4 + len);
+      hdr.copy(frame, 0);
+      mask.copy(frame, hdr.length);
+      maskInto(frame.subarray(hdr.length + 4), payload, mask);
+    } else frame = len < 16384 ? Buffer.concat([hdr, payload], hdr.length + len) : null;
+    if (!this.sock) {
+      this.queue.push(frame || Buffer.concat([hdr, payload]));
+      return;
+    }
+    if (frame) this.sock.write(frame);
+    else {
+      this.sock.cork();
+      this.sock.write(hdr);
+      this.sock.write(payload);
+      process.nextTick(() => this.sock && this.sock.uncork());
+    }
   }
 
   _data(d) {
-    this.buf = this.buf.length ? Buffer.concat([this.buf, d]) : d;
+    this.chunks.push(d);
+    this.have += d.length;
     for (;;) {
-      if (this.buf.length < 2) return;
-      const b0 = this.buf[0], b1 = this.buf[1];
-      const fin = (b0 & 0x80) !== 0, opcode = b0 & 0x0f, masked = (b1 & 0x80) !== 0;
-      let len = b1 & 0x7f, off = 2;
-      if (len === 126) { if (this.buf.length < 4) return; len = this.buf.readUInt16BE(2); off = 4; }
-      else if (len === 127) { if (this.buf.length < 10) return; const big = this.buf.readBigUInt64BE(2); if (big > BigInt(MAX_MESSAGE)) return this._fail('frame too large'); len = Number(big); off = 10; }
+      if (this.have < 2) return;
+      if (this.chunks[0].length < 14 && this.chunks.length > 1) this.chunks = [Buffer.concat(this.chunks, this.have)]; // header in one piece
+      const h = this.chunks[0];
+      const b0 = h[0],
+        b1 = h[1];
+      const fin = (b0 & 0x80) !== 0,
+        opcode = b0 & 0x0f,
+        masked = (b1 & 0x80) !== 0;
+      let len = b1 & 0x7f,
+        off = 2;
+      if (len === 126) {
+        if (h.length < 4) return;
+        len = h.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (h.length < 10) return;
+        const big = h.readBigUInt64BE(2);
+        if (big > BigInt(MAX_MESSAGE)) return this._fail('frame too large');
+        len = Number(big);
+        off = 10;
+      }
       if (len > MAX_MESSAGE) return this._fail('frame too large');
-      if (masked === this.client) return this._fail(this.client ? 'server frames must not be masked' : 'client frames must be masked');
+      if (masked === this.client)
+        return this._fail(this.client ? 'server frames must not be masked' : 'client frames must be masked');
       const need = off + (masked ? 4 : 0) + len;
-      if (this.buf.length < need) return;
-      let payload = this.buf.subarray(off + (masked ? 4 : 0), need);
-      if (masked) {
-        const mask = this.buf.subarray(off, off + 4);
-        const out = Buffer.allocUnsafe(len);
-        for (let i = 0; i < len; i++) out[i] = payload[i] ^ mask[i & 3];
-        payload = out;
-      } else payload = Buffer.from(payload);
-      this.buf = this.buf.subarray(need);
-      if (opcode === 0x8) { this._send(0x8, Buffer.alloc(0)); return this.destroy(); }
-      if (opcode === 0x9) { this._send(0xA, payload); continue; }
-      if (opcode === 0xA) continue;
+      if (this.have < need) return;
+      const all = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.have);
+      let payload = all.subarray(off + (masked ? 4 : 0), need);
+      if (masked) payload = maskInto(Buffer.allocUnsafe(len), payload, all.subarray(off, off + 4));
+      const rest = all.subarray(need);
+      this.chunks = rest.length ? [rest] : [];
+      this.have = rest.length;
+      if (opcode === 0x8) {
+        this._send(0x8, Buffer.alloc(0));
+        return this.destroy();
+      }
+      if (opcode === 0x9) {
+        this._send(0xa, payload);
+        continue;
+      }
+      if (opcode === 0xa) continue;
       if (opcode === 0x0) {
         if (!this.frag) return this._fail('unexpected continuation');
         this.frag.push(payload);
         if (this.frag.reduce((t, p) => t + p.length, 0) > MAX_MESSAGE) return this._fail('message too large');
-        if (fin) { const msg = Buffer.concat(this.frag); this.frag = null; this.emit('data', msg); }
+        if (fin) {
+          const msg = Buffer.concat(this.frag);
+          this.frag = null;
+          this.emit('data', msg);
+        }
         continue;
       }
       if (opcode === 0x1 || opcode === 0x2) {
-        if (fin) this.emit('data', payload); else this.frag = [payload];
+        if (fin) this.emit('data', payload);
+        else this.frag = [payload];
         continue;
       }
       return this._fail('unknown opcode');
     }
   }
 
-  _fail(why) { this.emit('error', new Error(why)); this.destroy(); }
-  _closed() { if (this.closed) return; this.closed = true; clearInterval(this.ping); this.emit('close'); }
+  _fail(why) {
+    this.emit('error', new Error(why));
+    this.destroy();
+  }
+  _closed() {
+    if (this.closed) return;
+    this.closed = true;
+    clearTimeout(this.ping);
+    this.chunks = [];
+    this.have = 0;
+    this.emit('close');
+  }
   destroy() {
-    if (this.sock) { try { this.sock.destroy(); } catch (_) { /* gone */ } }
+    if (this.sock) {
+      try {
+        this.sock.destroy();
+      } catch (_) {
+        /* gone */
+      }
+    }
     this._closed();
   }
 }
@@ -137,11 +272,32 @@ function createWsServer({ host = '127.0.0.1', port = 7443, path = '/', onSocket 
     res.end(NOT_FOUND);
   });
   server.on('upgrade', (req, socket, head) => {
-    const deny = () => { socket.end('HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=iso-8859-1\r\nContent-Length: ' + NOT_FOUND.length + '\r\n\r\n' + NOT_FOUND); };
+    const deny = () => {
+      socket.end(
+        'HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=iso-8859-1\r\nContent-Length: ' +
+          NOT_FOUND.length +
+          '\r\n\r\n' +
+          NOT_FOUND,
+      );
+    };
     const url = (req.url || '').split('?')[0];
     if (url !== path && !url.startsWith(path.endsWith('/') ? path : path + '/')) return deny();
-    if (String(req.headers.upgrade).toLowerCase() !== 'websocket' || req.headers['sec-websocket-version'] !== '13' || !req.headers['sec-websocket-key']) return deny();
-    socket.write(['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade', `Sec-WebSocket-Accept: ${accept(req.headers['sec-websocket-key'])}`, '', ''].join('\r\n'));
+    if (
+      String(req.headers.upgrade).toLowerCase() !== 'websocket' ||
+      req.headers['sec-websocket-version'] !== '13' ||
+      !req.headers['sec-websocket-key']
+    )
+      return deny();
+    socket.write(
+      [
+        'HTTP/1.1 101 Switching Protocols',
+        'Upgrade: websocket',
+        'Connection: Upgrade',
+        `Sec-WebSocket-Accept: ${accept(req.headers['sec-websocket-key'])}`,
+        '',
+        '',
+      ].join('\r\n'),
+    );
     let remote = socket.remoteAddress;
     const xff = req.headers['x-forwarded-for'];
     if (xff && isLoopback(remote)) remote = String(xff).split(',')[0].trim();
@@ -160,19 +316,39 @@ function connectWs(urlStr) {
   const key = nodeCrypto.randomBytes(16).toString('base64');
   const ws = new WsSocket({ client: true, remoteAddress: u.hostname });
   const req = (tls ? https : http).request({
-    host: u.hostname, port: u.port || (tls ? 443 : 80), path: u.pathname + u.search, method: 'GET', servername: u.hostname, lookup: dnsCache.lookup,
+    host: u.hostname,
+    port: u.port || (tls ? 443 : 80),
+    path: u.pathname + u.search,
+    method: 'GET',
+    servername: u.hostname,
+    lookup: dnsCache.lookup,
     rejectUnauthorized: process.env.UMBRA_INSECURE_TLS !== '1',
+    ...(tls ? TLS_OPTS : {}),
     headers: {
-      Host: u.host, Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': key,
-      'User-Agent': UA, Origin: `${tls ? 'https' : 'http'}://${u.host}`, 'Accept-Language': 'en-US,en;q=0.9', 'Cache-Control': 'no-cache', Pragma: 'no-cache',
+      Host: u.host,
+      Connection: 'Upgrade',
+      Upgrade: 'websocket',
+      'Sec-WebSocket-Version': '13',
+      'Sec-WebSocket-Key': key,
+      'User-Agent': UA,
+      Origin: `${tls ? 'https' : 'http'}://${u.host}`,
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Cache-Control': 'no-cache',
+      Pragma: 'no-cache',
     },
   });
   req.on('upgrade', (res, socket, head) => {
-    if (res.headers['sec-websocket-accept'] !== accept(key)) { socket.destroy(); return ws._fail('bad websocket handshake'); }
+    if (res.headers['sec-websocket-accept'] !== accept(key)) {
+      socket.destroy();
+      return ws._fail('bad websocket handshake');
+    }
     ws.remoteAddress = socket.remoteAddress || u.hostname;
     ws._attach(socket, head);
   });
-  req.on('response', (res) => { res.resume(); ws._fail(`server answered HTTP ${res.statusCode}`); });
+  req.on('response', (res) => {
+    res.resume();
+    ws._fail(`server answered HTTP ${res.statusCode}`);
+  });
   req.on('error', (e) => ws._fail(e.message));
   req.setTimeout(15_000, () => req.destroy(new Error('timeout')));
   req.end();
@@ -180,6 +356,7 @@ function connectWs(urlStr) {
 }
 
 const dnsCache = require('./dns-cache');
-const isWsUrl = (s) => typeof s === 'string' && s.length <= 200 && /^wss?:\/\/[A-Za-z0-9.\-]+(:\d{1,5})?(\/[A-Za-z0-9._~\/\-]*)?$/.test(s);
+const isWsUrl = (s) =>
+  typeof s === 'string' && s.length <= 200 && /^wss?:\/\/[A-Za-z0-9.\-]+(:\d{1,5})?(\/[A-Za-z0-9._~\/\-]*)?$/.test(s);
 
-module.exports = { createWsServer, connectWs, isWsUrl, WsSocket };
+module.exports = { createWsServer, connectWs, isWsUrl, WsSocket, postQuantumTls, maskInto };

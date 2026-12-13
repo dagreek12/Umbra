@@ -20,8 +20,13 @@ const IFACE = 'umbra-srv';
 
 function realExec(cmd, args, input) {
   return new Promise((resolve, reject) => {
-    const p = execFile(cmd, args, { timeout: 20_000 }, (err, stdout, stderr) => (err ? reject(new Error(`${cmd}: ${String(stderr || err.message).trim()}`)) : resolve(String(stdout))));
-    if (input !== undefined) { p.stdin.write(input); p.stdin.end(); }
+    const p = execFile(cmd, args, { timeout: 20_000 }, (err, stdout, stderr) =>
+      err ? reject(new Error(`${cmd}: ${String(stderr || err.message).trim()}`)) : resolve(String(stdout)),
+    );
+    if (input !== undefined) {
+      p.stdin.write(input);
+      p.stdin.end();
+    }
   });
 }
 
@@ -37,7 +42,10 @@ class VpnServer {
     this.up = false;
     const keyFile = path.join(dataDir, 'wg-server.json');
     if (fs.existsSync(keyFile)) this.keys = JSON.parse(fs.readFileSync(keyFile, 'utf8'));
-    else { this.keys = wg.genKeypair(); fs.writeFileSync(keyFile, JSON.stringify(this.keys), { mode: 0o600 }); }
+    else {
+      this.keys = wg.genKeypair();
+      fs.writeFileSync(keyFile, JSON.stringify(this.keys), { mode: 0o600 });
+    }
   }
 
   async start() {
@@ -49,13 +57,22 @@ class VpnServer {
     }
     if (!/^[A-Za-z0-9_.-]{1,15}$/.test(egress)) throw new Error('bad egress interface name');
     const conf = [
-      '[Interface]', `PrivateKey = ${this.keys.privateKey}`, 'Address = 10.77.0.1/16', `ListenPort = ${this.port}`, 'SaveConfig = false',
+      '[Interface]',
+      `PrivateKey = ${this.keys.privateKey}`,
+      'Address = 10.77.0.1/16',
+      `ListenPort = ${this.port}`,
+      'SaveConfig = false',
       `PostUp = sysctl -w net.ipv4.ip_forward=1; iptables -t nat -A POSTROUTING -s 10.77.0.0/16 -o ${egress} -j MASQUERADE; iptables -A FORWARD -i ${IFACE} -j ACCEPT; iptables -A FORWARD -o ${IFACE} -m state --state RELATED,ESTABLISHED -j ACCEPT`,
-      `PostDown = iptables -t nat -D POSTROUTING -s 10.77.0.0/16 -o ${egress} -j MASQUERADE; iptables -D FORWARD -i ${IFACE} -j ACCEPT; iptables -D FORWARD -o ${IFACE} -m state --state RELATED,ESTABLISHED -j ACCEPT`, '',
+      `PostDown = iptables -t nat -D POSTROUTING -s 10.77.0.0/16 -o ${egress} -j MASQUERADE; iptables -D FORWARD -i ${IFACE} -j ACCEPT; iptables -D FORWARD -o ${IFACE} -m state --state RELATED,ESTABLISHED -j ACCEPT`,
+      '',
     ].join('\n');
     this.confFile = path.join(this.dataDir, IFACE + '.conf');
     fs.writeFileSync(this.confFile, conf, { mode: 0o600 });
-    try { await this.exec('wg-quick', ['down', this.confFile]); } catch (_) { /* was not up */ }
+    try {
+      await this.exec('wg-quick', ['down', this.confFile]);
+    } catch (_) {
+      /* was not up */
+    }
     await this.exec('wg-quick', ['up', this.confFile]);
     this.up = true;
     this.timer = setInterval(() => this._expire(), 10_000);
@@ -63,7 +80,13 @@ class VpnServer {
 
   async stop() {
     clearInterval(this.timer);
-    if (this.up) { try { await this.exec('wg-quick', ['down', this.confFile]); } catch (_) { /* ignore */ } }
+    if (this.up) {
+      try {
+        await this.exec('wg-quick', ['down', this.confFile]);
+      } catch (_) {
+        /* ignore */
+      }
+    }
     this.up = false;
   }
 
@@ -72,7 +95,11 @@ class VpnServer {
     if (!this.up) throw new Error('VPN server not running');
     if (!wg.isKey(clientPub) || !wg.isKey(psk)) throw new Error('invalid client key');
     const ip = this.pool.take();
-    await this.exec('wg', ['set', IFACE, 'peer', clientPub, 'preshared-key', '/dev/stdin', 'allowed-ips', `${ip}/32`], psk + '\n');
+    await this.exec(
+      'wg',
+      ['set', IFACE, 'peer', clientPub, 'preshared-key', '/dev/stdin', 'allowed-ips', `${ip}/32`],
+      psk + '\n',
+    );
     this.peers.set(sid, { pub: clientPub, ip, expires: Date.now() + lifetimeMs + 30_000 });
     return { pub: this.keys.publicKey, port: this.port, ip, dns: this.dns };
   }
@@ -82,11 +109,20 @@ class VpnServer {
     if (!p) return;
     this.peers.delete(sid);
     this.pool.release(p.ip);
-    try { await this.exec('wg', ['set', IFACE, 'peer', p.pub, 'remove']); } catch (_) { /* gone */ }
+    try {
+      await this.exec('wg', ['set', IFACE, 'peer', p.pub, 'remove']);
+    } catch (_) {
+      /* gone */
+    }
   }
 
-  _expire() { const now = Date.now(); for (const [sid, p] of this.peers) if (now > p.expires) this.removePeer(sid); }
-  info() { return { up: this.up, port: this.port, publicKey: this.keys.publicKey, clients: this.peers.size }; }
+  _expire() {
+    const now = Date.now();
+    for (const [sid, p] of this.peers) if (now > p.expires) this.removePeer(sid);
+  }
+  info() {
+    return { up: this.up, port: this.port, publicKey: this.keys.publicKey, clients: this.peers.size };
+  }
 }
 
 module.exports = { VpnServer, IFACE };
