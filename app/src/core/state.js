@@ -1,8 +1,8 @@
 'use strict';
 /**
  * The ledger's state: balances, stakes, validators, webhosts, shared accounts, the pay
- * ledger, private-payment notes and upgrade bookkeeping, with its Merkle tree (roots,
- * proofs, absence proofs).
+ * ledger, private-payment notes, the proposer rotation and upgrade bookkeeping, with its
+ * Merkle tree (roots, proofs, absence proofs).
  * core/chain.js holds the rules that change it.
  */
 const C = require('./crypto');
@@ -10,6 +10,7 @@ const M = require('./merkle');
 const { Tree, verifyAbsence: verifyAbsenceIn } = require('./state-tree');
 const { LayerMap } = require('./layer-map');
 const U = require('./upgrades');
+const R = require('./rotation');
 const { canonical } = require('./canonical');
 const { PARAMS } = require('./params');
 
@@ -28,7 +29,7 @@ const KEYED_MAPS = {
 const STATE_MAPS = [...ACCOUNT_MAPS, ...Object.keys(KEYED_MAPS)];
 const SUM_MAPS = new Set(['balances', 'stakes']); // running totals for the supply check
 const leafPrefix = (k) => KEYED_MAPS[k] || 'a:';
-const SINGLE_LEAVES = ['x:unbonding', 'x:slashed', 'x:service', 'x:shielded'];
+const SINGLE_LEAVES = ['x:unbonding', 'x:slashed', 'x:service', 'x:shielded', 'x:rotation'];
 const NO_NOTES = Object.freeze({ count: 0, sealed: 0, pool: 0 });
 
 /**
@@ -56,6 +57,9 @@ class State {
     // the block being run (only those can be spent in it), and the coins the notes hold.
     // Never changed in place: a change replaces the object, so copies can share it.
     this.zk = NO_NOTES;
+    // whose turn it is to propose (core/rotation.js); null while the network draws proposers
+    // the older way. Replaced after every block, never changed in place.
+    this.rot = null;
     // what this node has already worked out about private payments (checked proofs, rings
     // built from the notes): shared by every copy of this state, and no part of the state itself
     this._zkc = { ok: new Map(), bad: new Map(), rings: new Map(), full: new Map() };
@@ -96,6 +100,7 @@ class State {
     s._svcOwn = new Set();
     s.upgrades = U.copy(this.upgrades);
     s.zk = this.zk;
+    s.rot = this.rot;
     s._zkc = this._zkc;
     s.height = this.height;
     s.lastHash = this.lastHash;
@@ -127,6 +132,7 @@ class State {
       service: this.service,
       upgrades: this.upgrades,
       zk: this.zk.count || this.zk.pool ? { count: this.zk.count, pool: this.zk.pool } : undefined,
+      rot: this.rot || undefined,
       height: this.height,
       lastHash: this.lastHash,
     };
@@ -141,6 +147,10 @@ class State {
     s.upgrades = o.upgrades ? U.copy(o.upgrades) : null; // null: saved by 0.5.0 or older, rebuilt by Chain
     // a state is saved between blocks, when every note it holds may be spent
     if (o.zk) s.zk = { count: o.zk.count, sealed: o.zk.count, pool: o.zk.pool };
+    if (o.rot !== undefined && o.rot !== null) {
+      if (!R.wellFormed(o.rot)) throw new Error('bad proposer rotation in saved state');
+      s.rot = o.rot;
+    }
     s.height = o.height;
     s.lastHash = o.lastHash;
     s.treeV2 = treeV2;
@@ -196,6 +206,7 @@ class State {
     if (key === 'x:upgrades') return U.leafOf(this.upgrades);
     if (key === 'x:shielded')
       return this.zk.count || this.zk.pool ? { count: this.zk.count, pool: this.zk.pool } : undefined;
+    if (key === 'x:rotation') return this.rot || undefined;
     return undefined;
   }
 
@@ -226,6 +237,7 @@ class State {
     for (const [n, acc] of this.chunks) out.push(['r:' + n, acc]);
     const zk = this.leafValue('x:shielded');
     if (zk) out.push(['x:shielded', zk]);
+    if (this.rot) out.push(['x:rotation', this.rot]);
     if (Object.keys(this.service).length) out.push(['x:service', this.service]);
     const up = U.leafOf(this.upgrades);
     if (up) out.push(['x:upgrades', up]);

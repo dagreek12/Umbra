@@ -19,9 +19,11 @@
  *   --block-ms <n>          time between blocks (default 4000); every validator must use the same
  *   --cover <level>         cover traffic from this node: off (default), low, medium, high, or spam (for
  *                           webhosts: ~1,800 decoy site visits an hour, 4x the random contacts and chaff)
- *   --keep-signatures <n>   keep transaction signatures in the newest n blocks (default and minimum 1,000, about
- *                           1.1 hours; they go a segment of 1,000 blocks at a time, so up to 2,000 blocks have them)
- *   --archive               never remove signatures from old blocks (for explorers and audits)
+ *   --keep-signatures <n>   keep transaction signatures, and the proofs of private payments, in the newest n
+ *                           blocks (default and minimum 1,000, about 1.1 hours; they go a segment of 1,000 blocks
+ *                           at a time, so up to 2,000 blocks have them)
+ *   --archive               never remove signatures, or the proofs of private payments, from old blocks
+ *                           (for explorers and audits)
  *   --prune-bodies <n>      keep only the headers of blocks older than n blocks (at least 10,000). Saves most of
  *                           the disk; such a node can't serve old blocks to nodes catching up from genesis
  *   --state-sync <h:hash>   first start only: begin from the checkpoint at height h (block hash `hash`) instead

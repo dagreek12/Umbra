@@ -48,9 +48,11 @@ class TxRelay {
    * find(id) -> tx or null: any transaction this node can serve
    * have(id) -> bool: already have it (or are checking it)
    * receive(tx, peer): a transaction arrived (admit it, fill compact blocks...)
+   * again(id, peer): a peer announced one this node already has (it may want another look
+   *   at it: one that came at a bad moment is held without being in the mempool)
    */
-  constructor({ p2p, chainId, txId, find, have, receive, batchDone = () => {} }) {
-    Object.assign(this, { p2p, chainId, txId, find, have, receive, batchDone });
+  constructor({ p2p, chainId, txId, find, have, receive, batchDone = () => {}, again = null }) {
+    Object.assign(this, { p2p, chainId, txId, find, have, receive, batchDone, again });
     this.peerState = new WeakMap();
     this.requested = new Map(); // id -> { peer, at, alt: [peers] }
     this.timer = null;
@@ -90,10 +92,15 @@ class TxRelay {
       }, FLUSH_MS);
   }
 
-  /** A transaction this node now holds: tell peers who might not have it. */
-  announce(id, from = null) {
+  /**
+   * A transaction this node now holds: tell peers who might not have it.
+   * skip(peer): leave these peers out (the engine's own public payments are not announced
+   * on links that run through the VPN: vpn/outside.js).
+   */
+  announce(id, from = null, skip = null) {
     if (from) this._st(from).known.add(id);
     for (const p of this._peers()) {
+      if (skip && skip(p)) continue;
       const st = this._st(p);
       if (!st.known.has(id)) {
         st.known.add(id);
@@ -101,6 +108,21 @@ class TxRelay {
       }
     }
     this.stats.announced++;
+    this._schedule();
+  }
+
+  /**
+   * Offer a transaction to peers once more, whether or not they were told before: one this
+   * node made itself and still holds some blocks later. A peer that has it looks at it
+   * again (`again`); one that lost it asks for it.
+   */
+  offerAgain(id, skip = null) {
+    for (const p of this._peers()) {
+      if (skip && skip(p)) continue;
+      const st = this._st(p);
+      st.known.add(id);
+      if (!st.inv.includes(id)) st.inv.push(id);
+    }
     this._schedule();
   }
 
@@ -166,7 +188,10 @@ class TxRelay {
       for (const id of d) {
         if (typeof id !== 'string' || !ID_RE.test(id)) continue;
         st.known.add(id);
-        if (this.have(id)) continue;
+        if (this.have(id)) {
+          if (this.again) this.again(id, peer);
+          continue;
+        }
         const r = this.requested.get(id);
         if (r) {
           if (r.peer !== peer && !r.alt.includes(peer) && r.alt.length < 8) r.alt.push(peer);
@@ -228,7 +253,8 @@ class TxRelay {
     // the received bytes become the transactions' encodings (never re-encoded, signature at
     // hand); a wallet's small frame is used as it is, a big relay batch is copied from so it
     // isn't kept alive by a few transactions
-    const keep = parts.length <= 16 ? 'view' : true;
+    // (private payments are 150 KB and more: a frame of those is not small, however few it holds)
+    const keep = parts.length <= 16 && buf.length <= 64 * 1024 ? 'view' : true;
     for (const b of parts) {
       let tx;
       try {

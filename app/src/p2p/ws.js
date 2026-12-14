@@ -125,9 +125,11 @@ class WsSocket extends EventEmitter {
     // may trigger replies, which must not overtake earlier messages
     for (const q of this.queue) sock.write(q);
     this.queue = [];
+    // (listeners hear of the connection before any data that came with it: a link sends its
+    // first message when it is connected, and that must not come after an answer to it)
+    this.emit('connect');
     if (head && head.length) this._data(head);
     if (this.client && this.pingMs) this._pingLater(); // keep proxies from idling us out
-    this.emit('connect');
   }
 
   setNoDelay() {}
@@ -311,8 +313,11 @@ function createWsServer({ host = '127.0.0.1', port = 7443, path = '/', onSocket 
   return server;
 }
 
-/** Dial ws:// or wss:// with the headers a browser would send. Returns a WsSocket immediately. */
-function connectWs(urlStr) {
+/**
+ * Dial ws:// or wss:// with the headers a browser would send. Returns a WsSocket immediately.
+ * lookup: how the name is turned into an address (default: the remembering lookup).
+ */
+function connectWs(urlStr, lookup = dnsCache.lookup) {
   const u = new URL(urlStr);
   const tls = u.protocol === 'wss:';
   const key = nodeCrypto.randomBytes(16).toString('base64');
@@ -323,7 +328,7 @@ function connectWs(urlStr) {
     path: u.pathname + u.search,
     method: 'GET',
     servername: u.hostname,
-    lookup: dnsCache.lookup,
+    lookup,
     rejectUnauthorized: process.env.UMBRA_INSECURE_TLS !== '1',
     ...(tls ? TLS_OPTS : {}),
     headers: {

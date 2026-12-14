@@ -28,6 +28,14 @@ const { Keystore } = require('../src/core/wallet');
 const { UmbraEngine } = require('../src/core/engine');
 const { LightEngine } = require('../src/light/engine');
 const { VpnHelper } = require('./vpn-helper');
+const { VpnController } = require('../src/vpn/controller');
+const { keepLinksOutside, showsSender } = require('../src/vpn/outside');
+const wgLib = require('../src/vpn/wireguard');
+const { signTx, PARAMS, DECIMALS } = require('../src/core/chain');
+const { EventEmitter } = require('events');
+const { P2PNode } = require('../src/p2p/node');
+const { TxRelay } = require('../src/network/txrelay');
+const { newKeypair } = require('../src/core/wallet');
 
 const BASE = 29100 + Math.floor(Math.random() * 400);
 const PASS = 'vpn test passphrase 1';
@@ -101,6 +109,337 @@ async function waitFor(fn, ms, what) {
     await srv.stop();
     ok("a webhost's VPN clients reach the internet only: not each other, the server or its private networks");
   }
+  // Umbra's own links stay outside the tunnel: what the controller routes where, and what
+  // the engines do with that (the rule itself, on stand-ins; a running wallet follows below)
+  {
+    const asked = [];
+    const fake = {
+      up: false,
+      fail: null,
+      handle: async (cmd) => {
+        asked.push(cmd);
+        if (cmd.op === 'status') return { up: fake.up };
+        if (fake.fail === cmd.op) throw new Error('helper said no');
+        if (cmd.op === 'up') fake.up = true;
+        if (cmd.op === 'down') fake.up = false;
+        return { ok: true };
+      },
+    };
+    const lan = (ip) => ip.startsWith('127.') || ip.startsWith('192.168.1.');
+    const v = new VpnController({ helper: fake, local: lan });
+    v.platformSupported = () => true;
+    const wgInfo = { pub: wgLib.genKeypair().publicKey, port: 51820, ip: '10.66.0.2', dns: '1.1.1.1' };
+    const psk = wgLib.genKeypair().publicKey;
+    const n = (x) => x.split('.').reduce((t, o) => t * 256 + +o, 0);
+    /** Whether the routes last given to the helper send this address into the tunnel. */
+    const routed = (ip) => {
+      const last = [...asked].reverse().find((c) => c.peer && c.peer.allowed);
+      return last.peer.allowed.some((c) => {
+        if (c === '::/0') return false;
+        const [base, len] = c.split('/');
+        const size = 2 ** (32 - +len);
+        return Math.floor(n(ip) / size) === Math.floor(n(base) / size);
+      });
+    };
+    assert.equal(v.inside('203.0.113.5'), false, 'VPN off: nothing goes into a tunnel');
+    await v.enable({ killSwitch: true });
+    assert.equal(v.inside('203.0.113.5'), false, 'waiting for a tunnel: still direct');
+    assert.equal(await v.keepOutside(['203.0.113.77']), true, 'nothing to do while no tunnel is up');
+    // a tunnel straight to the webhost's WireGuard port would take every link with it: refused
+    await v.onTunnel({ label: 'w', host: '203.0.113.5', wgInfo, psk });
+    assert.equal(v.status.state, 'error');
+    assert.match(v.status.error, /inside its link/);
+    assert.ok(!asked.some((c) => c.op === 'up') && !v.routing);
+    // a tunnel inside the link: the webhost, the peers and the seeds are routed around it,
+    // and the engines are told which addresses those are before anything changes
+    const told = [];
+    v.on('routes', (list) => told.push({ list, askedBefore: asked.filter((c) => c.op !== 'status').length }));
+    await v.onTunnel({
+      label: 'w',
+      host: '203.0.113.5',
+      wgInfo,
+      psk,
+      relayEndpoint: '127.0.0.1:40000',
+      keep: ['203.0.113.6', '203.0.113.7', '203.0.113.5', '203.0.113.6', '192.168.1.20'],
+    });
+    assert.equal(v.status.state, 'connected');
+    assert.deepEqual(v.excluded, ['203.0.113.5', '203.0.113.6', '203.0.113.7']);
+    assert.deepEqual(told, [{ list: v.excluded, askedBefore: 0 }], 'told before the helper was asked for anything');
+    for (const ip of v.excluded) assert.ok(!v.inside(ip) && !routed(ip), ip);
+    assert.ok(v.inside('203.0.113.8') && routed('203.0.113.8') && routed('8.8.8.8'));
+    assert.ok(v.inside('2001:db8::1') && v.inside('never-looked-up.example'), 'IPv6 and unknown names count as inside');
+    // this computer and the network it is attached to are outside as they are: no route of the
+    // tunnel is narrower than theirs, because no address among them is ever left out one by one
+    assert.ok(!v.inside('127.0.0.1') && !v.inside('192.168.1.20') && !v.excluded.includes('192.168.1.20'));
+    assert.ok(v.outsideWith(['203.0.113.5'], '192.168.1.9') && v.outsideWith(['203.0.113.5'], '203.0.113.5'));
+    assert.ok(!v.outsideWith(['203.0.113.5'], '203.0.113.6') && !v.outsideWith([], 'never-looked-up.example'));
+    const widest = (ip) => {
+      const last = [...asked].reverse().find((c) => c.peer && c.peer.allowed);
+      const covering = last.peer.allowed.filter((c) => {
+        if (c === '::/0') return false;
+        const [base, len] = c.split('/');
+        const size = 2 ** (32 - +len);
+        return Math.floor(n(ip) / size) === Math.floor(n(base) / size);
+      });
+      return Math.max(...covering.map((c) => +c.split('/')[1]));
+    };
+    assert.ok(widest('192.168.1.20') < 24 && widest('192.168.1.1') < 24, 'the home network keeps the narrower route');
+    // a node this wallet is about to dial: routed around the tunnel first
+    assert.equal(await v.keepOutside(['203.0.113.8']), true);
+    assert.ok(!v.inside('203.0.113.8') && !routed('203.0.113.8') && routed('203.0.113.9'));
+    assert.equal(asked[asked.length - 1].op, 'set-peer');
+    const n0 = asked.length;
+    assert.equal(await v.keepOutside(['203.0.113.8', '203.0.113.5', '192.168.1.30', '127.0.0.1']), true);
+    assert.equal(asked.length, n0, 'already outside: nothing is asked of the helper');
+    // the helper fails: the address still counts as inside, and nothing else has changed
+    fake.fail = 'set-peer';
+    assert.equal(await v.keepOutside(['203.0.113.50']), false);
+    assert.ok(v.inside('203.0.113.50') && !v.inside('203.0.113.8') && v.status.state === 'connected');
+    fake.fail = null;
+    // several at once, one after another; the list has room for 12 addresses and no more
+    const more = Array.from({ length: 8 }, (_, i) => `203.0.113.${20 + i}`);
+    assert.deepEqual(
+      await Promise.all(more.map((ip) => v.keepOutside([ip]))),
+      more.map(() => true),
+    );
+    assert.equal(v.excluded.length, wgLib.MAX_EXCLUDED);
+    assert.equal(await v.keepOutside(['203.0.113.99']), false, 'no room: the link is left alone');
+    assert.ok(v.inside('203.0.113.99') && routed('203.0.113.99'));
+    assert.ok(more.every((ip) => !routed(ip)));
+    // the engines' side of it
+    const p2p = Object.assign(new EventEmitter(), { peers: new Map(), pending: new Set(), gate: null, allow: null });
+    const closed = [];
+    const peer = (id, remoteHost) => ({
+      id,
+      remoteHost,
+      initiator: true,
+      close: (why) => {
+        closed.push([id, why]);
+        p2p.peers.delete(id);
+      },
+    });
+    const log = [];
+    const rule = keepLinksOutside({ vpn: v, p2p, log: (k, t) => log.push(t) });
+    const a = peer('node-a', '203.0.113.6');
+    const b = peer('node-b', '198.51.100.9');
+    const home = peer('node-home', '192.168.1.20');
+    assert.ok(!rule.viaVpn(a) && rule.viaVpn(b) && !rule.viaVpn(home));
+    assert.deepEqual(rule.outside([a, b, home]), [a, home]);
+    // before a link says who this node is: asked by the address it is really connected to
+    assert.equal(p2p.allow(a), true);
+    assert.equal(p2p.allow(b), false);
+    assert.match(log[log.length - 1], /Did not link with node-b/);
+    p2p.peers.set('node-a', a).set('node-b', b).set('node-home', home);
+    p2p.emit('peer', a);
+    p2p.emit('peer', b);
+    assert.deepEqual(
+      closed,
+      [['node-b', 'link would run through the VPN']],
+      'a link that runs through the tunnel is closed',
+    );
+    // before a link is opened: the gate names the address the link must go to
+    assert.equal(await p2p.gate('203.0.113.6:7447'), '203.0.113.6');
+    assert.equal(await p2p.gate('192.168.1.40:7447'), '192.168.1.40');
+    assert.equal(await p2p.gate('203.0.113.200:7447'), false, 'no room left: not dialled while the tunnel is up');
+    assert.equal(await p2p.gate(''), false, 'an address without a host');
+    // a full node's own payment that shows its address is not announced on a link inside the
+    // tunnel, should one exist after all (payments it only passes on are announced as always)
+    {
+      const said = new Map();
+      const mk = (id, remoteHost) => ({
+        id,
+        remoteHost,
+        caps: new Set(['txrelay2']),
+        send: (t, d) => said.set(id, [...(said.get(id) || []), ...(t === 'inv' ? d : [])]),
+      });
+      const net2 = Object.assign(new EventEmitter(), { peers: new Map() });
+      net2.peers.set('out', mk('out', '203.0.113.6')).set('in', mk('in', '198.51.100.44'));
+      const relay = new TxRelay({
+        p2p: net2,
+        chainId: 'x',
+        txId: (t) => t.id,
+        find: () => null,
+        have: () => true,
+        receive: () => {},
+      });
+      relay.announce('own-public', null, (p) => rule.viaVpn(p));
+      relay.announce('someone-elses', null, null);
+      relay._flush();
+      relay.stop();
+      assert.deepEqual(said.get('out'), ['own-public', 'someone-elses']);
+      assert.deepEqual(said.get('in'), ['someone-elses']);
+    }
+    // which payments show the wallet's address
+    assert.ok(
+      showsSender({ type: 'transfer' }) && showsSender({ type: 'stake' }) && showsSender({ type: 'multi_transfer' }),
+    );
+    assert.ok(showsSender({ type: 'shielded', amount: 5 }), 'coins moved in from the public balance');
+    assert.ok(!showsSender({ type: 'shielded' }) && !showsSender({ type: 'shielded', amount: 0, data: { out: 3 } }));
+    // kill switch between two tunnels: what was outside stays outside, nothing new can be added
+    await v.onTunnelClosed();
+    assert.equal(v.status.state, 'blocked');
+    assert.ok(v.routing && !v.inside('203.0.113.6') && v.inside('198.51.100.9') && !v.inside('192.168.1.20'));
+    assert.equal(await v.keepOutside(['198.51.100.9']), false);
+    assert.equal(await p2p.gate('198.51.100.9:7447'), false);
+    assert.equal(await p2p.gate('203.0.113.6:7447'), '203.0.113.6');
+    // the next tunnel starts a new list from the peers of that moment. A link to an address
+    // that is not on it is closed before the routes change, and while they change only what
+    // is outside both before and after counts as outside
+    closed.length = 0;
+    told.length = 0;
+    const c = peer('node-c', '203.0.113.7');
+    p2p.peers.set('node-c', c);
+    let during = null;
+    const realHandle = fake.handle;
+    fake.handle = async (cmd) => {
+      if (cmd.op === 'set-peer') during = { excluded: [...v.excluded], closed: closed.map((x) => x[0]) };
+      return realHandle(cmd);
+    };
+    await v.onTunnel({
+      label: 'x',
+      host: '203.0.113.6',
+      wgInfo,
+      psk,
+      relayEndpoint: '127.0.0.1:40001',
+      keep: ['198.51.100.9'],
+    });
+    fake.handle = realHandle;
+    assert.deepEqual(v.excluded, ['203.0.113.6', '198.51.100.9']);
+    assert.deepEqual(during, { excluded: ['203.0.113.6'], closed: ['node-c'] });
+    assert.deepEqual(
+      closed.map((x) => x[0]),
+      ['node-c'],
+      'node-a and the one at home stay',
+    );
+    assert.ok(routed('203.0.113.5') && routed('203.0.113.7') && !routed('198.51.100.9'));
+    // a change of routes that fails partway, kill switch on: the interface stays as it is, and
+    // only what is certainly outside counts as outside
+    fake.fail = 'set-peer';
+    await v.onTunnelClosed();
+    await v.onTunnel({
+      label: 'y',
+      host: '198.51.100.9',
+      wgInfo,
+      psk,
+      relayEndpoint: '127.0.0.1:40002',
+      keep: ['203.0.113.77'],
+    });
+    assert.equal(v.status.state, 'error');
+    assert.ok(v.routing && fake.up, 'blocked rather than open');
+    assert.deepEqual(v.excluded, ['198.51.100.9']);
+    assert.ok(v.inside('203.0.113.77') && v.inside('203.0.113.6') && !v.inside('198.51.100.9'));
+    assert.deepEqual(
+      closed.map((x) => x[0]),
+      ['node-c', 'node-a'],
+      'the link that may no longer be outside was closed',
+    );
+    fake.fail = null;
+    // turning the VPN off: everything is direct again, unless the interface could not be taken down
+    fake.fail = 'down';
+    await v.disable();
+    assert.ok(v.status.state === 'error' && v.routing && v.inside('8.8.8.8'), 'still up: still said to be');
+    fake.fail = null;
+    await v.disable();
+    assert.ok(
+      v.status.state === 'off' && !v.routing && !v.inside('8.8.8.8') && (await p2p.gate('8.8.8.8:7447')) === true,
+    );
+    // without the kill switch a failed change takes the interface down: traffic flows as before the VPN
+    await v.enable({ killSwitch: false });
+    fake.fail = 'up';
+    await v.onTunnel({ label: 'z', host: '203.0.113.5', wgInfo, psk, relayEndpoint: '127.0.0.1:40003' });
+    assert.ok(v.status.state === 'error' && !v.routing && !fake.up && !v.inside('8.8.8.8'));
+    fake.fail = null;
+    await v.onTunnel({ label: 'z', host: '192.168.1.20', wgInfo, psk, relayEndpoint: '127.0.0.1:40003' });
+    assert.deepEqual(v.excluded, [], 'a webhost on the home network needs no route of its own');
+    assert.deepEqual(asked[asked.length - 1].peer.allowed, ['0.0.0.0/1', '128.0.0.0/1', '::/0']);
+    await v.disable();
+    ok(
+      "Umbra's own links stay outside the tunnel: the webhost, peers and seeds are routed around it; a node is dialled only once its address is too (12 addresses fit); a link that would run through it is closed before the routes change; a failed change leaves only what is certain; only a tunnel inside the link is taken",
+    );
+  }
+
+  // a link says nothing before it has been asked about, and goes to the address it was let
+  // through for: the two things the rule above leans on, here on real sockets
+  {
+    const node = (o) =>
+      new P2PNode({ chainId: 'vpn-rule-test', genesisHash: 'ab'.repeat(32), identity: newKeypair(), ...o });
+    const port = BASE + 380;
+    const server = node({ port, host: '127.0.0.1', ws: { port: port + 1, host: '127.0.0.1', path: '/assets/x' } });
+    const client = node({ listen: false, wallet: newKeypair() });
+    await server.start();
+    await client.start();
+    // what arrives at each side
+    const listen = (n) => {
+      const got = [];
+      const realTrack = n._track.bind(n);
+      n._track = (p) => {
+        const d = p._data.bind(p);
+        p._data = (buf) => {
+          got.push(buf.length);
+          return d(buf);
+        };
+        return realTrack(p);
+      };
+      return got;
+    };
+    const heard = listen(server);
+    const heardByClient = listen(client);
+    for (const addr of [`127.0.0.1:${port}`, `ws://127.0.0.1:${port + 1}/assets/x`]) {
+      // not allowed: connected, asked with the address it is really connected to, closed unsaid
+      const asked = [];
+      client.allow = (p) => {
+        asked.push([p.remoteHost, p.socket.remoteAddress ? 'connected' : 'not yet']);
+        return false;
+      };
+      heard.length = 0;
+      client.dial(addr);
+      await waitFor(() => asked.length === 1, 5000, `the link to ${addr} to be asked about`);
+      await sleep(300);
+      assert.deepEqual(asked, [['127.0.0.1', 'connected']]);
+      assert.deepEqual(heard, [], 'nothing was said on the link');
+      assert.equal(client.peers.size + client.pending.size, 0, 'and it is closed');
+      // allowed: the same link forms, and names the wallet as always
+      client.allow = () => true;
+      client.dial(addr);
+      await waitFor(() => client.peers.size === 1 && server.peers.size === 1, 5000, `the link to ${addr}`);
+      assert.equal([...server.peers.values()][0].wallet, client.wallet.address);
+      [...client.peers.values()][0].close('test');
+      await waitFor(() => client.peers.size === 0 && server.peers.size === 0, 5000, 'the link to close');
+    }
+    // the side that is dialled is asked too, before it answers
+    let askedServer = 0;
+    server.allow = () => !++askedServer;
+    heardByClient.length = 0;
+    client.dial(`127.0.0.1:${port}`);
+    await waitFor(() => askedServer === 1, 5000, 'the server to be asked');
+    await sleep(300);
+    assert.deepEqual(heardByClient, [], 'the server said nothing');
+    assert.equal(server.peers.size + client.peers.size, 0);
+    server.allow = null;
+    // a gate that names an address: the link goes there, whatever the name would give
+    client.gate = async (addr) => (addr.startsWith('node.invalid') ? '127.0.0.1' : false);
+    client.dial(`node.invalid:${port}`);
+    client.dial(`127.0.0.1:${port}`); // (refused by this gate)
+    await waitFor(() => client.peers.size === 1, 5000, 'the link to the address the gate named');
+    await sleep(200);
+    assert.equal(client.peers.size + client.pending.size, 1);
+    assert.equal([...client.peers.values()][0].remoteHost, '127.0.0.1');
+    [...client.peers.values()][0].close('test');
+    client.gate = async (addr) => (addr.startsWith('ws://node.invalid') ? '127.0.0.1' : false);
+    client.dial(`ws://node.invalid:${port + 1}/assets/x`);
+    await waitFor(
+      () => client.peers.size === 1 && [...client.peers.values()][0].ready,
+      5000,
+      'the same over WebSocket',
+    );
+    assert.equal([...client.peers.values()][0].remoteHost, '127.0.0.1');
+    client.stop();
+    server.stop();
+    ok(
+      'a link says nothing before it has been asked about: one that is not allowed is closed without a word (TCP and WebSocket, either side), and a dialled link goes to exactly the address it was let through for',
+    );
+  }
+
   execFileSync(
     'openssl',
     [
@@ -301,10 +640,9 @@ async function waitFor(fn, ms, what) {
   const c1 = conf();
   const relay = +/Endpoint = 127\.0\.0\.1:(\d+)/.exec(c1)[1];
   assert.ok(relay > 0, c1);
-  assert.match(
-    c1,
-    /AllowedIPs = 0\.0\.0\.0\/2, 64\.0\.0\.0\/3, 96\.0\.0\.0\/4, 112\.0\.0\.0\/5, 120\.0\.0\.0\/6, 124\.0\.0\.0\/7, 126\.0\.0\.0\/8, 127\.0\.0\.0\/32/,
-  );
+  // (the webhost is on this computer, which is outside any tunnel as it is: no address has to
+  // be left out one by one; the wallet further down treats 127.0.0.1 as any other address)
+  assert.match(c1, /AllowedIPs = 0\.0\.0\.0\/1, 128\.0\.0\.0\/1, ::\/0\n/);
   ok('CLI "vpn on --via wss://…" opened its tunnel through the chosen Apache2 webhost (WireGuard to a local relay)');
 
   const client = dgram.createSocket('udp4');
@@ -328,10 +666,12 @@ async function waitFor(fn, ms, what) {
 
   // 2) without --via: find VPN webhosts from their on-chain wss:// address, then switch hosts with the kill switch on
   calls.length = 0;
+  // (in this test every node is on this computer: its address is treated as any other, so
+  // that it has to be routed around the tunnel like a real one)
   const lw = new LightEngine(path.join(cdir, 'data'), {
     network: { genesis, seeds: [hosts[0].url], lightPollMs: 500, meshTickMs: 400 },
     ephemeralNodeKey: true,
-    vpnHelper: helper,
+    vpnController: new VpnController({ helper, local: () => false }),
   });
   const lwLog = [];
   lw.on('event', (e) =>
@@ -387,6 +727,11 @@ async function waitFor(fn, ms, what) {
     30000,
     'a first tunnel',
   );
+  // every route goes into the tunnel except the address the wallet's own links go to
+  assert.match(
+    conf(),
+    /AllowedIPs = 0\.0\.0\.0\/2, 64\.0\.0\.0\/3, 96\.0\.0\.0\/4, 112\.0\.0\.0\/5, 120\.0\.0\.0\/6, 124\.0\.0\.0\/7, 126\.0\.0\.0\/8, 127\.0\.0\.0\/32/,
+  );
   const first = lw.mesh.tunnel.hostAddr;
   // end tunnels until one opens through the other webhost
   let switched = false;
@@ -413,6 +758,75 @@ async function waitFor(fn, ms, what) {
   ok(
     'kill switch on: tunnel ended, traffic blocked, then the next tunnel opened through the other Apache2 webhost without the interface going down',
   );
+
+  // 2b) with the tunnel up, the wallet's own links are outside it, and a payment that shows
+  // the wallet's address only ever leaves on those
+  {
+    const peers = [...lw.p2p.peers.values()].filter((p) => p.ready);
+    assert.ok(peers.length >= 2, 'the wallet is linked to both webhosts');
+    assert.ok(
+      peers.every((p) => !lw.outsideVpn.viaVpn(p)),
+      'no link of the wallet runs through the tunnel',
+    );
+    assert.ok(lw.vpn.excluded.includes('127.0.0.1'));
+    const sent = new Map();
+    for (const p of peers) {
+      const real = p.sendTxBatch.bind(p);
+      p.sendTxBatch = (buf) => {
+        sent.set(p, (sent.get(p) || 0) + 1);
+        return real(buf);
+      };
+    }
+    const tx = signTx(
+      { type: 'transfer', to: 'umb1' + 'ab'.repeat(20), amount: DECIMALS, nonce: 1, fee: PARAMS.MIN_FEE },
+      lw.wallet,
+      genesis.chainId,
+    );
+    lw._sendTx(tx);
+    assert.ok(
+      peers.every((p) => sent.get(p) === 1),
+      'outside the tunnel: to every node it is linked to',
+    );
+    // stand-in for a link that runs through the tunnel: a peer at an address that isn't routed around it
+    const real = peers[0].remoteHost;
+    peers[0].remoteHost = '198.51.100.7';
+    assert.ok(lw.outsideVpn.viaVpn(peers[0]));
+    lw._sendTx(tx);
+    assert.equal(sent.get(peers[0]), 1, 'not on the link inside the tunnel');
+    assert.ok(peers.slice(1).every((p) => sent.get(p) === 2));
+    // (a payment between private notes shows no address of the wallet: any link will do)
+    const priv = { ...tx, type: 'shielded', amount: undefined };
+    delete priv.amount;
+    lw._sendTx(priv);
+    assert.equal(sent.get(peers[0]), 2);
+    // every link inside: the payment is not sent, and the wallet says why
+    const hostsBefore = peers.map((p) => p.remoteHost);
+    peers.forEach((p, i) => (p.remoteHost = `198.51.100.${10 + i}`));
+    assert.throws(() => lw._sendTx(tx), /runs through the VPN/);
+    peers.forEach((p, i) => (p.remoteHost = hostsBefore[i]));
+    peers[0].remoteHost = real;
+    // a node the wallet dials now is routed around the tunnel before anything is sent to it
+    // (the order of the two is what matters: the route is set, then the link is opened)
+    calls.length = 0;
+    const order = [];
+    const realDial = lw.p2p._dial.bind(lw.p2p);
+    lw.p2p._dial = (addr) => {
+      if (addr === '203.0.113.9:7447') return void order.push(`dial inside=${lw.vpn.inside('203.0.113.9')}`);
+      return realDial(addr);
+    };
+    lw.p2p.dial('203.0.113.9:7447');
+    assert.deepEqual(order, [], 'not before its route is set');
+    await waitFor(() => order.length > 0, 10000, 'the link to be opened');
+    assert.deepEqual(order, ['dial inside=false'], 'the address was outside the tunnel when the link was opened');
+    assert.ok(
+      calls.some((x) => x.startsWith('wg set umbra0 peer') && x.includes('allowed-ips')),
+      calls.join('\n'),
+    );
+    lw.p2p._dial = realDial;
+    ok(
+      "with the VPN up: every link of the wallet is outside the tunnel; a payment that shows the wallet's address goes on those links only, and is not sent at all when there is none; a node dialled now is routed around the tunnel first",
+    );
+  }
   lw.stop();
 
   // 3) a staked validator registers as an Apache2 webhost from the CLI

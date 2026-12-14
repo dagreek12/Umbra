@@ -22,6 +22,7 @@ const { isWsUrl } = require('../p2p/ws');
 const { CoverTraffic } = require('../network/cover-traffic');
 const { ispView } = require('../network/isp-view');
 const { VpnController } = require('../vpn/controller');
+const { keepLinksOutside, showsSender } = require('../vpn/outside');
 const { toMicro, fmt } = require('../core/engine');
 const { addWalletTools } = require('../core/wallet-tools');
 const { addShieldedWallet } = require('../core/shielded-wallet');
@@ -30,6 +31,11 @@ const SH = require('../core/shielded');
 const { ZkPool } = require('../zk/pool');
 const { fromPhrase, chooseAlg } = require('../core/phrase');
 const U = require('../core/upgrades');
+
+// More headers behind than this, and the wallet asks for the newest block instead of the
+// next 200 headers (see _askHeaders). A header with its two commits is about 13 KB per
+// validator, so a short gap is cheaper to read than the 28 KB per validator of one step.
+const SKIP_FROM = 20;
 
 class LightEngine extends EventEmitter {
   constructor(dataDir, opts = {}) {
@@ -166,6 +172,8 @@ class LightEngine extends EventEmitter {
       this.emit('vpn', s);
       if (s.state === 'error') this._log('error', `VPN: ${s.error}`);
     });
+    // this wallet's links, and the payments that show its address, stay outside the VPN
+    this.outsideVpn = keepLinksOutside({ vpn: this.vpn, p2p: this.p2p, log: (k, t) => this._log(k, t) });
     const params = { ...DEFAULT_PARAMS, ...(this.genesis.params || {}) };
     this.params = params;
     const matchesVia = (p) => {
@@ -182,7 +190,9 @@ class LightEngine extends EventEmitter {
       vpn: this.vpn,
       tickMs: this.net.meshTickMs || 2500,
       receiptInfo: () => ({ chainId: this.chainId, epoch: epochOf(this.lc.height + 1, params) }),
-      keepHosts: () => seeds.map(hostOf).filter(Boolean),
+      // (after the peers themselves: the seeds, then the webhosts it may turn to next)
+      keepHosts: () =>
+        [...seeds, ...[...this.webhosts.values()].map((w) => w && w.endpoint)].map(hostOf).filter(Boolean),
       prefer: via ? matchesVia : null,
     });
     this.mesh.on('event', (e) => this._log(e.kind, e.text, e));
@@ -280,8 +290,7 @@ class LightEngine extends EventEmitter {
     const best = this._best();
     if (!best) return;
     for (const p of this.p2p.peers.values()) p.send('getstatus', {});
-    if ((best.height || 0) > this.lc.height)
-      best.send('getheaders', { from: this.lc.height + 1, to: Math.min(best.height, this.lc.height + 200) });
+    if ((best.height || 0) > this.lc.height) this._askHeaders(best);
     else if (this._needProofs || Date.now() - (this.lastProof || 0) > 6000) {
       // proofs from a peer that can also prove what doesn't exist, when one is up to date
       const top = best.height || 0;
@@ -343,6 +352,53 @@ class LightEngine extends EventEmitter {
     peer.send('getproof', { keys });
   }
 
+  /**
+   * Ask a node for what comes after the header this wallet trusts. Far behind (the wallet
+   * was closed for a while), it asks for the newest block and checks that in one step
+   * (LightClient.skipTo); close to the top, or when that isn't possible, header by header.
+   */
+  _askHeaders(p) {
+    const behind = (p.height || 0) - this.lc.height;
+    if (behind <= 0) return;
+    if (behind > SKIP_FROM && p.caps && p.caps.has('tip1') && Date.now() >= (this._noSkipUntil || 0)) {
+      this._tipAsked = p; // only an answer to this is looked at (_onTip)
+      return void p.send('gettip', {});
+    }
+    p.send('getheaders', { from: this.lc.height + 1, to: Math.min(p.height, this.lc.height + 200) });
+  }
+  _onTip(d, p) {
+    const byOne = (ms) => {
+      this._noSkipUntil = Date.now() + ms;
+      this._askHeaders(p);
+    };
+    // checking one costs signature checks: only the answer to a question this wallet asked
+    if (this._tipAsked !== p) return;
+    this._tipAsked = null;
+    if (!d || d.none || !d.header) return byOne(60_000); // that node has nothing to offer right now
+    if (!Number.isInteger(d.header.height) || d.header.height < this.lc.height + 2) return; // already there
+    const from = this.lc.height;
+    try {
+      this.lc.skipTo(d);
+    } catch (e) {
+      // the validators changed too much while this wallet was away: read the headers, as before
+      if (e && e.code === 'OVERLAP') {
+        this._log('chain', `Catching up header by header from #${from}: ${e.message}`);
+        return byOne(10 * 60_000);
+      }
+      this._log('error', `Rejected the newest block from ${p.id.slice(0, 12)}: ${e.message}`);
+      return p.close('sent an invalid header');
+    }
+    this._log(
+      'chain',
+      `Caught up from #${from} to #${this.lc.height} in one step (checked against the validators this wallet already trusted)`,
+    );
+    this.emit('block', this._summary(this.lc.headers[this.lc.headers.length - 1]));
+    this._needProofs = true;
+    this._save();
+    this._askHeaders(p); // the few blocks made meanwhile
+    this._lsTick();
+  }
+
   _applyHeaders(list, from) {
     let n = 0;
     for (const item of list) {
@@ -375,8 +431,9 @@ class LightEngine extends EventEmitter {
     } else if (t === 'headers') {
       if (!Array.isArray(d)) return;
       const n = this._applyHeaders(d, p);
-      if (n && (p.height || 0) > this.lc.height)
-        p.send('getheaders', { from: this.lc.height + 1, to: Math.min(p.height, this.lc.height + 200) });
+      if (n && (p.height || 0) > this.lc.height) this._askHeaders(p);
+    } else if (t === 'tip') {
+      this._onTip(d, p);
     } else if (t === 'proof') {
       if (d.height !== this.lc.height) {
         this._needProofs = true;
@@ -451,18 +508,34 @@ class LightEngine extends EventEmitter {
     const tx = signTx({ ...fields, nonce, fee: fields.fee ?? PARAMS.MIN_FEE }, signer, this.chainId, {
       withPubKey: !acct.k,
     });
-    // binary to nodes that take it (txin2: about 30% smaller and cheaper for them to read),
-    // the JSON gossip message to older ones
-    const bin = encodeTx(tx);
-    const takesBin = (p) => !!(bin && p.caps && p.caps.has('txin2'));
-    for (const p of this.p2p.peers.values()) if (p.ready && takesBin(p)) p.sendTxBatch(encodeBatch([bin]));
-    if ([...this.p2p.peers.values()].some((p) => !takesBin(p))) this.p2p.gossip('tx', tx, (p) => !takesBin(p));
+    this._sendTx(tx);
     this.pendingTx.set(tx.id, { nonce, t: Date.now(), from: signer.address });
     this._log(
       'tx',
       `Submitted ${tx.type} ${tx.id.slice(0, 10)}... to the network (${sigBytes(tx)}-byte ${sigAlgOf(sigBytes(tx)) || 'ML-DSA'} signature, ${JSON.stringify(tx).length} bytes in all)`,
     );
     return { id: tx.id, nonce };
+  }
+  /**
+   * Hand a signed transaction to the nodes this wallet is linked to. One that shows the
+   * wallet's address (anything but a payment between private notes) goes only on links
+   * outside the VPN (vpn/outside.js); with none of those it is not sent at all.
+   */
+  _sendTx(tx) {
+    const ready = [...this.p2p.peers.values()].filter((p) => p.ready);
+    const to = showsSender(tx) ? this.outsideVpn.outside(ready) : ready;
+    if (!to.length)
+      throw new Error(
+        ready.length
+          ? 'every link this wallet has right now runs through the VPN, and a payment that shows your address is never sent that way. Try again in a moment'
+          : 'not connected to the network yet',
+      );
+    // binary to nodes that take it (txin2: about 30% smaller and cheaper for them to read),
+    // the JSON gossip message to older ones
+    const bin = encodeTx(tx);
+    const takesBin = (p) => !!(bin && p.caps && p.caps.has('txin2'));
+    for (const p of to) if (takesBin(p)) p.sendTxBatch(encodeBatch([bin]));
+    if (to.some((p) => !takesBin(p))) this.p2p.gossip('tx', tx, (p) => to.includes(p) && !takesBin(p));
   }
   _wtAccount(addr) {
     if (addr === this.wallet.address) return this.accountHeight < 0 ? null : this.account;
@@ -676,7 +749,13 @@ class LightEngine extends EventEmitter {
           }
         })(),
       },
-      blockTimes: hs.slice(1).map((h, i) => ({ h: h.height, ms: h.timestamp - hs[i].timestamp, txs: h.txCount })),
+      // (only where the header before is known: a wallet that caught up in one step has a gap)
+      blockTimes: hs
+        .slice(1)
+        .map((h, i) =>
+          h.height === hs[i].height + 1 ? { h: h.height, ms: h.timestamp - hs[i].timestamp, txs: h.txCount } : null,
+        )
+        .filter(Boolean),
       liveCover: this.cover.enabled,
       coverStats: this.cover.stats,
       network: {

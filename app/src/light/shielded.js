@@ -35,7 +35,6 @@ const fs = require('fs');
 const path = require('path');
 const C = require('../core/crypto');
 const SH = require('../core/shielded');
-const { encodeTx, encodeBatch } = require('../core/txcodec');
 const { IDX, ENC, ENC_ONE, unpackIdx } = require('../storage/notelog');
 
 const REQ_TIMEOUT = 12_000; // ask again (another node, if there is one) after this long without an answer
@@ -435,7 +434,15 @@ const methods = {
       for (let i = 0; i < k; i++) {
         const item = ls.queue[0];
         const { rec } = item;
-        this._shTake({ t: item.t, h: rec.h, id: hex(rec.id), nf: rec.nf.map(hex), cm: rec.cm.map(hex), enc: encs[i] });
+        this._shTake({
+          t: item.t,
+          h: rec.h,
+          id: hex(rec.id),
+          nf: rec.nf.map(hex),
+          cm: rec.cm.map(hex),
+          enc: encs[i],
+          anchor: rec.anchor ? hex(rec.anchor) : undefined, // (a payment that spent no note)
+        });
         this._lsKeep(ls.queue.shift(), cms);
       }
     } catch (e) {
@@ -586,10 +593,7 @@ const methods = {
   },
   async _shxSubmit(tx) {
     if (!this.p2p.peers.size) throw new Error('not connected to the network yet');
-    const bin = encodeTx(tx);
-    const takesBin = (p) => !!(bin && p.caps && p.caps.has('txin2'));
-    for (const p of this.p2p.peers.values()) if (p.ready && takesBin(p)) p.sendTxBatch(encodeBatch([bin]));
-    if ([...this.p2p.peers.values()].some((p) => !takesBin(p))) this.p2p.gossip('tx', tx, (p) => !takesBin(p));
+    this._sendTx(tx); // (coins moved in show the wallet's address: those stay off links inside the VPN)
     if (tx.from === this.wallet.address) this.pendingTx.set(tx.id, { nonce: tx.nonce, t: Date.now(), from: tx.from });
     this._lsKick();
   },

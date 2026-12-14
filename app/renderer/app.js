@@ -503,8 +503,8 @@ function renderVpn(v) {
     {
       off: 'Off. Your traffic goes out directly.',
       waiting: 'On. Waiting for your node to meet a webhost…',
-      connected: `All traffic is going through ${v.via || 'a webhost'}${v.since ? ' since ' + new Date(v.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}.`,
-      blocked: 'Kill switch: internet is blocked until the next tunnel opens.',
+      connected: `This computer's traffic is going through ${v.via || 'a webhost'}${v.since ? ' since ' + new Date(v.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}. Umbra's own links, and every payment that shows your address, stay outside it.`,
+      blocked: "Kill switch: internet is blocked until the next tunnel opens. Umbra's own links stay open to find it.",
       error: `Problem: ${v.error || 'unknown'}`,
     }[v.state] || 'Off.';
   st.textContent = text;
@@ -639,7 +639,7 @@ async function showBlock(h) {
             ? `${nf.format(t.data.publicOut)} UMB made public to ${esc(short(t.to, 14))}`
             : 'between private notes: sender, recipient and amount are hidden'
       }</span>
-      <span>fee ${t.fee} · proof of ${nf0.format(t.data.proofBytes)} bytes${t.data.places ? ` · could spend up to ${t.data.places} notes` : ''}</span></div>`
+      <span>fee ${t.fee} · proof of ${nf0.format(t.data.proofBytes)} bytes${t.data.proofRemoved ? ', checked by the validators and not kept here' : ''}${t.data.places > 1 ? ` · could spend up to ${t.data.places} notes` : t.data.places === 1 ? ' · could spend one note' : ' · spends no note'}</span></div>`
             : `<div class="tx"><b>${esc(t.type.replace('_', ' '))}</b>
       <span class="muted">from ${esc(short(t.from, 14))}${t.to ? ' to ' + esc(short(t.to, 14)) : ''}</span>
       <span>${t.amount ? nf.format(t.amount) + ' UMB · ' : ''}fee ${t.fee} · nonce ${t.nonce}${t.data && t.data.url ? ' · ' + esc(t.data.url) : ''}${t.data && t.data.endpoint ? ' · ' + esc(t.data.endpoint) : ''}</span></div>`,

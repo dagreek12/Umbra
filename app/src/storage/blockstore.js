@@ -4,7 +4,7 @@
  *
  *   blocks/seg-<first height>.log   records: [4-byte length][block record]
  *   blocks/seg-<first height>.idx   8-byte offset of each record in its .log
- *   blocks/seg-<first height>.p.*   the same segment with transaction signatures removed
+ *   blocks/seg-<first height>.p.*   the same segment with transaction signatures and proofs removed
  *   snapshots/                      state snapshots (written atomically: tmp + rename)
  *
  * A block record is binary (storage/blockcodec.js: header first, then the transactions)
@@ -29,6 +29,10 @@
  * flushes them in the background, and then swaps them in by rename. A crash at any point
  * leaves either the old segment or the complete new one. With `archive` set, nothing is
  * pruned.
+ * The proofs of private payments go the same way at the same time: a proof is 96% of such a
+ * payment (143 to 448 KB), its ID covers the proof by its hash, and the hash is what stays
+ * (core/shielded.js). A node catching up from a store like this takes those blocks on the
+ * strength of their commits, as it does without the signatures.
  *
  * Body pruning (keepBodies, off by default): segments older than that keep only their
  * block headers (seg-<n>.h.log/.idx, JSON records), which is what light wallets, the
@@ -48,6 +52,7 @@ const fs = require('fs');
 const path = require('path');
 const { blockRecord, decodeBlock, decodeHeader, headerLength, txSlot, decodeTx } = require('./blockcodec');
 const { forgetEncoded } = require('../core/txcodec');
+const { withoutProof } = require('../core/shielded');
 
 const CACHE_BYTES = 96 * 1024 * 1024; // recently used blocks, counted by record size
 const HEADER_CACHE_MAX = 4096; // recently used headers
@@ -58,8 +63,8 @@ const txIdOf = (t) => (txIdFn || (txIdFn = require('../core/chain').txId))(t);
 
 class BlockStore {
   /**
-   * keepSignatures: newest blocks that keep their transaction signatures
-   * archive: never remove signatures
+   * keepSignatures: newest blocks that keep their transaction signatures (and the proofs of private payments)
+   * archive: never remove signatures or proofs
    * syncWrites: make every block durable before append() returns (tests, tools)
    */
   constructor(
@@ -566,8 +571,8 @@ class BlockStore {
     this._closeFiles();
   }
 
-  /* ---------- signature pruning ---------- */
-  /** Height below which transaction signatures have been removed (0 = none). */
+  /* ---------- signature and proof pruning ---------- */
+  /** Height below which transaction signatures and proofs have been removed (0 = none). */
   prunedBelow() {
     return this.prunedSegs * this.segmentSize;
   }
@@ -611,10 +616,13 @@ class BlockStore {
       const raw = this._read(s, j.i);
       read += raw.length;
       j.before += raw.length + 4;
-      const b = decodeBlock(raw);
+      // (the record's own bytes stand behind each transaction, so a proof is hashed where it lies)
+      const b = decodeBlock(raw, { remember: 'view' });
       if (Array.isArray(b.txs))
         b.txs = b.txs.map((t) => {
-          if (!t || typeof t !== 'object' || t.sig === undefined) return t;
+          if (!t || typeof t !== 'object') return t;
+          t = withoutProof(t); // a private payment keeps the hash of its proof (same ID)
+          if (t.sig === undefined) return t;
           const { sig, ...rest } = t;
           return rest;
         });

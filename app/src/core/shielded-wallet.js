@@ -24,8 +24,9 @@
  * checks them against the state tree (light/shielded.js). What the wallet learns is kept
  * in wallet-meta.json (encrypted, see core/wallet-tools.js).
  *
- * A payment spends up to 8 notes in one transaction (2, 4 or 8 places: a larger shape is a
- * longer proof and a higher fee). One that needs more first combines notes, eight at a
+ * A payment spends up to 8 notes in one transaction (1, 2, 4 or 8 places: a larger shape is a
+ * longer proof and a higher fee; coins that only come in from the public balance spend none,
+ * in a shape with no place at all). One that needs more first combines notes, eight at a
  * time, a block apart, and then pays.
  *
  * What an engine supplies:
@@ -240,9 +241,9 @@ const methods = {
   /* ---------- finding the wallet's notes ---------- */
   /**
    * The next record of the pool, in order: { t: its number, h, id, nf: [hex], cm: [hex, hex],
-   * enc: [Buffer, Buffer] or null }. Marks notes of ours that it spent and keeps new notes
-   * that open with our key. A record without its encrypted notes (null: this node never
-   * had them) only moves the count on.
+   * enc: [Buffer, Buffer] or null, anchor: hex (only for a payment that spent no note) }.
+   * Marks notes of ours that it spent and keeps new notes that open with our key. A record
+   * without its encrypted notes (null: this node never had them) only moves the count on.
    */
   _shTake(rec) {
     const sh = this._sh;
@@ -271,7 +272,9 @@ const methods = {
         const cm = unhex(rec.cm[j]);
         const o = openNote(sh.kem.secretKey, cm, rec.enc[j]);
         if (!o || o.value <= 0) continue;
-        const rho = Z.rhoOf(nfs, j);
+        // the note's number: from the payment's nullifiers, or from its anchor when it has none
+        if (!nfs.length && !/^[0-9a-f]{64}$/.test(rec.anchor || '')) continue;
+        const rho = nfs.length ? Z.rhoOf(nfs, j) : Z.rho0Of(unhex(rec.anchor), j);
         // the sender chose what is inside: only a note that matches its commitment can be spent
         if (!Z.commitmentOf(o.value, sh.owner, rho, o.r).equals(cm)) continue;
         const note = {
@@ -396,16 +399,23 @@ const methods = {
   /* ---------- paying ---------- */
   /**
    * The notes for a payment of `value`: { notes, nIn, fee }, in the smallest shape whose
-   * places can hold enough. Within that shape it takes the smallest notes that still cover
-   * the amount, so small notes get used up along the way. null when even the eight largest
-   * are not enough (the notes must be combined first); throws when the wallet doesn't hold it.
+   * places can hold enough: one note when one covers it (the smallest that does), which
+   * makes the shortest proof and the lowest fee. Within a larger shape it takes the smallest
+   * notes that still cover the amount, so small notes get used up along the way. null when
+   * even the eight largest are not enough (the notes must be combined first); throws when
+   * the wallet doesn't hold it.
    */
   _shPick(value) {
     const asc = this._shFree().reverse();
     const total = sumOf(asc, (x) => x.v);
-    for (const nIn of SH.SHAPES) {
+    for (const nIn of SH.SPEND_SHAPES) {
       const fee = SH.minFee(nIn);
       const need = value + fee;
+      if (nIn === 1) {
+        const one = asc.find((x) => x.v >= need);
+        if (one) return { notes: [one], nIn, fee };
+        continue;
+      }
       const k = Math.min(nIn, asc.length);
       // j of the smallest and k - j of the largest: the most small ones that still reach the amount
       for (let j = k; j >= 0; j--) {
@@ -413,7 +423,7 @@ const methods = {
         if (sumOf(notes, (x) => x.v) >= need) return { notes, nIn, fee };
       }
     }
-    const least = value + SH.minFee(SH.SHAPES[0]);
+    const least = value + SH.minFee(SH.SPEND_SHAPES[0]);
     if (total < least) {
       const onItsWay = sumOf(
         this._shMeta().notes.filter((x) => !x.spent && x.pend),
@@ -436,7 +446,7 @@ const methods = {
   _shPlan(value) {
     const feeAll = SH.minFee(MAX_IN);
     // the most a payment can send from these notes: the best of each shape's largest notes, less its fee
-    const most = (vals) => Math.max(0, ...SH.SHAPES.map((n) => sumOf(vals.slice(0, n), (x) => x) - SH.minFee(n)));
+    const most = (vals) => Math.max(0, ...SH.SPEND_SHAPES.map((n) => sumOf(vals.slice(0, n), (x) => x) - SH.minFee(n)));
     let vals = this._shFree().map((x) => x.v); // largest first
     let steps = 0;
     let found = null;
@@ -508,8 +518,9 @@ const methods = {
   /**
    * Build, prove and send one private payment.
    *   notes      the wallet's notes to spend (at most nIn)
-   *   nIn        places for notes in this payment: 2, 4 or 8 (unused ones are filled with
-   *              notes nobody owns, so every payment of a shape looks the same)
+   *   nIn        places for notes in this payment: 1, 2, 4 or 8 (unused ones are filled with
+   *              notes nobody owns, so every payment of a shape looks the same), or 0 for
+   *              coins that only come in from the public balance
    *   outputs    new notes: [{ owner, kemPub, value, memo }] (0-2); unused places become
    *              zero-value notes to this wallet
    *   publicIn   coins moved in from the wallet's public balance
@@ -521,6 +532,8 @@ const methods = {
     this._shxReady();
     if (sumOf(notes, (x) => x.v) + publicIn !== sumOf(outputs, (o) => o.value) + publicOut + fee)
       throw new Error('internal: the payment does not balance');
+    if (notes.length > nIn || (nIn === 0 && !(publicIn > 0)))
+      throw new Error('internal: the payment does not fit its shape');
     this._shBusy = true;
     try {
       const m = this._shMeta();
@@ -552,8 +565,17 @@ const methods = {
       }
       const self = { owner: sh.owner, kemPub: sh.kem.publicKey };
       const outs = [0, 1].map((j) => outputs[j] || { ...self, value: 0 });
+      // coins from the public balance are signed for by the wallet; a payment between notes
+      // by a key made for this one transaction, which links it to nothing
+      const sender =
+        publicIn > 0
+          ? this._shxWalletSender()
+          : { signer: newKeypair({ sig: 'ml-dsa-44' }), nonce: 1, withPubKey: true };
+      // (no note spent: the new notes are numbered from the sender and transaction number)
+      const anchor = nIn === 0 ? SH.anchorOf(this.chainId, sender.signer.address, sender.nonce) : undefined;
       const plan = Z.planTransfer({
         nIn,
+        anchor,
         inputs: slots.map((x, i) => {
           if (!x) return undefined;
           const index = x.i - ringRefs[i][0] * SH.STEP;
@@ -573,17 +595,12 @@ const methods = {
         ),
       };
       if (publicOut) data.out = publicOut;
-      // coins from the public balance are signed for by the wallet; a payment between notes
-      // by a key made for this one transaction, which links it to nothing
-      const sender =
-        publicIn > 0
-          ? this._shxWalletSender()
-          : { signer: newKeypair({ sig: 'ml-dsa-44' }), nonce: 1, withPubKey: true };
       const fields = { type: 'shielded', fee, nonce: sender.nonce, timestamp: Date.now(), data };
       if (publicIn) fields.amount = publicIn;
       if (publicOut) fields.to = to;
       const message = SH.bindingOf({ ...fields, from: sender.signer.address }, this.chainId);
       const args = { inputs: plan.ins, outputs: plan.outs, rings, pin: publicIn, pout: publicOut + fee, message };
+      if (anchor) args.anchor = anchor;
       const t0 = Date.now();
       let proof = this.zkPool ? await this.zkPool.prove(args) : null;
       if (!this.running) throw new Error('wallet locked');
@@ -604,7 +621,7 @@ const methods = {
       this._shSave();
       this._log(
         'tx',
-        `Private payment ${tx.id.slice(0, 10)}... sent (${entry.kind}): proof of ${proof.length.toLocaleString('en-US')} bytes made in ${(proveMs / 1000).toFixed(1)} s, each note hidden among ${ringRefs[0][1].toLocaleString('en-US')} others`,
+        `Private payment ${tx.id.slice(0, 10)}... sent (${entry.kind}): proof of ${proof.length.toLocaleString('en-US')} bytes made in ${(proveMs / 1000).toFixed(1)} s${ringRefs.length ? `, each note hidden among ${ringRefs[0][1].toLocaleString('en-US')} others` : ''}`,
       );
       return {
         id: tx.id,
@@ -612,7 +629,7 @@ const methods = {
         notes: notes.length,
         places: nIn,
         proveMs,
-        hiddenAmong: real.length ? real.map((r) => r[1]) : [ringRefs[0][1]],
+        hiddenAmong: real.length ? real.map((r) => r[1]) : ringRefs.slice(0, 1).map((r) => r[1]),
       };
     } finally {
       this._shBusy = false;
@@ -640,7 +657,7 @@ const methods = {
     const sh = this._shNeed();
     const value = toMicro(amount);
     const dest = to ? decodeAddress(to) : { owner: sh.owner, kemPub: sh.kem.publicKey };
-    const fee = SH.minFee(2);
+    const fee = SH.minFee(0); // (no note is spent: the shortest proof, a quarter of a payment's fee)
     const total = value + fee;
     const free = this._shxPublicFree();
     if (free < total)
@@ -649,6 +666,7 @@ const methods = {
       );
     return this._shRun(() =>
       this._shPay({
+        nIn: 0,
         outputs: [{ ...dest, value, memo: clean(memo, 200) }],
         publicIn: total,
         fee,

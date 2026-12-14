@@ -34,6 +34,19 @@ function lookup(hostname, options, cb) {
   });
 }
 
+/** The IPv4 address of a host without asking anyone: the address itself, or the last answer for that name (null: none yet). */
+const known = (host) => (net.isIPv4(host) ? host : cache.get(host) || null);
+
+/**
+ * A lookup that gives this one address whatever the name: for a link that must go to exactly
+ * the address that was looked at before it was opened (a name can have several).
+ */
+const fixed = (ip) => (hostname, options, cb) => {
+  if (typeof options === 'function') cb = options;
+  const all = !!(options && typeof options === 'object' && options.all);
+  process.nextTick(() => (all ? cb(null, [{ address: ip, family: 4 }]) : cb(null, ip, 4)));
+};
+
 /** Promise form: hostname or IPv4 -> IPv4. */
 const resolve4 = (host) => new Promise((resolve, reject) => lookup(host, {}, (e, a) => (e ? reject(e) : resolve(a))));
 
@@ -50,4 +63,4 @@ function hostOf(addr) {
   return addr.split(/:(?=\d+$)/)[0] || null;
 }
 
-module.exports = { lookup, resolve4, hostOf };
+module.exports = { lookup, resolve4, hostOf, known, fixed };

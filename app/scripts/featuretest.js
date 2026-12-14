@@ -35,14 +35,18 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
 const UMB = (x) => Math.round(x * DECIMALS);
 
 /** A chain with `count` validators; step(txs, {signal}) makes and commits one block. */
-function testChain({ params = {}, count = 4, noSignal = {} } = {}) {
+function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}) {
   const ks = Array.from({ length: count }, () => newKeypair());
   const g = Chain.buildGenesis({
     chainId: 'feature-test',
     timestamp: Date.now() - 1e7,
     founder: ks[0].address,
     founderPubKey: C.toHex(ks[0].publicKey),
-    bootstrap: ks.map((k) => ({ address: k.address, pubKey: C.toHex(k.publicKey) })),
+    bootstrap: ks.map((k, i) => ({
+      address: k.address,
+      pubKey: C.toHex(k.publicKey),
+      stake: stakes ? stakes[i] : undefined,
+    })),
     sites: [],
     params,
   });
@@ -97,7 +101,7 @@ function testChain({ params = {}, count = 4, noSignal = {} } = {}) {
     // before lock-in: every validator signals, nothing changes in the state tree
     for (let h = 1; h <= 9; h++) {
       const res = step();
-      assert.equal(ch.tip.signal, 0b111, 'a validator signals the features it knows');
+      assert.equal(ch.tip.signal, 0b10100111, 'a validator signals the features it knows');
       assert.equal(res.state.leafValue('x:upgrades'), undefined);
     }
     assert.throws(() => ch.submitTx(peek(ks[0], shared)), /not switched on/);
@@ -105,7 +109,7 @@ function testChain({ params = {}, count = 4, noSignal = {} } = {}) {
     let st = ch.upgradeStatus();
     assert.deepEqual(
       st.features.map((f) => f.state),
-      ['locked-in', 'locked-in', 'locked-in', 'signaling'],
+      ['locked-in', 'locked-in', 'locked-in', 'signaling', 'locked-in', 'locked-in'],
     );
     // the experimental one (private payments) is known but not voted for unless an operator asks
     assert.deepEqual(
@@ -132,12 +136,37 @@ function testChain({ params = {}, count = 4, noSignal = {} } = {}) {
       assert.ok(!ch.tip.signal, 'nothing left to signal for');
     }
     assert.ok(ch.featureOn('shared-accounts'), 'the mempool already uses the next block (15) rules');
+    assert.equal(ch.state.rot, null, 'proposers are still drawn the old way');
+    assert.equal(ch.state.leafValue('x:rotation'), undefined);
     const res15 = step(); // block 15: active, and from here the state tree says so
-    assert.deepEqual(res15.state.leafValue('x:upgrades'), { 'pay-holders': 15, 'shared-accounts': 15, memos: 15 });
+    assert.deepEqual(res15.state.leafValue('x:upgrades'), {
+      'pay-holders': 15,
+      'shared-accounts': 15,
+      memos: 15,
+      'strict-blocks': 15,
+      'proposer-rotation': 15,
+    });
+    // the rotation starts with the block that switches it on: block 16 is the first whose
+    // proposer it picks, and every validator starts level
+    assert.deepEqual(
+      ch.state.rot.vals.map((v) => v[0]),
+      ch.state.validators().map((v) => v[0]),
+    );
+    assert.equal(ch.expectedProposer(0), ch.state.rot.who);
+    assert.deepEqual(ch.state.leafValue('x:rotation'), ch.state.rot);
     step([tx(ks[0], shared)]);
+    assert.equal(ch.tip.proposer, res15.state.rot.who);
     assert.equal(ch.state.shared.size, 1);
+    const turnsTaken = new Map();
+    for (let i = 0; i < 7; i++) {
+      step();
+      turnsTaken.set(ch.tip.proposer, (turnsTaken.get(ch.tip.proposer) || 0) + 1);
+    }
+    // blocks 16 to 23: eight turns among four equal validators, two each
+    turnsTaken.set(res15.state.rot.who, (turnsTaken.get(res15.state.rot.who) || 0) + 1);
+    assert.deepEqual([...turnsTaken.values()], [2, 2, 2, 2]);
     ok(
-      'network upgrades: signalled in block headers, locked in at 80% of a 10-block window, active 5 blocks later; the state root only changes at activation, so older nodes follow until then; a 0.5.0 snapshot rebuilds the same count from headers',
+      'network upgrades: signalled in block headers, locked in at 80% of a 10-block window, active 5 blocks later; the state root only changes at activation, so older nodes follow until then; a 0.5.0 snapshot rebuilds the same count from headers; the proposer rotation starts with the block that switches it on',
     );
   }
   {
@@ -155,7 +184,7 @@ function testChain({ params = {}, count = 4, noSignal = {} } = {}) {
     for (let h = 1; h <= 10; h++) {
       t2b.step();
       if (!no.has(t2b.ch.tip.proposer)) yes++;
-      else assert.equal(t2b.ch.tip.signal, 0b101, 'declining one feature still signals the others');
+      else assert.equal(t2b.ch.tip.signal, 0b10100101, 'declining one feature still signals the others');
     }
     const st2 = t2b.ch.upgradeStatus().features;
     assert.equal(st2.find((f) => f.name === 'memos').state, 'locked-in');
@@ -174,17 +203,614 @@ function testChain({ params = {}, count = 4, noSignal = {} } = {}) {
     assert.equal(t3.ch.upgradeStatus().unknownLockedIn[0].activatesAround, 25);
     assert.deepEqual(
       t3.ch.upgradeStatus().features.map((f) => f.state),
-      ['signaling', 'signaling', 'signaling', 'signaling'],
+      ['signaling', 'signaling', 'signaling', 'signaling', 'signaling', 'signaling'],
     );
     // a genesis can switch features on from the start; unknown names are refused
     const t4 = testChain({ params: { features: ['shared-accounts', 'memos'] } });
     assert.ok(t4.ch.featureOn('shared-accounts') && t4.ch.featureOn('memos') && !t4.ch.featureOn('pay-holders'));
     assert.equal(t4.ch.tip.height, 0);
-    assert.equal(U.signalFor(t4.ch.state.upgrades, new Set()), 1, 'only what is not on yet is signalled');
+    assert.equal(U.signalFor(t4.ch.state.upgrades, new Set()), 0b10100001, 'only what is not on yet is signalled');
     assert.throws(() => testChain({ params: { features: ['teleport'] } }), /doesn't know: update Umbra/);
     assert.throws(() => testChain({ params: { upgradeThreshold: 60 } }), /67-100/);
     ok(
       'upgrade signals: junk values are ignored (never a reason to refuse a block); a bit this release does not know is reported when it locks in; validators can decline to signal; genesis can switch features on',
+    );
+  }
+
+  /* ---------------- whose turn it is to propose ---------------- */
+  {
+    const R = require('../src/core/rotation');
+    const { selectProposer, verifyStateProof } = require('../src/core/chain');
+    const addr = (i) => 'umb1' + String(i).padStart(40, '0');
+    const coins = (x) => x * 100_000 * DECIMALS;
+    const run = (rot, vals, turns, seen = []) => {
+      for (let i = 0; i < turns; i++) {
+        rot = R.advance(rot, vals);
+        seen.push(rot.who);
+      }
+      return rot;
+    };
+    // the rotation on its own: exact shares, an even spread, the same answer every time
+    for (const shares of [
+      [1, 1, 1, 1],
+      [1, 2, 3, 4],
+      [5, 1, 1],
+      [7, 3, 11, 2, 2],
+    ]) {
+      const vals = shares.map((x, i) => [addr(i), coins(x)]);
+      const total = shares.reduce((a, b) => a + b, 0);
+      const seen = [];
+      const rot = run(null, vals, 3 * total, seen);
+      const count = shares.map((_, i) => seen.filter((a) => a === addr(i)).length);
+      assert.deepEqual(
+        count,
+        shares.map((x) => 3 * x),
+        'turns in exact proportion to stake',
+      );
+      assert.ok(
+        rot.vals.every((v) => v[2] === '0'),
+        'after a full cycle every priority is back where it started',
+      );
+      // never more than one turn ahead of or behind the exact share
+      const got = shares.map(() => 0);
+      seen.forEach((a, t) => {
+        got[+a.slice(4)]++;
+        shares.forEach((x, i) => assert.ok(Math.abs(got[i] - ((t + 1) * x) / total) < 1));
+      });
+      const again = [];
+      run(null, vals, 3 * total, again);
+      assert.deepEqual(again, seen);
+      assert.ok(R.wellFormed(rot));
+    }
+    {
+      // equal validators go in address order; a later round is the next turn of the same rotation
+      const vals = [0, 1, 2, 3].map((i) => [addr(i), coins(1)]);
+      const seen = [];
+      let rot = run(null, vals, 4, seen);
+      assert.deepEqual(seen, [0, 1, 2, 3].map(addr));
+      for (let i = 0; i < 12; i++) {
+        const later = [1, 2, 3, 4, 5].map((r) => R.proposerAt(rot, r));
+        const next = [];
+        run(rot, vals, 5, next);
+        assert.deepEqual(later, next);
+        rot = R.advance(rot, vals);
+      }
+      assert.equal(R.proposerAt(rot, 0), rot.who);
+      // a round that isn't one has no proposer (and nothing throws inside a consensus timer)
+      for (const r of [-1, 1.5, NaN, '1', R.MAX_ROUND + 1]) assert.equal(R.proposerAt(rot, r), null);
+      assert.equal(typeof R.proposerAt(rot, R.MAX_ROUND), 'string');
+      assert.deepEqual(R.advance(rot, []), { who: null, vals: [] });
+      assert.equal(R.proposerAt({ who: null, vals: [] }, 3), null);
+    }
+    {
+      // a validator that joins starts behind everyone; leaving and coming back never brings a turn forward
+      const vals = [0, 1, 2, 3].map((i) => [addr(i), coins(1)]);
+      let rot = run(null, vals, 6);
+      const joined = [...vals, [addr(9), coins(1)]];
+      rot = R.advance(rot, joined);
+      const p = new Map(rot.vals.map((v) => [v[0], BigInt(v[2])]));
+      assert.ok(
+        [0, 1, 2, 3].every((i) => p.get(addr(i)) > p.get(addr(9))),
+        'the newcomer has the lowest priority',
+      );
+      const seen = [rot.who];
+      run(rot, joined, 4, seen);
+      assert.ok(!seen.slice(0, 4).includes(addr(9)), 'and waits for the others first');
+      for (let at = 0; at < 8; at++) {
+        // the same validator, staying or stepping out for one block at each point of the cycle
+        const base = run(null, vals, 4 + at);
+        const turnsUntil = (r, set) => {
+          for (let t = 1; t < 200; t++) {
+            r = R.advance(r, set);
+            if (r.who === addr(2)) return t;
+          }
+          return Infinity;
+        };
+        const staying = turnsUntil(base, vals);
+        const out = R.advance(
+          base,
+          vals.filter((v) => v[0] !== addr(2)),
+        );
+        assert.ok(1 + turnsUntil(out, vals) >= staying, 'coming back is never sooner than staying');
+      }
+    }
+    {
+      // stake near the whole supply, and a large validator leaving (priorities far apart are pulled back in)
+      const big = [
+        [addr(0), 600_000_000 * DECIMALS],
+        [addr(1), 300_000_000 * DECIMALS],
+        [addr(2), 100_000 * DECIMALS],
+      ];
+      let rot = run(null, big, 50);
+      assert.ok(R.wellFormed(rot) && rot.vals.every((v) => String(BigInt(v[2])) === v[2]));
+      rot = R.advance(rot, big.slice(1));
+      const ps = rot.vals.map((v) => BigInt(v[2]));
+      const span = ps.reduce((a, b) => (a > b ? a : b)) - ps.reduce((a, b) => (a < b ? a : b));
+      const total = BigInt(big[1][1] + big[2][1]);
+      assert.ok(span <= 4n * total, 'priorities stay within reach of each other');
+      const seen = [];
+      run(rot, big.slice(1), 6002, seen);
+      const small = seen.filter((a) => a === addr(2)).length;
+      assert.ok(small === 1 || small === 2 || small === 3, 'the small validator still gets its turns (2 in 6,002)');
+    }
+    for (const bad of [
+      null,
+      [],
+      { who: addr(0) },
+      { who: addr(0), vals: [[addr(0), 5, '0']], more: 1 },
+      { who: addr(1), vals: [[addr(0), 5, '0']] },
+      { who: addr(0), vals: [[addr(0), 5, 0]] },
+      { who: addr(0), vals: [[addr(0), 5, '00']] },
+      { who: addr(0), vals: [[addr(0), 5, '1e3']] },
+      { who: addr(0), vals: [[addr(0), -5, '0']] },
+      { who: addr(0), vals: [[addr(0), 5.5, '0']] },
+      {
+        who: addr(0),
+        vals: [
+          [addr(1), 5, '0'],
+          [addr(0), 5, '0'],
+        ],
+      },
+      {
+        who: addr(0),
+        vals: [
+          [addr(0), 5, '0'],
+          [addr(0), 5, '0'],
+        ],
+      },
+      { who: null, vals: [[addr(0), 5, '0']] },
+      { who: addr(0), vals: [] },
+    ])
+      assert.ok(!R.wellFormed(bad), JSON.stringify(bad));
+    assert.ok(R.wellFormed({ who: null, vals: [] }) && R.wellFormed({ who: addr(0), vals: [[addr(0), 5, '-12']] }));
+
+    // on a chain. First the old rule, to show what the rotation is for: the block's own
+    // proposer decides who comes next, by its choice of timestamp
+    const stakes = [4, 8, 12, 16].map((x) => x * 1_000_000 * DECIMALS);
+    const nextAfter = (t, signer, ts) => {
+      const b = t.ch.buildProposal(signer, 0, ts);
+      const res = t.ch.validateProposal(b);
+      return selectProposer(res.state, b.hash, b.height + 1, 0);
+    };
+    {
+      const old = testChain({ stakes });
+      old.step();
+      assert.equal(old.ch.state.rot, null);
+      const signer = old.ks.find((k) => k.address === old.ch.expectedProposer(0));
+      const ts = old.ch.tip.timestamp;
+      const outcomes = new Set();
+      let mine = 0;
+      for (let i = 1; i <= 200; i++) {
+        const next = nextAfter(old, signer, ts + i);
+        outcomes.add(next);
+        if (next === signer.address) mine++;
+      }
+      assert.ok(
+        outcomes.size > 1 && mine > 0,
+        'under the old rule a proposer can pick a timestamp that draws itself again',
+      );
+    }
+    const t = testChain({ stakes, params: { features: ['proposer-rotation'] } });
+    const { ch, ks, step, g, store } = t;
+    assert.ok(ch.state.rot && ch.state.rot.who === ch.expectedProposer(0), 'on from the first block');
+    {
+      const signer = ks.find((k) => k.address === ch.expectedProposer(0));
+      const ts = ch.tip.timestamp;
+      const outcomes = new Set();
+      for (let i = 1; i <= 60; i++) outcomes.add(nextAfter(t, signer, ts + i));
+      // (a transaction in the block changes its hash and its state root, and still not the turn)
+      ch.submitTx(t.tx(ks[0], { type: 'transfer', to: newKeypair().address, amount: UMB(1) }));
+      outcomes.add(nextAfter(t, signer, ts + 61));
+      assert.equal(outcomes.size, 1, 'nothing in a block changes whose turn is next');
+      assert.equal([...outcomes][0], R.proposerAt(ch.state.rot, 1));
+      // and nobody else can take the turn
+      const other = ks.find((k) => k !== signer);
+      assert.throws(() => ch.buildProposal(other, 0, ts + 1000), /not this validator's turn/);
+      const b = ch.buildProposal(signer, 0, ts + 1000);
+      const forged = { ...b, proposer: other.address, proposerPub: C.toHex(other.publicKey) };
+      forged.hash = require('../src/core/chain').blockHash(forged);
+      forged.sig = C.toHex(C.provider().dsa.sign(other.secretKey, C.fromHex(forged.hash)));
+      assert.throws(() => ch.validateProposal(forged), /wrong proposer for slot/);
+    }
+    const count = new Map(ks.map((k) => [k.address, 0]));
+    for (let i = 0; i < 40; i++) {
+      const predicted = [ch.expectedProposer(0), ch.expectedProposer(1)];
+      step();
+      assert.equal(ch.tip.proposer, predicted[0]);
+      assert.equal(ch.expectedProposer(0), predicted[1], 'round 1 of a block is round 0 of the next');
+      count.set(ch.tip.proposer, count.get(ch.tip.proposer) + 1);
+    }
+    assert.deepEqual(
+      ks.map((k) => count.get(k.address)),
+      [4, 8, 12, 16],
+      'forty blocks, shared 1:2:3:4 like the stake',
+    );
+    // the record is part of the state: proved by the root, saved and restored with it
+    assert.ok(verifyStateProof(ch.tip.stateRoot, ch.state.proof('x:rotation')));
+    const snap = JSON.parse(JSON.stringify(ch.snapshot()));
+    const again = new Chain(g, { store, snapshot: snap });
+    assert.deepEqual(again.state.rot, ch.state.rot);
+    assert.deepEqual(
+      [0, 1, 2, 3].map((r) => again.expectedProposer(r)),
+      [0, 1, 2, 3].map((r) => ch.expectedProposer(r)),
+    );
+    const moved = JSON.parse(JSON.stringify(snap));
+    moved.state.rot.who = ks.find((k) => k.address !== snap.state.rot.who).address;
+    assert.throws(() => new Chain(g, { store, snapshot: moved }), /state root mismatch/);
+    const broken = JSON.parse(JSON.stringify(snap));
+    broken.state.rot.vals[0][2] = 12;
+    assert.throws(() => new Chain(g, { store, snapshot: broken }), /bad proposer rotation/);
+    const dropped = JSON.parse(JSON.stringify(snap));
+    delete dropped.state.rot;
+    assert.throws(() => new Chain(g, { store, snapshot: dropped }), /state root mismatch/);
+    {
+      // a block decided in round 1 (its first proposer was away): the next block's turn is the
+      // rotation's next one, whoever stepped in
+      const rot = ch.state.rot;
+      const second = ks.find((k) => k.address === ch.expectedProposer(1));
+      const b = ch.buildProposal(second, 1, ch.tip.timestamp + 5000);
+      b.commit = {
+        round: 1,
+        sigs: ks.map((k) => ({ v: k.address, s: signVote(k, g.chainId, b.height, 1, 'precommit', b.hash).sig })),
+      };
+      ch.addBlock(b);
+      assert.equal(ch.expectedProposer(0), R.proposerAt(rot, 1));
+    }
+    {
+      // a validator that joins: last in line, and the validator list in the record follows the state
+      const fresh = newKeypair();
+      step([t.tx(ks[0], { type: 'transfer', to: fresh.address, amount: UMB(4_000_000) })]);
+      step([signTx({ type: 'stake', amount: UMB(3_999_000), nonce: 1, fee: PARAMS.MIN_FEE }, fresh, g.chainId)]);
+      assert.ok(ch.state.validators().some(([a]) => a === fresh.address));
+      const p = new Map(ch.state.rot.vals.map((v) => [v[0], BigInt(v[2])]));
+      assert.equal(p.size, 5);
+      assert.ok(ks.every((k) => p.get(k.address) > p.get(fresh.address)));
+      assert.ok(![0, 1, 2].map((r) => ch.expectedProposer(r)).includes(fresh.address));
+      // it does get its turns: about one block in eleven once it has caught up
+      let turnsOfFresh = 0;
+      const all = [...ks, fresh];
+      for (let i = 0; i < 60; i++) {
+        const signer = all.find((k) => k.address === ch.expectedProposer(0));
+        const b = ch.buildProposal(signer, 0, ch.tip.timestamp + 1000);
+        b.commit = {
+          round: 0,
+          sigs: all.map((k) => ({ v: k.address, s: signVote(k, g.chainId, b.height, 0, 'precommit', b.hash).sig })),
+        };
+        ch.addBlock(b);
+        if (signer === fresh) turnsOfFresh++;
+      }
+      assert.ok(turnsOfFresh >= 3 && turnsOfFresh <= 6, `the newcomer proposed ${turnsOfFresh} of 60`);
+    }
+    ok(
+      "proposer rotation: turns in exact proportion to stake and never more than one turn off; a block's timestamp and contents no longer decide who proposes next (under the old rule they do); later rounds follow the same rotation; a validator that joins starts last, and leaving never brings a turn forward; the record is proved by the state root and restored from a snapshot",
+    );
+  }
+
+  /* ---------------- nothing extra in blocks and transactions ---------------- */
+  {
+    const { txId, txBytes, blockHash, headerOf } = require('../src/core/chain');
+    const { encodeTx } = require('../src/core/txcodec');
+    const junk = 'x'.repeat(200_000);
+    const resign = (b, signer) => {
+      b.hash = blockHash(b);
+      b.sig = C.toHex(C.provider().dsa.sign(signer.secretKey, C.fromHex(b.hash)));
+      return b;
+    };
+    const commitFor = (t, b) => ({
+      round: 0,
+      sigs: t.ks.map((k) => ({ v: k.address, s: signVote(k, t.g.chainId, b.height, 0, 'precommit', b.hash).sig })),
+    });
+    /** The next block of t, built by its proposer and then changed by `change` (which may re-sign it). */
+    const nextBlock = (t, change = () => {}) => {
+      const signer = t.ks.find((k) => k.address === t.ch.expectedProposer(0));
+      const b = t.ch.buildProposal(signer, 0, t.ch.tip.timestamp + 1000);
+      return change(b, signer) || b;
+    };
+    for (const strict of [false, true]) {
+      const t = testChain({ params: { features: strict ? ['strict-blocks', 'proposer-rotation'] : [] } });
+      const { ch, ks, g } = t;
+      t.step();
+      t.step();
+      // a transaction with a field of somebody's invention: the same ID and signature, 60 times the size
+      const real = t.tx(ks[0], { type: 'transfer', to: ks[1].address, amount: UMB(5) });
+      const padded = { ...real, hash: junk };
+      assert.equal(txId(padded), real.id);
+      assert.ok(txBytes(padded) > 50 * txBytes(real) && !encodeTx(padded));
+      // no node takes it as a new payment, whatever the network's rules
+      assert.throws(() => ch.submitTx(padded), /carries only its own fields/);
+      assert.throws(() => ch.submitTx({ ...real, memo: 'hello' }), /tx id mismatch|carries only its own fields/);
+      ch.submitTx(real);
+      // in a block (only its proposer can put it there: the block's size is counted with it)
+      const withPadded = nextBlock(t, (b) => ({ ...b, txs: b.txs.map((x) => (x.id === real.id ? padded : x)) }));
+      assert.equal(withPadded.txs.length, 1);
+      if (strict) assert.throws(() => ch.validateProposal(withPadded), /carries only its own fields/);
+      else ch.validateProposal(withPadded);
+      // a header with something extra in it (covered by the hash, so signed by the proposer)
+      const fat = nextBlock(t, (b, signer) => resign({ ...b, note: junk }, signer));
+      if (strict) assert.throws(() => ch.validateProposal(fat), /block header too large/);
+      else ch.validateProposal(fat);
+      ch.validateProposal(nextBlock(t, (b, signer) => resign({ ...b, note: 'x'.repeat(2000) }, signer))); // a small unknown field is still fine: later releases add fields this way
+      // the previous block's commit, as the proposer lists it: with strangers' entries, a second
+      // entry for a validator, a signature that isn't one, or a field too many
+      const stranger = newKeypair();
+      const lastCommitWith = (change) =>
+        nextBlock(t, (b, signer) => {
+          const lc = JSON.parse(JSON.stringify(b.lastCommit));
+          change(lc);
+          return resign({ ...b, lastCommit: lc }, signer);
+        });
+      // (each of these leaves the downtime count as it was, so under the old rules the block is still right)
+      const cases = [
+        (lc) => lc.sigs.push({ v: stranger.address, s: junk }),
+        (lc) => lc.sigs.push({ ...lc.sigs[0] }),
+        (lc) => (lc.sigs[0].extra = junk),
+        (lc) => (lc.extra = junk),
+      ];
+      for (const c of cases) {
+        const b = lastCommitWith(c);
+        if (strict) assert.throws(() => ch.validateProposal(b), /valid precommits only/);
+        else ch.validateProposal(b);
+      }
+      // a signature that isn't the validator's: refused for what it is with the feature on;
+      // under the old rules it counts as a missed block, which this block's state root doesn't say
+      const forged = lastCommitWith((lc) => (lc.sigs[3] = { v: lc.sigs[3].v, s: lc.sigs[2].s }));
+      assert.throws(() => ch.validateProposal(forged), strict ? /valid precommits only/ : /stateRoot mismatch/);
+      // What the block's hash doesn't cover, anyone who passes the block on can change: the
+      // block's own commit and stray fields. A node keeps and passes on the plain form.
+      const b = nextBlock(t);
+      const loaded = {
+        ...b,
+        id: junk,
+        commit: {
+          ...commitFor(t, b),
+          extra: junk,
+        },
+      };
+      loaded.commit.sigs.push({ v: stranger.address, s: junk }, { ...loaded.commit.sigs[0] });
+      loaded.commit.sigs[1] = { ...loaded.commit.sigs[1], extra: junk };
+      ch.addBlock(loaded);
+      const kept = t.store.get(ch.height);
+      assert.equal(kept.id, undefined);
+      assert.deepEqual(Object.keys(kept.commit), ['round', 'sigs']);
+      assert.equal(kept.commit.sigs.length, 4);
+      assert.ok(kept.commit.sigs.every((x) => Object.keys(x).join() === 'v,s' && ks.some((k) => k.address === x.v)));
+      assert.ok(JSON.stringify(kept).length < 80_000, 'none of the 800 KB that were hung on it');
+      assert.equal(kept.txs[0], real);
+      // and the block after it is built on that plain commit
+      const after = nextBlock(t);
+      assert.deepEqual(after.lastCommit, kept.commit);
+      ch.validateProposal(after);
+      if (!strict) {
+        // under the old rules a block may hold the padded transaction; a node still stores the plain one
+        t.step();
+        const again = t.tx(ks[0], { type: 'transfer', to: ks[1].address, amount: UMB(1) });
+        ch.submitTx(again);
+        const blk = nextBlock(t, (x) => ({
+          ...x,
+          txs: x.txs.map((y) => (y.id === again.id ? { ...again, hash: junk } : y)),
+        }));
+        blk.commit = commitFor(t, blk);
+        ch.addBlock(blk);
+        assert.deepEqual(Object.keys(t.store.get(ch.height).txs[0]).sort(), Object.keys(again).sort());
+        assert.equal(ch.state.nonce(ks[0].address), again.nonce);
+      }
+      void headerOf;
+      void g;
+    }
+    ok(
+      'nothing extra: a transaction with a field of its own (same ID and signature, 60 times the size) is taken by no node as a new payment; with "strict-blocks" on, no block may hold one, a header is limited in size and the previous commit in it lists valid precommits only (under the old rules all of that is still valid); either way a node keeps and passes on a block\'s own commit and its transactions in their plain form',
+    );
+  }
+
+  /* ---------------- a light wallet that was away ---------------- */
+  {
+    const { LightClient } = require('../src/light/client');
+    const { headerOf, blockHash, verifyStateProof: proves } = require('../src/core/chain');
+    const t = testChain({ params: { features: ['proposer-rotation'] } });
+    const { ch, ks, g, store } = t;
+    const signers = [...ks];
+    const sets = [ch.state.validators().map(([a, st]) => [a, st, ch.state.pubkeys.get(a)])]; // sets[h]: the validators after block h
+    const step = (txs = []) => {
+      for (const x of txs) ch.submitTx(x);
+      const who = signers.find((k) => k.address === ch.expectedProposer(0));
+      const b = ch.buildProposal(who, 0, ch.tip.timestamp + 1000);
+      b.commit = {
+        round: 0,
+        sigs: signers
+          .filter((k) => ch.state.valSet().stakes.has(k.address))
+          .map((k) => ({ v: k.address, s: signVote(k, g.chainId, b.height, 0, 'precommit', b.hash).sig })),
+      };
+      ch.addBlock(b);
+      sets.push(ch.state.validators().map(([a, st]) => [a, st, ch.state.pubkeys.get(a)]));
+    };
+    /** What a node answers to 'gettip' when its newest block is h. */
+    const tipAt = (h) => {
+      const b = store.get(h);
+      const prev = store.get(h - 1);
+      const item = {
+        header: headerOf(b),
+        hash: b.hash,
+        sig: b.sig,
+        commit: b.commit,
+        prev: headerOf(prev),
+        signers: sets[h - 1],
+      };
+      if (b.valHash !== prev.valHash) item.vals = sets[h];
+      return JSON.parse(JSON.stringify(item));
+    };
+    const one = (h) => {
+      const b = store.get(h);
+      return JSON.parse(
+        JSON.stringify({ header: headerOf(b), hash: b.hash, sig: b.sig, commit: b.commit, vals: b.vals }),
+      );
+    };
+    for (let i = 0; i < 30; i++) step();
+    // away for 30 blocks: one step instead of 30 headers, to the same place
+    const lc = new LightClient(g);
+    lc.skipTo(tipAt(30));
+    assert.equal(lc.height, 30);
+    assert.deepEqual(
+      [lc.trusted.hash, lc.trusted.stateRoot, lc.trusted.valList],
+      [store.get(30).hash, store.get(30).stateRoot, sets[30]],
+    );
+    assert.ok(proves(lc.rootAt(30), ch.state.proof('a:' + ks[0].address)), 'state is read by proof from there');
+    const slow = new LightClient(g);
+    for (let h = 1; h <= 30; h++) slow.apply(one(h));
+    assert.deepEqual(slow.trusted, lc.trusted, 'exactly what reading every header gives');
+    assert.equal(lc.headers.length, 2, 'it holds the first block and the newest');
+    step();
+    lc.apply(one(31)); // and goes on header by header from there
+    const again = new LightClient(g, JSON.parse(JSON.stringify(lc.save())));
+    assert.equal(again.height, 31);
+    const size = (x) => JSON.stringify(x).length;
+    const read = Array.from({ length: 30 }, (_, i) => size(one(i + 1))).reduce((a, b) => a + b, 0);
+    assert.ok(size(tipAt(30)) < read / 8, 'an eighth of the bytes, or less');
+
+    // what is refused
+    const fresh = () => new LightClient(g);
+    const bad = (change, why, h = 30) => {
+      const item = tipAt(h);
+      change(item);
+      const c = fresh();
+      assert.throws(() => c.skipTo(item), why);
+      assert.equal(c.height, 0, 'nothing was trusted');
+    };
+    bad((x) => (x.header.timestamp += 1), /header hash mismatch/);
+    bad((x) => (x.header.stateRoot = '00'.repeat(32)), /header hash mismatch/);
+    bad((x) => (x.prev.timestamp += 1), /not its parent/);
+    bad((x) => (x.prev = headerOf(store.get(28))), /do not belong together/);
+    bad((x) => (x.signers[0][1] += 1), /does not match the header before/);
+    bad((x) => (x.signers = x.signers.slice(1)), /does not match the header before/);
+    bad((x) => (x.signers = 'none'), /does not match the header before/);
+    bad((x) => (x.commit.sigs = x.commit.sigs.slice(0, 2)), /too few of the validators this wallet trusts/);
+    // (one signature of four may be wrong: three are still more than 2/3; two may not)
+    {
+      const item = tipAt(30);
+      item.commit.sigs[0].s = item.commit.sigs[1].s;
+      const c = fresh();
+      c.skipTo(item);
+      assert.equal(c.height, 30);
+    }
+    bad((x) => {
+      for (const i of [0, 2]) x.commit.sigs[i].s = x.commit.sigs[1].s;
+    }, /too few of the validators this wallet trusts/);
+    bad((x) => delete x.prev, /incomplete header/);
+    bad((x) => (x.sig = x.commit.sigs[0].s), /bad proposer signature/);
+    assert.throws(() => lc.skipTo(tipAt(31)), /nothing to skip/); // (it is there already)
+    assert.throws(() => fresh().skipTo(tipAt(1)), /nothing to skip/); // (the next header is read, not skipped to)
+    {
+      // A made-up chain: someone with keys of their own builds a block 30 and the header before
+      // it, names their own validators as its signers and signs a full commit. Every hash fits.
+      // No validator the wallet trusts signed it, so it is refused.
+      const fake = [0, 1, 2, 3].map(() => newKeypair());
+      const { valHashOf } = require('../src/core/chain');
+      /** list: [[address, stake, key hex]]; keyOf(address): the key pair that signs for it. */
+      const forge = (list, keyOf) => {
+        const real = tipAt(30);
+        const boss = keyOf(list[0][0]);
+        const prev = { ...real.prev, valHash: valHashOf(list) };
+        const header = {
+          ...real.header,
+          prevHash: blockHash({ ...prev, txs: [] }),
+          proposer: list[0][0],
+          proposerPub: C.toHex(boss.publicKey),
+        };
+        const hash = blockHash({ ...header, txs: [] });
+        return {
+          header,
+          hash,
+          sig: C.toHex(C.provider().dsa.sign(boss.secretKey, C.fromHex(hash))),
+          commit: {
+            round: 0,
+            sigs: list.map(([a]) => ({
+              v: a,
+              s: signVote({ ...keyOf(a), address: a }, g.chainId, 30, 0, 'precommit', hash).sig,
+            })),
+          },
+          prev,
+          signers: list,
+        };
+      };
+      const refusedFor = (item) => {
+        const c = fresh();
+        let err = null;
+        try {
+          c.skipTo(item);
+        } catch (e) {
+          err = e;
+        }
+        assert.equal(c.height, 0, 'nothing was trusted');
+        return err ? err.code || err.message : 'accepted';
+      };
+      const theirs = fake.map((k) => [k.address, 10_000_000 * DECIMALS, C.toHex(k.publicKey)]).sort();
+      assert.equal(
+        refusedFor(forge(theirs, (a) => fake.find((k) => k.address === a))),
+        'OVERLAP',
+        'a commit by strangers is not enough',
+      );
+      // The same with the trusted validators' addresses and the forger's keys behind them. The
+      // forger's own list checks out against itself; the wallet checks the trusted validators'
+      // signatures with the keys it already holds, and none fits. (A proposer's key must hash to
+      // its address, so the forger still proposes under an address of its own.)
+      const masked = [
+        ...sets[0].map(([a, st], i) => [a, st, C.toHex(fake[i].publicKey)]),
+        [fake[0].address, 1_000_000 * DECIMALS, C.toHex(fake[0].publicKey)],
+      ].sort();
+      const keyFor = (a) => (a === fake[0].address ? fake[0] : fake[sets[0].findIndex((v) => v[0] === a)]);
+      const own = masked.findIndex((v) => v[0] === fake[0].address);
+      // (forge() makes the first entry the proposer; the order of a list only the forger has to like is the forger's choice)
+      const reordered = [masked[own], ...masked.filter((_, i) => i !== own)];
+      assert.equal(
+        refusedFor(forge(reordered, keyFor)),
+        'OVERLAP',
+        'known addresses with other keys behind them are not enough either',
+      );
+    }
+    {
+      // the validators change while the wallet is away. Two join with a large stake: the four it
+      // trusts still sign, so one step is enough, and it learns the new set
+      const big = [newKeypair(), newKeypair()];
+      step(big.map((k) => t.tx(ks[0], { type: 'transfer', to: k.address, amount: UMB(30_000_001) })));
+      step(
+        big.map((k) => signTx({ type: 'stake', amount: UMB(30_000_000), nonce: 1, fee: PARAMS.MIN_FEE }, k, g.chainId)),
+      );
+      signers.push(...big);
+      for (let i = 0; i < 6; i++) step();
+      const c = new LightClient(g);
+      // (the four it trusts are not enough by themselves: the block must be final for the
+      // validators it was made under, and the four hold 40% of that stake now)
+      const fourOnly = tipAt(ch.height);
+      fourOnly.commit.sigs = fourOnly.commit.sigs.filter((x) => ks.some((k) => k.address === x.v));
+      assert.equal(fourOnly.commit.sigs.length, 4);
+      assert.throws(() => c.skipTo(fourOnly), /commit lacks 2\/3/);
+      assert.equal(c.height, 0);
+      c.skipTo(tipAt(ch.height));
+      assert.equal(c.trusted.valList.length, 6);
+      // then two of the original four leave: of the stake a wallet from the start trusts,
+      // only half still signs. It must read the headers; a wallet that looked after the two
+      // joined still gets there in one step
+      const recent = new LightClient(g);
+      recent.skipTo(tipAt(ch.height));
+      const at = ch.height;
+      step([0, 1].map((i) => t.tx(ks[i], { type: 'unstake', amount: ch.state.stake(ks[i].address) })));
+      for (let i = 0; i < 5; i++) step();
+      assert.equal(ch.state.validators().length, 4);
+      const old = new LightClient(g);
+      let err = null;
+      try {
+        old.skipTo(tipAt(ch.height));
+      } catch (e) {
+        err = e;
+      }
+      assert.ok(err && err.code === 'OVERLAP' && old.height === 0);
+      for (let h = 1; h <= ch.height; h++) old.apply(one(h));
+      recent.skipTo(tipAt(ch.height));
+      assert.equal(recent.height, ch.height);
+      assert.ok(recent.height - at > 2);
+      assert.deepEqual(recent.trusted, old.trusted);
+    }
+    ok(
+      `a light wallet that was away catches up in one step: the newest block, the header before it and its validators (${Math.round(size(tipAt(30)) / 1024)} KB against ${Math.round(read / 1024)} KB for 30 headers) give the same trusted state as reading every header; changed headers, validator lists and commits are refused, and so is a made-up chain signed by keys the wallet doesn't trust; when too many trusted validators have left, it reads the headers one by one as before`,
     );
   }
 

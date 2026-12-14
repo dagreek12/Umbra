@@ -102,8 +102,9 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/core/state.js`, `params.js`, `canonical.js` | The ledger's state with its Merkle tree, membership and absence proofs; the protocol's fixed numbers; deterministic JSON. |
 | `src/core/explorer.js` | The public API's views and the explorer index (methods of the full-node engine). |
 | `src/core/upgrades.js` | Network upgrades without a flag day: block signals, lock-in at 80% of a window, activation a day later, status. |
+| `src/core/rotation.js` | Whose turn it is to propose a block: validators take turns in proportion to stake (the rotation Tendermint uses), from the validator set alone. Nothing a proposer puts in its block changes who is next. |
 | `src/core/shared.js` | Shared (m-of-n) accounts: create, propose, approve, cancel; built from ordinary single-signature transactions. |
-| `src/core/shielded.js`, `shielded-wallet.js` | Private payments (experimental): the chain's rules around the proof (payment sizes, rings, nullifiers, the pool's turnstile, the running hash over payment records); the wallet side, shared by every kind of wallet (private addresses, encrypted notes, finding, choosing, spending and combining notes). |
+| `src/core/shielded.js`, `shielded-wallet.js` | Private payments (experimental): the chain's rules around the proof (payment sizes, rings, nullifiers, the pool's turnstile, the running hash over payment records; a payment's ID covers its proof by the proof's hash, so the proof can be removed from an old block); the wallet side, shared by every kind of wallet (private addresses, encrypted notes, finding, choosing, spending and combining notes). |
 | `src/core/shielded-node.js`, `src/storage/notelog.js` | What a full node adds: a store of the records of private payments, rebuilt from blocks when needed, read by its own wallet and sent to light wallets with proofs. |
 | `src/light/shielded.js` | Private payments in a light wallet: it reads those records from nodes, checks them against the state tree, and builds rings only from what it verified. |
 | `src/zk/` | The zero-knowledge proof system behind private payments, from hash functions only: `proof.js` (VOLE-in-the-head with a QuickSilver check), `transfer.js` (a payment as constraints), `gf128.js`, `keccak.js` and `keccak-wasm.js` (field arithmetic; Keccak on lanes, bits and field elements, with a WebAssembly version for runtimes without SHA-3), `kernel.js` and `field-wasm.js` (the inner loops in WebAssembly, assembled at start-up and checked against the JavaScript: two SHAKE128 streams per SIMD vector, field arithmetic on 64-bit words), `pool.js` and `worker.js` (proofs on worker threads, a waiting block's first). [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md) is the specification. |
@@ -114,19 +115,19 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/core/release.js`, `release-keys.js`, `updates.js` | Signed release manifests (ML-DSA-65), the release keys this build trusts, on-request update checks. |
 | `src/core/layer-map.js` | Copy-on-write maps behind the state: a block runs on an O(1) fork, and committing merges O(changes). |
 | `src/core/state-tree.js`, `merkle.js` | The incremental state tree (65,536 buckets): roots cost per change, not per account. Merkle proofs for light wallets. |
-| `src/core/txcodec.js` | Binary form of a transaction (about 30% smaller than JSON; 28 bytes per batch recipient). Exact round trip, or JSON. Each transaction is encoded at most once per node; bytes received from a peer are reused as its encoding when they are exact. |
+| `src/core/txcodec.js` | Binary form of a transaction (about 30% smaller than JSON; 28 bytes per batch recipient; a private payment's proof as bytes, a quarter smaller than base64). Exact round trip, or JSON. Each transaction is encoded at most once per node; bytes received from a peer are reused as its encoding when they are exact. |
 | `src/core/verify-pool.js`, `verify-worker.js`, `sig-check.js` | Signature checks off the main thread: on OpenSSL's own thread pool with native crypto (no copies, about 2 µs of main-thread time each), on worker threads otherwise. Results in order; refusal rather than inline checks when overloaded. |
 | `src/core/engine.js` | `UmbraEngine`, a full node: wires the chain, consensus, store, P2P, relay, mesh, VPN, API and explorer together; sync. |
 | `src/consensus/tendermint.js` | BFT consensus (propose, prevote, precommit, rounds, locking), with double-sign evidence. |
-| `src/storage/blockstore.js`, `blockcodec.js` | Segmented block database: binary records with the header first, a byte-bounded cache, durability off the main thread, signature and body pruning, and starting from a checkpoint. |
+| `src/storage/blockstore.js`, `blockcodec.js` | Segmented block database: binary records with the header first, a byte-bounded cache, durability off the main thread, pruning (signatures and the proofs of private payments from old blocks; whole bodies if asked), and starting from a checkpoint. |
 | `src/p2p/node.js` | Post-quantum handshake (ML-KEM + ML-DSA), AES-GCM frames, gossip, capabilities, link shaping, rate and memory limits. |
 | `src/p2p/ws.js` | WebSocket transport for links that hide inside HTTPS behind Apache2. Uses browser-ordered TLS with X25519MLKEM768. |
 | `src/network/txrelay.js` | Announce-then-fetch relay: each node downloads each transaction about once. |
 | `src/network/net-mesh.js` | Random contacts, chance tunnels, WireGuard relay, service receipts. |
 | `src/network/cover-traffic.js` | Decoy website visits (low to spam), with a per-site hourly cap. |
 | `src/network/traffic.js` | Signed per-minute traffic and cover reports behind the website's map and cover meter. |
-| `src/light/` | Light client (headers by commit, balances by Merkle proof) and `LightEngine` for customers. |
-| `src/vpn/` | The system-wide VPN: WireGuard keys, the client controller and helper, and the webhost server. |
+| `src/light/` | Light client (headers by commit, balances by Merkle proof; after an absence it goes to the newest block in one step when enough of the validators it trusts signed it) and `LightEngine` for customers. |
+| `src/vpn/` | The system-wide VPN: WireGuard keys, the client controller and helper, and the webhost server. `outside.js` keeps Umbra's own links, and the payments that show a wallet's address, out of the tunnel. |
 | `src/api/server.js`, `metrics.js` | Read-only public API for the website (each answer reused for a second within a block); local Prometheus metrics for operators. |
 | `scripts/` | `node.js`, `wallet.js`, key, genesis and release tools, state sync (`lib/state-sync.js`), the VPN helper and the test suites. |
 | `tools/` | `loadtest.js` (local or `--remote` network, real crypto), `loadtest-private.js` (the same for private payments), `fuzz.js`, `bench.js`, the QR check. |
@@ -135,17 +136,24 @@ Every transaction is executed **once per node per block**. It is checked against
 
 **Transaction (v2).** JSON fields: `v, type, chainId, from, to?, amount?, fee, nonce, timestamp, pubKey?, data?, sig`.
 
-- The ID is SHA3-256 of the canonical JSON (sorted keys), without `sig` and `id`.
+- The ID is SHA3-256 of the canonical JSON (sorted keys), without `sig` and `id`. For a private payment, `data.proof` is replaced by `data.ph`, the SHA3-256 of the proof's bytes, before hashing: the same ID with the proof and without it.
+- A transaction has these fields and no others. A node takes nothing else from peers or wallets, and with `strict-blocks` on no block may hold a transaction with more.
 - `pubKey` and `sig` are base64. `pubKey` is only needed on an address's first transaction. ML-DSA-65: 1,952-byte keys and 3,309-byte signatures; ML-DSA-44: 1,312 and 2,420.
 - Types: `transfer`, `multi_transfer` (a batch payment: `data.outputs` = 2 to 500 `[address, amount]` pairs, with a fee of at least 0.001 UMB per 4 recipients), `stake`, `unstake`, `register_webhost`, `register_site`, `service_claim`, `evidence`, `unjail`.
 
 **Binary transaction** (`txcodec.js`), used between nodes and in storage:
 
 ```
-u8 version  u8 type  u8 flags(1 to, 2 pubKey, 4 data, 8 amount, 16 no signature, 32 batch outputs)
+u8 version  u8 type  u8 flags(1 to, 2 pubKey, 4 data, 8 amount, 16 no signature, 32 batch outputs, 64 private payment)
 20B from  [20B to]  f64 amount  f64 fee  f64 nonce  f64 timestamp
-[u16 + pubKey]  [u32 + data JSON | u16 n + n x (20B address + f64 amount)]  [u16 + signature]
+[u16 + pubKey]  [u32 + data JSON | u16 n + n x (20B address + f64 amount) | private payment]  [u16 + signature]
+
+private payment: u8 marks(1 out, 2 proof removed)  u8 n + n x 32B nullifiers  u8 n + n x 32B commitments
+                 u8 n + n x (u32 ring, u16 notes used)  [f64 out]  u8 n + n x (u16 + encrypted note)
+                 u32 + proof | 32B hash of the removed proof
 ```
+
+A transaction without its signature, or a private payment without its proof, is only read from stored or synced blocks, never from the relay.
 
 **Block record** (`blockcodec.js`):
 
@@ -155,7 +163,7 @@ u8 1 | u32 header length | u32 tx count | header JSON | (n+1) x u32 tx offsets |
 
 The header comes first, so summaries never read transactions, and the offset table lets one transaction be read alone. Blocks with older-format transactions are stored as JSON.
 
-**Block store layout:** `db/blocks/seg-<first height>.log|.idx` holds 1,000 blocks per segment. A `.p` segment is one whose signatures were removed. `db/snapshots/` holds the state snapshots.
+**Block store layout:** `db/blocks/seg-<first height>.log|.idx` holds 1,000 blocks per segment. A `.p` segment is one whose signatures, and proofs of private payments, were removed. `db/snapshots/` holds the state snapshots.
 
 ## Performance design
 
@@ -194,16 +202,18 @@ Results with one validator on the 2-core test machine, which also runs the load 
 
 The two cores are the limit in these runs. At 0.29 ms per transaction, a validator with 4 cores has room for 5,000+ tx/s with ML-DSA-65 wallets, though that hasn't been measured. CPU per transaction per validator was 1.32 ms in the first version.
 
-**Private payments** (experimental, off unless a network switches them on) have their own room in every block, beside the ordinary payments: 32 of the smallest by default, 8 a second. On the same machine (`tools/loadtest-private.js`, one validator):
+**Private payments** (experimental, off unless a network switches them on) have their own room in every block, beside the ordinary payments: 32 two-note payments by default, 8 a second, and more of the smaller kinds, because the room is counted by the work of checking a proof. On the same machine (`tools/loadtest-private.js`, one validator):
 
 | | Private payments a second | |
 |---|---|---|
-| Default limit (32 a block) | **8.0** | 32 in every block, blocks on time; validator CPU 0.09 s a payment |
+| Default limit, payments that spend two notes | **8.0** | 32 in every block, blocks on time; validator CPU 0.09 s a payment |
+| Default limit, payments that one note covers (0.6.2) | **12.7** | 51 in every block, blocks on time; 0.056 s a payment |
+| Default limit, coins moved in from public balances (0.6.2) | **21.5** | 128 in the first block; after that what this machine's one proof thread checks. The room allows 32 a second; 0.026 s a payment |
 | With 25,000 ordinary payments in every block as well | 7.2 | and 5,900 ordinary payments a second (batch payments) |
 | Limit raised to 64 a block, one proof thread | 10.9 | what one core checks |
 | Limit raised to 96 a block, two proof threads | 19.7 | both cores |
 
-A proof takes a validator 0.08 s to check and a wallet 0.3 s to make (0.26 s and 1 s for the largest payment). In 0.6.0 those were 0.18 s and 0.8 s, private payments shared the room of ordinary ones, and six fit a block (1.5 a second). [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md), section 3, has the details and what the default assumes of a validator.
+A two-note proof takes a validator 0.08 s to check and a wallet 0.3 s to make (0.26 s and 1 s for the largest payment; 0.055 s and 0.2 s for a one-note payment, 0.025 s and 0.08 s for coins moved in). In 0.6.0 the first two were 0.18 s and 0.8 s, private payments shared the room of ordinary ones, and six fit a block (1.5 a second). [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md), section 3, has the details and what the default assumes of a validator.
 
 ## Configuration
 
@@ -248,7 +258,7 @@ UMBRA_TEST_CRYPTO=1 node scripts/selftest.js   # fast stand-in crypto while deve
 ```
 
 * **Load and profile:** `node tools/loadtest.js --help` covers the options (`--validators`, `--rate`, `--batch`, `--block-mb`, `--profile`). `--profile` writes a CPU profile of a validator.
-* **Type checking:** files that start with `// @ts-check` are checked by the TypeScript compiler (`npx tsc -p tsconfig.json`, in CI). Add the line to a file once its JSDoc types are right; 26 modules have it so far (all of `src/zk` among them), `chain.js` and `engine.js` not yet.
+* **Type checking:** files that start with `// @ts-check` are checked by the TypeScript compiler (`npx tsc -p tsconfig.json`, in CI). Add the line to a file once its JSDoc types are right; 32 modules have it so far (all of `src/zk` among them), `chain.js` and `engine.js` not yet.
 * **Formatting:** Prettier with `.prettierrc.json` (120 columns, single quotes). Run `npx prettier --write "src/**/*.js" "scripts/**/*.js" "tools/**/*.js"`.
 * **Conventions:**
   * Every rule a block must follow lives in `chain.js`.
@@ -258,7 +268,7 @@ UMBRA_TEST_CRYPTO=1 node scripts/selftest.js   # fast stand-in crypto while deve
 ## What this build is and isn't
 
 * **Real and tested:**
-  * the ledger, consensus, P2P network, sync, storage and pruning;
+  * the ledger, consensus (validators take turns proposing in proportion to stake), P2P network, sync, storage and pruning;
   * light wallets;
   * downtime and double-sign penalties;
   * the system-wide VPN on Linux and macOS;
@@ -268,7 +278,7 @@ UMBRA_TEST_CRYPTO=1 node scripts/selftest.js   # fast stand-in crypto while deve
   * network upgrades, shared accounts, recovery phrases, receive addresses and private notes;
   * state sync from a checkpoint and body pruning.
 * **Real, tested, and experimental:**
-  * private payments: sender, recipient and amount hidden behind a zero-knowledge proof built from SHA-3 only. They work in the app as a full node, in the app as a light wallet, and in the command-line wallet; a payment spends up to eight notes at once and combines more by itself. A block has room for 32 of them beside its ordinary payments (8 a second). The design follows published work (VOLE-in-the-head, QuickSilver), but the implementation is new and unaudited, so the feature is off unless a network's genesis or its validators switch it on. See [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md).
+  * private payments: sender, recipient and amount hidden behind a zero-knowledge proof built from SHA-3 only. They work in the app as a full node, in the app as a light wallet, and in the command-line wallet; a payment spends up to eight notes at once and combines more by itself, and one that needs a single note, or only moves coins in, carries a proof two thirds or a third as long. A block has room for 32 two-note payments beside its ordinary ones (8 a second; 12 a second of one-note payments, up to 32 of coins moved in), and a node keeps their proofs (96% of their size) for its newest 1,000 to 2,000 blocks only. The design follows published work (VOLE-in-the-head, QuickSilver), but the implementation is new and unaudited, so the feature is off unless a network's genesis or its validators switch it on. See [PRIVACY-DESIGN.md](PRIVACY-DESIGN.md).
 * **Still before mainnet:**
   * the Windows VPN helper;
   * an independent security audit (start from [AUDIT.md](AUDIT.md));

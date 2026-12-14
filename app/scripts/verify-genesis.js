@@ -54,6 +54,24 @@ const { args, die } = require('./lib/cli');
       warn.push('no founder vesting lock; consider locking part of the founder allocation (see MAINNET.md)');
     if (!g.founderPubKey) problems.push('founderPubKey missing');
   }
+  // rules that are on from the first block. One of them matters for every network: without
+  // "proposer-rotation" the proposer is drawn from the previous block's hash, which that
+  // block's proposer can steer (LAUNCH.md, "Network rules that changed")
+  const on = (g.params && g.params.features) || [];
+  if (!on.includes('proposer-rotation')) {
+    const why =
+      'proposer-rotation is not switched on: a validator could make itself the proposer of every block. Make the genesis again with this release (make-genesis.js switches it on)';
+    if (a.mainnet) problems.push(why);
+    else warn.push(why);
+  }
+  if (!on.includes('strict-blocks'))
+    warn.push(
+      'strict-blocks is not switched on: a proposer could add data to its blocks that no rule reads and every node stores. Make the genesis again with this release',
+    );
+  if (on.includes('shielded'))
+    warn.push(
+      'private payments (shielded) are on from the first block: they are experimental and have not been audited',
+    );
   const P = { ...DEFAULT_LIVENESS, ...(g.params || {}) };
   console.log(`chain id      ${g.chainId}`);
   console.log(`genesis hash  ${g.hash}`);
@@ -76,6 +94,7 @@ const { args, die } = require('./lib/cli');
   console.log(
     `block limits  ${chain.maxTxsPerBlock.toLocaleString('en-US')} payments, ${(chain.maxBlockTxBytes / 1048576).toLocaleString('en-US')} MB of transactions, ${chain.maxShieldedPerBlock} private payments (if they are switched on)`,
   );
+  console.log(`rules on      ${on.length ? on.join(', ') : 'none beyond the first release'}`);
   console.log(`sites         ${g.sites.length} decoy sites`);
   for (const w of warn) console.log(`WARNING  ${w}`);
   if (problems.length) {

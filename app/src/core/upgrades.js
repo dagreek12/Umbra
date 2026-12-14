@@ -53,15 +53,29 @@ const FEATURES = Object.freeze({
     title: 'Private notes on payments',
     about: 'Room on a payment for a note that only the recipient can read (ML-KEM-768 and AES-256-GCM).',
   }),
-  // Bit 3 was private payments as 0.6.0 had them, where they shared a block's room with
-  // ordinary payments. The rules are different now, so they signal on a bit of their own
-  // and a 0.6.0 validator's signal never counts towards them. Bit 3 stays retired.
+  // Bits 3 and 4 were private payments as 0.6.0 and 0.6.1 had them (0.6.0: sharing a block's
+  // room with ordinary payments; 0.6.1: a transaction ID over the whole proof, so that no
+  // proof could ever be removed from storage). The rules are different now, so the feature
+  // signals on a bit of its own, and an older validator's signal never counts towards it.
+  // Bits 3 and 4 stay retired.
   shielded: Object.freeze({
-    bit: 4,
+    bit: 6,
     title: 'Private payments',
     about:
       'Payments that hide who paid whom and how much, proved correct with a zero-knowledge proof built from hash functions only (PRIVACY-DESIGN.md). Experimental until it has had an outside audit: validators signal for it only when their operator asks them to.',
     experimental: true,
+  }),
+  'strict-blocks': Object.freeze({
+    bit: 7,
+    title: 'Nothing extra in blocks and transactions',
+    about:
+      "A transaction may carry only its own fields, a block's record of the previous block's signatures only valid ones, and a block's header is limited in size. Before, data that no rule reads could ride along (in a transaction, added by anyone who passed it on; in a block, added by its proposer), and every node stored it.",
+  }),
+  'proposer-rotation': Object.freeze({
+    bit: 5,
+    title: 'Proposers take turns by stake',
+    about:
+      "The validator that proposes each block is picked by a rotation weighted by stake, which nothing in a block can influence. Before, the pick was drawn from the previous block's hash, and a proposer could choose its block's timestamp so that the draw fell on itself again.",
   }),
 });
 

@@ -8,7 +8,7 @@ This is a standalone light wallet for Umbra. It needs no display, no Electron an
 * make private payments (experimental, on networks that have switched them on),
 * switch on the system-wide VPN.
 
-It verifies every block's validator signatures and checks your balance with a cryptographic proof, the same way the app does.
+It checks blocks by their validators' signatures and your balance with a cryptographic proof, the same way the app does. After a while unused it doesn't read every block made since: it goes to the newest one in a single step when enough of the validators it already knows signed it.
 
 ## Install (once)
 
@@ -74,7 +74,7 @@ What to expect:
 
 * **Each command reads the private payments made since last time first**, about 3 KB each, and checks every one against the state the validators signed. A node can keep the wallet waiting, but can't show it a payment that isn't on the chain or a false set of notes to hide in. A new wallet starts at the pool as it finds it, so use it once (any command that connects) soon after `create`; a wallet restored from its 24 words reads everything, which takes a while on a busy network.
 * **Making the proof takes about a second or less** (0.3 s for the usual payment on a recent computer), then the command waits for the block (`--no-wait` returns as soon as the payment is sent). A block has room for 32 private payments of the usual size beside its ordinary ones.
-* **Fees:** 0.1 UMB for a payment that spends up to 2 of your notes, 0.175 up to 4, 0.325 up to 8. The wallet picks the smallest that fits. A payment that needs more than 8 notes first combines them, a block at a time, and says so.
+* **Fees:** 0.025 UMB to move coins in (`shield`), 0.0625 UMB for a payment that one of your notes covers, 0.1 UMB for one that spends up to 2 of your notes, 0.175 up to 4, 0.325 up to 8. The wallet picks the smallest that fits. A payment that needs more than 8 notes first combines them, a block at a time, and says so.
 * **What stays visible:** `shield` and `unshield` are public, with their amounts and your public address. Payments between private addresses are not. Putting an amount in and taking the same amount out soon after links the two.
 * **It is experimental.** The design follows published cryptography, but this implementation has had no outside audit. Keep amounts small. [PRIVACY-DESIGN.md](https://github.com/dagreek12/Umbra/blob/main/app/PRIVACY-DESIGN.md) has the details.
 
@@ -134,7 +134,7 @@ cp /path/to/keys/founder/founder.keystore.json ~/founder-wallet/
 
 ## System-wide VPN
 
-`./umbra-wallet vpn on --kill-switch` routes all traffic through chance tunnels until you press Ctrl+C. It works on Linux and macOS, and needs WireGuard tools plus the helper installed once:
+`./umbra-wallet vpn on --kill-switch` routes this computer's traffic through chance tunnels until you press Ctrl+C. The wallet's own links, and every payment that shows your address, stay outside the tunnels: sent through a webhost, they would tie your wallet to everything else leaving it. It works on Linux and macOS, and needs WireGuard tools plus the helper installed once:
 
 ```bash
 sudo bash deploy/vpn/install-helper-linux.sh "$(command -v node)" "$PWD/scripts/vpn-helper.js" "$USER"
@@ -154,10 +154,10 @@ Webhosts set up with `setup-apache-webhost.sh` look like ordinary HTTPS websites
 ```
 
 - With the VPN on, the wallet also connects to webhosts at the address they registered on the chain, so it isn't limited to your seeds.
-- Your links to Umbra nodes (seeds, connected peers, the current webhost) stay outside the tunnel. With the kill switch on, the wallet can still reach the next webhost while everything else is blocked. To your provider those links look like HTTPS visits to the webhosts' websites. Addresses already looked up are remembered, because DNS is blocked between tunnels.
+- Your links to Umbra nodes (seeds, connected peers, the current webhost) stay outside the tunnel, also the ones opened while a tunnel is up: a node is dialled only once its address has been routed around the tunnel, and a link says nothing before that has been checked. A payment that shows your address is sent on those links only. With the kill switch on, the wallet can still reach the next webhost while everything else is blocked. To your provider those links look like HTTPS visits to the webhosts' websites. Addresses already looked up are remembered, because DNS is blocked between tunnels.
 - When the tunnel moves to another webhost, routes are updated before the old ones are removed, so nothing slips out unprotected during the switch.
 
-`vpn on` shows how each tunnel runs, for example: `connected via peer-3a9f01, inside HTTPS to 203.0.113.7 (looks like a website visit)`.
+`vpn on` shows how each tunnel runs, for example: `connected via peer-3a9f01, inside HTTPS to 203.0.113.7 (looks like a website visit); Umbra's own links and the payments that show your address stay outside the tunnel`.
 
 Inside that HTTPS connection, every message is padded up to one of a few fixed sizes and the link carries decoy messages when it's idle. Your provider sees the same packet sizes and timing whether you're browsing, downloading or doing nothing.
 

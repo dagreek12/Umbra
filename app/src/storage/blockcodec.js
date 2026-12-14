@@ -78,9 +78,11 @@ function readPrefix(buf) {
  */
 /**
  * @param {Buffer} buf
- * @param {{txId?: (tx: object) => string, maxTxs?: number}} [opts]
+ * @param {{txId?: (tx: object) => string, maxTxs?: number, remember?: boolean | 'view'}} [opts]
+ *   remember: keep each transaction's bytes as its encoding (core/txcodec.js); 'view' keeps
+ *   `buf` itself alive for as long as the transactions live
  */
-function decodeBlock(buf, { txId, maxTxs = 200_000 } = {}) {
+function decodeBlock(buf, { txId, maxTxs = 200_000, remember = false } = {}) {
   if (!buf || !buf.length) throw new Error('empty block record');
   if (buf[0] === JSON_START) return JSON.parse(buf.toString('utf8'));
   if (buf[0] !== FORMAT) throw new Error('unknown block record format');
@@ -97,7 +99,7 @@ function decodeBlock(buf, { txId, maxTxs = 200_000 } = {}) {
     const start = buf.readUInt32BE(table + 4 * i);
     const end = buf.readUInt32BE(table + 4 * (i + 1));
     if (start !== prev || end < start) throw new Error('bad block record');
-    const tx = decodeTx(buf.subarray(area + start, area + end), block.chainId, { allowNoSig: true });
+    const tx = decodeTx(buf.subarray(area + start, area + end), block.chainId, { allowNoSig: true, remember });
     if (txId) tx.id = txId(tx);
     txs[i] = tx;
     prev = end;

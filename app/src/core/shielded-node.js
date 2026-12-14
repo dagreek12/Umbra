@@ -16,6 +16,7 @@
 const { NoteLog, IDX, unpackIdx } = require('../storage/notelog');
 const C = require('./crypto');
 const SH = require('./shielded');
+const { showsSender } = require('../vpn/outside');
 
 const FILL_TURN = 2000; // blocks looked at per turn while filling in old records
 const SCAN_TURN = 512; // records the wallet reads per turn while catching up
@@ -34,6 +35,7 @@ const forWallet = (r, t) =>
         nf: r.nf.map((x) => x.toString('hex')),
         cm: r.cm.map((x) => x.toString('hex')),
         enc: r.enc,
+        anchor: r.anchor ? r.anchor.toString('hex') : undefined, // (a payment that spent no note)
       }
     : { t, h: 0, id: '', nf: [], cm: [], enc: null }; // this node never had it
 
@@ -105,7 +107,7 @@ const methods = {
             h = 0; // no older blocks here
             break;
           }
-          let recs = b.txs.filter(isShielded).map((tx) => SH.noteRecord(tx, h));
+          let recs = b.txs.filter(isShielded).map((tx) => SH.noteRecord(tx, h, this.chainId));
           if (!recs.length) continue;
           if (recs.length > next - from + 1) recs = recs.slice(recs.length - (next - from + 1));
           next -= recs.length;
@@ -133,7 +135,7 @@ const methods = {
     const log = this.noteLog;
     if (!log) return;
     try {
-      const recs = block.txs.filter(isShielded).map((tx) => SH.noteRecord(tx, block.height));
+      const recs = block.txs.filter(isShielded).map((tx) => SH.noteRecord(tx, block.height, this.chainId));
       if (recs.length) log.append(recs);
       const want = this.chain.state.zk.count / 2;
       if (log.count !== want) {
@@ -229,8 +231,12 @@ const methods = {
     const check = this._proofCheck(tx, true); // (records the answer with the chain)
     if (check) await check;
     if (!this.running) throw new Error('wallet locked');
+    // (coins moved in from the public balance show this wallet's address: like every public
+    // payment, that one stays off links that run through the VPN; see vpn/outside.js)
+    this._ownTx(tx);
     this.chain.submitTx(tx);
-    if (this.mode === 'network') this.p2p.gossip('tx', tx);
+    if (this.mode === 'network')
+      this.p2p.gossip('tx', tx, showsSender(tx) ? (p) => !this.outsideVpn.viaVpn(p) : undefined);
   },
   _shxPending(id) {
     return this.chain.mempool.has(id);

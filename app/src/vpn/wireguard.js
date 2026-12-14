@@ -55,7 +55,9 @@ function allowedExcludingAll(hosts) {
     .slice(0, MAX_EXCLUDED)
     .map((h) => h.split('.').reduce((n, o) => ((n << 8) >>> 0) + +o, 0) >>> 0)
     .sort((x, y) => x - y);
-  if (!ips.length) return ['0.0.0.0/0', '::/0'];
+  // (nothing to leave out: still two halves and not 0.0.0.0/0, which wg-quick routes in a
+  // different way; changing between the two ways means taking the interface down and up)
+  if (!ips.length) return ['0.0.0.0/1', '128.0.0.0/1', '::/0'];
   const out = [];
   const fmt = (n, len) => `${[24, 16, 8, 0].map((sh) => (n >>> sh) & 255).join('.')}/${len}`;
   const walk = (base, len, list) => {

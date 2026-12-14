@@ -30,7 +30,8 @@ const PROTOCOL = 1;
 //   shape1:   understands padded and chaff frames (see "Link shaping" below)
 // txin2: this node takes binary transaction frames from any peer, wallets included
 // absent1: proves missing state; notes1: serves the records of private payments to light wallets (both 0.6.0)
-const CAPS = ['txrelay2', 'light', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1'];
+// tip1: answers 'gettip', the newest block with what a light wallet needs to check it without the headers before it (0.6.2)
+const CAPS = ['txrelay2', 'light', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1'];
 const floodsTo = (x) => !x.caps || !(x.caps.has('txrelay2') || x.caps.has('light')); // who still gets transaction floods
 const BIN_VPN = 1; // binary frame kinds (first plaintext byte); anything else is JSON
 const BIN_TXS = 2;
@@ -109,17 +110,33 @@ class Peer extends EventEmitter {
     this.recvCtr = 0n;
     this.rate = { start: Date.now(), n: 0, bin: 0 };
     this.remoteHost = cleanHost(socket.remoteAddress) || (dialAddr ? dialAddr.split(/:(?=\d+$)/)[0] : '');
-    socket.on('connect', () => {
-      this.remoteHost = cleanHost(socket.remoteAddress) || this.remoteHost;
-    });
     this.eph = C.provider().kem.keygen();
     this.nonce = nodeCrypto.randomBytes(32).toString('hex');
+    this.myHello = null;
     this.timer = setTimeout(() => this.close('handshake timeout'), HANDSHAKE_MS);
     if (socket.setNoDelay) socket.setNoDelay(true);
     socket.on('data', (d) => this._data(d));
     socket.on('error', () => this.close('socket error'));
     socket.on('close', () => this.close('closed'));
-    this.myHello = node._hello(this.eph.publicKey, this.nonce);
+    // a link this node opened says hello once it is connected, when it is known where to
+    if (initiator) socket.once('connect', () => this._begin());
+    else this._begin();
+  }
+
+  /**
+   * Send the first message of the link. It says which node this is and which wallet runs
+   * it, in the clear, so it is the node's last chance to keep quiet: with node.allow set
+   * (the engines: not on a link that would leave through the VPN) the link is asked about
+   * first, by the address it is really connected to, and closed unsaid if the answer is no.
+   */
+  _begin() {
+    if (this.closed || this.myHello) return;
+    this.remoteHost = cleanHost(this.socket.remoteAddress) || this.remoteHost;
+    if (this.node.allow && !this.node.allow(this)) {
+      this.close('not allowed');
+      return;
+    }
+    this.myHello = this.node._hello(this.eph.publicKey, this.nonce);
     this._writeRaw(Buffer.from(JSON.stringify(this.myHello)));
   }
 
@@ -247,6 +264,7 @@ class Peer extends EventEmitter {
 
   _onHello(h) {
     const node = this.node;
+    if (!this.myHello) throw new Error('hello before this side was ready'); // (nothing is answered before _begin)
     if (h.v !== PROTOCOL) throw new Error('protocol version mismatch');
     if (h.chainId !== node.chainId || h.genesis !== node.genesisHash) throw new Error('different chain');
     const dsaPub = C.fromHex(h.dsaPub);
@@ -441,7 +459,7 @@ class P2PNode extends EventEmitter {
     ws = null,
     publicUrl = null,
     region = null,
-    caps = ['txrelay2', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1'],
+    caps = ['txrelay2', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1'],
     relay = true,
     chaffMs = 400,
   }) {
@@ -475,6 +493,9 @@ class P2PNode extends EventEmitter {
     this.closedIn = 0;
     this.closedOut = 0; // bytes on links that have since closed
     this.pending = new Set();
+    this.gate = null; // see dial()
+    this.gating = new Set();
+    this.allow = null; // see Peer._begin()
     this.book = new Set(seeds); // "host:port"
     this.seen = new Map();
     this.timer = null;
@@ -535,6 +556,7 @@ class P2PNode extends EventEmitter {
 
   stop() {
     clearInterval(this.timer);
+    this.timer = null;
     if (this.server) this.server.close();
     if (this.wsServer) this.wsServer.close();
     for (const p of [...this.peers.values(), ...this.pending]) p.close('shutdown');
@@ -544,16 +566,39 @@ class P2PNode extends EventEmitter {
     this.pending.add(p);
   }
 
+  /**
+   * Open a link to addr ("host:port" or a ws(s):// entrance). With a gate set (node.gate =
+   * async (addr) => false | true | "the IPv4 address to use"), the link is only opened once
+   * the gate has said yes, and to exactly the address it named: the engines use it to route
+   * an address around the VPN before anything is sent to it.
+   */
   dial(addr) {
-    for (const p of [...this.peers.values(), ...this.pending]) if (p.dialAddr === addr) return;
+    if (!this.gate) return this._dial(addr);
+    if (this.gating.has(addr) || this._linked(addr)) return;
+    this.gating.add(addr);
+    Promise.resolve()
+      .then(() => this.gate(addr))
+      .catch(() => false)
+      .then((ok) => {
+        this.gating.delete(addr);
+        if (ok && this.timer) this._dial(addr, typeof ok === 'string' ? ok : null);
+      });
+  }
+  _linked(addr) {
+    for (const p of [...this.peers.values(), ...this.pending]) if (p.dialAddr === addr) return true;
+    return false;
+  }
+  _dial(addr, ip = null) {
+    if (this._linked(addr)) return;
+    const lookup = ip ? dnsCache.fixed(ip) : dnsCache.lookup;
     if (isWsUrl(addr)) {
-      this._track(new Peer(this, connectWs(addr), true, addr));
+      this._track(new Peer(this, connectWs(addr, lookup), true, addr));
       return;
     }
     const [host, portStr] = addr.split(/:(?=\d+$)/);
     const port = +portStr;
     if (!host || !port) return;
-    const s = net.connect({ host, port, lookup: dnsCache.lookup });
+    const s = net.connect({ host, port, lookup });
     s.once('error', () => {});
     this._track(new Peer(this, s, true, addr));
   }

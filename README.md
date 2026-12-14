@@ -7,7 +7,7 @@
 Umbra mixes three things:
 
 - **Cover traffic.** Nodes visit ordinary websites from an on-chain list, the way a browser does, so your real visits are one among many.
-- **Chance tunnels.** Your node meets webhosts at random. When it does, a VPN tunnel can open through that webhost. The tunnel rides inside an ordinary HTTPS connection to the webhost's real website, behind Apache2.
+- **Chance tunnels.** Your node meets webhosts at random. When it does, a VPN tunnel can open through that webhost. The tunnel rides inside an ordinary HTTPS connection to the webhost's real website, behind Apache2. Umbra's own links, and every payment that shows your address, stay outside it: sent through a webhost they would tie your wallet to everything else leaving it.
 - **A blockchain that pays for it.** Validators secure the chain and webhosts are paid by the customers they carry. Every signature, key exchange and link uses the NIST post-quantum standards.
 
 ```mermaid
@@ -36,9 +36,11 @@ The wallet has:
 - **private notes** on payments that only the recipient can read;
 - **an address book;**
 - **shared accounts**, which pay out only when, say, 2 of 3 members approve;
-- **private payments** (experimental): sender, recipient and amount hidden behind a zero-knowledge proof built from SHA-3 alone, so nothing in it is broken by a quantum computer. They work in the app, in a light wallet and from the command line, at 8 a second beside the ordinary payments (a block has separate room for them). It is new and unaudited, and off unless a network switches it on. [The design, the measurements and the limits](app/PRIVACY-DESIGN.md).
+- **private payments** (experimental): sender, recipient and amount hidden behind a zero-knowledge proof built from SHA-3 alone, so nothing in it is broken by a quantum computer. They work in the app, in a light wallet and from the command line, at 8 to 32 a second beside the ordinary payments, by how many notes a payment spends (a block has separate room for them). It is new and unaudited, and off unless a network switches it on. [The design, the measurements and the limits](app/PRIVACY-DESIGN.md).
 
 New network rules switch on by validator vote, a day after 80% of stake is ready, so nobody has to update at one agreed moment.
+
+Validators take turns proposing blocks in proportion to their stake, in an order nothing in a block can change. A light wallet that was closed for a while catches up in one step instead of reading every block header since.
 
 ## Performance
 
@@ -51,7 +53,9 @@ These numbers were measured with real post-quantum signatures on the default net
 | Batch payments, 100 recipients each | **12,500 payments/s** |
 | CPU per transaction per validator | **0.22 ms** (ML-DSA-44), **0.29 ms** (ML-DSA-65); was 1.32 ms |
 | Bytes each validator receives per payment | 2,559 (ML-DSA-44), 3,464 (ML-DSA-65), **107** in a batch |
-| Private payments (experimental), one validator | **8 a second** beside the ordinary ones: 32 in every block, blocks on time. 0.09 s of validator CPU and 198 KB each; 20 a second with room for 96 a block and two cores checking proofs |
+| Private payments (experimental), one validator | **8 a second** beside the ordinary ones when each spends two notes: 32 in every block, blocks on time. 0.09 s of validator CPU and 150 KB each (4 KB once the block is old and its proofs are removed); 20 a second with room for 96 a block and two cores checking proofs |
+| The same, payments that one note covers | **12.7 a second**: 51 in every block. 0.056 s and 99 KB each |
+| The same, coins moved in from public balances | **21.5 a second** on these two cores (the block's room allows 32). 0.026 s and 48 KB each |
 
 Where the time goes per transaction: about 110 µs (ML-DSA-44) or 170 µs (ML-DSA-65) to check its signature, done on OpenSSL's own thread pool across every core, and about 100 µs on the main thread for networking, mempool, block building and storage. A validator with 4 cores has room for 5,000+ transactions a second with either signature set, though that hasn't been measured. Bandwidth (13 to 17 MB/s each way at 5,000/s) and the block size, a genesis setting (default 25,000 payments and 80 MB per 4-second block), set the rest.
 
@@ -127,10 +131,10 @@ What Umbra does not hide: that you run Umbra, your total traffic volume and timi
 ```bash
 cd app
 node scripts/selftest.js      # 25 checks: chain, storage, pruning, batch payments, state layers, wallet, both signature sets
-node scripts/featuretest.js   # 13 checks: upgrades, shared accounts, webhost pay, notes, recovery phrase, requests, QR, absence proofs, state sync, releases
-node scripts/zktest.js        # 27 checks: the zero-knowledge proof system from the field up (JavaScript and WebAssembly), private payments on the chain, in the wallet and in a light wallet
-node scripts/nettest.js       # 24 checks: 4 validators, sync, private payments (full nodes, a light wallet, the command-line wallet, a node that catches up), receive addresses and shared accounts, link shaping, VPN relay, slashing, API
-node scripts/vpntest.js       # 10 checks: CLI wallet VPN through Apache2-style HTTPS webhosts, root helper, webhost firewall
+node scripts/featuretest.js   # 16 checks: upgrades, whose turn it is to propose, nothing extra in blocks, a light wallet catching up in one step, shared accounts, webhost pay, notes, recovery phrase, requests, QR, absence proofs, state sync, releases
+node scripts/zktest.js        # 32 checks: the zero-knowledge proof system from the field up (JavaScript and WebAssembly), every size of private payment with its forgeries, private payments on the chain, in the wallet and in a light wallet
+node scripts/nettest.js       # 26 checks: 4 validators taking turns, sync, a broken copy of a payment sent ahead of it, private payments (full nodes, a light wallet, the command-line wallet, a node that catches up, another that catches up from a node without old proofs), receive addresses and shared accounts, link shaping, VPN relay, slashing, API
+node scripts/vpntest.js       # 13 checks: CLI wallet VPN through Apache2-style HTTPS webhosts, root helper, webhost firewall, and that Umbra's own links and public payments stay outside the tunnel
 node scripts/traffictest.js   # traffic and cover reports behind the website
 node tools/fuzz.js --seconds 60   # mutated input against every decoder, the transaction rules and the wallet parsers
 ```

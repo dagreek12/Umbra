@@ -9,7 +9,7 @@ This walks you from a working testnet to the live Umbra main network (`umbra-1`)
 ## 1. Freeze the release
 
 - [ ] Fix everything the audit found, then tag a release commit, for example `v1.0.0`. **(you)**
-- [ ] Run `npm test` (17 checks) and `npm run test:network` (16 checks) on the tagged commit. Use a machine where `npm install` succeeded, so the real ML-DSA and ML-KEM are in use.
+- [ ] Run `npm test` (25 checks, then 16 feature checks), `npm run test:network` (26 checks), `npm run test:vpn` (13) and `npm run test:zk` (32) on the tagged commit. Use a machine where `npm install` succeeded, so the real ML-DSA and ML-KEM are in use.
 - [ ] Get code-signing certificates so installers open without warnings. **(you)**
   - macOS: an Apple Developer ID, which costs $99 a year.
   - Windows: an OV or EV code-signing certificate.
@@ -28,7 +28,7 @@ Use a new key for mainnet. Never reuse a testnet key.
 
 - [ ] At least **7 independent operators**, meaning different people or companies, on different hosting providers.
   - No single operator may hold a third of the stake. Equal stakes are the simplest arrangement.
-  - `verify-genesis --mainnet` enforces this.
+  - `verify-genesis --mainnet` enforces this, and refuses a genesis in which validators don't take turns by stake (`proposer-rotation`: make the genesis with this release's `make-genesis.js`).
 - [ ] Each operator runs `keygen.js` on their own machine and sends you their `public.json`. Never accept or hold anyone else's keystore.
 - [ ] Agree which 2–3 validators also run the seed and webhost servers. They need a public DNS name, TCP 7447 and UDP 51820 open.
 
@@ -94,4 +94,5 @@ Use a new key for mainnet. Never reuse a testnet key.
 - **Legal (you):** get securities advice before selling, listing or promising value for UMB in any country. Get advice on VPN service obligations (logging and encryption-export rules) in the countries you serve and host in.
 - **Windows system-wide VPN:** chance tunnels work on Windows, but routing all traffic needs a Windows helper service. It's the next development item.
 - **Webhost pay and fake customers:** receipts are signed by customers, so a webhost can't invent them without a funded wallet for each fake customer. Someone holding many funded wallets could still steer pool money to their own webhost. The minimum balance (`receiptMinBalanceUmb`) sets the cost of doing that. Watch the pool after launch, and raise the minimum in an upgrade if needed.
-- **Upgrades:** there is no on-chain governance. A protocol change means agreeing on a halt height with the validators, releasing a new version, and restarting together. Practise this on the testnet first.
+- **Upgrades:** there is no on-chain governance. Since 0.6.0 a rule change switches on by itself a day after validators with 80% of the stake run a release that has it (LAUNCH.md, "Network upgrades without a flag day"), so nobody has to restart at an agreed moment; a change that can't wait for that still means agreeing on a halt height and restarting together. Practise both on the testnet first.
+- **Slashing and unstaking (you):** unstaked coins are released after 30 blocks, two minutes, and a double-signing penalty only reaches coins that are still staked when the evidence arrives. A validator that misbehaves and unstakes at once loses nothing. Decide before launch how long unstaked coins should wait (other networks use days to weeks) and have the penalty reach coins that are waiting; this is a change to the software's rules, described in AUDIT.md under "Known limitations".

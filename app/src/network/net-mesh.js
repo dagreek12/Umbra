@@ -12,8 +12,10 @@
  *
  * With the system-wide VPN on, the client also sends a WireGuard public key; the
  * webhost adds it as a peer whose pre-shared key both sides derive from the ML-KEM
- * secret, and the client's helper routes ALL traffic through that webhost until
- * the tunnel's random lifetime ends (2-6 minutes in VPN mode, 15-45 s otherwise).
+ * secret, and the client's helper routes the computer's traffic through that webhost
+ * until the tunnel's random lifetime ends (2-6 minutes in VPN mode, 15-45 s otherwise).
+ * All of it except Umbra's own links, which stay outside the tunnel: a node's links name
+ * its wallet, and so do the public payments it sends.
  */
 const { EventEmitter } = require('events');
 const nodeCrypto = require('crypto');
@@ -326,33 +328,38 @@ class NetMesh extends EventEmitter {
         w.port < 65536 &&
         wg.isIPv4(w.ip) &&
         (!w.dns || wg.isIPv4(w.dns));
-      if (tun.psk && this.vpn && this.vpn.enabled && wgOk) {
+      // (only where the webhost carries WireGuard inside this link, w.relay: a tunnel straight
+      // to its WireGuard port would take this node's own links with it, see vpn/controller.js)
+      if (tun.psk && this.vpn && this.vpn.enabled && wgOk && w.relay) {
         tun.vpn = true;
         tun.vpnSince = Date.now();
-        let relayEndpoint;
-        if (w.relay) {
-          // local UDP endpoint for WireGuard; packets travel inside the encrypted (disguised) link
-          tun.relay = dgram.createSocket('udp4');
-          tun.relay.on('message', (pkt, rinfo) => {
-            tun.wgPort = rinfo.port;
-            this.p2p.peers
-              .get(tun.peerId)
-              ?.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(tun.sid, 'hex'), pkt]));
-            this.stats.relayOut = (this.stats.relayOut || 0) + 1;
-          });
-          tun.relay.on('error', () => {});
-          await new Promise((r) => tun.relay.bind(0, '127.0.0.1', r));
-          relayEndpoint = `127.0.0.1:${tun.relay.address().port}`;
-        }
-        const keep = [...this.p2p.peerList().map((x) => x.host), ...(this.keepHosts ? this.keepHosts() : [])].filter(
-          (h) => h && h !== tun.host,
-        );
+        // local UDP endpoint for WireGuard; packets travel inside the encrypted (disguised) link
+        tun.relay = dgram.createSocket('udp4');
+        tun.relay.on('message', (pkt, rinfo) => {
+          tun.wgPort = rinfo.port;
+          this.p2p.peers
+            .get(tun.peerId)
+            ?.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(tun.sid, 'hex'), pkt]));
+          this.stats.relayOut = (this.stats.relayOut || 0) + 1;
+        });
+        tun.relay.on('error', () => {});
+        await new Promise((r) => tun.relay.bind(0, '127.0.0.1', r));
+        const relayEndpoint = `127.0.0.1:${tun.relay.address().port}`;
+        // Umbra's own links stay outside the tunnel (vpn/controller.js says why): every peer,
+        // every link still being opened, then the nodes the engine names (seeds, webhosts it
+        // may turn to next), as far as the list has room
+        const opening = [...(this.p2p.pending || [])].map((x) => x.remoteHost);
+        const keep = [
+          ...this.p2p.peerList().map((x) => x.host),
+          ...opening,
+          ...(this.keepHosts ? this.keepHosts() : []),
+        ].filter((h) => h && h !== tun.host);
         await this.vpn.onTunnel({ label: tun.label, host: tun.host, wgInfo: w, psk: tun.psk, relayEndpoint, keep });
       }
       this.emit('event', {
         kind: 'tunnel-open',
         local: true,
-        text: `You met webhost ${tun.label} - ${tun.vpn ? 'all traffic now routed through it (WireGuard + ML-KEM key)' : 'VPN tunnel opened (ML-KEM-768)'}, session ${d.sid.slice(0, 8)}`,
+        text: `You met webhost ${tun.label} - ${tun.vpn ? "this computer's traffic now goes through it (WireGuard + ML-KEM key); Umbra's own links stay outside" : 'VPN tunnel opened (ML-KEM-768)'}, session ${d.sid.slice(0, 8)}`,
       });
     } else if (t === 'tun-frame') {
       const s = this.hosting.get(d.sid);

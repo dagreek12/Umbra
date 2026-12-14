@@ -2,6 +2,8 @@
 'use strict';
 /**
  * The statement behind a private payment: a few notes in (two, by default), two notes out.
+ * A payment can also spend one note, or none (coins that only come in from a public
+ * balance); those are the same statement with fewer notes, and shorter proofs.
  *
  * A note is (value, owner, rho, r). The chain only ever sees its commitment
  *     cm = SHA3-256("umbra.zk1.cm...." | value (8 bytes LE) | owner | rho | r)
@@ -10,6 +12,11 @@
  *     nf = SHA3-256("umbra.zk1.nf...." | sk | rho)
  * which the chain refuses to see twice. The rho of a new note is public and unique:
  *     rho_j = SHA3-256("umbra.zk1.rho..." | nf_1 | ... | nf_n | j)   (every nullifier of the payment).
+ * A payment that spends no note has no nullifier to make its notes' rho unique. Its rho
+ * comes from an "anchor" instead, 32 public bytes that whoever checks the proof must know
+ * to be different for every such payment (the chain derives it from the sender's address
+ * and transaction number, which it accepts once: core/shielded.js):
+ *     rho_j = SHA3-256("umbra.zk1.rho0.." | anchor | j)
  * These are ordinary SHA3-256 hashes of short byte strings, so any wallet can compute them.
  *
  * The proof shows, hiding everything else, that for each input note i the prover knows
@@ -23,7 +30,7 @@
  *   - value_1 + ... + value_n + publicIn = value'_1 + value'_2 + publicOut,  all below 2^52.
  *
  * A payment that spends n notes uses the statement with nIn = n: the same rules per note,
- * a longer proof. Nothing about a two-note payment depends on the larger shapes existing.
+ * a longer proof. Nothing about a two-note payment depends on the other shapes existing.
  *
  * Each SHA3-256 call is one Keccak-f[1600] permutation (every message fits one block). The
  * prover commits to the whole state every `seg` rounds, which makes each constraint a
@@ -42,6 +49,7 @@ const TAG = {
   nf: tag16('umbra.zk1.nf'),
   cm: tag16('umbra.zk1.cm'),
   rho: tag16('umbra.zk1.rho'),
+  rho0: tag16('umbra.zk1.rho0'),
 };
 
 function valueBytes(v) {
@@ -59,8 +67,13 @@ const ownerOf = (sk) => K.sha3([TAG.pk, need32(sk, 'spending key')]);
 const nullifierOf = (sk, rho) => K.sha3([TAG.nf, need32(sk, 'spending key'), need32(rho, 'rho')]);
 const commitmentOf = (value, owner, rho, r) =>
   K.sha3([TAG.cm, valueBytes(value), need32(owner, 'owner'), need32(rho, 'rho'), need32(r, 'r')]);
-/** rho of output j of the payment that publishes these nullifiers (all of them, in order). */
-const rhoOf = (nfs, j) => K.sha3([TAG.rho, ...nfs, Buffer.from([j])]);
+/** rho of output j of the payment that publishes these nullifiers (all of them, in order; at least one). */
+const rhoOf = (nfs, j) => {
+  if (!nfs.length) throw new Error('a payment without nullifiers takes its rho from an anchor');
+  return K.sha3([TAG.rho, ...nfs, Buffer.from([j])]);
+};
+/** rho of output j of a payment that spends no note, from its anchor (see the top of this file). */
+const rho0Of = (anchor, j) => K.sha3([TAG.rho0, need32(anchor, 'anchor'), Buffer.from([j])]);
 
 /* wires of a hash input or output: >= 0 a committed bit, -1 constant 0, -2 constant 1, <= -3 public bit (-3 - k) */
 const range = (o, n) => Array.from({ length: n }, (_, i) => o + i);
@@ -83,14 +96,14 @@ function hashGadget(msgWires, mids, out) {
 class Transfer {
   /**
    * seg: Keccak rounds between committed states (a divisor of 24). ringBits: log2 of the
-   * ring size. nIn: notes a payment can spend (2 to 8). The network's parameters are seg 4,
-   * ringBits 14, and nIn 2, 4 or 8. noKernel: evaluate the rules in JavaScript even where
+   * ring size. nIn: notes a payment can spend (0 to 8). The network's parameters are seg 4,
+   * ringBits 14, and nIn 0, 1, 2, 4 or 8. noKernel: evaluate the rules in JavaScript even where
    * the WebAssembly field kernel is available (the results are the same; the tests compare).
    */
   constructor({ seg = 4, ringBits = 14, nIn = 2, noKernel = false } = {}) {
     if (24 % seg !== 0 || seg < 1 || seg > 8) throw new Error('seg must divide 24 and be at most 8');
     if (!Number.isInteger(ringBits) || ringBits < 1 || ringBits > 20) throw new Error('ringBits must be 1-20');
-    if (!Number.isInteger(nIn) || nIn < 2 || nIn > 8) throw new Error('nIn must be 2-8');
+    if (!Number.isInteger(nIn) || nIn < 0 || nIn > 8) throw new Error('nIn must be 0-8');
     this.nIn = nIn;
     this.seg = seg;
     this.ringBits = ringBits;
@@ -161,9 +174,11 @@ class Transfer {
     });
     // carries of the sums. Inputs are added one after another (the running total grows a
     // bit each time), then the public amount in; the two outputs, then the public amount out.
+    // (With no input the left side is the public amount in alone: nothing to carry.)
     const s = [];
     for (let i = 1; i < nIn; i++) s.push(alloc(VALUE_BITS + i - 1));
-    this.car = { s, u: alloc(VALUE_BITS + nIn - 1), t: alloc(VALUE_BITS), v: alloc(VALUE_BITS + 1) };
+    const u = nIn ? alloc(VALUE_BITS + nIn - 1) : -1;
+    this.car = { s, u, t: alloc(VALUE_BITS), v: alloc(VALUE_BITS + 1) };
     this.L = n;
     // the two-note statement keeps the name it had before other shapes existed
     this.id = Buffer.from(`umbra-zk1/transfer/seg=${seg}/ring=${ringBits}${nIn === 2 ? '' : `/in=${nIn}`}`);
@@ -173,7 +188,8 @@ class Transfer {
     this._B = this._fk ? null : new Int32Array(6400);
     this._F = this._fk ? null : new Int32Array(this.ringSize * 2);
     this._x = new Int32Array(16);
-    this._sum = [new Int32Array((VALUE_BITS + nIn + 1) * 4), new Int32Array((VALUE_BITS + nIn + 1) * 4)];
+    const sumBits = VALUE_BITS + Math.max(nIn, 1) + 1; // (the outputs' side always has VALUE_BITS + 2)
+    this._sum = [new Int32Array(sumBits * 4), new Int32Array(sumBits * 4)];
   }
 
   /** Bytes of the proof for this statement. */
@@ -189,7 +205,9 @@ class Transfer {
     // inputs often share a ring: hash each distinct buffer once
     const seen = new Map();
     const ringHash = (r) => seen.get(r) || (seen.set(r, K.sha3([r])), seen.get(r));
-    return K.xof(256, [...pub.rings.map(ringHash), ...pub.nf, ...pub.cm, amt], 64);
+    // (no notes in: the anchor stands where the rings and nullifiers would)
+    const head = this.nIn ? [...pub.rings.map(ringHash), ...pub.nf] : [pub.anchor];
+    return K.xof(256, [...head, ...pub.cm, amt], 64);
   }
 
   _check(pub) {
@@ -210,6 +228,7 @@ class Transfer {
       need32(pub.nf[i], 'nullifier');
     }
     for (let j = 0; j < 2; j++) need32(pub.cm[j], 'commitment');
+    if (this.nIn === 0) need32(pub.anchor, 'anchor');
   }
 
   /** Per-proof public data: public bits, and each ring folded with two challenge coefficients. */
@@ -247,7 +266,7 @@ class Transfer {
     for (let i = 0; i < this.nIn; i++) setBits(pb, this.pub.nf[i], pub.nf[i]);
     for (let j = 0; j < 2; j++) {
       setBits(pb, this.pub.cm[j], pub.cm[j]);
-      setBits(pb, this.pub.rho[j], rhoOf(pub.nf, j));
+      setBits(pb, this.pub.rho[j], this.nIn ? rhoOf(pub.nf, j) : rho0Of(pub.anchor, j));
     }
     const vin = valueBytes(pub.pin),
       vout = valueBytes(pub.pout);
@@ -420,22 +439,32 @@ class Transfer {
     const [su, sv] = this._sum;
     const bitsAt = (off) => N.subarray(4 * off, 4 * (off + VALUE_BITS));
     let wl = VALUE_BITS;
-    su.set(bitsAt(this.ins[0].val));
-    for (let i = 1; i < this.nIn; i++, wl++) this._add(N, su, wl, this.ins[i].val, this.car.s[i - 1], b);
-    this._addPub(N, su, wl++, this.pub.pin, pb, this.car.u, b);
+    if (this.nIn === 0) {
+      // nothing is spent: the left side is the public amount in as it stands (public bits)
+      su.fill(0);
+      for (let i = 0; i <= VALUE_BITS; i++) su[4 * i] = pb[this.pub.pin + i];
+      wl = VALUE_BITS + 1;
+    } else {
+      su.set(bitsAt(this.ins[0].val));
+      for (let i = 1; i < this.nIn; i++, wl++) this._add(N, su, wl, this.ins[i].val, this.car.s[i - 1], b);
+      this._addPub(N, su, wl++, this.pub.pin, pb, this.car.u, b);
+    }
     sv.set(bitsAt(this.outs[0].val));
     this._add(N, sv, VALUE_BITS, this.outs[1].val, this.car.t, b);
     this._addPub(N, sv, VALUE_BITS + 1, this.pub.pout, pb, this.car.v, b);
-    const wr = VALUE_BITS + 2; // the outputs' total never needs more bits than this; the inputs' may
-    for (let i = 0; i < wl; i++) {
+    // Every bit of both totals is in one rule: where both sides have the bit they must be
+    // equal, and a bit only one side has must be 0. The outputs' total has VALUE_BITS + 2
+    // bits; the inputs' has more with three notes or more, and fewer with one or none.
+    const wr = VALUE_BITS + 2;
+    for (let i = 0; i < wl || i < wr; i++) {
       const o = 4 * i;
-      if (i < wr) {
+      if (i < wl && i < wr) {
         x[0] = su[o] ^ sv[o];
         x[1] = su[o + 1] ^ sv[o + 1];
         x[2] = su[o + 2] ^ sv[o + 2];
         x[3] = su[o + 3] ^ sv[o + 3];
         b.bit(x, 0);
-      } else b.bit(su, o);
+      } else b.bit(i < wl ? su : sv, o);
     }
   }
 
@@ -510,9 +539,11 @@ class Transfer {
       out.push(cin);
       return out;
     };
-    let left = bitsAt(w, this.ins[0].val, VALUE_BITS);
-    for (let i = 1; i < this.nIn; i++) left = add(left, bitsAt(w, this.ins[i].val, VALUE_BITS), this.car.s[i - 1]);
-    add(left, bitsAt(pb, this.pub.pin, VALUE_BITS + 1), this.car.u);
+    if (this.nIn) {
+      let left = bitsAt(w, this.ins[0].val, VALUE_BITS);
+      for (let i = 1; i < this.nIn; i++) left = add(left, bitsAt(w, this.ins[i].val, VALUE_BITS), this.car.s[i - 1]);
+      add(left, bitsAt(pb, this.pub.pin, VALUE_BITS + 1), this.car.u);
+    }
     const right = add(bitsAt(w, this.outs[0].val, VALUE_BITS), bitsAt(w, this.outs[1].val, VALUE_BITS), this.car.t);
     add(right, bitsAt(pb, this.pub.pout, VALUE_BITS + 1), this.car.v);
     return w;
@@ -534,6 +565,7 @@ function ringOf(stmt, cms) {
  *   inputs:  up to nIn { sk, value, rho, r, index } (index: the note's place in its ring)
  *   outputs: up to two { value, owner, r? }
  *   nIn:     how many notes the statement spends (2 unless said)
+ *   anchor:  for nIn 0 only: the 32 bytes the new notes' rho comes from
  * An unused input becomes a switched-off note nobody owns (it only adds a random
  * nullifier); an unused output a zero-value note nobody owns. Returns
  *   { ins, outs }   the same, completed: pass them to proveTransfer unchanged
@@ -541,9 +573,10 @@ function ringOf(stmt, cms) {
  *   notes           the new notes in full: { value, owner, rho, r, cm }
  * Planning a plan again changes nothing, so a proof can be made later, or elsewhere.
  */
-function planTransfer({ inputs = [], outputs = [], nIn = 2 }) {
+function planTransfer({ inputs = [], outputs = [], nIn = 2, anchor = undefined }) {
   const rnd = (n) => nodeCrypto.randomBytes(n);
   if (inputs.length > nIn || outputs.length > 2) throw new Error('too many notes for this payment');
+  if (nIn === 0) need32(anchor, 'anchor');
   const ins = range(0, nIn).map((i) =>
     inputs[i]
       ? { ...inputs[i], enable: inputs[i].enable ?? 1 }
@@ -555,7 +588,7 @@ function planTransfer({ inputs = [], outputs = [], nIn = 2 }) {
     return { value: o.value, owner: o.owner, r: o.r || rnd(32) };
   });
   const notes = outs.map((o, j) => {
-    const rho = rhoOf(nf, j);
+    const rho = nIn ? rhoOf(nf, j) : rho0Of(anchor, j);
     return { value: o.value, owner: o.owner, rho, r: o.r, cm: commitmentOf(o.value, o.owner, rho, o.r) };
   });
   return { ins, outs, nf, cm: notes.map((x) => x.cm), notes };
@@ -566,21 +599,22 @@ function planTransfer({ inputs = [], outputs = [], nIn = 2 }) {
  *   inputs, outputs: as for planTransfer (or a plan's ins and outs)
  *   rings:   one buffer of ringSize 32-byte commitments per input (rings[i] holds input i's note)
  *   pin, pout: public amounts entering and leaving;   message: what the proof is bound to
+ *   anchor:  for a statement that spends no note: see planTransfer
  * Returns { proof, nf: [one per input], cm: [2], notes: [the two output notes] }.
  */
 function proveTransfer(
   stmt,
-  { inputs, outputs, rings, pin = 0, pout = 0, message, entropy, unsafe, noKernel = false },
+  { inputs, outputs, rings = [], pin = 0, pout = 0, anchor = undefined, message, entropy, unsafe, noKernel = false },
 ) {
-  const { ins, outs, nf, cm, notes } = planTransfer({ inputs, outputs, nIn: stmt.nIn });
-  const pub = { rings, nf, cm, pin, pout };
+  const { ins, outs, nf, cm, notes } = planTransfer({ inputs, outputs, nIn: stmt.nIn, anchor });
+  const pub = { rings, nf, cm, pin, pout, anchor };
   const w = stmt.witness({ ins, outs }, pub);
   return { proof: prove(stmt, pub, w, message, { entropy, unsafe, noKernel }), nf, cm, notes };
 }
 
 /** Check a private payment's proof against its public parts. */
-const verifyTransfer = (stmt, { rings, nf, cm, pin, pout, message, proof, noKernel = false }) =>
-  verify(stmt, { rings, nf, cm, pin, pout }, proof, message, { noKernel });
+const verifyTransfer = (stmt, { rings, nf, cm, pin, pout, anchor = undefined, message, proof, noKernel = false }) =>
+  verify(stmt, { rings, nf, cm, pin, pout, anchor }, proof, message, { noKernel });
 
 module.exports = {
   Transfer,
@@ -591,6 +625,7 @@ module.exports = {
   nullifierOf,
   commitmentOf,
   rhoOf,
+  rho0Of,
   ringOf,
   PAD,
   VALUE_BITS,

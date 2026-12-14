@@ -34,10 +34,12 @@
  *   faucet                         ask the test network faucet for test UMB
  *   peers                          list connected nodes
  *   vpn on [--kill-switch] [--via <entrance>]
- *                                  route all traffic through webhost tunnels until Ctrl+C. Works
- *                                  through Apache2 webhosts: the tunnel then looks like an HTTPS
- *                                  visit to their website. --via wss://domain/secret uses only
- *                                  that webhost; without it, any VPN webhost can be met by chance
+ *                                  route this computer's traffic through webhost tunnels until
+ *                                  Ctrl+C. Umbra's own links, and payments that show your
+ *                                  address, stay outside them. Works through Apache2 webhosts:
+ *                                  the tunnel then looks like an HTTPS visit to their website.
+ *                                  --via wss://domain/secret uses only that webhost; without
+ *                                  it, any VPN webhost can be met by chance
  *   webhosts                       list webhosts, which offer a VPN and which hide behind HTTPS
  *   watch                          stay connected and print activity until Ctrl+C
  *
@@ -71,8 +73,9 @@
  *                                  move coins from your private balance to a public address (yours
  *                                  unless --to is given). The amount and that address are public
  *   combine                        merge up to eight of your smallest private notes into one
- *                                  Fees: 0.1 UMB for a payment that spends up to 2 notes, 0.175 up to
- *                                  4, 0.325 up to 8. Making the proof takes this computer 1-4 seconds
+ *                                  Fees: 0.025 UMB to move coins in, 0.0625 for a payment that one of
+ *                                  your notes covers, 0.1 up to 2 notes, 0.175 up to 4, 0.325 up to 8.
+ *                                  Making the proof takes this computer from 0.2 to 4 seconds
  *
  * Address book (stored encrypted with the wallet)
  *   contacts                       list contacts
@@ -571,7 +574,7 @@ async function waitFor(fn, ms, what) {
                 `    ${nf(x.value).padStart(14)} UMB   block ${x.height}   ${x.pending ? 'being spent' : hidden(x)}${x.memo ? `   "${x.memo}"` : ''}`,
             ),
             `Network          ${nf(v.pool.notes)} private notes in all, holding ${nf(v.pool.coins)} UMB; this wallet has read every payment since number ${nf(v.since + 1)}`,
-            `Fees             ${v.fees.map((f) => `${f.fee} UMB up to ${f.notes} notes`).join(', ')}`,
+            `Fees             ${v.fees.map((f) => (f.notes === 0 ? `${f.fee} UMB to move coins in` : f.notes === 1 ? `${f.fee} UMB when one note covers a payment` : `${f.fee} UMB up to ${f.notes} notes`)).join(', ')}`,
             ...(v.history.length
               ? [
                   'Payments made from this wallet',
@@ -764,7 +767,7 @@ async function waitFor(fn, ms, what) {
         engine.on('vpn', (v) => {
           if (v.state === 'connected')
             console.log(
-              `${t()}  VPN: connected via ${v.via}${v.disguised ? `, inside HTTPS to ${v.webhostIp} (looks like a website visit)` : `, WireGuard UDP to ${v.webhostIp}`}${v.outside > 1 ? `; links to ${v.outside - 1} other Umbra node(s) stay outside the tunnel` : ''}`,
+              `${t()}  VPN: connected via ${v.via}, inside HTTPS to ${v.webhostIp} (looks like a website visit); Umbra's own links and the payments that show your address stay outside the tunnel`,
             );
           else if (v.state === 'blocked')
             console.log(`${t()}  VPN: tunnel ended; kill switch is blocking traffic until the next one`);

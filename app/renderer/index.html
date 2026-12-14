@@ -317,12 +317,12 @@
             <label class="switch">
               <input type="checkbox" id="vpn-on">
               <span class="track"><span class="knob"></span></span>
-              <span>Route all my traffic through tunnels</span>
+              <span>Route this computer's traffic through tunnels</span>
             </label>
           </div>
           <p class="vpn-state" id="vpn-state">Checking…</p>
           <label class="check"><input type="checkbox" id="vpn-kill"> Block internet between tunnels (kill switch)</label>
-          <p class="hint" id="vpn-hint">When your node meets a webhost, all of this computer's traffic goes through it over WireGuard, with a pre-shared key from the ML-KEM handshake. Each tunnel lasts a random 2–6 minutes.</p>
+          <p class="hint" id="vpn-hint">When your node meets a webhost, this computer's traffic goes through it over WireGuard, with a pre-shared key from the ML-KEM handshake. Each tunnel lasts a random 2–6 minutes. Umbra's own links never go through it, and neither does a payment that shows your address: coming out of a webhost, they would tie your wallet to everything else leaving it.</p>
           <div class="btn-row"><button class="btn btn-gold" id="vpn-install" type="button" hidden>Install VPN helper</button></div>
           <p class="form-msg" id="vpn-msg" role="status"></p>
         </section>
@@ -415,7 +415,7 @@
             <li>On the devnet and preview, the other validators, webhosts and clients are simulated on this machine. On a network, they are real computers. The cryptography on every block and tunnel is real either way.</li>
             <li>Blocks are final once validators holding more than two thirds of the stake sign them. A validator caught signing two conflicting votes loses 5% of its stake and is removed.</li>
             <li>Ordinary payments are public on the ledger: sender, recipient address and amount. Fresh receive addresses keep payers from linking your payments together, and private notes hide what a note says, but moving coins between your own addresses links them.</li>
-            <li>Private payments (Wallet) hide sender, recipient and amount behind a zero-knowledge proof built from hash functions only. They are experimental: the design follows published work, but this implementation has not had an outside audit, it works at the 128-bit security level (the rest of Umbra's signatures are a level higher), and moving coins in or out of private notes is itself visible, with its amount. A payment shows whether it could spend up to 2, 4 or 8 notes, and nothing finer. PRIVACY-DESIGN.md has the details.</li>
+            <li>Private payments (Wallet) hide sender, recipient and amount behind a zero-knowledge proof built from hash functions only. They are experimental: the design follows published work, but this implementation has not had an outside audit, it works at the 128-bit security level (the rest of Umbra's signatures are a level higher), and moving coins in or out of private notes is itself visible, with its amount. A payment shows whether it could spend up to 1, 2, 4 or 8 notes (or none, when coins only come in), and nothing finer. PRIVACY-DESIGN.md has the details.</li>
             <li>A light wallet finds its private notes by reading every private payment made since it began (about 3 KB each) from a node, and checks each against the validators' signed state, so a node can keep it waiting but can't show it a false payment or a false set of notes to hide in.</li>
             <li>A light wallet checks every balance it shows against a block signed by the validators, but a node can still hold information back from it (for example, say an account doesn't exist).</li>
             <li>The cryptography libraries are audited, but this protocol has not been. Get an independent review (AUDIT.md is the starting point) before holding real value on it.</li>

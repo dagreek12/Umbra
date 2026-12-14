@@ -27,6 +27,7 @@ const C = require('./crypto');
 const M = require('./merkle');
 const { encodeTx, sigBytesOf } = require('./txcodec');
 const U = require('./upgrades');
+const R = require('./rotation');
 const SH = require('./shielded');
 const { snapshot, unchanged } = require('./snap');
 const { applyShared } = require('./shared');
@@ -141,9 +142,27 @@ const stripSig = (o) => {
 const TX_KEYS = ['amount', 'chainId', 'data', 'fee', 'from', 'nonce', 'pubKey', 'timestamp', 'to', 'type', 'v'];
 if (TX_KEYS.join() !== [...TX_KEYS].sort().join()) throw new Error('TX_KEYS must be in sorted order');
 const TX_KEY_OK = new Set([...TX_KEYS, 'sig', 'id', 'hash']);
+/*
+ * The fields a transaction has. Its ID covers every one but `sig` and `id` itself (stripSig
+ * also leaves out `hash`, because blocks are hashed the same way). Anything else on the
+ * object is covered by nothing: whoever passes the transaction on could add it, megabytes
+ * of it, and it would still be "the same" transaction with a valid signature. So nodes
+ * don't take such a transaction from anyone (txFieldsOk), and with "strict-blocks" on no
+ * block may hold one.
+ */
+const TX_FIELDS = new Set([...TX_KEYS, 'sig', 'id']);
+const txFieldsOk = (tx) => {
+  for (const k in tx) if (!TX_FIELDS.has(k)) return false;
+  return true;
+};
+const NO_EXTRAS = 'a transaction carries only its own fields';
+/** A block's header without the previous block's commit may be this long as canonical JSON ("strict-blocks"; today's are about 4,500). */
+const MAX_HEADER_CHARS = 16 * 1024;
 const TX_KEY_TEXT = TX_KEYS.map((k) => JSON.stringify(k) + ':');
 const ownEnumerable = Object.prototype.propertyIsEnumerable; // exactly the keys Object.keys lists
 function txCanonical(tx) {
+  // a private payment's ID covers its proof by the proof's hash (core/shielded.js)
+  if (tx.type === 'shielded') tx = SH.idForm(tx) || tx;
   for (const k of Object.keys(tx)) if (!TX_KEY_OK.has(k)) return canonical(stripSig(tx));
   let s = '{';
   let first = true;
@@ -221,6 +240,29 @@ function ownKey(tx, v2) {
 function markTxVerified(tx, id, pubHex, ownKeyB64) {
   if (ownKeyB64 !== undefined) TX_KEY.set(tx, { b: ownKeyB64, from: tx.from, pubHex });
   TX_SIG_OK.set(tx, { id, sig: tx.sig, pubHex });
+}
+/**
+ * A transaction's signature, checked outside any block: true (and remembered with the
+ * transaction, so the chain's own check of it is free), false when it is wrong or the
+ * transaction's own key isn't its sender's, or null when it can't be judged here (the
+ * sender's key isn't known yet: the chain decides inside the block).
+ * knownPub(address): the key the chain has for an address, hex, if any.
+ */
+function checkTxSig(tx, knownPub) {
+  if (!tx || typeof tx !== 'object' || typeof tx.sig !== 'string') return false;
+  try {
+    const id = txId(tx);
+    const v2 = tx.v === TX_VERSION;
+    const pubHex = tx.pubKey !== undefined ? ownKey(tx, v2) : knownPub(tx.from);
+    if (!pubHex) return null;
+    const ok = TX_SIG_OK.get(tx);
+    if (ok && ok.id === id && ok.sig === tx.sig && ok.pubHex === pubHex) return true;
+    if (!verifySig(C.fromHex(pubHex), C.fromHex(id), decodeBin(tx.sig, v2))) return false;
+    TX_SIG_OK.set(tx, { id, sig: tx.sig, pubHex });
+    return true;
+  } catch (_) {
+    return false; // a key that isn't the sender's, or text that isn't the encoding it claims
+  }
 }
 /** The header is the block without txs, signatures and its own commit. */
 const headerOf = (b) => {
@@ -306,6 +348,54 @@ function checkCommit(vs, chainId, height, hash, commit) {
   return signers;
 }
 
+/** The precommit a commit entry stands for. */
+const precommitOf = (commit, height, hash, v, s) => ({
+  type: 'precommit',
+  height,
+  round: commit.round,
+  hash,
+  validator: v,
+  sig: s,
+});
+/**
+ * A commit with nothing in it but what counts: the first valid precommit of each
+ * validator, as {v, s}. A commit isn't covered by its block's hash (each node collects its
+ * own), so whoever passes a block on could hang anything on it; this is what a node keeps
+ * and passes on. For a commit that checkCommit accepted.
+ */
+function cleanCommit(vs, chainId, height, hash, commit) {
+  const sigs = [];
+  const seen = new Set();
+  for (const e of commit.sigs) {
+    if (!e || typeof e !== 'object') continue;
+    const { v, s } = e;
+    if (typeof v !== 'string' || typeof s !== 'string' || seen.has(v) || !vs.stakes.has(v)) continue;
+    if (!verifyVote(vs.pubkeys.get(v), chainId, precommitOf(commit, height, hash, v, s))) continue;
+    seen.add(v);
+    sigs.push({ v, s });
+  }
+  return { round: commit.round, sigs };
+}
+/**
+ * Whether a commit is in that form already: {round, sigs} and nothing else, every entry
+ * {v, s} and nothing else, a valid precommit of a validator not listed before. With
+ * "strict-blocks" on, the previous block's commit inside a block (which the block's hash
+ * does cover, and its proposer chooses) must be.
+ */
+function commitIsClean(vs, chainId, height, hash, commit) {
+  if (!commit || typeof commit !== 'object' || Object.keys(commit).length !== 2) return false;
+  if (!Number.isInteger(commit.round) || !Array.isArray(commit.sigs)) return false;
+  const seen = new Set();
+  for (const e of commit.sigs) {
+    if (!e || typeof e !== 'object' || Object.keys(e).length !== 2) return false;
+    const { v, s } = e;
+    if (typeof v !== 'string' || typeof s !== 'string' || seen.has(v) || !vs.stakes.has(v)) return false;
+    if (!verifyVote(vs.pubkeys.get(v), chainId, precommitOf(commit, height, hash, v, s))) return false;
+    seen.add(v);
+  }
+  return true;
+}
+
 const { State, valHashOf, valSetFromList, verifyStateProof, verifyAbsence } = require('./state'); // the ledger's state and its Merkle tree
 
 /* ------------------------------------------------------------------ txs */
@@ -387,6 +477,7 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
   const pruned = tx.sig === undefined && allowPruned;
   if ((!pruned && typeof tx.sig !== 'string') || (!v2 && typeof tx.pubKey !== 'string')) throw new Error('unsigned tx');
   if (tx.chainId !== chainId) throw new Error('tx for another chain');
+  if (!txFieldsOk(tx) && U.isOn(state.upgrades, 'strict-blocks', height)) throw new Error(NO_EXTRAS);
   // Checks that depend only on the transaction's own content run once per content: the
   // record is tied to its ID, which changes if any field does (signatures aside, and
   // those are checked separately below).
@@ -575,7 +666,15 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
     case 'shielded': {
       if (!U.isOn(state.upgrades, 'shielded', height))
         throw new Error('private payments are not switched on for this network yet');
-      const oneTime = SH.applyShielded(state, tx, id, height, chainId, (a) => state.bal(a) - state.locked(a, height));
+      const oneTime = SH.applyShielded(
+        state,
+        tx,
+        id,
+        height,
+        chainId,
+        (a) => state.bal(a) - state.locked(a, height),
+        allowPruned,
+      );
       // a sender made for this one payment leaves no account behind: the notes it spent can
       // never be spent again, so the transaction can't be replayed without a nonce either
       if (!oneTime) {
@@ -636,8 +735,8 @@ const txWeight = (tx) =>
       : 1;
 /**
  * What a transaction takes of a block's room for private payments: nothing unless it is
- * one, then 8, 14 or 26 by the notes it can spend (a malformed one counts as the smallest;
- * the chain refuses it for its own reason).
+ * one, then 2, 5, 8, 14 or 26 by the notes it can spend (a malformed one counts as a
+ * two-note payment; the chain refuses it for its own reason).
  */
 const shieldedUnits = (tx) =>
   tx && tx.type === 'shielded'
@@ -722,6 +821,11 @@ class SenderHeap {
 
 /* ------------------------------------------------------------------ PoS */
 function selectProposer(state, prevHash, height, round = 0) {
+  // "proposer-rotation" on: turns by stake, from the state alone (core/rotation.js)
+  if (state.rot) return R.proposerAt(state.rot, round);
+  // Before it: a draw seeded with the previous block's hash. The proposer of that block
+  // chooses its timestamp, and so the hash, and can keep drawing itself; kept only so that
+  // chains that began under this rule stay valid until they switch.
   const vals = state.validators();
   if (!vals.length) return null;
   const total = state.stakeTotalBig ? state.stakeTotalBig() : vals.reduce((t, [, s]) => t + BigInt(s), 0n);
@@ -816,18 +920,23 @@ class Chain {
     if (!Number.isInteger(this.maxTxsPerBlock) || this.maxTxsPerBlock < 100 || this.maxTxsPerBlock > 50_000)
       throw new Error('maxTxsPerBlock must be 100-50,000');
     this.maxMempool = Math.max(PARAMS.MAX_MEMPOOL, 2 * this.maxTxsPerBlock); // room for two full blocks
-    // Private payments have their own room in a block, counted in the smallest of them: each
-    // takes a validator about 0.08 s of one core to check, whatever else the block holds, so
-    // they are limited by that work and take none of the room for ordinary payments. 32 a
-    // block suits validators with four cores; see core/shielded.js.
+    // Private payments have their own room in a block, counted in two-note payments: each of
+    // those takes a validator about 0.08 s of one core to check, whatever else the block
+    // holds, so they are limited by that work and take none of the room for ordinary
+    // payments. 32 a block suits validators with four cores; see core/shielded.js. Smaller
+    // payments take less of the room (a block holds four times as many payments that only
+    // move coins in), larger ones more.
     this.maxShieldedPerBlock = P.maxShieldedPerBlock ?? SH.PER_BLOCK;
     // (at least 4, so that the largest private payment fits a block)
     if (!Number.isInteger(this.maxShieldedPerBlock) || this.maxShieldedPerBlock < 4 || this.maxShieldedPerBlock > 256)
       throw new Error('maxShieldedPerBlock must be 4-256');
     this.shieldedRoom = SH.UNIT * this.maxShieldedPerBlock;
-    this.maxBlockTxs = this.maxTxsPerBlock + this.maxShieldedPerBlock; // the most transactions a block can hold
-    // waiting private payments a node holds (200 to 600 KB each): three blocks' worth, at least 64
-    this.maxShieldedPending = Math.max(64, 3 * this.maxShieldedPerBlock);
+    this.maxShieldedTxs = Math.floor(this.shieldedRoom / SH.MIN_UNITS); // the most private payments a block can hold
+    this.maxBlockTxs = this.maxTxsPerBlock + this.maxShieldedTxs; // the most transactions a block can hold
+    // Waiting private payments a node holds, by the room they would take in blocks (their
+    // size follows it: about 18 KB a unit): three blocks' worth, at least 64 two-note payments'.
+    this.maxShieldedPendingUnits = Math.max(64 * SH.UNIT, 3 * this.shieldedRoom);
+    this.maxShieldedPending = Math.floor(this.maxShieldedPendingUnits / SH.MIN_UNITS); // (as a count, at most)
     const treeV2 = P.stateTree === 2;
     this.store = store;
     this.mempool = new Map();
@@ -913,6 +1022,7 @@ class Chain {
     for (const url of g.sites) s.sites.set(url, { addedBy: 'genesis', height: 0 });
     if (s.totalSupply() !== PARAMS.TOTAL_SUPPLY) throw new Error('genesis supply mismatch');
     if (blockHash(g) !== g.hash) throw new Error('genesis hash mismatch');
+    if (U.isOn(s.upgrades, 'proposer-rotation', 0)) s.rot = R.advance(null, s.validators());
     s.height = 0;
     s.lastHash = g.hash;
   }
@@ -1065,6 +1175,8 @@ class Chain {
     }
     U.countBlock(s.upgrades, block, P); // this block's upgrade signal; lock-ins at the end of a window
     SH.sealNotes(s); // notes made in this block can be spent from the next one
+    // whose turn the next block is, from the validator set as this block leaves it
+    if (U.isOn(s.upgrades, 'proposer-rotation', h)) s.rot = R.advance(s.rot, s.validators());
     s.height = h;
     s.lastHash = block.hash;
     return { state: s, reward, fees, jailedNow, payouts, toStaking, toPool };
@@ -1088,7 +1200,13 @@ class Chain {
       timestamp: Math.max(timestamp, this.tip.timestamp + 1),
       proposer: signer.address,
       proposerPub: C.toHex(signer.publicKey),
-      lastCommit: height > 1 ? this.tip.commit : null,
+      // (in the exact form "strict-blocks" asks for, whatever an older release stored)
+      lastCommit:
+        height > 1
+          ? this.prevVals
+            ? cleanCommit(this.prevVals, this.chainId, height - 1, this.state.lastHash, this.tip.commit)
+            : this.tip.commit
+          : null,
       txRoot: '',
       txCount: 0,
       stateRoot: '',
@@ -1202,15 +1320,31 @@ class Chain {
     if (units > this.shieldedRoom) throw new Error('block has too many private payments'); // (before any proof is looked at)
     if (blockHash(block) !== block.hash) throw new Error('block hash mismatch');
     if (txRootOf(block.txs) !== block.txRoot || block.txCount !== block.txs.length) throw new Error('txRoot mismatch');
-    if (block.proposer !== this.expectedProposer(block.round)) throw new Error('wrong proposer for slot');
+    // (expectedProposer is null when nobody may propose: no validators, or a round past the last one)
+    if (typeof block.proposer !== 'string' || block.proposer !== this.expectedProposer(block.round))
+      throw new Error('wrong proposer for slot');
     const pub = C.fromHex(block.proposerPub);
     if (C.addressFromPub(pub) !== block.proposer) throw new Error('proposer key mismatch');
     if (!verifySig(pub, C.fromHex(block.hash), C.fromHex(block.sig))) throw new Error('bad block signature');
     if (block.timestamp <= this.tip.timestamp) throw new Error('timestamp not after parent');
     if (checkClock && block.timestamp > now + PARAMS.MAX_CLOCK_DRIFT_MS) throw new Error('timestamp in the future');
+    // "strict-blocks": a block carries nothing that no rule reads. Its header is limited in
+    // size, the previous block's commit in it lists valid precommits only, and (in applyTx)
+    // its transactions have no fields of their own invention. All of it is covered by the
+    // block's hash, so only the proposer could have put it there; every node would store it.
+    const strict = U.isOn(this.state.upgrades, 'strict-blocks', block.height);
+    if (strict) {
+      const { lastCommit: _lc, ...head } = headerOf(block);
+      if (canonical(head).length > MAX_HEADER_CHARS) throw new Error('block header too large');
+    }
     if (block.height > 1) {
       if (!this.prevVals) throw new Error('previous validator set unknown');
       checkCommit(this.prevVals, this.chainId, block.height - 1, this.state.lastHash, block.lastCommit);
+      if (
+        strict &&
+        !commitIsClean(this.prevVals, this.chainId, block.height - 1, this.state.lastHash, block.lastCommit)
+      )
+        throw new Error("the previous block's commit must list valid precommits only, one per validator");
     } else if (block.lastCommit) throw new Error('first block has no previous commit');
     const res = this._execute(block, this.state, allowPruned === true);
     if (res.state.root() !== block.stateRoot) throw new Error(this._rootMismatch(block.height));
@@ -1253,11 +1387,25 @@ class Chain {
     // is turned away for the price of a few signature checks, before any of its (up to
     // thousands of) transactions are run. A finalized block whose transaction signatures
     // were removed (old blocks, see storage/blockstore) is accepted on the strength of that
-    // commit: the validators signed this exact block after checking every signature.
+    // commit: the validators signed this exact block after checking every signature. The same
+    // goes for the proofs of private payments, which an old block keeps only the hashes of.
     if (!block || !Array.isArray(block.txs)) throw new Error('bad tx list');
     this.verifyCommit(block);
-    const pruned = block.txs.some((t) => t && t.sig === undefined);
+    const pruned = block.txs.some((t) => t && (t.sig === undefined || SH.proofRemoved(t)));
     const res = this.validateProposal(block, { checkClock: false, ...opts, allowPruned: pruned });
+    // What the block's hash doesn't cover is kept in its plain form only: the commit as the
+    // valid precommits and nothing else, no stray fields on the block, none on a transaction.
+    // Whoever passed the block on could have added any of that, and this node would store it
+    // and pass it on in turn.
+    block.commit = cleanCommit(this.state.valSet(), this.chainId, block.height, block.hash, block.commit);
+    for (const k of ['id', '_txn', 'txIds']) delete block[k];
+    if (!block.txs.every(txFieldsOk))
+      block.txs = block.txs.map((t) => {
+        if (txFieldsOk(t)) return t;
+        const plain = {};
+        for (const k of Object.keys(t)) if (TX_FIELDS.has(k)) plain[k] = t[k];
+        return plain;
+      });
     if (res.state.valHash() !== this.state.valHash())
       block.vals = res.state.validators().map(([a, st]) => [a, st, res.state.pubkeys.get(a)]);
     else delete block.vals;
@@ -1316,6 +1464,7 @@ class Chain {
     const h = this.height + 1;
     const counts = new Map();
     let shielded = 0;
+    let units = 0;
     // In the order they were accepted: each was checked against all the ones before it (a
     // payment received from another pending transaction included), and a sender's are in
     // nonce order. No sort needed; deleting the entry being visited is safe in a Map loop.
@@ -1323,23 +1472,28 @@ class Chain {
       try {
         applyTx(s, tx, h, this.chainId, this.params);
         counts.set(tx.from, (counts.get(tx.from) || 0) + 1);
-        if (tx.type === 'shielded') shielded++;
+        if (tx.type === 'shielded') {
+          shielded++;
+          units += shieldedUnits(tx);
+        }
       } catch (_) {
         this.mempool.delete(tx.id);
       }
     }
-    this._pend = { state: s, height: h, counts, shielded };
+    // (shielded: the private payments among them; units: the room they would take in blocks)
+    this._pend = { state: s, height: h, counts, shielded, units };
     this._releaseEarly();
   }
 
   submitTx(tx) {
     if (!tx || typeof tx.id !== 'string') throw new Error('bad transaction');
+    if (!txFieldsOk(tx)) throw new Error(NO_EXTRAS); // (whatever the network's rules: see TX_FIELDS)
     if (this.mempool.has(tx.id)) return tx.id;
     if (this.mempool.size >= this.maxMempool) throw new Error('mempool full, try again shortly');
     const p = this._pending();
     if ((p.counts.get(tx.from) || 0) >= PARAMS.MAX_PENDING_PER_SENDER)
       throw new Error('too many pending transactions from this sender');
-    if (tx.type === 'shielded' && p.shielded >= this.maxShieldedPending)
+    if (tx.type === 'shielded' && p.units + shieldedUnits(tx) > this.maxShieldedPendingUnits)
       throw new Error('too many private payments are waiting already, try again in a few blocks');
     try {
       applyTx(p.state, tx, p.height, this.chainId, this.params);
@@ -1358,7 +1512,10 @@ class Chain {
       throw e;
     }
     p.counts.set(tx.from, (p.counts.get(tx.from) || 0) + 1);
-    if (tx.type === 'shielded') p.shielded++;
+    if (tx.type === 'shielded') {
+      p.shielded++;
+      p.units += shieldedUnits(tx);
+    }
     this.mempool.set(tx.id, tx);
     if (this.onAccept) this.onAccept(tx); // e.g. announce it to peers
     this._releaseEarly(tx.from);
@@ -1471,6 +1628,9 @@ module.exports = {
   verifySig,
   markVerified,
   markTxVerified,
+  checkTxSig,
+  txFieldsOk,
+  cleanCommit,
   txSigInputs,
   txSigJob,
   txCanonical,

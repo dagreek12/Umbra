@@ -23,6 +23,12 @@
  *                private addresses and the encrypted notes of private payments
  *   snap         what a transaction's ID and encoding are remembered by (core/snap.js): a
  *                changed tx.data must never pass for the unchanged one
+ *   rotation     whose turn it is to propose (core/rotation.js) while validators join, leave
+ *                and change stake at random: the proposer is always a validator, the record
+ *                keeps its form and its bounds, and later rounds are the next turns
+ *   tip          a light wallet taking a node's newest block in one step (LightClient.skipTo):
+ *                the true answer, changed. If it accepts, what it trusts must be the chain's
+ *                block at that height
  *   records      a light wallet taking a node's answers about private payments: true
  *                answers, changed. It must never throw, and whatever it keeps must be true
  *                of the chain (its running hash one the chain had, its notes real ones)
@@ -230,10 +236,10 @@ function timed(target, fn, input, limit = SLOW_MS) {
   nonce.clear();
   const encoded = samples.map((t) => encodeTx(t)).filter(Boolean);
   /*
-   * Private payments (core/shielded.js): four real ones, each with a valid proof. One is
-   * in a block (a replay), one spends its note, two are fresh deposits (one of them with
-   * four places for notes). They are mutated less often than the rest: one that still has
-   * the right shape costs a proof check.
+   * Private payments (core/shielded.js): seven real ones, each with a valid proof, in every
+   * shape. Two are in blocks (replays), two spend their notes (one in the one-note shape),
+   * three are fresh deposits (with two places, with four, and with none). They are mutated
+   * less often than the rest: one that still has the right shape costs a proof check.
    */
   const SH = require('../src/core/shielded');
   const Z = require('../src/zk/transfer');
@@ -247,8 +253,13 @@ function timed(target, fn, input, limit = SLOW_MS) {
     const st = ch.state;
     const ref = SH.ringsFor(note ? note.i : Math.max(0, st.zk.sealed - 1), st.zk.sealed)[0] || [0, 0];
     const fee = SH.minFee(nIn);
+    const sg = signer || newKeypair({ sig: 'ml-dsa-44' });
+    const txNonce = ch.nextNonce(sg.address);
+    // (a payment that spends no note numbers its notes from its sender and transaction number)
+    const anchor = nIn === 0 ? SH.anchorOf(g.chainId, sg.address, txNonce) : undefined;
     const plan = Z.planTransfer({
       nIn,
+      anchor,
       inputs: note
         ? [{ sk: zkKeys.sk, value: note.value, rho: note.rho, r: note.r, index: note.i - ref[0] * SH.STEP }]
         : [],
@@ -262,8 +273,7 @@ function timed(target, fn, input, limit = SLOW_MS) {
         SW.sealNote(zkKeys.kem.publicKey, n.cm, { value: n.value, r: n.r }).toString('base64'),
       ),
     };
-    const sg = signer || newKeypair({ sig: 'ml-dsa-44' });
-    const fields = { type: 'shielded', fee, nonce: ch.nextNonce(sg.address), timestamp: (ts += 1), data };
+    const fields = { type: 'shielded', fee, nonce: txNonce, timestamp: (ts += 1), data };
     if (amount) fields.amount = amount;
     const ring = SH.ringOf(st, ref[0], ref[1]);
     data.proof = Z.proveTransfer(SH.stmt(nIn), {
@@ -272,6 +282,7 @@ function timed(target, fn, input, limit = SLOW_MS) {
       rings: Array.from({ length: nIn }, () => ring),
       pin: amount,
       pout: fee,
+      anchor,
       message: SH.bindingOf({ ...fields, from: sg.address }, g.chainId),
     }).proof.toString('base64');
     const tx = signTx(fields, sg, g.chainId, { withPubKey: !ch.knowsKey(sg.address) });
@@ -279,11 +290,17 @@ function timed(target, fn, input, limit = SLOW_MS) {
   };
   const dep = private_({ signer: ks[0], value: 50 * DECIMALS, amount: 50 * DECIMALS + SH.MIN_FEE });
   blocks.push(step([dep.tx]));
+  // coins moved in without spending a note (the shortest proof), in a block as well
+  const dep0 = private_({ signer: ks[0], value: 20 * DECIMALS, amount: 20 * DECIMALS + SH.minFee(0), nIn: 0 });
+  blocks.push(step([dep0.tx]));
   const spend = private_({ note: dep.note, value: dep.note.value - SH.MIN_FEE });
+  // its note spent by a payment with one place
+  const spend1 = private_({ note: dep0.note, value: dep0.note.value - SH.minFee(1), nIn: 1 });
   const dep2 = private_({ signer: ks[0], value: 7 * DECIMALS, amount: 7 * DECIMALS + SH.MIN_FEE });
-  // and one with four places (a longer proof, a higher fee)
+  // one with four places (a longer proof, a higher fee), and a fresh one with none
   const dep4 = private_({ signer: ks[0], value: 9 * DECIMALS, amount: 9 * DECIMALS + SH.minFee(4), nIn: 4 });
-  const privateSamples = [dep, spend, dep2, dep4];
+  const dep0b = private_({ signer: ks[0], value: 3 * DECIMALS, amount: 3 * DECIMALS + SH.minFee(0), nIn: 0 });
+  const privateSamples = [dep, spend, dep2, dep4, dep0, spend1, dep0b];
   const privateEncoded = privateSamples.map((p) => encodeTx(p.tx)).filter(Boolean);
   const sampleNote = SW.sealNote(zkKeys.kem.publicKey, bytes(32), { value: 5, r: bytes(32), memo: 'fuzz' });
   const sampleAddress = SW.encodeAddress(zkKeys.owner, zkKeys.kem.publicKey);
@@ -300,7 +317,128 @@ function timed(target, fn, input, limit = SLOW_MS) {
     7,
   ];
 
+  // the proposer rotation (core/rotation.js) over a validator set that keeps changing
+  const ROT = require('../src/core/rotation');
+  const rotAddr = (i) => 'umb1' + String(i).padStart(40, '0');
+  let rotSet = new Map([[0, 5e11]]);
+  let rotRec = null;
+  let rotStill = 0; // turns since the set last changed
+  let rotCalm = 0; // turns still to go without a change
+  let rotCount = new Map();
+  /** `k` turns from a record, written out plainly: in range, centred, then k times add stake, pick, pay. */
+  const rotReference = (rec, k) => {
+    const v = rec.vals.map(([a, st, p]) => ({ a, st: BigInt(st), p: BigInt(p) }));
+    const n = BigInt(v.length);
+    const total = v.reduce((t, x) => t + x.st, 0n);
+    const max = v.reduce((m, x) => (x.p > m ? x.p : m), v[0].p);
+    const min = v.reduce((m, x) => (x.p < m ? x.p : m), v[0].p);
+    if (max - min > 2n * total) {
+      const ratio = (max - min + 2n * total - 1n) / (2n * total);
+      for (const x of v) x.p = x.p / ratio;
+    }
+    const sum = v.reduce((t, x) => t + x.p, 0n);
+    const avg = (sum - (((sum % n) + n) % n)) / n; // rounded down
+    for (const x of v) x.p -= avg;
+    let who = null;
+    for (let i = 0; i < k; i++) {
+      for (const x of v) x.p += x.st;
+      who = v.reduce((b, x) => (x.p > b.p || (x.p === b.p && x.a < b.a) ? x : b));
+      who.p -= total;
+    }
+    return who.a;
+  };
+
   const targets = {
+    rotation() {
+      // bursts of change (someone joins, leaves, or changes stake by a little or a lot), with
+      // calm stretches in between
+      let changed = false;
+      if (rotCalm > 0) rotCalm--;
+      else {
+        const r = rnd();
+        if (r < 0.35 && rotSet.size < 40) rotSet.set(ri(64), pick([1e11, 3e11, 1e12, 4e13, 2e14]) + ri(1e9));
+        else if (r < 0.6 && rotSet.size > 1) rotSet.delete(pick([...rotSet.keys()]));
+        else if (r < 0.95) {
+          const k = pick([...rotSet.keys()]);
+          rotSet.set(k, Math.max(1e11, Math.round(rotSet.get(k) * pick([0.5, 0.999, 1.001, 2, 10]))));
+        } else {
+          rotSet = new Map([[ri(64), 1e11 + ri(1e12)]]);
+          if (rnd() < 0.5) rotRec = null;
+        }
+        changed = true;
+        if (rnd() < 0.3) rotCalm = pick([1, 5, 50, 700, 2500]);
+      }
+      const vals = [...rotSet].map(([i, st]) => [rotAddr(i), st]).sort((a, b) => (a[0] < b[0] ? -1 : 1));
+      if (vals.reduce((t, v) => t + v[1], 0) > 1e15) {
+        // more than the whole supply staked: start over
+        rotSet = new Map([[0, 5e11]]);
+        rotRec = null;
+        rotStill = rotCalm = 0;
+        rotCount = new Map();
+        return;
+      }
+      const before = rotRec;
+      let rec;
+      try {
+        rec = ROT.advance(rotRec, vals);
+      } catch (e) {
+        fail('rotation', 'advance threw: ' + e.message, { rotRec, vals });
+      }
+      if (!ROT.wellFormed(rec)) fail('rotation', 'the record lost its form', rec);
+      if (JSON.stringify(rec.vals.map((v) => [v[0], v[1]])) !== JSON.stringify(vals))
+        fail('rotation', "the record's validators are not the set's", { rec, vals });
+      if (!vals.some((v) => v[0] === rec.who)) fail('rotation', 'the proposer is not a validator', rec);
+      const ps = rec.vals.map((v) => BigInt(v[2]));
+      const total = BigInt(vals.reduce((t, v) => t + v[1], 0));
+      const sum = ps.reduce((a, b) => a + b, 0n);
+      if (sum < 0n || sum >= BigInt(ps.length)) fail('rotation', 'priorities are not centred', rec);
+      const span = ps.reduce((a, b) => (a > b ? a : b)) - ps.reduce((a, b) => (a < b ? a : b));
+      if (span > 4n * total) fail('rotation', 'priorities drifted apart', rec);
+      // later rounds against a second, plainer implementation of the same turns, and asking
+      // for them changes nothing. (Round 1 is always the next block's proposer when the set
+      // stays as it is; further rounds are too unless priorities had to be pulled back in.)
+      const text = JSON.stringify(rec);
+      const far = 1 + ri(6);
+      for (let k = 1; k <= far; k++)
+        if (ROT.proposerAt(rec, k) !== rotReference(rec, k))
+          fail('rotation', `round ${k} differs from the reference`, { rec, vals });
+      if (ROT.advance(rec, vals).who !== ROT.proposerAt(rec, 1))
+        fail('rotation', 'round 1 is not the turn that follows', { rec, vals });
+      if (JSON.stringify(rec) !== text) fail('rotation', 'reading a later round changed the record', rec);
+      if (ROT.advance(before, vals).who !== rec.who) fail('rotation', 'the same input gave another proposer', rec);
+      // once the set has stayed as it is for a while, turns follow stake: nobody is more than
+      // a few turns from their exact share, however long it goes on
+      if (changed) {
+        rotStill = 0;
+        rotCount = new Map();
+      } else if (++rotStill > 50) {
+        rotCount.set(rec.who, (rotCount.get(rec.who) || 0) + 1);
+        const turnsCounted = rotStill - 50;
+        for (const [a, st] of vals) {
+          const share = (turnsCounted * st) / Number(total);
+          if (Math.abs((rotCount.get(a) || 0) - share) > 4.5)
+            fail('rotation', 'a validator is far from its share of turns', {
+              a,
+              got: rotCount.get(a) || 0,
+              share,
+              turnsCounted,
+              rec,
+            });
+        }
+      }
+      // a record changed at random is refused or still usable, never a crash
+      const bad = mutateValue(JSON.parse(text));
+      if (ROT.wellFormed(bad)) {
+        try {
+          ROT.proposerAt(bad, ri(4));
+          ROT.advance(bad, vals);
+        } catch (e) {
+          fail('rotation', 'a well-formed record made the rotation throw: ' + e.message, bad);
+        }
+      }
+      rotRec = rec;
+      tally('rotation', 'ok');
+    },
     snap() {
       // A value is the same as its own snapshot; and nothing whose JSON differs is ever taken
       // for the value a snapshot was made from (the memos would then answer for another
@@ -422,6 +560,7 @@ function timed(target, fn, input, limit = SLOW_MS) {
       const sock = new EventEmitter();
       Object.assign(sock, { remoteAddress: '127.0.0.1', write: () => true, destroy: () => {}, setNoDelay: () => {} });
       const peer = new Peer(node, sock, rnd() < 0.5);
+      sock.emit('connect'); // (a link this side opened says hello once connected)
       clearTimeout(peer.timer);
       const chunks = [];
       for (let i = 0, k = 1 + ri(6); i < k; i++) {
@@ -573,9 +712,15 @@ function timed(target, fn, input, limit = SLOW_MS) {
   await eng.init();
   eng.setup('fuzzing passphrase!');
   for (let i = 0; i < 3; i++) eng.tryProduce();
-  // a few private payments, so the node has records to send light wallets
+  // a few private payments, so the node has records to send light wallets: coins moved in
+  // (records with an anchor and no nullifier), then a payment one note covers and one that
+  // takes several
   for (const amount of [5, 3, 2]) {
     await eng.shield({ amount });
+    eng.tryProduce();
+  }
+  for (const amount of [1, 7.5]) {
+    await eng.sendShielded({ to: eng.shieldedOverview().address, amount });
     eng.tryProduce();
   }
   eng.p2p = { peers: new Map(), gossip: () => {}, peerList: () => [], stop: () => {} }; // a devnet node has no links; requests may look at them
@@ -593,6 +738,7 @@ function timed(target, fn, input, limit = SLOW_MS) {
       'status',
       'getnotes',
       'getnoteenc',
+      'gettip',
       'nonsense',
     ]);
     const d = mutateValue(
@@ -622,6 +768,38 @@ function timed(target, fn, input, limit = SLOW_MS) {
       tally('messages', 'refused', e);
     }
   };
+
+  /*
+   * tip: a light wallet that was away, taking a node's newest block in one step
+   * (LightClient.skipTo). The answer starts out true and is then changed. Whatever arrives,
+   * the wallet must not throw anything but an ordinary error, and if it accepts, what it
+   * trusts afterwards must be the chain's real block at that height.
+   */
+  {
+    const { LightClient } = require('../src/light/client');
+    const { valHashOf } = require('../src/core/chain');
+    const trueTip = JSON.stringify(eng._tipItem());
+    const tipBlock = eng.chain.tip;
+    targets.tip = () => {
+      const item = rnd() < 0.05 ? JSON.parse(trueTip) : mutateValue(JSON.parse(trueTip));
+      const lc = new LightClient(eng.chain.genesis);
+      try {
+        timed('tip', () => lc.skipTo(item), item, 5000);
+      } catch (e) {
+        if (lc.height !== 0) fail('tip', 'a refused block changed what the wallet trusts', item);
+        return tally('tip', 'refused', e);
+      }
+      const t = lc.trusted;
+      if (
+        t.height !== tipBlock.height ||
+        t.hash !== tipBlock.hash ||
+        t.stateRoot !== tipBlock.stateRoot ||
+        valHashOf(t.valList) !== tipBlock.valHash
+      )
+        fail('tip', 'the wallet trusts something that is not the chain', item);
+      tally('tip', 'ok');
+    };
+  }
 
   /*
    * records: a light wallet (light/shielded.js) taking a node's answers about private

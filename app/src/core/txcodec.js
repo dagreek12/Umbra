@@ -17,10 +17,22 @@
  *                                                         only accepted when reading stored or synced
  *                                                         blocks, never on the relay;
  *                                                         32 = batch outputs, binary: data is exactly
- *                                                         {outputs: [[address, amount], ...]})
+ *                                                         {outputs: [[address, amount], ...]};
+ *                                                         64 = a private payment's data, binary)
  *   20B from             [20B to]               f64 amount   f64 fee   f64 nonce   f64 timestamp
- *   [u16 len + pubKey]   [u32 len + data JSON | u16 n + n x (20B address + f64 amount)]   [u16 len + signature]
+ *   [u16 len + pubKey]   [u32 len + data JSON | u16 n + n x (20B address + f64 amount) | private data]
+ *   [u16 len + signature]
  * chainId is not sent: a link only ever carries one chain.
+ *
+ * A private payment's data (core/shielded.js) is nearly all proof: 143 to 448 KB, which JSON
+ * can only carry as base64, a third longer. Its binary form holds the bytes themselves:
+ *   u8  marks (1 = `out` present, 2 = the proof was removed from an old block and its
+ *              SHA3-256 `ph` stands in its place; like a missing signature, only accepted
+ *              when reading stored or synced blocks)
+ *   u8 n + n x 32B nullifiers     u8 n + n x 32B commitments     u8 n + n x (u32 ring, u16 notes used)
+ *   [f64 out]     u8 n + n x (u16 len + encrypted note)     u32 len + proof  |  32B ph
+ * The codec doesn't judge the payment (how many of each, what sizes: the chain does that); it
+ * takes any data of this shape that it can give back exactly, and anything else goes as JSON.
  */
 const { snapshot, unchanged } = require('./snap');
 
@@ -60,7 +72,61 @@ const KNOWN = new Set([
 ]);
 const ADDR = /^umb1[0-9a-f]{40}$/;
 
+const HEX64 = /^[0-9a-f]{64}$/;
+
 const num = (x) => typeof x === 'number' && Number.isFinite(x);
+/** The bytes of exactly-standard base64 text, or null. */
+const b64 = (s) => {
+  if (typeof s !== 'string') return null;
+  const b = Buffer.from(s, 'base64');
+  return s.length === 4 * Math.ceil(b.length / 3) && b.toString('base64') === s ? b : null;
+};
+const hexList = (a) => Array.isArray(a) && a.length <= 255 && a.every((x) => typeof x === 'string' && HEX64.test(x));
+const PRIVATE_KEYS = new Set(['cm', 'enc', 'nf', 'out', 'proof', 'ph', 'rings']);
+/** A private payment's data in exactly the shape that has a binary form, as the pieces to write, or null. */
+function privateData(tx) {
+  const d = tx.data;
+  if (tx.type !== 'shielded' || !d || typeof d !== 'object' || Array.isArray(d)) return null;
+  for (const k of Object.keys(d)) if (!PRIVATE_KEYS.has(k) || d[k] === undefined) return null;
+  if (!hexList(d.nf) || !hexList(d.cm)) return null;
+  if (!Array.isArray(d.rings) || d.rings.length > 255) return null;
+  for (const r of d.rings)
+    if (
+      !Array.isArray(r) ||
+      r.length !== 2 ||
+      !Number.isInteger(r[0]) ||
+      r[0] < 0 ||
+      r[0] > 0xffffffff ||
+      !Number.isInteger(r[1]) ||
+      r[1] < 0 ||
+      r[1] > 0xffff ||
+      Object.is(r[0], -0) ||
+      Object.is(r[1], -0)
+    )
+      return null;
+  const hasOut = d.out !== undefined;
+  if (hasOut && (!num(d.out) || Object.is(d.out, -0))) return null;
+  if (!Array.isArray(d.enc) || d.enc.length > 255) return null;
+  const enc = [];
+  let size = 4 + 32 * (d.nf.length + d.cm.length) + 6 * d.rings.length + (hasOut ? 8 : 0) + 1;
+  for (const e of d.enc) {
+    const b = b64(e);
+    if (!b || b.length > 0xffff) return null;
+    enc.push(b);
+    size += 2 + b.length;
+  }
+  let proof = null;
+  if (d.proof !== undefined) {
+    if (d.ph !== undefined) return null;
+    proof = b64(d.proof);
+    if (!proof) return null;
+    size += 4 + proof.length;
+  } else {
+    if (typeof d.ph !== 'string' || !HEX64.test(d.ph)) return null;
+    size += 32;
+  }
+  return { d, hasOut, enc, proof, size };
+}
 /** A batch payment's data in exactly the shape that has a binary form (28 bytes per recipient instead of ~60 as JSON). */
 function batchOutputs(tx) {
   const d = tx.data;
@@ -120,16 +186,29 @@ function encodedHit(tx, c) {
     return false;
   return keyCount(tx) === c.n;
 }
-/** b: the encoding; sl: its signature's length (the signature is the last field). */
-function remember(tx, b, sl) {
+/**
+ * b: the encoding; sl: its signature's length (the signature is the last field); pl: the
+ * length of a private payment's proof, which sits just before the signature's length (0: none).
+ */
+function remember(tx, b, sl, pl = 0) {
   const { sig, from, to, type, v, pubKey, amount, fee, nonce, timestamp } = tx;
   const ds = tx.data === undefined ? undefined : snapshot(tx.data); // (core/snap.js)
-  ENC.set(tx, { sig, from, to, type, v, pubKey, amount, fee, nonce, timestamp, ds, n: keyCount(tx), b, sl });
+  ENC.set(tx, { sig, from, to, type, v, pubKey, amount, fee, nonce, timestamp, ds, n: keyCount(tx), b, sl, pl });
 }
 /** The signature's bytes, if this transaction's encoding is remembered and still matches it; else null. */
 function sigBytesOf(tx) {
   const c = tx && typeof tx === 'object' ? ENC.get(tx) : undefined;
   return c && encodedHit(tx, c) ? c.b.subarray(c.b.length - c.sl) : null;
+}
+/**
+ * The bytes of a private payment's proof, if this transaction's encoding is remembered and
+ * still matches it (then its proof text is the base64 of exactly these bytes); else null.
+ */
+function proofBytesOf(tx) {
+  const c = tx && typeof tx === 'object' ? ENC.get(tx) : undefined;
+  if (!c || !c.pl || !encodedHit(tx, c)) return null;
+  const end = c.b.length - c.sl - 2;
+  return c.b.subarray(end - c.pl, end);
 }
 /** Drop the remembered encodings of transactions that are done with (written to a block). */
 function forgetEncoded(txs) {
@@ -141,14 +220,15 @@ function encodeTx(tx, opts) {
   if (tx && typeof tx === 'object' && typeof tx.sig === 'string') {
     const c = ENC.get(tx);
     if (c && encodedHit(tx, c)) return c.b;
-    const b = encodeTxFresh(tx, opts);
-    if (b) remember(tx, b, Buffer.byteLength(tx.sig, 'base64')); // canonical base64 (encodeTxFresh checked)
+    const out = { pl: 0 };
+    const b = encodeTxFresh(tx, opts, out);
+    if (b) remember(tx, b, Buffer.byteLength(tx.sig, 'base64'), out.pl); // canonical base64 (encodeTxFresh checked)
     return b;
   }
   return encodeTxFresh(tx, opts);
 }
 
-function encodeTxFresh(tx, { allowNoSig = false } = {}) {
+function encodeTxFresh(tx, { allowNoSig = false } = {}, out = null) {
   const noSig = tx && tx.sig === undefined && allowNoSig;
   if (!tx || tx.v !== 2 || !(tx.type in CODE) || !ADDR.test(tx.from) || (!noSig && typeof tx.sig !== 'string'))
     return null;
@@ -165,7 +245,8 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}) {
     if (pub.toString('base64') !== tx.pubKey) return null;
   }
   const outs = batchOutputs(tx);
-  const data = tx.data === undefined || outs ? null : Buffer.from(JSON.stringify(tx.data), 'utf8');
+  const priv = outs ? null : privateData(tx);
+  const data = tx.data === undefined || outs || priv ? null : Buffer.from(JSON.stringify(tx.data), 'utf8');
   if (data && JSON.stringify(JSON.parse(data.toString('utf8'))) !== data.toString('utf8')) return null;
   const hasAmount = tx.amount !== undefined;
   const flags =
@@ -174,7 +255,8 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}) {
     (data ? 4 : 0) |
     (hasAmount ? 8 : 0) |
     (sig ? 0 : 16) |
-    (outs ? 32 : 0);
+    (outs ? 32 : 0) |
+    (priv ? 64 : 0);
   const size =
     3 +
     20 +
@@ -183,6 +265,7 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}) {
     (pub ? 2 + pub.length : 0) +
     (data ? 4 + data.length : 0) +
     (outs ? 2 + 28 * outs.length : 0) +
+    (priv ? priv.size : 0) +
     (sig ? 2 + sig.length : 0);
   const b = Buffer.allocUnsafe(size);
   let o = 0;
@@ -225,6 +308,44 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}) {
       o += 8;
     }
   }
+  if (priv) {
+    const d = priv.d;
+    b[o++] = (priv.hasOut ? 1 : 0) | (priv.proof ? 0 : 2);
+    for (const list of [d.nf, d.cm]) {
+      b[o++] = list.length;
+      for (const x of list) {
+        b.write(x, o, 'hex');
+        o += 32;
+      }
+    }
+    b[o++] = d.rings.length;
+    for (const [k, n] of d.rings) {
+      b.writeUInt32BE(k, o);
+      b.writeUInt16BE(n, o + 4);
+      o += 6;
+    }
+    if (priv.hasOut) {
+      b.writeDoubleBE(d.out, o);
+      o += 8;
+    }
+    b[o++] = priv.enc.length;
+    for (const e of priv.enc) {
+      b.writeUInt16BE(e.length, o);
+      o += 2;
+      e.copy(b, o);
+      o += e.length;
+    }
+    if (priv.proof) {
+      b.writeUInt32BE(priv.proof.length, o);
+      o += 4;
+      b.set(priv.proof, o);
+      o += priv.proof.length;
+      if (out) out.pl = priv.proof.length;
+    } else {
+      b.write(d.ph, o, 'hex');
+      o += 32;
+    }
+  }
   if (sig) {
     b.writeUInt16BE(sig.length, o);
     o += 2;
@@ -256,8 +377,11 @@ function decodeTx(b, chainId, { allowNoSig = false, remember: keep = false } = {
   const v = b[o++];
   const code = b[o++];
   const flags = b[o++];
-  if (v !== 2 || code >= TYPES.length || flags > 63 || (flags & 16 && !allowNoSig) || (flags & 4 && flags & 32))
+  // (at most one kind of data: JSON, batch outputs or a private payment's)
+  const kinds = (flags & 4 ? 1 : 0) + (flags & 32 ? 1 : 0) + (flags & 64 ? 1 : 0);
+  if (v !== 2 || code >= TYPES.length || flags > 127 || (flags & 16 && !allowNoSig) || kinds > 1)
     throw new Error('bad transaction encoding');
+  if (flags & 64 && TYPES[code] !== 'shielded') throw new Error('bad transaction encoding');
   need(20);
   const from = 'umb1' + b.toString('hex', o, o + 20);
   o += 20;
@@ -306,6 +430,70 @@ function decodeTx(b, chainId, { allowNoSig = false, remember: keep = false } = {
     }
     data = { outputs };
   }
+  let proofLen = 0;
+  if (flags & 64) {
+    need(1);
+    const marks = b[o++];
+    // a removed proof is like a removed signature: only in stored or synced blocks
+    if (marks > 3 || (marks & 2 && !allowNoSig)) throw new Error('bad transaction encoding');
+    const hexes = () => {
+      need(1);
+      const n = b[o++];
+      need(32 * n);
+      const list = new Array(n);
+      for (let i = 0; i < n; i++) {
+        list[i] = b.toString('hex', o, o + 32);
+        o += 32;
+      }
+      return list;
+    };
+    const nf = hexes();
+    const cm = hexes();
+    need(1);
+    const nr = b[o++];
+    need(6 * nr);
+    const rings = new Array(nr);
+    for (let i = 0; i < nr; i++) {
+      rings[i] = [b.readUInt32BE(o), b.readUInt16BE(o + 4)];
+      o += 6;
+    }
+    let out;
+    if (marks & 1) {
+      need(8);
+      out = b.readDoubleBE(o);
+      o += 8;
+      // (the encoder writes neither, so bytes holding one are nobody's encoding)
+      if (!Number.isFinite(out) || Object.is(out, -0)) throw new Error('bad transaction encoding');
+    }
+    need(1);
+    const ne = b[o++];
+    const enc = new Array(ne);
+    for (let i = 0; i < ne; i++) {
+      need(2);
+      const n = b.readUInt16BE(o);
+      o += 2;
+      need(n);
+      enc[i] = b.toString('base64', o, o + n);
+      o += n;
+    }
+    /** @type {Record<string, any>} */
+    const d = { cm, enc, nf };
+    data = d;
+    if (marks & 1) data.out = out;
+    if (marks & 2) {
+      need(32);
+      data.ph = b.toString('hex', o, o + 32);
+      o += 32;
+    } else {
+      need(4);
+      proofLen = b.readUInt32BE(o);
+      o += 4;
+      need(proofLen);
+      data.proof = b.toString('base64', o, o + proofLen);
+      o += proofLen;
+    }
+    data.rings = rings;
+  }
   let sig;
   let sigAt = b.length;
   if (!(flags & 16)) {
@@ -339,7 +527,7 @@ function decodeTx(b, chainId, { allowNoSig = false, remember: keep = false } = {
     (!(flags & 32) ||
       (tx.type === 'multi_transfer' && data.outputs.every((x) => Number.isFinite(x[1]) && !Object.is(x[1], -0))))
   )
-    remember(tx, keep === 'view' ? b : Buffer.from(b), b.length - sigAt);
+    remember(tx, keep === 'view' ? b : Buffer.from(b), b.length - sigAt, proofLen);
   return tx;
 }
 
@@ -375,4 +563,4 @@ function decodeBatch(b, max = 20_000) {
   return out;
 }
 
-module.exports = { encodeTx, decodeTx, encodeBatch, decodeBatch, forgetEncoded, sigBytesOf };
+module.exports = { encodeTx, decodeTx, encodeBatch, decodeBatch, forgetEncoded, sigBytesOf, proofBytesOf };

@@ -30,6 +30,8 @@ const {
   blockHash,
   txRootOf,
   markTxVerified,
+  checkTxSig,
+  txFieldsOk,
   txSigJob,
   TX_VERSION,
   verifySig,
@@ -48,6 +50,7 @@ const { ispView } = require('../network/isp-view');
 const { Tendermint, proposalBytes } = require('../consensus/tendermint');
 const { P2PNode } = require('../p2p/node');
 const { VpnController } = require('../vpn/controller');
+const { keepLinksOutside, showsSender } = require('../vpn/outside');
 const { VpnServer } = require('../vpn/server');
 const { startApi } = require('../api/server');
 const { startMetrics } = require('../api/metrics');
@@ -56,8 +59,9 @@ const BLOCK_MS = 4000;
 const { TXPOS, BLOCK_TX_VIEW, sigBytes, sigAlgOf } = require('./explorer');
 const SNAPSHOT_EVERY = 200;
 // a devnet made by an older version is replaced (4: private payments on from block 0; 5: their
-// rules changed: payments of three sizes, and the records light wallets read)
-const DEVNET_VERSION = 5;
+// rules changed: payments of three sizes, and the records light wallets read; 6: a private
+// payment's ID covers its proof by hash, and proposers take turns by stake)
+const DEVNET_VERSION = 6;
 // --cover levels: decoy visits (core/cover-traffic), contacts per mesh tick, chaff gap on disguised links
 const COVER_LEVELS = {
   off: { boost: 1, chaffMs: 400 },
@@ -142,6 +146,8 @@ class UmbraEngine extends EventEmitter {
     this.faucet = null;
     this.validators = [];
     this.events = [];
+    this.ownPublic = new Set(); // this wallet's own recent transactions that show its address (see _ownTx)
+    this.ownSent = new Map(); // this wallet's own transactions still waiting for a block: id -> { at, n } (see _offerAgain)
     this.running = false;
     this.lastSyncAsk = 0;
     if (this.mode === 'network') {
@@ -322,7 +328,9 @@ class UmbraEngine extends EventEmitter {
             ? 'Devnet reset: this version adds private payments, which a test network has from its first block, so a fresh devnet was created around your wallet'
             : was === 4
               ? 'Devnet reset: the rules for private payments changed in this version (a payment can spend up to eight notes, and light wallets can use them), so a fresh devnet was created around your wallet'
-              : 'Devnet reset: this version uses a new block format, so a fresh devnet was created around your wallet',
+              : was === 5
+                ? 'Devnet reset: in this version validators take turns proposing blocks by stake, and old proofs of private payments can be removed from storage. A test network has both from its first block, so a fresh devnet was created around your wallet'
+                : 'Devnet reset: this version uses a new block format, so a fresh devnet was created around your wallet',
         );
       }
       this.devnetRecord = dv;
@@ -359,7 +367,9 @@ class UmbraEngine extends EventEmitter {
       seg: SH.SEG,
       ringBits: SH.RING_BITS,
       threads: n.zkThreads ?? this.opts.zkThreads,
-      waiting: this.chain.maxShieldedPending, // as many as this node holds for the next blocks
+      // arriving proofs that may wait for a worker: three blocks' worth of two-note payments, at
+      // least 64 (smaller ones are checked in a quarter of the time, so they wait no longer)
+      waiting: Math.max(64, 3 * this.chain.maxShieldedPerBlock),
     });
     const noSignal = n.noSignal ?? this.opts.noSignal;
     const signal = n.signal ?? this.opts.signal; // experimental upgrades this validator does vote for
@@ -456,14 +466,15 @@ class UmbraEngine extends EventEmitter {
       txId,
       find: (id) => this._findTx(id) || null,
       have: (id) => !!this._findTx(id),
-      receive: (tx, peer) => {
-        this._remember([tx]);
-        this._admit(tx, peer);
-      },
+      receive: (tx, peer) => this._intake(tx, peer),
       batchDone: () => this._fillWaiting(),
+      again: (id, peer) => this._lookAgain(id, peer),
     });
     this.p2p.on('txbatch', (peer, buf) => this.relay.onBatch(peer, buf));
-    this.chain.onAccept = (tx) => this.relay.announce(tx.id);
+    // (a payment of this node's own that shows its address is not announced on a link that
+    // runs through the VPN: see vpn/outside.js)
+    this.chain.onAccept = (tx) =>
+      this.relay.announce(tx.id, null, this.ownPublic.has(tx.id) ? (p) => this.outsideVpn.viaVpn(p) : null);
     this.consensus = new Tendermint({
       chain: this.chain,
       signer: this.wallet,
@@ -480,6 +491,8 @@ class UmbraEngine extends EventEmitter {
       this.emit('vpn', s);
       if (s.state === 'error') this._log('error', `VPN: ${s.error}`);
     });
+    // this node's links, and the payments that show its wallet's address, stay outside the VPN
+    this.outsideVpn = keepLinksOutside({ vpn: this.vpn, p2p: this.p2p, log: (k, t) => this._log(k, t) });
     if (n.vpnServer && n.vpnServer.enabled) {
       this.vpnServer = new VpnServer({
         dataDir: this.dir,
@@ -498,7 +511,11 @@ class UmbraEngine extends EventEmitter {
       vpnServer: this.vpnServer,
       tickMs: n.meshTickMs || 2500,
       receiptInfo: () => ({ chainId: this.chainId, epoch: epochOf(this.chain.height + 1, this.chain.params) }),
-      keepHosts: () => (n.seeds || []).map(hostOf).filter(Boolean),
+      // (after the peers themselves: the seeds, then the webhosts it may turn to next)
+      keepHosts: () =>
+        [...(n.seeds || []), ...[...this.chain.state.webhosts.values()].map((w) => w && w.endpoint)]
+          .map(hostOf)
+          .filter(Boolean),
     });
     try {
       for (const r of JSON.parse(fs.readFileSync(this.receiptsFile, 'utf8'))) this.receipts.set(r.sid, r); // as on disk: not dirty
@@ -563,7 +580,7 @@ class UmbraEngine extends EventEmitter {
   }
 
   start() {
-    // remove transaction signatures from old blocks, a little at a time (see storage/blockstore)
+    // remove transaction signatures and proofs from old blocks, a little at a time (see storage/blockstore)
     this.pruneTimer = setInterval(() => {
       try {
         if (this.chain.store.pruneStep && this.chain.store.pruneStep(this.chain.height)) this._prunedNote = true;
@@ -571,7 +588,7 @@ class UmbraEngine extends EventEmitter {
           this._prunedNote = false;
           this._log(
             'chain',
-            `Removed signatures from blocks below #${this.chain.store.prunedBelow()} (${(this.chain.store.stats.bytesFreed / 1e6).toFixed(1)} MB freed so far)`,
+            `Removed signatures and the proofs of private payments from blocks below #${this.chain.store.prunedBelow()} (${(this.chain.store.stats.bytesFreed / 1e6).toFixed(1)} MB freed so far)`,
           );
         }
       } catch (e) {
@@ -776,6 +793,7 @@ class UmbraEngine extends EventEmitter {
     }
     this.mesh.syncWebhosts();
     if (this.mode === 'network' && via === 'consensus') this.p2p.gossip('block', this._compactBlock(block));
+    this._offerAgain(block.height);
     const mine = block.proposer === this.wallet.address;
     if (block.txs.length || mine)
       this._log(
@@ -817,7 +835,7 @@ class UmbraEngine extends EventEmitter {
         /* invalid, known or early */
       }
     };
-    if (!tx || typeof tx.id !== 'string' || this.chain.mempool.has(tx.id)) return;
+    if (!tx || typeof tx.id !== 'string' || !txFieldsOk(tx) || this.chain.mempool.has(tx.id)) return;
     const submit = tx.type === 'shielded' ? () => this._admitShielded(tx, peer, add) : add;
     if (!this.verifyPool) return submit();
     if (!this.checking) this.checking = new Map();
@@ -841,12 +859,14 @@ class UmbraEngine extends EventEmitter {
       if (this.checkingKeys.size > 50_000) this.checkingKeys.delete(this.checkingKeys.keys().next().value);
     }
     this.verifyPool.check(job).then((r) => {
-      this.checking.delete(id);
+      if (this.checking.get(id) === tx) this.checking.delete(id); // (another copy may have taken its place)
       if (r && r.busy) {
         this.admitDropped = (this.admitDropped || 0) + 1;
         return;
       } // overloaded: the wallet resends
-      if (r && r.ok === false) return; // bad signature or key: drop without spending main-thread time
+      // bad signature or key: drop without spending main-thread time, and forget this copy,
+      // so that the real transaction (same ID) can still come in
+      if (r && r.ok === false) return void this._forget(tx);
       if (r && r.ok)
         markTxVerified(tx, id, job.own ? r.pubHex : job.key, tx.pubKey !== undefined ? tx.pubKey : undefined);
       submit(); // no answer (pool busy or gone): the chain checks it inline
@@ -865,35 +885,64 @@ class UmbraEngine extends EventEmitter {
     const host = peer && peer.remoteHost;
     if (!this.running || !ch.featureOn('shielded')) return;
     if (host && this.zkBanned && this.zkBanned.get(host) > Date.now()) return;
-    if (SH.proofKnown(ch.state, tx.id) !== null) return add(); // checked before: the chain knows the answer
-    // look at it again shortly, a few times at most (peers that already have it won't send it again)
-    const later = (ms, most, room = 256) => {
+    // Into the mempool; then it is the turn of the same sender's next payment, if one is waiting here.
+    const admit = () => {
+      add();
+      const go = this.zkTurns && this.zkTurns.get(tx.from) && this.zkTurns.get(tx.from).get(tx.nonce + 1);
+      if (go) setImmediate(go);
+    };
+    if (SH.proofKnown(ch.state, tx.id) !== null) return admit(); // checked before: the chain knows the answer
+    // Look at it again shortly, a few times at most (peers that already have it won't send it
+    // again). turn: it waits for an earlier payment of its sender, and is looked at as soon as
+    // that one has gone in.
+    const later = (ms, most, room = 256, turn = false) => {
       if (!this.zkLater) this.zkLater = new Map();
       const tries = (this.zkLater.get(tx.id) || 0) + 1;
       if (tries > most || this.zkLater.size > room) return void this.zkLater.delete(tx.id);
       this.zkLater.set(tx.id, tries);
-      const timer = setTimeout(() => this.running && this._admitShielded(tx, peer, add), ms * tries);
+      let done = false;
+      let timer = null;
+      const again = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (turn) this._zkTurn(tx, again, false);
+        if (this.running) this._admitShielded(tx, peer, add);
+      };
+      timer = setTimeout(again, ms * tries);
       timer.unref?.();
+      if (turn) this._zkTurn(tx, again, true);
     };
     const p = ch._pending();
     try {
       const next = p.state.nonce(tx.from) + 1;
       if (tx.nonce !== next) {
-        // The one before it from the same account may be with a worker right now: a wallet
-        // that moves coins in several times in a row sends the next payment before the last
-        // one's proof is checked here. Then this one's turn comes in a moment.
-        // (few are held for this: each is 200 to 600 KB)
-        if (tx.nonce > next && this.zkSenders && this.zkSenders.get(tx.from) > 0) later(200, 8, 64);
+        // An earlier one from the same account may be with a worker right now, or waiting
+        // for its own turn: a wallet that moves coins in several times in a row sends the
+        // next payment before the last one's proof is checked here. This one's turn comes
+        // when the one before it has gone in. (Counting only the ones with a worker lost
+        // payments: the third arrived while the second was waiting for the first.)
+        // Few are held for this, fewer of the large ones: 40 to 450 KB each. Its turn is
+        // announced (admit above), so the timer is only for a turn that never comes: one that
+        // has waited 10 s, and then 20 s more, is dropped.
+        const busy = (this.zkSenders && this.zkSenders.get(tx.from) > 0) || (this.zkTurns && this.zkTurns.has(tx.from));
+        if (tx.nonce > next && busy)
+          later(10_000, 2, Math.min(256, Math.floor((64 * SH.unitsOf(8)) / shieldedUnits(tx))), true);
         return;
       }
-      if (p.shielded >= ch.maxShieldedPending) return;
+      if (p.units + shieldedUnits(tx) > ch.maxShieldedPendingUnits) return;
+      try {
+        SH.checkShape(tx, tx.id); // wrong whatever the chain holds: this copy is no use to anyone
+      } catch (_) {
+        return void this._forget(tx);
+      }
       SH.precheck(p.state, tx, tx.id, (a) => p.state.bal(a) - p.state.locked(a, p.height));
     } catch (_) {
       return;
     }
-    if (!this.zkPool || !this.zkPool.usable) return add(); // no worker threads here: the chain checks it inline
+    if (!this.zkPool || !this.zkPool.usable) return admit(); // no worker threads here: the chain checks it inline
     const check = this._proofCheck(tx, false);
-    if (!check) return add(); // can't be checked against this chain as it is: the chain gives the exact reason
+    if (!check) return admit(); // can't be checked against this chain as it is: the chain gives the exact reason
     if (!this.zkSenders) this.zkSenders = new Map(); // account -> its payments whose proofs are being checked
     const from = tx.from;
     this.zkSenders.set(from, (this.zkSenders.get(from) || 0) + 1);
@@ -904,7 +953,8 @@ class UmbraEngine extends EventEmitter {
       if (!this.running) return;
       if (ok === null) return later(2500, 3); // the workers are busy
       if (this.zkLater) this.zkLater.delete(tx.id);
-      if (ok) return add();
+      if (ok) return admit();
+      this._forget(tx);
       if (!this.zkBanned) this.zkBanned = new Map();
       if (host) {
         this.zkBanned.set(host, Date.now() + 10 * 60_000);
@@ -916,6 +966,22 @@ class UmbraEngine extends EventEmitter {
       );
       if (peer && typeof peer.close === 'function') peer.close('sent a private payment with an invalid proof');
     });
+  }
+
+  /**
+   * Private payments that wait for an earlier one of their sender: sender -> (transaction
+   * number -> the call that looks at it now). on: add it; otherwise take it out again.
+   */
+  _zkTurn(tx, again, on) {
+    if (!this.zkTurns) this.zkTurns = new Map();
+    let m = this.zkTurns.get(tx.from);
+    if (on) {
+      if (!m) this.zkTurns.set(tx.from, (m = new Map()));
+      m.set(tx.nonce, again);
+    } else if (m && m.get(tx.nonce) === again) {
+      m.delete(tx.nonce);
+      if (!m.size) this.zkTurns.delete(tx.from);
+    }
   }
 
   /**
@@ -955,7 +1021,8 @@ class UmbraEngine extends EventEmitter {
     for (const t of block.txs) {
       if (!t || t.type !== 'shielded' || typeof t.id !== 'string') continue;
       units += shieldedUnits(t);
-      if (SH.proofKnown(ch.state, t.id) === null) todo.push(t);
+      // (a block that is final may come without its proofs: nothing to check then)
+      if (!SH.proofRemoved(t) && SH.proofKnown(ch.state, t.id) === null) todo.push(t);
     }
     if (!todo.length || units > ch.shieldedRoom) return null;
     try {
@@ -1025,6 +1092,42 @@ class UmbraEngine extends EventEmitter {
       (this.knownTx && this.knownTx.get(id))
     );
   }
+  /** A transaction a peer sent, on its own (not as part of a block): remembered, then checked. */
+  _intake(tx, peer) {
+    // a private payment without its proof belongs in a block that is final, nowhere else; and
+    // fields no transaction has are covered by neither its ID nor its signature (chain.js, TX_FIELDS)
+    if (!tx || typeof tx !== 'object' || !txFieldsOk(tx) || SH.proofRemoved(tx)) return;
+    this._remember([tx]);
+    this._admit(tx, peer);
+  }
+  /** Drop this copy of a transaction from what is remembered (it turned out to be no good). */
+  _forget(tx) {
+    const k = this.knownTx;
+    if (!k || !tx || k.get(tx.id) !== tx) return;
+    k.delete(tx.id);
+    this.knownBytes -= txBytes(tx);
+  }
+  /**
+   * Whether a transaction this node holds may go into a block it is rebuilding. What is in
+   * the mempool was checked on its way in. Anything else is a copy some peer sent, kept
+   * before it was checked, and a transaction's ID covers neither its signature nor a private
+   * payment's proof bytes: a peer could send a pending payment with a broken signature
+   * ahead of the real one, and this node would then find "it" under that ID, never fetch
+   * the real one, and refuse every proposal that includes the payment. So such a copy is
+   * checked here as far as it can be without the block (its signature, when the sender's
+   * key is known; that a private payment has its proof; no fields of its own), and a bad one is forgotten: the
+   * real one is then fetched from whoever sent the block. The check is the chain's own,
+   * remembered with the transaction, so the block costs no more for it.
+   */
+  _usable(t) {
+    if (this.chain.mempool.get(t.id) === t) return true;
+    if (!txFieldsOk(t) || SH.proofRemoved(t) || checkTxSig(t, (a) => this.chain.pubKeyOf(a)) === false) {
+      this._forget(t);
+      if (this.checking && this.checking.get(t.id) === t) this.checking.delete(t.id);
+      return false;
+    }
+    return true;
+  }
   _compactBlock(block) {
     if (!block.txs || !block.txs.length) return block;
     this._remember(block.txs);
@@ -1084,7 +1187,7 @@ class UmbraEngine extends EventEmitter {
       const txs = [];
       for (const id of ids) {
         const t = this._findTx(id);
-        if (!t) return null;
+        if (!t || !this._usable(t)) return null;
         txs.push(t);
       }
       const { txIds, ...rest } = cblock;
@@ -1095,7 +1198,10 @@ class UmbraEngine extends EventEmitter {
     if (!this.waitingTx) this.waitingTx = new Map();
     const key = cblock.hash + ':' + (from ? from.id : '');
     if (this.waitingTx.has(key) || this.waitingTx.size >= 32) return; // bounded: each holds its ID list
-    const missing = ids.filter((id) => !this._findTx(id));
+    const missing = ids.filter((id) => {
+      const t = this._findTx(id);
+      return !t || !this._usable(t);
+    });
     this.waitingTx.set(key, { build, done, until: Date.now() + 8000 });
     if (!(this.relay && this.relay.request(missing, from)))
       for (let i = 0; i < missing.length; i += 1000) if (from) from.send('gettxs', { ids: missing.slice(i, i + 1000) });
@@ -1106,8 +1212,7 @@ class UmbraEngine extends EventEmitter {
     const ok = list
       .slice(0, this.chain.maxBlockTxs)
       .filter((t) => t && typeof t === 'object' && typeof t.id === 'string' && txId(t) === t.id);
-    this._remember(ok);
-    for (const t of ok) this._admit(t);
+    for (const t of ok) this._intake(t);
     this._fillWaiting();
   }
 
@@ -1406,6 +1511,8 @@ class UmbraEngine extends EventEmitter {
         out.push(item);
       }
       p.send('headers', out);
+    } else if (t === 'gettip') {
+      p.send('tip', this._tipItem());
     } else if (t === 'getproof') {
       // each key once (asking for one large leaf 64 times must not get it 64 times)
       const keys = Array.isArray(d.keys)
@@ -1419,23 +1526,50 @@ class UmbraEngine extends EventEmitter {
     } else if (t === 'getsites') {
       p.send('sites', { id: d.id, sites: [...this.chain.state.sites.keys()].slice(0, 5000) });
     } else if (t === 'getblock') {
-      // block details for a wallet: transactions without their signatures (the wallet checks
-      // them against the header's tx root, which doesn't cover signatures), size-capped
+      // block details for a wallet: transactions without their signatures, and private
+      // payments with the hash of their proof in its place (the wallet checks them against the
+      // header's tx root, which covers neither a signature nor a proof's bytes), size-capped
       const b = this.chain.getBlock(d.height | 0);
       let out = null;
       if (b && b.height > 0) {
         out = {
           ...b,
           txs: b.txs.map((x) => {
-            if (!x || x.sig === undefined) return x;
+            if (!x || typeof x !== 'object') return x;
             const { sig, ...rest } = x;
-            return rest;
+            return SH.withoutProof(rest);
           }),
         };
         if (JSON.stringify(out).length > MAX_REPLY_JSON) out = null;
       }
       p.send('block', { id: d.id, block: out });
     }
+  }
+
+  /**
+   * The newest block with what a light wallet needs to check it without the headers before
+   * it (light/client.js, skipTo): the header before it, the validators whose turn it was to
+   * sign it, and the validators after it when the block changed them.
+   */
+  _tipItem() {
+    const ch = this.chain;
+    const pv = ch.prevVals;
+    const b = ch.height > 1 ? ch.getHeader(ch.height) : null;
+    const prev = b ? ch.getHeader(ch.height - 1) : null;
+    if (!b || !prev || !pv || !b.commit) return { none: true };
+    const item = {
+      header: headerOf(b),
+      hash: b.hash,
+      sig: b.sig,
+      commit: b.commit,
+      prev: headerOf(prev),
+      signers: [...pv.stakes].map(([a, st]) => [a, st, pv.pubkeys.get(a)]),
+    };
+    if (b.valHash !== prev.valHash) {
+      const st = ch.state;
+      item.vals = st.validators().map(([a, x]) => [a, x, st.pubkeys.get(a)]);
+    }
+    return item;
   }
 
   _reportEvidence(ev) {
@@ -1493,13 +1627,65 @@ class UmbraEngine extends EventEmitter {
     const tx = signTx({ ...fields, nonce, fee: fields.fee ?? PARAMS.MIN_FEE }, signer, this.chainId, {
       withPubKey: !this.chain.knowsKey(signer.address),
     });
+    this._ownTx(tx);
     this.chain.submitTx(tx);
-    if (this.mode === 'network') this.p2p.gossip('tx', tx);
+    if (this.mode === 'network')
+      this.p2p.gossip('tx', tx, showsSender(tx) ? (p) => !this.outsideVpn.viaVpn(p) : undefined);
     this._log(
       'tx',
       `Submitted ${tx.type} ${tx.id.slice(0, 10)}... (${sigBytes(tx)}-byte ${sigAlgOf(sigBytes(tx)) || 'ML-DSA'} signature, ${JSON.stringify(tx).length} bytes in all)`,
     );
     return { id: tx.id, nonce };
+  }
+  /**
+   * Note a transaction of this node's own before it goes out: it is offered to peers again
+   * should it still be waiting two blocks later (_offerAgain), and one that shows this
+   * wallet's address stays off links inside the VPN.
+   */
+  _ownTx(tx) {
+    this.ownSent.set(tx.id, { at: this.chain.height, n: 0 });
+    if (this.ownSent.size > 1024) this.ownSent.delete(this.ownSent.keys().next().value);
+    if (!showsSender(tx)) return;
+    this.ownPublic.add(tx.id);
+    if (this.ownPublic.size > 4096) this.ownPublic.delete(this.ownPublic.values().next().value);
+  }
+  /**
+   * After a block: this wallet's own transactions that are still waiting here are offered to
+   * peers once more, every second block, up to five times. A transaction is announced once;
+   * a peer that got it at a bad moment (it was busy, or the sender's earlier one had not
+   * reached it yet) holds it without it being in line for a block, and nobody would tell it
+   * again.
+   */
+  _offerAgain(height) {
+    if (!this.relay || !this.ownSent.size) return;
+    for (const [id, s] of this.ownSent) {
+      if (!this.chain.mempool.has(id) || s.n >= 5) this.ownSent.delete(id);
+      else if (height - s.at >= 2) {
+        s.at = height;
+        s.n++;
+        this.relay.offerAgain(id, this.ownPublic.has(id) ? (p) => this.outsideVpn.viaVpn(p) : null);
+      }
+    }
+  }
+  /**
+   * A peer announced a transaction this node holds but has not taken in (see _offerAgain):
+   * look at it once more, at most every few seconds for the same one.
+   */
+  _lookAgain(id, peer) {
+    const tx = this.knownTx && this.knownTx.get(id);
+    if (!tx || this.chain.mempool.has(id)) return;
+    const busy =
+      (this.checking && this.checking.has(id)) ||
+      (this.zkPool && this.zkPool.has(id)) ||
+      (this.zkLater && this.zkLater.has(id));
+    if (busy) return;
+    if (!this.lookedAgain) this.lookedAgain = new Map();
+    const now = Date.now();
+    if (now - (this.lookedAgain.get(id) || 0) < 3000) return;
+    this.lookedAgain.delete(id);
+    this.lookedAgain.set(id, now);
+    if (this.lookedAgain.size > 4096) this.lookedAgain.delete(this.lookedAgain.keys().next().value);
+    this._admit(tx, peer);
   }
   _wtAccount(addr) {
     const s = this.chain.state;

@@ -11,8 +11,8 @@
  * block, and a wallet that receives records checks them against the state tree (leaf
  * "r:<chunk>", see core/shielded.js).
  *
- *   notes.idx   424 bytes a payment: how many notes it spent, the block and transaction it
- *               is in, up to 8 nullifiers, 2 commitments, the hashes of 2 encrypted notes
+ *   notes.idx   424 bytes a payment: how many notes it could spend, the block and transaction
+ *               it is in, up to 8 nullifiers, 2 commitments, the hashes of 2 encrypted notes
  *   notes.enc   2,556 bytes a payment: the two encrypted notes
  *
  * Slot n belongs to private payment number n. A node that lacks old blocks (it prunes
@@ -31,17 +31,24 @@ const ENC_ONE = 1278;
 const ENC = 2 * ENC_ONE;
 
 /**
- * A record as the rest of the code uses it.
- * @typedef {{ nf: Buffer[], cm: Buffer[], eh: Buffer[], enc?: Buffer[] | null, h: number, id: Buffer }} NoteRecord
+ * A record as the rest of the code uses it. (anchor: only for a payment that spent no note;
+ * it is kept where the first nullifier would be.)
+ * @typedef {{ nf: Buffer[], cm: Buffer[], eh: Buffer[], enc?: Buffer[] | null, h: number, id: Buffer, anchor?: Buffer }} NoteRecord
  */
 
-/** One 424-byte slot. */
+/**
+ * One 424-byte slot: the number of nullifiers, a byte that is 1 in every slot written since
+ * payments can spend no note (so that one with a count of 0 is not taken for an empty slot;
+ * older slots have 0 there and a count of 2, 4 or 8), two unused bytes, the block, ...
+ */
 function packIdx(r) {
   const b = Buffer.alloc(IDX);
   b[0] = r.nf.length;
+  b[1] = 1;
   b.writeUInt32LE(r.h >>> 0, 4);
   r.id.copy(b, 8);
   r.nf.forEach((x, i) => x.copy(b, 40 + 32 * i));
+  if (!r.nf.length) r.anchor.copy(b, 40);
   r.cm[0].copy(b, 40 + NF_MAX * 32);
   r.cm[1].copy(b, 72 + NF_MAX * 32);
   r.eh[0].copy(b, 104 + NF_MAX * 32);
@@ -51,16 +58,21 @@ function packIdx(r) {
 /** A slot back into a record, or null for an empty or malformed one. */
 function unpackIdx(b, o = 0) {
   const n = b[o];
-  if (n !== 2 && n !== 4 && n !== 8) return null;
+  const used = b[o + 1];
+  if (used === 1 ? n !== 0 && n !== 1 && n !== 2 && n !== 4 && n !== 8 : used !== 0 || (n !== 2 && n !== 4 && n !== 8))
+    return null;
   const at = (x, len = 32) => Buffer.from(b.subarray(o + x, o + x + len));
   const base = 40 + NF_MAX * 32;
-  return {
+  /** @type {NoteRecord} */
+  const rec = {
     nf: Array.from({ length: n }, (_, i) => at(40 + 32 * i)),
     cm: [at(base), at(base + 32)],
     eh: [at(base + 64), at(base + 96)],
     h: b.readUInt32LE(o + 4),
     id: at(8),
   };
+  if (n === 0) rec.anchor = at(40);
+  return rec;
 }
 
 class NoteLog {

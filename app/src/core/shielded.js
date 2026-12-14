@@ -20,16 +20,33 @@
  *   tx.data.out      coins moved out to the public address tx.to (left out for none)
  *   tx.fee           paid out of the private side of the equation, never from the balance:
  *                    notes in + amount = notes out + out + fee
- *   tx.data.nf       the nullifiers: 2, 4 or 8, one per note the payment can spend
+ *   tx.data.nf       the nullifiers: 0, 1, 2, 4 or 8, one per note the payment can spend
+ *                    (none only when coins come in from the public balance, tx.amount > 0)
  *   tx.data.cm       two new note commitments
  *   tx.data.rings    [[k, n], ...]: for each note spent, ring k with its first n notes
  *   tx.data.enc      the two new notes, encrypted to their recipients (core/shielded-wallet.js)
  *   tx.data.proof    the proof, bound to every other field of the transaction
  *
- * A payment that spends more notes carries a longer proof (about 51 KB a note), and its
- * fee and the room it takes in a block grow in step with the work of checking it. Blocks
- * have their own room for private payments (core/chain.js), apart from the room for
- * ordinary ones.
+ * The transaction's ID covers the proof by its hash: the ID is computed as if tx.data.proof
+ * were replaced by tx.data.ph, the SHA3-256 of the proof's bytes (idForm below). A block
+ * that is final (signed by more than 2/3 of stake, who checked every proof in it) can
+ * therefore be kept, and handed to a node that is catching up, with the hash in the
+ * proof's place: the IDs, the block's transaction root and so its hash still check out
+ * while 96% of the payment's bytes are gone. That is how signatures are removed from old
+ * blocks already (storage/blockstore.js). A payment in that form is only ever accepted
+ * inside such a block, never as a new payment or in a proposal.
+ *
+ * A payment that spends more notes carries a longer proof (about 51 KB a note, on top of
+ * 41 KB for the two notes it makes), and its fee and the room it takes in a block grow in
+ * step with the work of checking it. Coins moved in from a public balance spend no note at
+ * all; a payment that one note covers spends one. Blocks have their own room for private
+ * payments (core/chain.js), apart from the room for ordinary ones.
+ *
+ * The notes a payment makes need a number of their own that no other note has (their
+ * "rho", zk/transfer.js): it comes from the payment's nullifiers, which the chain accepts
+ * once. A payment without nullifiers takes it from its sender and transaction number
+ * instead (anchorOf below). Those are accepted once as well, because coins moved in come
+ * from an account whose transaction numbers only go up.
  *
  * A payment between notes moves no public coins, so its sender can be an address made for
  * that one transaction; such an address leaves nothing behind in the state.
@@ -49,6 +66,7 @@
  */
 const C = require('./crypto');
 const { canonical } = require('./canonical');
+const { proofBytesOf } = require('./txcodec');
 const { DECIMALS } = require('./params');
 const Z = require('../zk/transfer');
 
@@ -57,28 +75,31 @@ const RING_BITS = 14;
 const RING = 1 << RING_BITS;
 const STEP = RING >> 1;
 const CHUNK = STEP >> 1; // payments per record chunk: the 8,192 notes between two ring starts
-const SHAPES = Object.freeze([2, 4, 8]); // notes one payment may spend
+const SHAPES = Object.freeze([0, 1, 2, 4, 8]); // notes one payment may spend (none: coins moved in)
+const SPEND_SHAPES = Object.freeze(SHAPES.filter((n) => n > 0)); // the shapes that spend notes
 /*
  * A payment's cost follows the hashes its proof covers: three per note spent, one per note
- * made. The smallest payment (8 hashes) pays MIN_FEE and takes UNIT of a block's room for
- * private payments; a block has room for PER_BLOCK of the smallest unless its genesis says
- * otherwise (maxShieldedPerBlock).
+ * made. A payment that can spend two notes (8 hashes) pays MIN_FEE and takes UNIT of a
+ * block's room for private payments; a block has room for PER_BLOCK of those unless its
+ * genesis says otherwise (maxShieldedPerBlock). The others pay and take in proportion:
+ * coins moved in (2 hashes) a quarter, a one-note payment (5 hashes) five eighths.
  *
  * PER_BLOCK follows what a validator with four cores can do, with room to spare for slower
- * processors than the one this was measured on: checking the smallest payment's proof takes
+ * processors than the one this was measured on: checking a two-note payment's proof takes
  * about 0.08 s of one core, so a full block's proofs take two cores about 1.3 of the block's
  * 4 seconds, and a node that is catching up checks them three times as fast as the chain can
  * add them. A network of validators with a single core should start with a lower number.
  */
 const MIN_FEE = DECIMALS / 10; // 0.1 UMB: a proof takes about 500 times a signature's work to check
-const PER_BLOCK = 32; // of the smallest private payments: 8 a second at 4 s blocks
+const PER_BLOCK = 32; // of the two-note payments: 8 a second at 4 s blocks (12 of the one-note ones, 32 of coins moved in)
 const NOTE_PAGE = 256; // payments whose encrypted notes a node sends a light wallet per reply (650 KB)
 const hashesOf = (nIn) => 3 * nIn + 2;
 const UNIT = hashesOf(2);
-/** The least fee for a payment that can spend nIn notes: 0.1, 0.175 or 0.325 UMB. */
+/** The least fee for a payment that can spend nIn notes: 0.025, 0.0625, 0.1, 0.175 or 0.325 UMB. */
 const minFee = (nIn) => (MIN_FEE * hashesOf(nIn)) / UNIT;
-/** What it takes of a block's room for private payments: 8, 14 or 26 (the smallest is one UNIT). */
+/** What it takes of a block's room for private payments: 2, 5, 8, 14 or 26 (a two-note payment is one UNIT). */
 const unitsOf = (nIn) => hashesOf(nIn);
+const MIN_UNITS = Math.min(...SHAPES.map(unitsOf)); // of the smallest kind: coins moved in
 const KEM_ROOM = 1088; // an ML-KEM-768 ciphertext
 const NOTE_BODY = 160; // value, blinding, a short message
 const ENC_BYTES = 2 + KEM_ROOM + 12 + 16 + NOTE_BODY;
@@ -87,12 +108,12 @@ const MAX_VALUE = 2 ** Z.VALUE_BITS;
 const b64Len = (n) => 4 * Math.ceil(n / 3);
 const HEX64 = /^[0-9a-f]{64}$/;
 const ADDR_RE = /^umb1[0-9a-f]{40}$/;
-const DATA_KEYS = new Set(['cm', 'enc', 'nf', 'out', 'proof', 'rings']);
+const DATA_KEYS = new Set(['cm', 'enc', 'nf', 'out', 'proof', 'ph', 'rings']);
 
 const _stmts = new Map();
 /** The statement a proof is for: one per number of notes a payment can spend. */
 function stmt(nIn = 2) {
-  if (!SHAPES.includes(nIn)) throw new Error('a private payment spends 2, 4 or 8 notes');
+  if (!SHAPES.includes(nIn)) throw new Error('a private payment spends 0, 1, 2, 4 or 8 notes');
   if (!_stmts.has(nIn)) _stmts.set(nIn, new Z.Transfer({ seg: SEG, ringBits: RING_BITS, nIn }));
   return _stmts.get(nIn);
 }
@@ -111,19 +132,71 @@ const canonB64 = (s, bytes) => {
 };
 
 /*
- * Checks that depend only on the transaction's own content, done once per content: the
- * record is tied to the transaction's ID, which changes if any field does.
+ * A proof's bytes and their hash, worked out once per transaction data and kept with the
+ * exact text they were worked out from. The bytes come from the transaction's binary
+ * encoding when it arrived that way (no base64 to undo), else from the text, which must be
+ * exactly the standard base64 of them.
  */
-const SHAPE = new WeakMap(); // tx -> { id, proof: Buffer }
+const PROOF = new WeakMap(); // tx.data -> { s: proof text, bytes: Buffer | null, ph: hex }
+function proofOf(tx) {
+  const d = tx.data;
+  const s = d.proof;
+  let c = PROOF.get(d);
+  if (!c || c.s !== s) {
+    let bytes = proofBytesOf(tx);
+    if (!bytes) {
+      const b = Buffer.from(s, 'base64');
+      bytes = s.length === b64Len(b.length) && b.toString('base64') === s ? b : null;
+    }
+    c = { s, bytes, ph: bytes ? C.hashHex(bytes) : null };
+    PROOF.set(d, c);
+  }
+  return c.bytes ? c : null;
+}
+const plain = (d) => d !== null && typeof d === 'object' && !Array.isArray(d);
+/**
+ * The transaction as its ID is computed: tx.data.proof replaced by tx.data.ph, the hash of
+ * the proof's bytes. null when there is nothing to replace, and the transaction is hashed
+ * as it stands: no proof text, a proof that isn't standard base64 (two texts for the same
+ * bytes must not share an ID), or a `ph` already there. A payment whose proof was removed
+ * is one of those, and as it stands it gives the very same ID.
+ */
+function idForm(tx) {
+  const d = tx.data;
+  if (!plain(d) || typeof d.proof !== 'string' || d.ph !== undefined) return null;
+  const p = proofOf(tx);
+  if (!p) return null;
+  const { proof: _proof, ...rest } = d;
+  return { ...tx, data: { ...rest, ph: p.ph } };
+}
+/** Whether this is a private payment whose proof was removed (its hash stands in its place). */
+const proofRemoved = (tx) =>
+  !!tx && tx.type === 'shielded' && plain(tx.data) && tx.data.proof === undefined && tx.data.ph !== undefined;
+/**
+ * The same transaction without its proof, for a block that is final: same ID, 4% of the
+ * size. Anything that isn't a private payment with a well-formed proof is returned as it is.
+ */
+function withoutProof(tx) {
+  if (!tx || tx.type !== 'shielded') return tx;
+  const f = idForm(tx);
+  return f ? { ...tx, data: f.data } : tx;
+}
+
+/*
+ * Checks that depend only on the transaction's own content, done once per content: the
+ * record is tied to the transaction's ID, which changes if any field does. (The ID is the
+ * same with the proof and with its hash in its place, so the record also says which it saw.)
+ */
+const SHAPE = new WeakMap(); // tx -> { id, proof: Buffer, or null when it was removed, nIn }
 function checkShape(tx, id) {
   const known = SHAPE.get(tx);
-  if (known && known.id === id) return known;
+  if (known && known.id === id && (known.proof === null) === (!tx.data || tx.data.proof === undefined)) return known;
   const d = tx.data;
   if (!d || typeof d !== 'object' || Array.isArray(d)) throw new Error('a private payment needs its data');
   for (const k of Object.keys(d)) if (!DATA_KEYS.has(k)) throw new Error(`unknown field "${k}" in a private payment`);
-  const nIn = Array.isArray(d.nf) ? d.nf.length : 0;
+  const nIn = Array.isArray(d.nf) ? d.nf.length : -1;
   if (!SHAPES.includes(nIn) || !d.nf.every((x) => typeof x === 'string' && HEX64.test(x)) || new Set(d.nf).size !== nIn)
-    throw new Error('a private payment has 2, 4 or 8 different nullifiers (64 hex characters each)');
+    throw new Error('a private payment has 0, 1, 2, 4 or 8 different nullifiers (64 hex characters each)');
   if (!pair(d.cm, (x) => typeof x === 'string' && HEX64.test(x)))
     throw new Error('a private payment has two note commitments (64 hex characters each)');
   const ringOk = (r) =>
@@ -141,6 +214,12 @@ function checkShape(tx, id) {
     throw new Error(`a private payment carries two encrypted notes of ${ENC_BYTES} bytes`);
   const amt = tx.amount === undefined ? 0 : tx.amount;
   if (!amountOk(amt)) throw new Error('bad amount');
+  // No note spent means no nullifier to make the new notes' rho unique: it then comes from
+  // the sender and transaction number (anchorOf), which are only unique for an account that
+  // pays in. (A payment between notes may come from a one-time address, which leaves no
+  // transaction number behind.)
+  if (nIn === 0 && amt === 0)
+    throw new Error('a private payment that spends no note moves coins in from the public balance');
   if (d.out !== undefined) {
     if (!amountOk(d.out) || d.out === 0) throw new Error('bad public amount out (leave it out when there is none)');
     if (typeof tx.to !== 'string' || !ADDR_RE.test(tx.to)) throw new Error('bad recipient');
@@ -148,11 +227,17 @@ function checkShape(tx, id) {
     throw new Error('a private payment names a public recipient only when coins leave to it');
   if (!Number.isSafeInteger(tx.fee) || tx.fee < minFee(nIn))
     throw new Error(
-      `fee too low for a private payment${nIn > 2 ? ` that spends up to ${nIn} notes` : ''} (at least ${minFee(nIn) / DECIMALS} UMB)`,
+      `fee too low for a private payment${nIn === 2 ? '' : nIn === 0 ? ' that spends no note' : nIn === 1 ? ' that spends one note' : ` that spends up to ${nIn} notes`} (at least ${minFee(nIn) / DECIMALS} UMB)`,
     );
   if (!amountOk((d.out || 0) + tx.fee)) throw new Error('bad public amount out');
-  const proof = canonB64(d.proof, PROOF_BYTES(nIn));
-  if (!proof) throw new Error(`a private payment with ${nIn} nullifiers carries a proof of ${PROOF_BYTES(nIn)} bytes`);
+  let proof = null;
+  if (d.proof !== undefined) {
+    if (d.ph !== undefined) throw new Error("a private payment carries its proof or a removed proof's hash, not both");
+    const p = typeof d.proof === 'string' ? proofOf(tx) : null;
+    if (!p || p.bytes.length !== PROOF_BYTES(nIn))
+      throw new Error(`a private payment with ${nIn} nullifiers carries a proof of ${PROOF_BYTES(nIn)} bytes`);
+    proof = p.bytes;
+  } else if (typeof d.ph !== 'string' || !HEX64.test(d.ph)) throw new Error('a private payment needs its proof');
   const rec = { id, proof, nIn };
   SHAPE.set(tx, rec);
   return rec;
@@ -179,6 +264,15 @@ function bindingOf(tx, chainId) {
       }),
     ),
   );
+}
+
+/**
+ * The anchor of a payment that spends no note: what the rho of its two new notes is made
+ * from (zk/transfer.js). Different for every such payment a chain accepts: the sender pays
+ * coins in, so it is an account, and an account's transaction numbers are used once each.
+ */
+function anchorOf(chainId, from, nonce) {
+  return Buffer.from(C.hash(canonical({ anchor: 'umbra-shielded-in-v1', chainId, from, nonce })));
 }
 
 /**
@@ -217,7 +311,7 @@ function ringOf(state, k, n) {
 /** Everything a proof is checked against, from the transaction and the notes on the chain. */
 function publicOf(state, tx, chainId) {
   const d = tx.data;
-  return {
+  const pub = {
     rings: d.rings.map(([k, n]) => ringOf(state, k, n)),
     nf: d.nf.map((x) => Buffer.from(x, 'hex')),
     cm: d.cm.map((x) => Buffer.from(x, 'hex')),
@@ -225,6 +319,8 @@ function publicOf(state, tx, chainId) {
     pout: (d.out || 0) + tx.fee,
     message: bindingOf(tx, chainId),
   };
+  if (!d.nf.length) pub.anchor = anchorOf(chainId, tx.from, tx.nonce);
+  return pub;
 }
 
 const remember = (m, id, max) => {
@@ -243,9 +339,12 @@ const proofKnown = (state, id) => (state._zkc.ok.has(id) ? true : state._zkc.bad
  * runs it before a worker spends 0.08 s or more on the proof of a payment it has just been
  * sent. `unlocked(address)` is the sender's balance that isn't vesting. Throws, or returns
  * the proof's bytes and what the private pool would hold afterwards.
+ * allowPruned: the payment is in a block that is final, and its proof may have been removed
+ * (the bytes are then null). Never set for a new payment or a proposal.
  */
-function precheck(state, tx, id, unlocked) {
+function precheck(state, tx, id, unlocked, allowPruned = false) {
   const { proof } = checkShape(tx, id);
+  if (!proof && !allowPruned) throw new Error('a private payment needs its proof');
   const d = tx.data;
   const z = state.zk;
   const amt = tx.amount || 0;
@@ -264,11 +363,14 @@ function precheck(state, tx, id, unlocked) {
  * The record of a private payment: everything a wallet needs to follow the pool without
  * the proofs. { nf, cm: the nullifiers and commitments; eh: the SHA3-256 of each encrypted
  * note; enc: the encrypted notes; h, id: the block and transaction it is in } (buffers).
+ * A payment that spent no note has no nullifiers; its record carries its anchor instead
+ * (`anchor`, see anchorOf), which is what a wallet needs to know the number (rho) of a note
+ * it was paid that way.
  */
-function noteRecord(tx, height, id = tx.id) {
+function noteRecord(tx, height, chainId, id = tx.id) {
   const d = tx.data;
   const enc = d.enc.map((x) => Buffer.from(x, 'base64'));
-  return {
+  const rec = {
     nf: d.nf.map((x) => Buffer.from(x, 'hex')),
     cm: d.cm.map((x) => Buffer.from(x, 'hex')),
     eh: enc.map((x) => Buffer.from(C.hash(x))),
@@ -276,18 +378,23 @@ function noteRecord(tx, height, id = tx.id) {
     h: height,
     id: Buffer.from(id, 'hex'),
   };
+  if (!rec.nf.length) rec.anchor = anchorOf(chainId, tx.from, tx.nonce);
+  return rec;
 }
 /**
  * What a record adds to the running hash of its chunk: how many notes it could spend, its
- * block (4 bytes, little-endian) and transaction, the nullifiers, the commitments and the
- * hashes of the encrypted notes. The notes go in by their hash, so a wallet can check the
- * records first and fetch the notes themselves afterwards.
+ * block (4 bytes, little-endian) and transaction, the nullifiers (the anchor, for a payment
+ * that has none), the commitments and the hashes of the encrypted notes. The notes go in
+ * by their hash, so a wallet can check the records first and fetch the notes themselves
+ * afterwards.
  */
 const recordBytes = (r) => {
   const head = Buffer.alloc(5);
   head[0] = r.nf.length;
   head.writeUInt32LE(r.h >>> 0, 1);
-  return Buffer.concat([head, r.id, ...r.nf, ...r.cm, ...r.eh]);
+  if (!r.nf.length && !(Buffer.isBuffer(r.anchor) && r.anchor.length === 32))
+    throw new Error('the record of a payment that spent no note carries its anchor');
+  return Buffer.concat([head, r.id, ...(r.nf.length ? r.nf : [r.anchor]), ...r.cm, ...r.eh]);
 };
 /** The running hash of chunk n before its first record. */
 const chunkStart = (n) => Buffer.from(C.hash(Buffer.from(`umbra-shielded-chunk/${n}`)));
@@ -299,21 +406,25 @@ const chunkNext = (acc, r) => Buffer.from(C.hash(Buffer.concat([acc, recordBytes
  * nonce and chain already). Throws without changing anything; otherwise applies it.
  * Returns true when the sender is a one-time address that should leave no account behind.
  */
-function applyShielded(state, tx, id, height, chainId, unlocked) {
-  const { proof, pool } = precheck(state, tx, id, unlocked);
+function applyShielded(state, tx, id, height, chainId, unlocked, allowPruned = false) {
+  const { proof, pool } = precheck(state, tx, id, unlocked, allowPruned);
   const d = tx.data;
   const z = state.zk;
   const amt = tx.amount || 0;
   const out = d.out || 0;
-  const known = proofKnown(state, id);
-  if (known === false) throw new Error('invalid proof');
-  if (known === true)
-    markProof(state, id, true); // still in use: a payment that waits long isn't checked a second time
-  else {
-    const pub = publicOf(state, tx, chainId);
-    const ok = Z.verifyTransfer(stmt(d.nf.length), { ...pub, proof });
-    markProof(state, id, ok);
-    if (!ok) throw new Error('invalid proof');
+  // A removed proof (only in a block that is final, see precheck) was checked by the
+  // validators whose signatures make the block final; there is nothing left here to check.
+  if (proof) {
+    const known = proofKnown(state, id);
+    if (known === false) throw new Error('invalid proof');
+    if (known === true)
+      markProof(state, id, true); // still in use: a payment that waits long isn't checked a second time
+    else {
+      const pub = publicOf(state, tx, chainId);
+      const ok = Z.verifyTransfer(stmt(d.nf.length), { ...pub, proof });
+      markProof(state, id, ok);
+      if (!ok) throw new Error('invalid proof');
+    }
   }
   // every check has passed: apply
   const oneTime =
@@ -329,7 +440,9 @@ function applyShielded(state, tx, id, height, chainId, unlocked) {
   const before = state.chunks.get(chunk);
   state.chunks.set(
     chunk,
-    chunkNext(before ? Buffer.from(before, 'hex') : chunkStart(chunk), noteRecord(tx, height, id)).toString('hex'),
+    chunkNext(before ? Buffer.from(before, 'hex') : chunkStart(chunk), noteRecord(tx, height, chainId, id)).toString(
+      'hex',
+    ),
   );
   state.zk = { count: z.count + 2, sealed: z.sealed, pool };
   if (amt) state.add(tx.from, -amt);
@@ -356,8 +469,15 @@ function viewOf(t, fmt) {
       private: true,
       publicIn: t.amount ? fmt(t.amount) : 0,
       publicOut: d.out ? fmt(d.out) : 0,
-      proofBytes: typeof d.proof === 'string' ? Buffer.byteLength(d.proof, 'base64') : 0,
-      places: Array.isArray(d.nf) ? d.nf.length : 0, // notes it could spend: 2, 4 or 8
+      // (a proof's size follows from the notes the payment can spend, also once it is gone)
+      proofBytes:
+        typeof d.proof === 'string'
+          ? Buffer.byteLength(d.proof, 'base64')
+          : proofRemoved(t) && Array.isArray(d.nf) && SHAPES.includes(d.nf.length)
+            ? PROOF_BYTES(d.nf.length)
+            : 0,
+      proofRemoved: proofRemoved(t), // an old block, or a wallet's copy: only the proof's hash is held
+      places: Array.isArray(d.nf) ? d.nf.length : 0, // notes it could spend: 0, 1, 2, 4 or 8
     },
   };
 }
@@ -374,8 +494,12 @@ function sealNotes(state) {
 function proofJob(state, tx, id, chainId) {
   try {
     const { proof, nIn } = checkShape(tx, id);
-    if (proofKnown(state, id) !== null) return null;
-    return { ...publicOf(state, tx, chainId), proof, nIn };
+    if (!proof || proofKnown(state, id) !== null) return null;
+    // The bytes may lie inside the network frame the payment arrived in, and what is sent to
+    // a worker is copied with everything its memory block holds: copy the proof out first
+    // when that block is much more than the proof.
+    const own = proof.buffer.byteLength > proof.length + 65536 ? Buffer.from(proof) : proof;
+    return { ...publicOf(state, tx, chainId), proof: own, nIn };
   } catch (_) {
     return null;
   }
@@ -398,7 +522,11 @@ module.exports = {
   precheck,
   sealNotes,
   checkShape,
+  idForm,
+  withoutProof,
+  proofRemoved,
   bindingOf,
+  anchorOf,
   ringOf,
   ringsFor,
   publicOf,
@@ -414,8 +542,10 @@ module.exports = {
   minFee,
   unitsOf,
   UNIT,
+  MIN_UNITS,
   PER_BLOCK,
   SHAPES,
+  SPEND_SHAPES,
   CHUNK,
   NOTE_PAGE,
   SEG,

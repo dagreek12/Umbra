@@ -12,6 +12,7 @@ const C = require('../src/core/crypto');
 const { UmbraEngine } = require('../src/core/engine');
 const { LightEngine } = require('../src/light/engine');
 const { VpnHelper } = require('./vpn-helper');
+const { VpnController } = require('../src/vpn/controller');
 const { Chain, DECIMALS, signVote, signTx } = require('../src/core/chain');
 const SH = require('../src/core/shielded');
 const Z = require('../src/zk/transfer');
@@ -58,7 +59,11 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
       webhost: i === 1 || i === 2 ? { endpoint: `127.0.0.1:${BASE + i}`, kemPub: o.kemPub } : undefined,
     })),
     sites: ['https://www.wikipedia.org'],
-    params: { serviceEpoch: 20, serviceGrace: 3, features: ['shared-accounts', 'memos', 'shielded'] },
+    params: {
+      serviceEpoch: 20,
+      serviceGrace: 3,
+      features: ['shared-accounts', 'memos', 'shielded', 'proposer-rotation', 'strict-blocks'],
+    },
   });
 
   const nodes = [];
@@ -117,6 +122,57 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
   );
   ok('transaction gossiped from node 0 was included and applied on every node');
 
+  // 2a. A transaction's ID doesn't cover its signature. A peer that gets hold of a pending
+  // payment can send copies with a broken signature ahead of it: the nodes that take such a
+  // copy must not treat it as the payment (they would never fetch the real one, and would
+  // refuse every block that includes it).
+  {
+    const { encodeTx, encodeBatch } = require('../src/core/txcodec');
+    const { PARAMS } = require('../src/core/chain');
+    const w = nodes[0].wallet;
+    const real = signTx(
+      {
+        type: 'transfer',
+        to: friend,
+        amount: 7 * DECIMALS,
+        nonce: nodes[0].chain.nextNonce(w.address),
+        fee: PARAMS.MIN_FEE,
+      },
+      w,
+      genesis.chainId,
+      { withPubKey: false },
+    );
+    const sigBytes = Buffer.from(real.sig, 'base64');
+    sigBytes[40] ^= 1;
+    const broken = { ...real, sig: sigBytes.toString('base64') };
+    assert.equal(broken.id, real.id);
+    // as a peer would send it: an unasked batch on the relay
+    for (const e of nodes.slice(1)) {
+      const peer = [...e.p2p.peers.values()][0];
+      e.relay.onBatch(peer, encodeBatch([encodeTx(broken)]));
+      assert.ok(e._findTx(real.id), 'held until its signature has been looked at');
+    }
+    await waitFor(() => nodes.slice(1).every((e) => !e._findTx(real.id)), 5000, 'the broken copies to be dropped');
+    // (and one that is still unchecked when a block needs it is checked there and then)
+    const again = { ...broken };
+    nodes[1]._remember([again]);
+    assert.ok(nodes[1]._findTx(real.id) === again && !nodes[1]._usable(again) && !nodes[1]._findTx(real.id));
+    nodes[0].chain.submitTx(real);
+    await waitFor(
+      () => nodes.every((e) => e.chain.state.bal(friend) === (1234 + 7) * DECIMALS),
+      20000,
+      'the real payment to get in everywhere',
+    );
+    const top = Math.max(...nodes.map((e) => e.chain.height));
+    assert.ok(
+      nodes.every((e) => e.chain.height >= top - 1),
+      'no node fell behind',
+    );
+    ok(
+      'copies of a pending payment with a broken signature, sent to three validators ahead of it, were dropped; the real payment got into a block and every node followed',
+    );
+  }
+
   // 2b. private payments: proved on one node, checked by the others on worker threads,
   // found by the recipient's wallet on another node
   {
@@ -134,8 +190,9 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     await nodes[1].sendShielded({ to: addr(2), amount: 100, memo: 'second hop' });
     await waitFor(() => nodes[2].shieldedOverview().balance === 100, 30000, 'the second private payment to arrive');
     await waitFor(() => nodes.every((e) => e.chain.state.zk.count === 4), 10000, 'every node to have both payments');
-    assert.equal(Math.round(nodes[1].shieldedOverview().balance * 1e6), 149_900_000);
-    assert.equal(nodes[3].chain.state.zk.pool, Math.round(249.9 * DECIMALS));
+    // (its one note covered the payment: a one-note payment, fee 0.0625 UMB)
+    assert.equal(Math.round(nodes[1].shieldedOverview().balance * 1e6), 149_937_500);
+    assert.equal(nodes[3].chain.state.zk.pool, Math.round(249.9375 * DECIMALS));
     assert.equal(nodes[3].shieldedOverview().balance, 0, 'a node that was not paid sees nothing');
     const blk = (() => {
       for (let h = nodes[0].chain.height; h > h0; h--) {
@@ -200,8 +257,28 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
       'a private payment that arrived from a peer to be included',
     );
     assert.equal(SH.proofKnown(nodes[2].chain.state, good.id), true);
+    // Several in a row from one account. Each is made in a tenth of a second, faster than the
+    // other nodes check the one before it, and each can only go in after the one before it:
+    // every one of them still reaches a block (a node holds the later ones until their turn).
+    {
+      const k = require('../src/core/hd').shieldedKeys({ seed: require('crypto').randomBytes(32), alg: 'ml-dsa-65' });
+      const nobody = require('../src/core/shielded-wallet').encodeAddress(
+        Z.ownerOf(Buffer.from(k.spend)),
+        k.kem.publicKey,
+      );
+      const count0 = nodes[0].chain.state.zk.count;
+      const t0 = Date.now();
+      for (let i = 0; i < 6; i++) await nodes[3].shield({ amount: 1, to: nobody });
+      const made = Date.now() - t0;
+      await waitFor(
+        () => nodes.every((e) => e.chain.state.zk.count === count0 + 12),
+        20000,
+        'six payments in a row from one account to reach a block on every node',
+      );
+      assert.ok(made < 6000, `six proofs took ${made} ms`);
+    }
     ok(
-      `private payments over the network: a ${Math.round(JSON.stringify(tx).length / 1024)} KB transaction made on one node (proof in ${(paid.proveMs / 1000).toFixed(1)} s), included in a block and found by the recipient's wallet on another node; a second payment between notes shows no sender, recipient or amount; a payment arriving from a peer has its proof checked on a worker thread, and a peer that sends a bad proof is cut off`,
+      `private payments over the network: a ${Math.round(JSON.stringify(tx).length / 1024)} KB transaction made on one node (proof in ${(paid.proveMs / 1000).toFixed(1)} s), included in a block and found by the recipient's wallet on another node; a second payment between notes shows no sender, recipient or amount; a payment arriving from a peer has its proof checked on a worker thread, and a peer that sends a bad proof is cut off; six payments made one right after another by one account all reach a block`,
     );
   }
 
@@ -252,7 +329,9 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
       lightPollMs: 500,
       meshTickMs: 100000,
     },
-    vpnHelper: helper,
+    // (every node of this test is on this computer; the wallet's VPN treats that address as
+    // any other, so that it has to route it around the tunnel as it would a real one)
+    vpnController: new VpnController({ helper, local: () => false }),
   });
   await cust.init();
   cust.setup(PASS);
@@ -262,8 +341,17 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     'light wallet sync',
   );
   assert.ok(cust.p2p.peerList().some((p) => p.disguised));
+  // it was ~60 blocks behind when it joined: it asked for the newest block, checked that
+  // against the validators it knew from genesis, and read only the few headers made since
+  assert.equal(cust.lc.trusted.hash, nodes[0].chain.getBlock(cust.lc.height).hash);
+  const caughtUp = cust.events.find((e) => /in one step/.test(e.text));
+  assert.ok(caughtUp, 'caught up in one step');
+  assert.ok(
+    cust.lc.headers.length < cust.lc.height / 2,
+    `${cust.lc.headers.length} headers read for #${cust.lc.height}`,
+  );
   ok(
-    `light wallet joined through the disguised WebSocket entrance, verified ${cust.lc.height} headers by their commits and its account by Merkle proof`,
+    `light wallet joined through the disguised WebSocket entrance, caught up to #${cust.lc.height} in one step (${cust.lc.headers.length - 1} headers read, each checked by its commit) and verified its account by Merkle proof`,
   );
 
   // link shaping on the disguised link: what an observer of the HTTPS stream gets to see
@@ -306,7 +394,7 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
   // 0.6.0 wallet features in a light wallet: everything it shows is verified by proof
   {
     await waitFor(
-      () => cust.upgrades().features.filter((f) => f.state === 'active').length === 3,
+      () => cust.upgrades().features.filter((f) => f.state === 'active').length === 5,
       30000,
       'upgrade status by proof',
     );
@@ -345,12 +433,17 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     await waitFor(() => pv().synced, 30000, 'the light wallet to read the private pool');
     const v = pv();
     assert.ok(v.on && v.available && v.light && v.address.startsWith('uz1'));
-    assert.deepEqual([v.since, v.balance, v.pool.notes], [3, 0, 6], 'a new wallet begins at the pool as it found it');
+    assert.deepEqual([v.since, v.balance, v.pool.notes], [9, 0, 18], 'a new wallet begins at the pool as it found it');
     // coins from its public balance into a private note of its own
     const pub0 = cust.account.b;
     const r1 = await cust.shield({ amount: 50 });
     await waitFor(() => pv().balance === 50, 30000, 'the light wallet to find its own note');
-    assert.equal(nodes[0].chain.state.bal(cust.wallet.address), pub0 - 50.1 * DECIMALS);
+    assert.equal(
+      nodes[0].chain.state.bal(cust.wallet.address),
+      pub0 - 50.025 * DECIMALS,
+      'the amount and a fee of 0.025 UMB',
+    );
+    assert.deepEqual([r1.notes, r1.places, r1.fee], [0, 0, 0.025], 'coins moved in spend no note');
     // a full node pays the light wallet's private address
     await nodes[1].sendShielded({ to: v.address, amount: 30, memo: 'to a light wallet' });
     await waitFor(() => pv().balance === 80, 30000, 'a private payment from a full node to reach the light wallet');
@@ -380,7 +473,8 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     const outAddr = 'umb1' + '9a'.repeat(20);
     await cust.unshield({ amount: 5, to: outAddr });
     await waitFor(() => nodes[0].chain.state.bal(outAddr) === 5 * DECIMALS, 30000, 'coins leaving to a public address');
-    await waitFor(() => micro(pv().balance) === 14_800_000, 30000, 'the light wallet after moving coins out');
+    // (one note covered it: a one-note payment, fee 0.0625 UMB)
+    await waitFor(() => micro(pv().balance) === 14_837_500, 30000, 'the light wallet after moving coins out');
     await waitFor(
       () => pv().history.every((h) => h.height > 0 && !h.waiting),
       10000,
@@ -397,7 +491,7 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
       const moved = await seen(hist[2]);
       assert.deepEqual(
         [moved.type, moved.from, moved.amount, moved.data.publicIn, moved.data.places, moved.data.private],
-        ['shielded', cust.wallet.address, 50.1, 50.1, 2, true],
+        ['shielded', cust.wallet.address, 50.025, 50.025, 0, true],
       );
       const between = await seen(hist[1]);
       assert.deepEqual(
@@ -405,6 +499,9 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
         [null, null, 0, 0, 0],
       );
       assert.equal(between.data.proofBytes, SH.PROOF_BYTES(2));
+      // (a wallet is sent blocks without the proofs: it checks each payment against the block's
+      // transaction root, which covers a proof by its hash)
+      assert.ok(between.data.proofRemoved && moved.data.proofRemoved);
     }
     ok(
       `private payments in a light wallet: it made 50 UMB private (proof in ${(r1.proveMs / 1000).toFixed(1)} s), was paid by a full node, paid a full node and moved coins out, with records and rings it checked against the state tree`,
@@ -509,6 +606,72 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
       }
     }
 
+    // A node that has removed old proofs (and signatures) still serves a newcomer, which takes
+    // those blocks on the strength of their commits and checks only the proofs that are left.
+    {
+      const full = (dir, port, extra, opts = {}) => {
+        new Keystore(dir).create(PASS);
+        return new UmbraEngine(dir, {
+          mode: 'network',
+          blockMs: FAST.blockMs,
+          ...opts,
+          network: { genesis, port, host: '127.0.0.1', timeouts: FAST.timeouts, blockMs: FAST.blockMs, ...extra },
+        });
+      };
+      const count = (e, upTo) => {
+        let removed = 0;
+        let kept = 0;
+        for (let h = 1; h <= upTo; h++)
+          for (const x of e.chain.getBlock(h).txs) if (x.type === 'shielded') SH.proofRemoved(x) ? removed++ : kept++;
+        return { removed, kept };
+      };
+      const pruner = full(
+        path.join(root, 'pruning-node'),
+        BASE + 41,
+        { seeds: [`127.0.0.1:${BASE}`], keepSignatures: 30 },
+        { segmentSize: 20 },
+      );
+      let newcomer = null;
+      try {
+        await pruner.init();
+        pruner.unlock(PASS);
+        await waitFor(() => pruner.chain.height >= nodes[0].chain.height - 1, 60000, 'the pruning node to catch up');
+        while (pruner.chain.store.pruneStep(pruner.chain.height)) await sleep(20);
+        const cut = pruner.chain.store.prunedBelow();
+        const had = count(pruner, cut - 1);
+        assert.ok(cut >= 40 && had.removed >= 5 && had.kept === 0, `${had.removed} proofs removed below #${cut}`);
+        assert.equal(pruner.chain.getBlock(cut - 1).hash, nodes[0].chain.getBlock(cut - 1).hash);
+        // the newcomer knows only the pruning node
+        newcomer = full(path.join(root, 'newcomer'), BASE + 42, {
+          seeds: [`127.0.0.1:${BASE + 41}`],
+          listen: false,
+          maxPeers: 1,
+        });
+        await newcomer.init();
+        newcomer.unlock(PASS);
+        await waitFor(() => newcomer.chain.height >= pruner.chain.height - 1, 60000, 'the newcomer to catch up');
+        const at = newcomer.chain.height;
+        assert.equal(
+          newcomer.chain.getBlock(at).hash,
+          nodes[0].chain.getBlock(at).hash,
+          'the same chain, state root included',
+        );
+        const got = count(newcomer, at);
+        assert.equal(got.removed, had.removed, 'it keeps those blocks as it was given them');
+        assert.equal(newcomer.zkPool.checked, got.kept, 'and checked every proof that was still there, no more');
+        assert.deepEqual(newcomer.chain.state.zk, {
+          ...nodes[0].chain.state.zk,
+          sealed: newcomer.chain.state.zk.sealed,
+        });
+        ok(
+          `a node that removed the proofs of ${had.removed} old private payments (blocks below #${cut}) served a newcomer: it caught up to #${at} on the same chain, checking the ${got.kept} proofs still there`,
+        );
+      } finally {
+        pruner.stop();
+        if (newcomer) newcomer.stop();
+      }
+    }
+
     // the command-line wallet (a light wallet too): its own keys, over the network
     const { execFile } = require('child_process');
     const cliDir = path.join(root, 'cli-wallet');
@@ -544,10 +707,10 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     const p0 = await cli('private');
     assert.ok(p0.address.startsWith('uz1') && p0.address !== v.address && p0.balance === 0 && p0.light);
     const s1 = await cli('shield', '40');
-    assert.deepEqual([s1.status, s1.privateBalance, s1.fee, s1.balance], ['included', 40, 0.1, 59.9]);
+    assert.deepEqual([s1.status, s1.privateBalance, s1.fee, s1.balance], ['included', 40, 0.025, 59.975]);
     const custBefore = pv().balance;
     const s2 = await cli('send-private', v.address, '15', '--note', 'from the command line');
-    assert.deepEqual([s2.status, micro(s2.privateBalance), s2.notes], ['included', 24_900_000, 1]);
+    assert.deepEqual([s2.status, micro(s2.privateBalance), s2.notes, s2.fee], ['included', 24_937_500, 1, 0.0625]);
     await waitFor(
       () => micro(pv().balance) === micro(custBefore + 15),
       30000,
@@ -555,12 +718,12 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     );
     assert.ok(pv().notes.some((x) => x.memo === 'from the command line'));
     const s3 = await cli('unshield', '4');
-    assert.deepEqual([s3.status, micro(s3.privateBalance), micro(s3.balance)], ['included', 20_800_000, 63_900_000]);
+    assert.deepEqual([s3.status, micro(s3.privateBalance), micro(s3.balance)], ['included', 20_875_000, 63_975_000]);
     await cli('shield', '3');
     const s4 = await cli('combine');
-    assert.deepEqual([s4.status, s4.notes, micro(s4.privateBalance)], ['included', 2, 23_700_000]);
+    assert.deepEqual([s4.status, s4.notes, micro(s4.privateBalance)], ['included', 2, 23_775_000]);
     const p1 = await cli('private');
-    assert.deepEqual([micro(p1.balance), p1.notes.length, p1.history.length], [23_700_000, 1, 5]);
+    assert.deepEqual([micro(p1.balance), p1.notes.length, p1.history.length], [23_775_000, 1, 5]);
     await assert.rejects(cli('send-private', v.address, '500'), /not enough private balance/);
     await assert.rejects(cli('send-private', 'uz1notanaddress', '1'), /incomplete|mistake|usage/);
     {
@@ -636,8 +799,16 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     conf,
   );
   assert.equal(cust.vpn.info().state, 'connected');
+  // the wallet's own links are outside the tunnel, and a payment that shows its address goes
+  // out on those: this one reaches a block with the VPN up
+  assert.ok(cust.p2p.peers.size > 0 && [...cust.p2p.peers.values()].every((p) => !cust.outsideVpn.viaVpn(p)));
+  {
+    const to = 'umb1' + 'e7'.repeat(20); // (an address nothing else pays)
+    cust.send({ to, amount: 0.25 });
+    await waitFor(() => nodes[0].chain.state.bal(to) === 0.25 * DECIMALS, 30000, 'the payment sent with the VPN up');
+  }
   ok(
-    'system VPN: webhost added the light wallet as a WireGuard peer; both sides derived the same ML-KEM pre-shared key; all traffic except the link to the webhost routed into the tunnel',
+    "system VPN: webhost added the light wallet as a WireGuard peer; both sides derived the same ML-KEM pre-shared key; all traffic except the wallet's own links routed into the tunnel, and a payment sent with the VPN up went out on those links",
   );
 
   // WireGuard packets really travel inside the link: fake WireGuard servers echo, a fake local WireGuard sends

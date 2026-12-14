@@ -160,7 +160,10 @@ class VpnHelper {
           return this.handle({ op: 'up', ...this.iface, peer: cmd.peer });
         }
         if (!fullDefault(next)) await this._updateRoutes(this.allowed, next, 'add'); // new routes first
-        if (this.state.peer) await this.exec('wg', ['set', IFACE, 'peer', this.state.peer.publicKey, 'remove']);
+        // (the same webhost with other routes, as when one more address is left outside the
+        // tunnel: changed in place, so the tunnel does not have to be set up again)
+        if (this.state.peer && this.state.peer.publicKey !== cmd.peer.publicKey)
+          await this.exec('wg', ['set', IFACE, 'peer', this.state.peer.publicKey, 'remove']);
         await this.exec(
           'wg',
           [

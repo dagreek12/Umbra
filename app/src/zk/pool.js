@@ -138,7 +138,9 @@ class ZkPool {
     if (!this.started) this._start();
     if (this.failed) return null;
     // the statement follows the number of notes the payment can spend
-    const nIn = (args.nf || args.inputs || []).length || 2;
+    // (a payment may spend no note at all: the lists' length says how many, also when it is 0)
+    const list = args.nf || args.inputs;
+    const nIn = Number.isInteger(args.nIn) ? args.nIn : list ? list.length : 2;
     const job = { id: this.nextId++, op, seg: this.seg, ringBits: this.ringBits, nIn, args, urgent };
     const promise = new Promise((resolve, reject) => {
       this.waiting.set(job.id, { resolve, reject });

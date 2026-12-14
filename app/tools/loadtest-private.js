@@ -3,12 +3,13 @@
 /**
  * Throughput of private payments on a real local network, with real crypto.
  *
- *   node tools/loadtest-private.js [--payments 96] [--places 2|4|8] [--validators 1]
+ *   node tools/loadtest-private.js [--payments 96] [--places 0|1|2|4|8] [--validators 1]
  *                                  [--block-ms 4000] [--per-block <n>] [--zk-threads <n>]
  *                                  [--public <batches>] [--verbose] [--keep] [--profile]
  *
  *   --payments    private payments to release (default: three blocks' worth)
- *   --places      notes each payment can spend: 2 (default), 4 or 8
+ *   --places      notes each payment can spend: 2 (default), 1, 4 or 8; 0 for payments that
+ *                 only move coins in from the public balance
  *   --per-block   a test network with another limit (genesis rule maxShieldedPerBlock)
  *   --zk-threads  proof worker threads per validator (default: the node's own, half its cores)
  *   --public      also release this many batch payments of 500 recipients each, to see that
@@ -37,7 +38,7 @@ const { spawn } = require('child_process');
 const C = require('../src/core/crypto');
 const { Chain, signTx, PARAMS, DECIMALS } = require('../src/core/chain');
 const { UmbraEngine } = require('../src/core/engine');
-const { Keystore } = require('../src/core/wallet');
+const { Keystore, newKeypair } = require('../src/core/wallet');
 const { batchPayment } = require('../src/core/amount');
 const { encodeTx } = require('../src/core/txcodec');
 const SH = require('../src/core/shielded');
@@ -52,7 +53,8 @@ const args = Object.fromEntries(
     ),
 );
 const V = +args.validators || 1;
-const PLACES = +args.places || 2;
+const PLACES = args.places === undefined || args.places === true ? 2 : +args.places;
+if (!SH.SHAPES.includes(PLACES)) throw new Error('--places is 0, 1, 2, 4 or 8');
 const BLOCK_MS = +args['block-ms'] || 4000;
 const PER_BLOCK = args['per-block'] ? +args['per-block'] : SH.PER_BLOCK;
 const FITS = Math.floor((SH.UNIT * PER_BLOCK) / SH.unitsOf(PLACES)); // payments of this size a block holds
@@ -62,7 +64,7 @@ const ROOT = path.resolve(__dirname, '..');
 const BASE = 32000 + Math.floor(Math.random() * 500);
 const PASS = 'private load test passphrase 1';
 const NOTE = 2 * DECIMALS; // every note the test makes
-const SPEND = { 2: 1, 4: 5, 8: 9 }[PLACES]; // UMB: an amount that takes 2, 4 or 8 such notes
+const SPEND = { 0: 1, 1: 1, 2: 3, 4: 5, 8: 9 }[PLACES]; // UMB: an amount that takes 1, 2, 4 or 8 such notes (0: moved in)
 const sleep = (ms) =>
   new Promise((r) => {
     setTimeout(r, ms);
@@ -79,7 +81,6 @@ const cpuOf = (pid) => {
   }
 };
 
-if (![2, 4, 8].includes(PLACES)) throw new Error('--places is 2, 4 or 8');
 let procs = [];
 const stop = () => {
   for (const p of procs)
@@ -151,7 +152,7 @@ process.on('exit', stop);
   G.unlock(PASS);
   const ch = G.chain;
   say(
-    `crypto ${P.name}; ${V} validator(s), a block every ${BLOCK_MS} ms with room for ${ch.maxShieldedPerBlock} of the smallest private payments (${FITS} of the ${PLACES}-place ones tested here) and ${ch.maxTxsPerBlock.toLocaleString('en-US')} ordinary ones; ${os.availableParallelism()} cores on this machine`,
+    `crypto ${P.name}; ${V} validator(s), a block every ${BLOCK_MS} ms with room for ${ch.maxShieldedPerBlock} two-note private payments (${FITS} of the ${PLACES}-place ones tested here) and ${ch.maxTxsPerBlock.toLocaleString('en-US')} ordinary ones; ${os.availableParallelism()} cores on this machine`,
   );
   for (let i = 0; i < 240 && !(G.p2p.peers.size >= V && ch.height >= 2); i++) await sleep(250);
   if (ch.height < 2) throw new Error(`the network did not start (logs in ${tmp})`);
@@ -163,8 +164,8 @@ process.on('exit', stop);
     ch.submitTx(tx);
     G.p2p.gossip('tx', tx);
   };
-  const notesNeeded = PLACES * N;
-  const need = (notesNeeded / 2) * (2 * NOTE + SH.minFee(2)) + 10 * DECIMALS;
+  const notesNeeded = 2 * Math.ceil((PLACES * N) / 2);
+  const need = (notesNeeded / 2) * (2 * NOTE + SH.minFee(0)) + 10 * DECIMALS;
   submit(
     signTx(
       { type: 'transfer', to: me.address, amount: need, nonce: fnonce++, fee: PARAMS.MIN_FEE },
@@ -185,12 +186,13 @@ process.on('exit', stop);
       try {
         await G._shRun(() =>
           G._shPay({
+            nIn: 0,
             outputs: [
               { ...self, value: NOTE },
               { ...self, value: NOTE },
             ],
-            publicIn: 2 * NOTE + SH.minFee(2),
-            fee: SH.minFee(2),
+            publicIn: 2 * NOTE + SH.minFee(0),
+            fee: SH.minFee(0),
             entry: { kind: 'made private', amount: (2 * NOTE) / DECIMALS },
           }),
         );
@@ -201,14 +203,15 @@ process.on('exit', stop);
       }
     }
   }
-  const walletRate = notesNeeded / 2 / ((Date.now() - tA) / 1000);
+  const walletRate = notesNeeded ? notesNeeded / 2 / ((Date.now() - tA) / 1000) : 0;
   const spendable = () =>
     G.shieldedOverview().notes.filter((x) => !x.pending && x.hiddenAmong > 0 && x.value === NOTE / DECIMALS).length;
   for (let i = 0; i < 600 && spendable() < notesNeeded; i++) await sleep(250);
   if (spendable() < notesNeeded) throw new Error('the notes did not all arrive');
-  say(
-    `one wallet made ${notesNeeded / 2} private payments one after another at ${walletRate.toFixed(2)} a second; all were in blocks ${((Date.now() - tA) / 1000).toFixed(0)} s after the first`,
-  );
+  if (notesNeeded)
+    say(
+      `one wallet moved coins in ${notesNeeded / 2} times, one after another, at ${walletRate.toFixed(2)} a second; all were in blocks ${((Date.now() - tA) / 1000).toFixed(0)} s after the first`,
+    );
   await sleep(BLOCK_MS + 500);
 
   // 2. the payments, made ahead of time. `held` stands in for the network until the release.
@@ -221,7 +224,37 @@ process.on('exit', stop);
   };
   G._shxPending = (id) => (held.has(id) ? true : realPending.call(G, id));
   const tB = Date.now();
-  for (let i = 0; i < N; i++) await G.sendShielded({ to: address, amount: SPEND });
+  if (PLACES === 0) {
+    // Coins moved in are signed by the account they come from. As that many wallets would:
+    // every payment from an account of its own, funded here by the founder in one batch.
+    const accounts = Array.from({ length: N }, () => newKeypair({ sig: 'ml-dsa-44' }));
+    const fee0 = SH.minFee(0);
+    for (let o = 0; o < N; o += 500) {
+      const bp = batchPayment(accounts.slice(o, o + 500).map((a) => ({ to: a.address, amount: SPEND + 0.05 })));
+      submit(
+        signTx({ type: 'multi_transfer', data: bp.data, fee: bp.fee, nonce: fnonce++ }, founder, genesis.chainId, {
+          withPubKey: false,
+        }),
+      );
+    }
+    const funded = () => ch.state.bal(accounts[N - 1].address) > 0;
+    for (let i = 0; i < 120 && !funded(); i++) await sleep(250);
+    if (!funded()) throw new Error('the accounts were not funded');
+    const realSender = G._shxWalletSender;
+    for (let i = 0; i < N; i++) {
+      G._shxWalletSender = () => ({ signer: accounts[i], nonce: 1, withPubKey: true });
+      await G._shRun(() =>
+        G._shPay({
+          nIn: 0,
+          outputs: [{ ...self, value: SPEND * DECIMALS }],
+          publicIn: SPEND * DECIMALS + fee0,
+          fee: fee0,
+          entry: { kind: 'made private', amount: SPEND },
+        }),
+      );
+    }
+    G._shxWalletSender = realSender;
+  } else for (let i = 0; i < N; i++) await G.sendShielded({ to: address, amount: SPEND });
   delete G._shxSubmit;
   if (made.some((tx) => tx.data.nf.length !== PLACES)) throw new Error('a payment came out in another size');
   const proofBytes = Buffer.from(made[0].data.proof, 'base64').length;
@@ -258,9 +291,9 @@ process.on('exit', stop);
   const t0 = Date.now();
   const waiting = made.slice();
   const release = () => {
-    // as many as nodes will hold (three blocks' worth); the rest follow as blocks take them
-    let room = ch.maxShieldedPending - 8 - ch._pending().shielded;
-    while (waiting.length && room-- > 0) {
+    // as many as nodes will hold (three blocks' worth, less a little); the rest follow as blocks take them
+    let room = ch.maxShieldedPendingUnits - 8 * SH.UNIT - ch._pending().units;
+    while (waiting.length && (room -= SH.unitsOf(PLACES)) >= 0) {
       const tx = waiting.shift();
       SH.markProof(ch.state, tx.id, true); // made here: this node needn't check its own proof again
       try {

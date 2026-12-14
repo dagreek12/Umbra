@@ -2,7 +2,8 @@
 
 Status: **implemented, experimental, not audited.** Written December 2026 for Umbra 0.6.0;
 the block rules for private payments (section 2.7) and the speeds (section 3) are those of
-0.6.1.
+0.6.1, and how a payment is identified, sent and stored (section 2.7) is that of 0.6.2. The
+proof system itself has not changed since 0.6.0.
 The feature is called `shielded`. It is on in the local test network (devnet), off in a new
 network unless its genesis lists it, and validators vote for it only when their operator
 starts them with `--signal shielded`.
@@ -86,9 +87,17 @@ in a numbered list. Spending a note publishes its nullifier
     nf = SHA3-256("umbra.zk1.nf...." || sk || rho)
 
 and the chain refuses a nullifier it has seen. Nobody can link `nf` to `cm` without `sk`.
-A new note's `rho` is `SHA3-256("umbra.zk1.rho..." || nf1 || nf2 || j)`, computed in the
-open from the nullifiers of the transaction that makes it, so no two notes share a `rho`
+A new note's `rho` is `SHA3-256("umbra.zk1.rho..." || nf1 || ... || nfn || j)`, computed in
+the open from the nullifiers of the transaction that makes it, so no two notes share a `rho`
 and no two notes share a nullifier.
+
+A payment that spends no note (coins that only come in from a public balance) has no
+nullifier to number its notes from. Their `rho` is then
+`SHA3-256("umbra.zk1.rho0.." || anchor || j)`, where the anchor is the SHA3-256 of the chain's
+name, the sender's address and the sender's transaction number. The chain accepts each
+transaction number of an account once (that is what stops any payment from being replayed),
+and such a payment must come from an account that pays coins in, so no two of them share an
+anchor. The two tags differ, so a `rho` made one way can never equal one made the other way.
 
 Every one of these is a plain SHA3-256 of at most 120 bytes: any SHA-3 library computes
 them, and each is exactly one Keccak permutation. This is the note model of Zcash's first
@@ -115,10 +124,11 @@ A ring may use only notes that existed before the current block, and its unused 
 
 ### 2.3 What a payment proves
 
-One transaction spends up to eight notes and makes two. It comes in three sizes, with 2, 4
-or 8 places for notes to spend. A wallet uses the smallest size that fits and switches off
-the places it doesn't need. The proof shows, hiding everything else, that the prover knows
-values such that:
+One transaction spends up to eight notes and makes two. It comes in five sizes, with 0, 1,
+2, 4 or 8 places for notes to spend. A wallet uses the smallest size that fits and switches
+off the places it doesn't need: none for coins that only come in from its public balance,
+one when one of its notes covers the payment. The proof shows, hiding everything else, that
+the prover knows values such that:
 
 1. For each input: `owner = H(sk)`, `cm = H(value, owner, rho, r)`, the published
    `nf = H(sk, rho)`, and `cm` is the ring's entry at a position the prover knows. An input
@@ -126,6 +136,11 @@ values such that:
 2. Each published output commitment is `H(value', owner', rho_j, r')` for values the
    prover knows.
 3. `in_1 + ... + in_n + publicIn = out_1 + out_2 + publicOut`, every amount below 2^52.
+   The two totals are compared bit by bit, and a bit that only one of them has must be 0.
+   (The totals have a different number of bits in most sizes: the outputs' always has 54,
+   the inputs' has 53 with one note or none. Leaving the outputs' top bit unchecked there
+   would let a payment make 2^53 micro-UMB from nothing; `scripts/zktest.js` builds exactly
+   that forgery and checks that this one rule is what refuses it.)
 
 `publicIn` is coins entering from a public balance; `publicOut` is coins leaving to a
 public address plus the fee. Knowing `sk` is the authorization: no signature is proved
@@ -136,9 +151,16 @@ One transaction type covers every case: making coins private (`publicIn > 0`), p
 private address (no public amounts), and making coins public again (`publicOut > 0`).
 
 Every place publishes a nullifier, used or not, and a wallet puts its notes at random
-places among the unused ones. So the ledger shows which of the three sizes a payment has,
-and nothing finer: not how many notes it really spent. Each size is a statement of its
-own; a proof for one is never a proof for another.
+places among the unused ones. So the ledger shows which of the five sizes a payment has,
+and nothing finer: not how many of its places it really used. Each size is a statement of
+its own; a proof for one is never a proof for another.
+
+The size is the one thing a payment between notes shows about itself, and the two small
+sizes show more than the others: that the payment spent at most one note, or none. That
+is the price of a proof a third of the length, and a wallet pays it only where it applies:
+a payment that needs two notes looks as it always did. Coins moved in were public before
+(sender and amount are on the ledger); the smallest size adds only that no note was spent
+alongside.
 
 A payment that needs more than eight notes first combines eight into one, in a payment to
 itself, waits for the next block and goes on. The wallet does this without being asked and
@@ -198,18 +220,19 @@ the same primitive as the statement.
 | Field | GF(2^128), modulus x^128 + x^7 + x^2 + x + 1 |
 | Trees | 16, of 256 leaves; 128-bit seeds, 256-bit commitments (FAEST-128f) |
 | Hash calls in the statement | SHA3-256, 24 rounds each, FIPS 202: 3 per place for a note, 1 per new note |
+| Amounts | 52 bits each; the totals are 53 or more bits, every one of them in a rule |
 | Committed state | every 4 rounds (constraint degree 16) |
 | Ring | 2^14 = 16,384 commitments, overlapping by half |
 
 By size:
 
-| Places for notes to spend | 2 | 4 | 8 |
-|---|---|---|---|
-| SHA3-256 calls proved | 8 | 14 | 26 |
-| Committed bits | 68,032 | 118,835 | 220,453 |
-| AND gates checked (hashes), about | 296,000 | 518,000 | 962,000 |
-| Multiplications for the ring lookups | 32,766 | 65,532 | 131,064 |
-| Proof, always exactly | 143,156 bytes | 244,788 bytes | 448,052 bytes |
+| Places for notes to spend | 0 | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|---|
+| SHA3-256 calls proved | 2 | 5 | 8 | 14 | 26 |
+| Committed bits | 17,233 | 42,632 | 68,032 | 118,835 | 220,453 |
+| AND gates checked (hashes), about | 74,000 | 185,000 | 296,000 | 518,000 | 962,000 |
+| Multiplications for the ring lookups | 0 | 16,383 | 32,766 | 65,532 | 131,064 |
+| Proof, always exactly | 41,524 bytes | 92,468 bytes | 143,156 bytes | 244,788 bytes | 448,052 bytes |
 
 Each proof also commits 15 x 128 mask bits and 256 hash-mask bits. The adders for the
 amounts add a few hundred multiplications.
@@ -217,7 +240,7 @@ amounts add a few hundred multiplications.
 The proof's layout, in order (sizes for two places): `UZK1`, a 16-byte random value, 15
 corrections of 8,784 bytes, the 32-byte hash of the mask, the 8,512-byte masked witness, 16
 field elements of the masked check polynomial, 16 openings of 160 bytes, and the 16-byte
-challenge Delta. The larger sizes differ only in the length of the corrections and of the
+challenge Delta. The other sizes differ only in the length of the corrections and of the
 masked witness.
 
 ### 2.6 Transcript
@@ -231,16 +254,18 @@ All tags are `"umbra-zk1/" + name + 0x00`. With `iv` the per-proof random value:
                                                                                   -> every batching coefficient
     chall3  = SHAKE256(chall3-tag || chall2 || masked check polynomial)           -> Delta
 
-The statement id names the size (`umbra-zk1/transfer/seg=4/ring=14`, with `/in=4` or
-`/in=8` for the larger ones). The statement digest covers every ring (by its SHA3-256),
-every nullifier, both output commitments and both public amounts. The message is the
-SHA3-256 of the transaction's canonical JSON without its proof and signature. A verifier
-rejects Delta = 0.
+The statement id names the size (`umbra-zk1/transfer/seg=4/ring=14` for two places, with
+`/in=0`, `/in=1`, `/in=4` or `/in=8` for the others). The statement digest covers every
+ring (by its SHA3-256), every nullifier (the anchor, where there is none), both output
+commitments and both public amounts. The message is the SHA3-256 of the transaction's
+canonical JSON without its proof and signature. A verifier rejects Delta = 0.
 
 `src/zk/proof.js` is the reference for every byte. `scripts/zktest.js` pins the format with
 a known-answer test per size: fixed inputs and randomness must give proofs whose SHA3-256
-are `b2aa12b8...4ea5` (two places), `5efe8ec5...a3cf` (four) and `92d9d621...f632` (eight),
-on every platform and with every hashing back end.
+are `17a53b57...0e82` (no place), `33d2a49b...1601` (one), `b2aa12b8...4ea5` (two),
+`5efe8ec5...a3cf` (four) and `92d9d621...f632` (eight), on every platform and with every
+hashing back end. The three larger ones are what they were before the two small sizes
+existed: nothing about them changed.
 
 ### 2.7 On the chain
 
@@ -248,7 +273,8 @@ on every platform and with every hashing back end.
   hash over the records of the payments (section 2.8), all in the state tree. A chain that
   never uses the feature has exactly the state root it had before.
 - The fee follows the hashes a proof covers, which is the work validators do for it: at
-  least 0.1 UMB for two places, 0.175 for four, 0.325 for eight. It is paid inside the
+  least 0.025 UMB for coins moved in without spending a note, 0.0625 for one place, 0.1 for
+  two, 0.175 for four, 0.325 for eight. It is paid inside the
   proof's balance, never from an account. A payment between notes is therefore sent from an
   address made for that one transaction, and such an address leaves no account behind: the
   nullifiers already stop a replay.
@@ -257,17 +283,34 @@ on every platform and with every hashing back end.
   thief could take other people's private coins but could not create coins: the supply of
   1,000,000,000 UMB holds regardless.
 - **Room in a block.** A block has room for private payments apart from its room for
-  25,000 ordinary ones: 32 of the smallest by default, which is 8 a second at 4 s blocks. It
-  is counted in the hashes a proof covers, the work validators do for it: a two-place
+  25,000 ordinary ones: 32 two-place payments by default, which is 8 a second at 4 s blocks.
+  It is counted in the hashes a proof covers, the work validators do for it: a two-place
   payment takes 8 units of the block's 256, a four-place one 14, an eight-place one 26 (so 18
-  or 9 of those fit). Neither kind of payment can take the other's room: a block full of
+  or 9 of those fit), a one-place one 5 (51 fit, 12 a second) and coins moved in 2 (128 fit,
+  32 a second). Neither kind of payment can take the other's room: a block full of
   ordinary payments still takes its private ones, and the other way round. The number is a
   rule of the network, set in its genesis (`maxShieldedPerBlock`, 4 to 256); section 3 says
   what the default assumes of a validator. A node holds three blocks' worth of waiting
-  private payments and refuses more.
+  private payments, counted by the room they would take, and refuses more.
 - Each new note travels encrypted to its recipient: ML-KEM-768, HKDF-SHA256, AES-256-GCM,
   bound to the note's commitment, 1,278 bytes whatever it holds (value, blinding, a message
   of up to 119 bytes). A wallet finds its money by trying to open every encrypted note.
+- **The ID covers the proof by its hash.** A transaction's ID is the hash of its content.
+  For a private payment the proof is first replaced by its own SHA3-256 (`ph`): the ID,
+  the block's transaction root and so the block's hash commit to every byte of the proof,
+  and can still be recomputed when only that hash is left.
+- **Old proofs are removed.** Once a block is final, more than 2/3 of the stake have signed
+  it after checking each proof in it. A node keeps the proofs of its newest 1,000 to 2,000
+  blocks (`--keep-signatures`, about an hour or two) and then rewrites older blocks with
+  the hash in each proof's place, together with the transaction signatures, which it has
+  always removed this way. Such a block is 3% of its size. A node that catches up from it
+  accepts it on the strength of its commit and checks no proof for it; everything else in
+  the payment (nullifiers, commitments, encrypted notes, amounts) is still covered by the
+  block's hash and still checked. A payment in that form is accepted only inside a block
+  with a valid commit: never as a new payment, and never in a proposal. `--archive` keeps
+  every proof.
+- **On the wire and on disk** a proof travels as bytes, not as base64: 150 KB for a
+  two-place payment where 0.6.1 sent 198 KB (`core/txcodec.js`).
 
 ### 2.8 Wallets that don't hold the chain
 
@@ -278,13 +321,14 @@ find its own, and the commitments of a ring, to spend. A node sends it both, and
 wallet trusts neither.
 
 **The record of a payment** is what a wallet needs of it without the proof: how many
-places it has, the block and transaction it is in, its nullifiers, its two commitments,
-and the SHA3-256 of each of its two encrypted notes. The chain keeps a running hash over
+places it has, the block and transaction it is in, its nullifiers (its anchor, if it has
+none: a wallet paid that way needs it to know its note's `rho`), its two commitments, and
+the SHA3-256 of each of its two encrypted notes. The chain keeps a running hash over
 the records, one per **chunk** of 4,096 payments (the 8,192 notes between two ring starts):
 
     acc_0    = SHA3-256("umbra-shielded-chunk/" + chunk number)
     acc_i+1  = SHA3-256(acc_i || places (1 byte) || block height (4 bytes, little-endian)
-                        || transaction id || nullifiers || commitments || note hashes)
+                        || transaction id || nullifiers (or the anchor) || commitments || note hashes)
 
 The newest `acc` of every chunk is a leaf of the state tree (`r:<chunk>`), next to the
 pool's size (`x:shielded`). A full chunk's leaf never changes again.
@@ -333,14 +377,15 @@ longer has old blocks says so, and the wallet asks another.
 
 On the 2-core cloud machine this was built on (Intel Xeon, 2.3 GHz), one thread:
 
-| | Ordinary payment | Private, 2 places | 4 places | 8 places |
-|---|---|---|---|---|
-| Proof | none | 143,156 bytes | 244,788 bytes | 448,052 bytes |
-| Transaction on the wire | 3.4 KB | 198 KB | 334 KB | 605 KB |
-| Wallet time to make | 1 ms | 0.30 s | 0.53 s | 1.0 s |
-| Validator time to check | 0.17 ms | 0.08 s | 0.14 s | 0.26 s |
-| Per block | 25,000 | 32 | 18 | 9 |
-| A second, at 4 s blocks | 6,250 | 8 | 4.5 | 2.25 |
+| | Ordinary payment | Private, no place (coins moved in) | 1 place | 2 places | 4 places | 8 places |
+|---|---|---|---|---|---|---|
+| Proof | none | 41,524 bytes | 92,468 bytes | 143,156 bytes | 244,788 bytes | 448,052 bytes |
+| Transaction on the wire | 3.4 KB | 48 KB | 99 KB | 150 KB | 251 KB | 455 KB |
+| The same once its block is old (no proof, no signature) | 0.1 KB | 4 KB | 4 KB | 4 KB | 4 KB | 4 KB |
+| Wallet time to make | 1 ms | 0.08 s | 0.20 s | 0.30 s | 0.53 s | 1.0 s |
+| Validator time to check | 0.17 ms | 0.025 s | 0.055 s | 0.08 s | 0.14 s | 0.26 s |
+| Per block | 25,000 | 128 | 51 | 32 | 18 | 9 |
+| A second, at 4 s blocks | 6,250 | 32 | 12.75 | 8 | 4.5 | 2.25 |
 
 **Where the time goes,** for two places. Checking: stretching 4,080 seeds into 36 MB of
 SHAKE128 output is 0.05 s; evaluating the rules once (about 330,000 field multiplications)
@@ -379,10 +424,16 @@ same 2-core machine:
 | Limit raised to 96, two proof threads | 19.7 | on time |
 | Four validators sharing the two cores, limit 32 | 4.3 (every proof is checked four times here) | 4.0 s on average |
 | Four-place payments, eight-place payments | 4.4, 2.2 | on time |
+| One-place payments (0.6.2) | 12.7 (51 in every block) | on time, 4.0 s |
+| Coins moved in, no place (0.6.2), each from its own account | 21.5 (128 in the first block, then as fast as one proof thread checks them) | on time, 4.0 s |
 
 A validator spends about 0.09 s of CPU on a two-place private payment in all (0.08 s of it
 checking the proof, on a worker thread), 0.2 s on a four-place one and 0.3 s on an
-eight-place one. One wallet making payments one after another manages 2.3 a second.
+eight-place one; 0.056 s on a one-place one and 0.026 s on coins moved in. On this machine's
+two cores a node has one proof thread, which checks about 38 of the smallest a second: that,
+not the block's room for 128, is what held the last row at 21.5. One wallet moving coins in
+makes 9 payments a second, one after another (2.3 a second before 0.6.2, when each of them
+carried a two-place proof).
 
 **What the default assumes.** 32 a block is set for validators with four cores, two of them
 checking proofs: a full block's proofs then take 1.3 of the block's 4 seconds, which leaves
@@ -392,8 +443,10 @@ keeps up as well (it is two thirds busy), with less to spare. A network whose va
 are stronger can start with a higher number; one whose validators have a single core
 should start lower.
 
-A full block of private payments is 6.3 MB, against 80 MB for a full block of ordinary
-ones: 1.6 MB a second on every link and in every node's store for as long as it lasts.
+A full block of private payments is 4.8 MB (two-place ones; 5.0 MB of one-place ones, 6.1
+MB of coins moved in), against 80 MB for a full block of ordinary ones: 1.2 to 1.5 MB a
+second on every link while it lasts. In a node's store that is 103 GB a day
+for the hour or two that blocks keep their proofs, and 3 GB a day after that.
 
 A light wallet's cost is download and trial decryption: 2,980 bytes a payment (424 for the
 record, 2,556 for the two encrypted notes), and 0.06 ms to try one note. Reading 100,000
@@ -424,7 +477,7 @@ signatures are category 3. The individual terms:
 | Step | A cheating prover passes with probability |
 |---|---|
 | The final check (degree 16) | 16 / 2^128 = 2^-124 per attempt |
-| Combining every rule into one (68,000 to 220,000 of them, by size) | about 2^-127 |
+| Combining every rule into one (17,000 to 220,000 of them, by size) | about 2^-127 |
 | Compressing a 256-bit commitment for the ring lookup | 2^-128 |
 | Inconsistent trees slipping past the universal hash | about 2^-237 |
 | Guessing a hidden seed, or finding a hash collision | 2^-128 work |
@@ -432,7 +485,7 @@ signatures are category 3. The individual terms:
 An attacker can retry the last step with a different check polynomial each time, so the
 first line is what counts: about 2^124 hash evaluations for one forgery. That is the edge of
 category 1, four bits under FAEST-128f itself, and the price of the degree-16 trade in
-section 2.4. The three sizes have the same degree, so the same bound.
+section 2.4. The five sizes have the same degree, so the same bound.
 
 What a light wallet accepts rests on less: the collision resistance of SHA3-256 (the
 running hash and the note hashes) and on the headers it verifies, which is the trust a
@@ -458,7 +511,10 @@ does not repeat a mask.
   SHA-3.
 - New in Umbra, and therefore what an audit must look at first:
   - the statement of section 2.3 as constraints (`src/zk/transfer.js`), including the ring
-    lookup and the adders, in its three sizes;
+    lookup and the adders, in its five sizes; in the two small ones above all the comparison
+    of the totals (section 2.3, rule 3) and the anchor that numbers the notes of a payment
+    without nullifiers (section 2.1), which leans on the chain accepting an account's
+    transaction number once;
   - the choices that differ from FAEST: SHAKE128 in place of AES for trees and streams; a
     universal hash made of two GF(2^128) polynomial evaluations; evaluating the check
     polynomial at 16 points rather than expanding its coefficients;
@@ -477,7 +533,8 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
 **Visible:**
 
 - That a transaction is a private payment, when it was sent, its fee, and its size: whether
-  it could spend up to 2, 4 or 8 notes.
+  it could spend up to 0, 1, 2, 4 or 8 notes. A payment of the one-note size spent one note
+  or none; the larger sizes say less (section 2.3).
 - Coins entering or leaving: the public address and the amount. Putting in 1,234.5 UMB and
   taking out 1,234.5 an hour later links the two whatever the cryptography does.
 - The ring each spend points at. With few notes on the chain a ring is a small crowd; the
@@ -485,6 +542,11 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
 - Network metadata. The node that first sends a payment can be seen doing so by whoever
   watches its links, unless Umbra's cover traffic and tunnels are in use. A node that
   serves a light wallet sees that the wallet follows private payments (section 2.8).
+- To the nodes it is linked to, which wallet sent it. A wallet sends its payments on its
+  own links, and a link names the wallet at its other end. Those nodes learn that this
+  wallet made a private payment at that moment, not what it pays or to whom. (Umbra's links
+  never run through the system-wide VPN, see LAUNCH.md: a payment sent through a webhost
+  would tie the wallet to everything else leaving that webhost.)
 
 ## 6. Limits of this version
 
@@ -507,11 +569,19 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
   (`stateTree` 1), a node can tell a light wallet that no private payment exists. It still
   can't show it a false one.
 - **One private address per wallet,** and no separate view-only key yet.
-- **Size.** 198 to 605 KB per payment stays in the block store: 100,000 of the smallest
-  private payments are 20 GB, and a chain whose every block were full of them would grow by
-  137 GB a day. A node that prunes block bodies (`--prune-bodies`) keeps what it is told
-  to; removing only the proofs of old, finalized blocks (as signatures are removed today) is
-  not built.
+- **Size, for an hour or two.** A payment is 48 to 455 KB while its block is among a
+  node's newest 1,000 to 2,000, and about 4 KB afterwards (section 2.7): a chain whose every
+  block were full of private payments keeps about 10 GB of recent blocks and grows by 3 GB a
+  day behind them. An archive node (`--archive`) keeps everything: 103 GB a day at that
+  load.
+- **Old blocks are taken on their commits.** A node that catches up from blocks without
+  proofs trusts, for those blocks, that more than 2/3 of the stake at the time checked
+  them. That is the assumption the chain's finality rests on anyway, and the same one
+  under which old transaction signatures are removed, but it is an assumption: someone who
+  later obtained the keys of 2/3 of an old validator set could present a false history to a
+  node starting from genesis, with false private payments in it as with false ordinary
+  ones. A node started from a recent checkpoint (`--state-sync`) is not exposed to that,
+  and an archive node can be asked to re-check everything.
 - **Not constant-time.** Field multiplication uses tables indexed by secret data, in the
   JavaScript and in the WebAssembly alike. Someone who can measure the cache of the machine
   that makes a proof could learn about the witness. Verification handles no secrets.
@@ -519,9 +589,11 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
   the inner loops. It is tested against the first one (above), and a difference between
   them would show as proofs that some nodes accept and others don't; an audit should read
   both. `UMBRA_ZK_KERNEL=off` runs a node on the JavaScript alone.
-- **Catching up takes proof checks.** A node replaying blocks checks their proofs on all its
-  proof threads, about 12 two-place proofs a second for each; a chain full of private
-  payments grows by 8 a second.
+- **Catching up takes proof checks for recent blocks only.** A node replaying blocks checks
+  the proofs that are still there on all its proof threads, about 12 two-place proofs a
+  second for each. From peers that have removed old proofs that is the last hour or two;
+  from an archive node it is everything, against a chain that grows by 8 a second when
+  full.
 
 ## 7. Using it
 
@@ -539,9 +611,9 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
 - Validators: proofs are checked on worker threads, half the cores by default
   (`--zk-threads`, 1 to 8). `--metrics-port` shows how many proofs wait and how many were
   checked.
-- Tests: `node scripts/zktest.js` (27 checks, about two minutes; `--quick` skips the
+- Tests: `node scripts/zktest.js` (32 checks, about two minutes; `--quick` skips the
   slowest forgeries), `--full` to flip a bit in every byte of a proof. They cover the proof
-  system both ways (WebAssembly and JavaScript), the three sizes, the chain rules, the
+  system both ways (WebAssembly and JavaScript), the five sizes, the chain rules, the
   wallet, the node's store of records, and what a light wallet accepts and refuses on a
   made-up pool of 8,492 payments. The network test sends private payments between four
   real nodes, a light wallet and the command-line wallet, with nodes that lie to the light
@@ -559,8 +631,9 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
    cores.
 4. More than one recipient per payment (more than two new notes), and a key that can see
    a wallet's private payments without being able to spend.
-5. A recursive proof per block (a STARK over the block's payments) so that old proofs can
-   be dropped: the stored size would fall by about a hundred.
+5. A recursive proof per block (a STARK over the block's payments), so that old proofs
+   could be dropped without relying on the validators of the time: today they are dropped
+   on the strength of the block's commit (section 2.7).
 
 ## Sources
 

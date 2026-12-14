@@ -34,7 +34,7 @@ const deep = (o, seen = new Map()) => {
 
 parentPort.on('message', (m) => {
   try {
-    const stmt = stmtOf(m.seg, m.ringBits, m.nIn || 2);
+    const stmt = stmtOf(m.seg, m.ringBits, m.nIn ?? 2);
     const a = deep(m.args);
     if (m.op === 'verify') parentPort.postMessage({ id: m.id, ok: Z.verifyTransfer(stmt, a) });
     else if (m.op === 'prove') {
