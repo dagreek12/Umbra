@@ -15,12 +15,14 @@
  *
  * On top: flood gossip with a seen-cache, peer exchange, and direct messages.
  */
+const { random } = require('../core/rand');
 const net = require('net');
 const nodeCrypto = require('crypto');
 const { EventEmitter } = require('events');
 const C = require('../core/crypto');
 const { canonical } = require('../core/chain');
 const { createWsServer, connectWs, isWsUrl } = require('./ws');
+const { sample } = require('../core/sample');
 
 const PROTOCOL = 1;
 // Abilities a node announces in its handshake. Peers without them get the old behaviour.
@@ -31,7 +33,7 @@ const PROTOCOL = 1;
 // txin2: this node takes binary transaction frames from any peer, wallets included
 // absent1: proves missing state; notes1: serves the records of private payments to light wallets (both 0.6.0)
 // tip1: answers 'gettip', the newest block with what a light wallet needs to check it without the headers before it (0.6.2)
-const CAPS = ['txrelay2', 'light', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1'];
+const CAPS = ['txrelay2', 'light', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1', 'lightcp1'];
 const floodsTo = (x) => !x.caps || !(x.caps.has('txrelay2') || x.caps.has('light')); // who still gets transaction floods
 const BIN_VPN = 1; // binary frame kinds (first plaintext byte); anything else is JSON
 const BIN_TXS = 2;
@@ -52,6 +54,8 @@ const BIN_BLOCK = 3;
  */
 const SHAPED = 0xfe;
 const CHAFF = 0xfd;
+/** The first plaintext byte of a frame, as a buffer ready for the cipher (made once, not for every frame). */
+const KIND_BYTE = Object.fromEntries([BIN_VPN, BIN_TXS, BIN_BLOCK, CHAFF].map((k) => [k, Buffer.from([k])]));
 const padTo = (n) =>
   n <= 1024
     ? 1024
@@ -108,6 +112,8 @@ class Peer extends EventEmitter {
     this.closed = false;
     this.sendCtr = 0n;
     this.recvCtr = 0n;
+    this.sendIv = Buffer.alloc(12); // the counters are written into these for each frame
+    this.recvIv = Buffer.alloc(12);
     this.rate = { start: Date.now(), n: 0, bin: 0 };
     this.remoteHost = cleanHost(socket.remoteAddress) || (dialAddr ? dialAddr.split(/:(?=\d+$)/)[0] : '');
     this.eph = C.provider().kem.keygen();
@@ -213,7 +219,7 @@ class Peer extends EventEmitter {
     if (now - this.rate.start > RATE_WINDOW_MS) this.rate = { start: now, n: 0, bin: 0 };
     if (this.rate.n > RATE_MAX) throw new Error('rate limit');
     if (frame.length < 17) throw new Error('short frame');
-    const iv = Buffer.alloc(12);
+    const iv = this.recvIv; // (the cipher copies it: one buffer per link, not one per frame)
     iv.writeBigUInt64BE(this.recvCtr++, 4);
     const d = nodeCrypto.createDecipheriv('aes-256-gcm', this.recvKey, iv, { authTagLength: 16 });
     d.setAuthTag(frame.subarray(frame.length - 16));
@@ -328,7 +334,7 @@ class Peer extends EventEmitter {
     if (!this.ready || this.closed) return 0;
     let n = kind === null ? 0 : 1;
     for (const pt of pts) n += pt.length;
-    const iv = Buffer.alloc(12);
+    const iv = this.sendIv; // (the cipher copies it: one buffer per link, not one per frame)
     iv.writeBigUInt64BE(this.sendCtr++, 4);
     const c = nodeCrypto.createCipheriv('aes-256-gcm', this.sendKey, iv);
     const parts = [];
@@ -342,7 +348,7 @@ class Peer extends EventEmitter {
       pad = padTo(5 + n) - 5 - n;
       this.lastReal = Date.now();
     }
-    if (kind !== null) parts.push(c.update(Buffer.from([kind])));
+    if (kind !== null) parts.push(c.update(KIND_BYTE[kind]));
     for (const pt of pts) parts.push(c.update(pt));
     if (pad) {
       parts.push(c.update(zeros(pad)));
@@ -370,9 +376,9 @@ class Peer extends EventEmitter {
   _chaffLater() {
     if (this.closed || !this.shaped) return;
     const mean = this.node.chaffMs;
-    const gap = Math.min(mean * 5, -Math.log(1 - Math.random()) * mean); // exponential: no rhythm to spot
+    const gap = Math.min(mean * 5, -Math.log(1 - random()) * mean); // exponential: no rhythm to spot
     this.chaffTimer = setTimeout(() => {
-      if (Date.now() - this.lastReal >= mean) this._sendChaff(CHAFF_SIZES[(Math.random() * CHAFF_SIZES.length) | 0]);
+      if (Date.now() - this.lastReal >= mean) this._sendChaff(CHAFF_SIZES[(random() * CHAFF_SIZES.length) | 0]);
       this._chaffLater();
     }, gap);
     this.chaffTimer.unref?.();
@@ -380,10 +386,10 @@ class Peer extends EventEmitter {
 
   _sendChaff(size) {
     if (!this.ready || this.closed) return;
-    const iv = Buffer.alloc(12);
+    const iv = this.sendIv;
     iv.writeBigUInt64BE(this.sendCtr++, 4);
     const c = nodeCrypto.createCipheriv('aes-256-gcm', this.sendKey, iv);
-    const parts = [c.update(Buffer.from([CHAFF])), c.update(zeros(size - 1))];
+    const parts = [c.update(KIND_BYTE[CHAFF]), c.update(zeros(size - 1))];
     const fin = c.final();
     if (fin.length) parts.push(fin);
     parts.push(c.getAuthTag());
@@ -409,6 +415,28 @@ class Peer extends EventEmitter {
 
   send(t, d) {
     this._sendEncrypted(null, Buffer.from(JSON.stringify({ t, d })));
+  }
+
+  /** Bytes queued to this peer and not yet sent. */
+  get queued() {
+    return (this.socket && this.socket.writableLength) || 0;
+  }
+
+  /**
+   * May this peer be sent a reply that costs this node work or bandwidth (blocks, headers,
+   * proofs, sites, a block's details)? Not while more than 16 MB already wait to go out to
+   * it, and no more than 50 a second (a burst of 100): a peer could otherwise ask for 6,000
+   * a second, each of which can be megabytes, and fill this node's memory and processor.
+   */
+  heavyOk() {
+    if (this.queued > 16 * 1024 * 1024) return false;
+    const now = Date.now();
+    const b = this._heavy || (this._heavy = { t: now, n: 100 });
+    b.n = Math.min(100, b.n + ((now - b.t) * 50) / 1000);
+    b.t = now;
+    if (b.n < 1) return false;
+    b.n -= 1;
+    return true;
   }
 
   /** An already-serialized message (gossip is serialized once, not once per peer). */
@@ -459,7 +487,7 @@ class P2PNode extends EventEmitter {
     ws = null,
     publicUrl = null,
     region = null,
-    caps = ['txrelay2', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1'],
+    caps = ['txrelay2', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1', 'lightcp1'],
     relay = true,
     chaffMs = 400,
   }) {
@@ -612,10 +640,8 @@ class P2PNode extends EventEmitter {
     const candidates = [...this.book].filter(
       (a) => !connected.has(a) && a !== `127.0.0.1:${this.port}` && a !== this.publicUrl,
     );
-    candidates
-      .sort(() => Math.random() - 0.5)
-      .slice(0, Math.max(1, this.maxPeers - this.peers.size))
-      .forEach((a) => this.dial(a));
+    // (a few at random, each as likely as the next: no sorting of the whole address book)
+    for (const a of sample(candidates, Math.max(1, this.maxPeers - this.peers.size))) this.dial(a);
     if (this.peers.size) this.sendRandom('getpeers', {});
   }
 
@@ -718,7 +744,7 @@ class P2PNode extends EventEmitter {
   }
   sendRandom(t, d) {
     const list = [...this.peers.values()];
-    if (list.length) list[(Math.random() * list.length) | 0].send(t, d);
+    if (list.length) list[(random() * list.length) | 0].send(t, d);
   }
   /** Bytes received and sent on all peer links since start. */
   byteTotals() {

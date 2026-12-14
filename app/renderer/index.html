@@ -73,6 +73,12 @@
           </figure>
 
           <aside class="side">
+            <form class="trust-block" id="trust" hidden>
+              <p class="warn" id="trust-text"></p>
+              <label for="trust-cp">Checkpoint (height:hash)</label>
+              <input id="trust-cp" autocomplete="off" spellcheck="false" placeholder="123456:9f2c…">
+              <button type="submit" class="btn btn-gold">Start from this block</button>
+            </form>
             <div class="balance-block">
               <p class="kicker" id="ov-kicker">Founder wallet</p>
               <p class="balance"><span id="ov-balance">—</span> <span class="unit">UMB</span></p>
@@ -111,7 +117,7 @@
           <div class="holdings">
             <div><p class="kicker">Available</p><p class="big" id="w-balance">—</p></div>
             <div><p class="kicker">Staked</p><p class="big" id="w-staked">—</p></div>
-            <div><p class="kicker">Unbonding</p><p class="big" id="w-unbonding">—</p></div>
+            <div><p class="kicker">Unbonding</p><p class="big" id="w-unbonding">—</p><p class="when" id="w-unbonding-when" hidden></p></div>
             <div><p class="kicker">Blocks you proposed</p><p class="big" id="w-proposed">—</p></div>
           </div>
 

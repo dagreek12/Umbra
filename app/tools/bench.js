@@ -83,8 +83,7 @@ const ms = (t) => Number(process.hrtime.bigint() - t) / 1e6;
     vBuild = 0,
     vVal = 0,
     vAdd = 0,
-    blocks = 0,
-    bytes = 0;
+    blocks = 0;
   while (chain.mempool.size && blocks < 20) {
     const r = chain.expectedProposer(0);
     const signer = vals.find((v) => v.address === r);
@@ -95,7 +94,6 @@ const ms = (t) => Number(process.hrtime.bigint() - t) / 1e6;
     vBuild += verifies;
     if (!b.txs.length) break;
     const wire = JSON.parse(JSON.stringify(b));
-    bytes += JSON.stringify(b.txs).length;
     verifies = 0;
     t = process.hrtime.bigint();
     chain.validateProposal(wire);

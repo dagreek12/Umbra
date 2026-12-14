@@ -14,6 +14,7 @@
  * (meant for webhosts that want to add a lot of cover) stays a polite browser-like
  * load spread over many sites, never a flood against any one of them.
  */
+const { random } = require('../core/rand');
 const { EventEmitter } = require('events');
 
 const INTENSITY = { low: 30, medium: 120, high: 360, spam: 1800 }; // decoy page visits per hour
@@ -94,7 +95,7 @@ class CoverTraffic extends EventEmitter {
       this._visit().finally(() => {
         if (!this.enabled || gen !== this.loopGen) return;
         const mean = (3_600_000 / INTENSITY[this.intensity]) * LOOPS[this.intensity]; // each loop's share of the rate
-        this._schedule(Math.min(mean * 6, -Math.log(1 - Math.random()) * mean), gen); // exponential gaps
+        this._schedule(Math.min(mean * 6, -Math.log(1 - random()) * mean), gen); // exponential gaps
       });
     }, ms);
     t.unref?.();
@@ -105,7 +106,7 @@ class CoverTraffic extends EventEmitter {
   _pick(sites) {
     const now = Date.now();
     for (let tries = 0; tries < 12; tries++) {
-      const url = sites[Math.floor(Math.random() * sites.length)];
+      const url = sites[Math.floor(random() * sites.length)];
       let host;
       try {
         host = new URL(url).host;

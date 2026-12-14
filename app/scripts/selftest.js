@@ -30,7 +30,9 @@ let n = 0;
 const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
 
 (async () => {
-  const e = new UmbraEngine(dir, { autostart: false });
+  // (unstaked coins wait 21 days on a real network and on a test network made by the app;
+  // this one is made with 30 blocks so that the test sees them come back)
+  const e = new UmbraEngine(dir, { autostart: false, devnetParams: { unbondingBlocks: 30 } });
   const st = await e.init();
   console.log(`crypto provider: ${st.crypto.provider} | ${st.crypto.sig} | ${st.crypto.kem}`);
   assert.equal(st.phase, 'setup');
@@ -106,12 +108,27 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
   assert.ok(o.founder.blocksProposed > 0, 'founder validator should win some slots');
   ok(`supply invariant holds after ${e.chain.height} blocks; your validator proposed ${o.founder.blocksProposed}`);
 
+  assert.deepEqual([o.params.unbonding, o.params.unbondingHours], [30, 0]);
   e.unstake({ amount: 50_000 });
   produce(1);
+  const unstakedAt = e.chain.height;
+  assert.equal(e.overview().founder.unbonding, 50_000);
+  assert.deepEqual(e.overview().founder.unbondingNext, {
+    amount: 50_000,
+    release: unstakedAt + 30,
+    blocks: 30,
+    hours: 0,
+  });
   const before = e.chain.state.bal(e.founder.address);
-  produce(PARAMS.UNBONDING_BLOCKS + 1);
+  produce(29);
+  assert.ok(e.chain.state.bal(e.founder.address) < before + 50_000 * DECIMALS, 'not a block early');
+  assert.equal(e.overview().founder.unbondingNext.blocks, 1);
+  produce(1);
   assert.ok(e.chain.state.bal(e.founder.address) >= before + 50_000 * DECIMALS);
-  ok('unstake releases after unbonding period');
+  assert.deepEqual([e.overview().founder.unbonding, e.overview().founder.unbondingNext], [0, null]);
+  ok(
+    'unstaked coins wait the set number of blocks (21 days on a real network), not one less, and the wallet shows when they return',
+  );
 
   // mesh: run ticks and confirm encounter-triggered tunnels with verified frames
   for (let i = 0; i < 400; i++) e.mesh.tick();
@@ -161,7 +178,9 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
     const pruneAll = async (store, budget) => {
       // a little at a time, as the node does (the last flush runs in the background)
       for (let k = 0; k < 100_000 && store.pruneStep(e2.chain.height, budget); k++)
-        await new Promise((r) => setTimeout(r, 1));
+        await new Promise((r) => {
+          setTimeout(r, 1);
+        });
     };
     await pruneAll(st, 64 * 1024);
     const cut = Math.floor((e2.chain.height - 50 + 1) / 20) * 20;
@@ -488,7 +507,6 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
     const alice = newKeypair(),
       bob = newKeypair(),
       poor = newKeypair();
-    const before = ch.state.bal(ks[0].address);
     const r1 = step([
       signTx(
         { type: 'transfer', to: alice.address, amount: 500 * DECIMALS, nonce: 1, fee: PARAMS.MIN_FEE },
@@ -1400,7 +1418,19 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
   c.tryProduce();
   assert.ok(c.overview().founder.isWebhost);
   assert.equal(c.overview().supply, 1_000_000_000);
-  ok('customer edition: own wallet, 150,000 test UMB from preview faucet, can stake and run a webhost');
+  // a test network made by the app has a real network's rules: unstaked coins wait 21 days
+  assert.deepEqual([c.overview().params.unbonding, c.overview().params.unbondingHours], [453_600, 504]);
+  c.unstake({ amount: 20_000 });
+  c.tryProduce();
+  assert.deepEqual(c.overview().founder.unbondingNext, {
+    amount: 20_000,
+    release: c.chain.height + 453_600,
+    blocks: 453_600,
+    hours: 504,
+  });
+  ok(
+    'customer edition: own wallet, 150,000 test UMB from preview faucet, can stake and run a webhost; what it unstakes returns after 21 days',
+  );
   c.stop();
   fs.rmSync(cdir, { recursive: true, force: true });
   fs.rmSync(dir, { recursive: true, force: true });

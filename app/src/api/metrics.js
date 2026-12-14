@@ -107,9 +107,8 @@ function metricsText(engine) {
     );
     line(out, 'umbra_private_proof_threads', 'Worker threads for proofs', 'gauge', engine.zkPool.size);
   }
-  let waitingPrivate = 0;
-  for (const t of ch.mempool.values()) if (t.type === 'shielded') waitingPrivate++;
-  line(out, 'umbra_private_payments_waiting', 'Private payments waiting for a block', 'gauge', waitingPrivate);
+  // (the chain keeps the count as transactions come and go: no walk through the mempool)
+  line(out, 'umbra_private_payments_waiting', 'Private payments waiting for a block', 'gauge', ch._pending().shielded);
   line(
     out,
     'umbra_private_payments_per_block_max',

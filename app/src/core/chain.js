@@ -25,7 +25,7 @@
 const nodeCrypto = require('crypto');
 const C = require('./crypto');
 const M = require('./merkle');
-const { encodeTx, sigBytesOf } = require('./txcodec');
+const { encodeTx, sigBytesOf, roomBytes, compactClaims } = require('./txcodec');
 const U = require('./upgrades');
 const R = require('./rotation');
 const SH = require('./shielded');
@@ -105,8 +105,9 @@ function txSigJob(tx, knownPub, pendingKey) {
     const base = { from: tx.from, msg: tx.id, sig: tx.sig, v2, sigBytes };
     if (tx.pubKey !== undefined)
       return typeof tx.pubKey === 'string' ? { kenc: v2 ? 'b64' : 'hex', key: tx.pubKey, own: true, ...base } : null;
-    const hex = knownPub(tx.from);
-    if (hex) return { kenc: 'hex', key: hex, own: false, ...base };
+    // (the chain's own key for the sender: its bytes, as the state keeps them; hex text from an older caller)
+    const known = knownPub(tx.from);
+    if (known) return { kenc: typeof known === 'string' ? 'hex' : 'raw', key: known, own: false, ...base };
     const p = pendingKey && pendingKey(tx.from); // the sender's first tx is still being checked
     if (p) return { kenc: p.v2 ? 'b64' : 'hex', key: p.key, own: true, ...base };
     return null;
@@ -119,7 +120,7 @@ function txSigInputs(tx, knownPub) {
   const j = txSigJob(tx, knownPub);
   if (!j) return null;
   try {
-    const pub = decodeBin(j.key, j.kenc === 'b64');
+    const pub = j.kenc === 'raw' ? j.key : decodeBin(j.key, j.kenc === 'b64');
     if (j.own && C.addressFromPub(pub) !== tx.from) return null;
     return { pub, msg: C.fromHex(tx.id), sig: decodeBin(tx.sig, j.v2) };
   } catch (_) {
@@ -130,7 +131,7 @@ function txSigInputs(tx, knownPub) {
 const { canonical } = require('./canonical');
 
 const stripSig = (o) => {
-  const { sig, hash, id, ...rest } = o;
+  const { sig: _sig, hash: _hash, id: _id, ...rest } = o;
   return rest;
 };
 /*
@@ -184,9 +185,18 @@ function txCanonical(tx) {
 // changed afterwards, the values differ and the work is simply done again. A field that is
 // an object (tx.data) is remembered by its shape and its leaves (core/snap.js).
 const TX_ID = new WeakMap(); // tx -> { ks: [keys], vs: [values], id }
-const TX_SIG_OK = new WeakMap(); // tx -> { id, sig, pubHex }
-const TX_KEY = new WeakMap(); // tx -> { b, from, pubHex }: tx.pubKey hashes to tx.from
-const TX_STATIC = new WeakMap(); // tx -> id whose content-only checks passed (see applyTx)
+const TX_SIG_OK = new WeakMap(); // tx -> { id, sig, pub }
+const TX_KEY = new WeakMap(); // tx -> { b, from, pub }: tx.pubKey hashes to tx.from
+/** A public key as a Buffer, from bytes or (as worker threads and older callers hand it over) hex text. */
+const pubBytes = (p) =>
+  typeof p === 'string'
+    ? Buffer.from(p, 'hex')
+    : Buffer.isBuffer(p)
+      ? p
+      : Buffer.from(p.buffer, p.byteOffset, p.length);
+/** Whether two keys are the same key (nearly always the very same object: the one the state holds). */
+const samePub = (a, b) => a === b || (a.length === b.length && a.equals(b));
+const TX_STATIC = new WeakMap(); // tx -> { id, dataLen }: the ID whose content-only checks passed (see applyTx)
 const SKIP_IN_ID = (k) => k === 'sig' || k === 'id' || k === 'hash';
 const fieldSnap = (tx) => {
   const ks = [];
@@ -222,43 +232,44 @@ const txId = (tx) => {
   TX_ID.set(tx, { ks: snap.ks, vs: snap.vs, id });
   return id;
 };
-/** A tx's own public key, checked against its sender address once per tx object. */
+/** A tx's own public key (its bytes), checked against its sender address once per tx object. */
 function ownKey(tx, v2) {
   const c = TX_KEY.get(tx);
-  if (c && c.b === tx.pubKey && c.from === tx.from) return c.pubHex;
-  const pub = decodeBin(tx.pubKey, v2);
+  if (c && c.b === tx.pubKey && c.from === tx.from) return c.pub;
+  const pub = pubBytes(decodeBin(tx.pubKey, v2));
   if (C.addressFromPub(pub) !== tx.from) throw new Error('pubKey does not match sender');
-  const pubHex = C.toHex(pub);
-  TX_KEY.set(tx, { b: tx.pubKey, from: tx.from, pubHex });
-  return pubHex;
+  TX_KEY.set(tx, { b: tx.pubKey, from: tx.from, pub });
+  return pub;
 }
 /**
  * Record a signature check done on a worker thread (see core/sig-check.js), so the chain's
  * own check of this tx object is free. The record names the exact ID, signature text and
  * key it covers; applyTx only uses it when all three still match.
  */
-function markTxVerified(tx, id, pubHex, ownKeyB64) {
-  if (ownKeyB64 !== undefined) TX_KEY.set(tx, { b: ownKeyB64, from: tx.from, pubHex });
-  TX_SIG_OK.set(tx, { id, sig: tx.sig, pubHex });
+function markTxVerified(tx, id, key, ownKeyB64) {
+  const pub = pubBytes(key);
+  if (ownKeyB64 !== undefined) TX_KEY.set(tx, { b: ownKeyB64, from: tx.from, pub });
+  TX_SIG_OK.set(tx, { id, sig: tx.sig, pub });
 }
 /**
  * A transaction's signature, checked outside any block: true (and remembered with the
  * transaction, so the chain's own check of it is free), false when it is wrong or the
  * transaction's own key isn't its sender's, or null when it can't be judged here (the
  * sender's key isn't known yet: the chain decides inside the block).
- * knownPub(address): the key the chain has for an address, hex, if any.
+ * knownPub(address): the key the chain has for an address (bytes, or hex text), if any.
  */
 function checkTxSig(tx, knownPub) {
   if (!tx || typeof tx !== 'object' || typeof tx.sig !== 'string') return false;
   try {
     const id = txId(tx);
     const v2 = tx.v === TX_VERSION;
-    const pubHex = tx.pubKey !== undefined ? ownKey(tx, v2) : knownPub(tx.from);
-    if (!pubHex) return null;
+    const key = tx.pubKey !== undefined ? ownKey(tx, v2) : knownPub(tx.from);
+    if (!key) return null;
+    const pub = pubBytes(key);
     const ok = TX_SIG_OK.get(tx);
-    if (ok && ok.id === id && ok.sig === tx.sig && ok.pubHex === pubHex) return true;
-    if (!verifySig(C.fromHex(pubHex), C.fromHex(id), decodeBin(tx.sig, v2))) return false;
-    TX_SIG_OK.set(tx, { id, sig: tx.sig, pubHex });
+    if (ok && ok.id === id && ok.sig === tx.sig && samePub(ok.pub, pub)) return true;
+    if (!verifySig(pub, C.fromHex(id), decodeBin(tx.sig, v2))) return false;
+    TX_SIG_OK.set(tx, { id, sig: tx.sig, pub });
     return true;
   } catch (_) {
     return false; // a key that isn't the sender's, or text that isn't the encoding it claims
@@ -266,7 +277,7 @@ function checkTxSig(tx, knownPub) {
 }
 /** The header is the block without txs, signatures and its own commit. */
 const headerOf = (b) => {
-  const { txs, txIds, sig, hash, id, commit, vals, _txn, ...h } = b;
+  const { txs: _t, txIds: _ti, sig: _s, hash: _h, id: _i, commit: _c, vals: _v, _txn, ...h } = b;
   return h;
 }; // _txn: local tx count, never hashed
 const blockHash = (b) => C.hashHex(canonical(b.height === 0 ? stripSig({ ...b, commit: undefined }) : headerOf(b)));
@@ -287,9 +298,32 @@ function signVote(signer, chainId, height, round, type, hash) {
     sig: C.toHex(C.provider().dsa.sign(signer.secretKey, voteBytes(chainId, height, round, type, hash))),
   };
 }
+/*
+ * Votes whose signature checked out, by the signature's text. A commit is read several times
+ * while a block is checked (as the previous block's commit, for the downtime count, in its
+ * plain form, and as the block's own), and each reading used to decode the key and the
+ * signature and hash them to find the earlier answer: 36 µs a validator each time. An
+ * entry answers only for the same key and the same signed values (compared as plain
+ * numbers and strings), so it can never stand in for another vote. Only successes are kept.
+ */
+const VOTE_OK = new Map(); // signature (hex) -> { pub, c, h, r, t, x }
+const VOTE_OK_MAX = 8192;
 function verifyVote(pubHex, chainId, v) {
-  if (!pubHex || !v || typeof v.sig !== 'string' || !HEX_RE.test(v.sig)) return false;
-  return verifySig(C.fromHex(pubHex), voteBytes(chainId, v.height, v.round, v.type, v.hash), C.fromHex(v.sig));
+  if (!pubHex || !v || typeof v.sig !== 'string') return false;
+  const x = v.hash || 'nil';
+  const plain = typeof v.height === 'number' && typeof v.round === 'number' && typeof v.type === 'string';
+  if (plain && typeof x === 'string') {
+    const k = VOTE_OK.get(v.sig);
+    if (k && k.pub === pubHex && k.c === chainId && k.h === v.height && k.r === v.round && k.t === v.type && k.x === x)
+      return true;
+  }
+  if (!HEX_RE.test(v.sig)) return false;
+  const ok = verifySig(C.fromHex(pubHex), voteBytes(chainId, v.height, v.round, v.type, v.hash), C.fromHex(v.sig));
+  if (ok && plain && typeof x === 'string' && typeof chainId === 'string') {
+    if (VOTE_OK.size >= VOTE_OK_MAX) VOTE_OK.delete(VOTE_OK.keys().next().value);
+    VOTE_OK.set(v.sig, { pub: pubHex, c: chainId, h: v.height, r: v.round, t: v.type, x });
+  }
+  return ok;
 }
 
 /* ------------------------------------------------------------------ service receipts
@@ -304,7 +338,12 @@ function signReceipt(wallet, { chainId, host, sid, epoch, bytes }) {
   r.sig = C.toHex(C.provider().dsa.sign(wallet.secretKey, receiptBytes(r)));
   return r;
 }
-function verifyReceipt(r, chainId) {
+/**
+ * knownPub(address): the key the chain has for an address (its bytes), given only where a receipt
+ * may leave the customer's key out (the "pay-leaves" rule: the key is 4 KB of a receipt's
+ * 10, and the chain has it for every customer that has ever sent a payment).
+ */
+function verifyReceipt(r, chainId, knownPub = null) {
   if (
     !r ||
     r.chainId !== chainId ||
@@ -314,10 +353,18 @@ function verifyReceipt(r, chainId) {
   )
     return false;
   if (!Number.isInteger(r.epoch) || r.epoch < 0 || !Number.isInteger(r.bytes) || r.bytes < 0) return false;
-  if (typeof r.clientPub !== 'string' || !HEX_RE.test(r.clientPub) || typeof r.sig !== 'string' || !HEX_RE.test(r.sig))
-    return false;
-  if (C.addressFromPub(C.fromHex(r.clientPub)) !== r.client || r.client === r.host) return false;
-  return verifySig(C.fromHex(r.clientPub), receiptBytes(r), C.fromHex(r.sig));
+  if (typeof r.sig !== 'string' || !HEX_RE.test(r.sig)) return false;
+  let pub;
+  if (r.clientPub === undefined && knownPub) {
+    if (!ADDR_RE.test(r.client) || r.client === r.host) return false;
+    pub = knownPub(r.client);
+    if (!pub) return false; // (a customer the chain has no key for: its receipt carries the key)
+  } else {
+    if (typeof r.clientPub !== 'string' || !HEX_RE.test(r.clientPub)) return false;
+    pub = C.fromHex(r.clientPub);
+    if (C.addressFromPub(pub) !== r.client || r.client === r.host) return false;
+  }
+  return verifySig(pub, receiptBytes(r), C.fromHex(r.sig));
 }
 const epochOf = (height, P) => Math.floor(height / P.serviceEpoch);
 
@@ -408,18 +455,37 @@ function validateUrl(u) {
   }
 }
 
-function checkEvidence(state, chainId, ev, height) {
+/**
+ * Proof that a validator signed two different blocks for one slot.
+ *
+ * wait: null under the first rule (the slot may lie 10,000 blocks back, whatever the
+ * validator has at stake by now). With the "unstake-wait" rule, the blocks that unstaked
+ * coins wait: the slot may lie one block less than that back (as long as the coins that
+ * stood behind the votes are sure to be there still), its height and round must be whole
+ * numbers as in every real vote, and proof that would find nothing to act on is refused,
+ * so that each one a block takes has cost somebody a stake.
+ */
+function checkEvidence(state, chainId, ev, height, wait = null) {
   const { a, b } = ev || {};
   if (!a || !b) throw new Error('evidence needs two votes');
   if (a.validator !== b.validator || a.height !== b.height || a.round !== b.round || a.type !== b.type)
     throw new Error('votes are not for the same slot');
   if (!VOTE_TYPES.includes(a.type)) throw new Error('bad vote type');
   if ((a.hash || null) === (b.hash || null)) throw new Error('votes agree; no double-sign');
-  if (!(a.height <= height && a.height >= height - PARAMS.EVIDENCE_MAX_AGE)) throw new Error('evidence too old');
+  const whole = (x) => Number.isSafeInteger(x) && x >= 0;
+  if (wait !== null && !(typeof a.validator === 'string' && whole(a.height) && whole(a.round)))
+    throw new Error('bad vote in evidence');
+  // (one block less than the wait: coins that left the stake in the block of the offence, at
+  // height H, are released at the start of block H + wait; the last block that takes proof
+  // of it is H + wait - 1)
+  const maxAge = wait === null ? PARAMS.EVIDENCE_MAX_AGE : wait - 1;
+  if (!(a.height <= height && a.height >= height - maxAge)) throw new Error('evidence too old');
   const pub = state.pubkeys.get(a.validator);
   if (!verifyVote(pub, chainId, a) || !verifyVote(pub, chainId, b)) throw new Error('evidence signature invalid');
   const key = `${a.validator}:${a.height}:${a.round}:${a.type}`;
-  if (state.slashed.has(key)) throw new Error('already slashed for this');
+  if (state.slashed.has(key) || state.proven.has(key)) throw new Error('already slashed for this');
+  if (wait !== null && !state.answerable(a.validator, a.height))
+    throw new Error('nothing at stake behind these votes: the penalty has been paid, or the coins left before them');
   return { offender: a.validator, key };
 }
 
@@ -446,6 +512,46 @@ function serviceEpochForWrite(state, ep) {
   return L;
 }
 
+/**
+ * Pay the webhost pool of period `ep` out at height h. each(fn) calls fn(customer, webhosts)
+ * for every customer counted in the period. Every eligible customer is worth one equal
+ * share of the pool, split across the webhosts it counts for; what is left (nobody
+ * counted, rounding) goes back to the reserve. Adds to `payouts` what each webhost got.
+ */
+function payOutPool(s, P, h, ep, pool, each, payouts) {
+  // with "pay-holders" on, a customer counts only if its wallet still holds the minimum
+  // now: at claim time the same coins could be moved from wallet to wallet and counted
+  // for each, but they can't be in two wallets in this one block
+  const minBal = U.isOn(s.upgrades, 'pay-holders', h) ? Math.round(P.receiptMinBalanceUmb * DECIMALS) : 0;
+  // (in any order: every customer is worth the same, and what a webhost gets is a sum)
+  const lists = [];
+  each((c, hosts) => {
+    if (!minBal || s.bal(c) + s.stake(c) >= minBal) lists.push(hosts);
+  });
+  let paid = 0;
+  if (lists.length) {
+    const perClient = Math.floor(pool / lists.length);
+    const byHost = new Map(); // webhost -> [amount, customers]
+    for (const hosts of lists) {
+      const share = Math.floor(perClient / hosts.length);
+      for (const host of hosts) {
+        const e = byHost.get(host);
+        if (e) {
+          e[0] += share;
+          e[1]++;
+        } else byHost.set(host, [share, 1]);
+      }
+    }
+    for (const host of [...byHost.keys()].sort()) {
+      const [amt, customers] = byHost.get(host);
+      s.add(host, amt);
+      paid += amt;
+      payouts.push({ epoch: ep, host, amount: amt, customers });
+    }
+  }
+  s.add(RESERVE_ADDRESS, pool - paid); // unclaimed pool and rounding dust go back to the reserve
+}
+
 const WG_KEY_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$/; // 32-byte base64 WireGuard public key
 
 /**
@@ -460,13 +566,34 @@ const WG_KEY_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$/; // 32-byte base64 Wi
  */
 const MEMO_ROOM = 1024;
 const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+/** For a transfer whose data is longer than MAX_TX_DATA_BYTES (applyTx has measured it). */
 function checkTransferData(d, state, height) {
-  if (JSON.stringify(d).length <= PARAMS.MAX_TX_DATA_BYTES) return;
   if (!U.isOn(state.upgrades, 'memos', height)) throw new Error('tx data too large');
   const keys = d && typeof d === 'object' && !Array.isArray(d) ? Object.keys(d) : [];
   if (keys.length !== 1 || keys[0] !== 'memo' || typeof d.memo !== 'string' || !B64_RE.test(d.memo))
     throw new Error('a payment note this long must be an encrypted memo ({memo: base64})');
 }
+
+// A transaction's size for the block limit: its binary size, the bytes that actually travel
+// between nodes (txcodec), or its JSON size if it has no binary form (older formats).
+const TX_SIZE = new WeakMap();
+const txBytes = (tx) => {
+  let n = TX_SIZE.get(tx);
+  if (n === undefined) {
+    const b = encodeTx(tx);
+    // (a claim counts by the form its receipts take as JSON, whichever form this node writes: core/txcodec.js)
+    n = b ? roomBytes(tx, b) : JSON.stringify(tx).length;
+    TX_SIZE.set(tx, n);
+  }
+  return n;
+};
+
+/**
+ * The least fee for the room a transaction takes of a block ("fee-by-size"): MIN_FEE for
+ * every started FEE_BYTES of txBytes. (A private payment has a fee of its own, by the work
+ * its proof takes to check: core/shielded.js.)
+ */
+const sizeFee = (tx) => (tx.type === 'shielded' ? 0 : PARAMS.MIN_FEE * Math.ceil(txBytes(tx) / PARAMS.FEE_BYTES));
 
 function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = false) {
   // Every check comes before any change to `state`: a tx that throws leaves it untouched.
@@ -481,7 +608,8 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
   // Checks that depend only on the transaction's own content run once per content: the
   // record is tied to its ID, which changes if any field does (signatures aside, and
   // those are checked separately below).
-  if (TX_STATIC.get(tx) !== id) {
+  let fixed = TX_STATIC.get(tx);
+  if (!fixed || fixed.id !== id) {
     if (!ADDR_RE.test(tx.from)) throw new Error('bad sender');
     // room for post-quantum keys and signatures carried in data: a webhost's ML-KEM key is
     // 2,368 hex characters, an ML-DSA signature 6,618
@@ -499,29 +627,35 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
                 : tx.type === 'shielded'
                   ? SH.DATA_ROOM // a proof and two encrypted notes (core/shielded.js checks their exact sizes)
                   : 0;
-    if (tx.data !== undefined && JSON.stringify(tx.data).length > PARAMS.MAX_TX_DATA_BYTES + extra)
-      throw new Error('tx data too large');
+    const dataLen = tx.data === undefined ? 0 : JSON.stringify(tx.data).length;
+    if (dataLen > PARAMS.MAX_TX_DATA_BYTES + extra) throw new Error('tx data too large');
     if (tx.type === 'transfer' && !ADDR_RE.test(tx.to)) throw new Error('bad recipient');
-    TX_STATIC.set(tx, id);
+    fixed = { id, dataLen }; // (the length is kept: a payment with a note is checked for it on every pass)
+    TX_STATIC.set(tx, fixed);
   }
-  if (tx.type === 'transfer' && tx.data !== undefined) checkTransferData(tx.data, state, height);
+  if (tx.type === 'transfer' && fixed.dataLen > PARAMS.MAX_TX_DATA_BYTES) checkTransferData(tx.data, state, height);
   if (tx.nonce !== state.nonce(tx.from) + 1) throw new Error(`bad nonce (expected ${state.nonce(tx.from) + 1})`);
-  let pubHex;
+  let pub; // the sender's key, as bytes
   if (tx.pubKey !== undefined)
-    pubHex = ownKey(tx, v2); // checked once per tx object
+    pub = ownKey(tx, v2); // checked once per tx object
   else {
-    pubHex = state.pubkeys.get(tx.from);
-    if (!pubHex) throw new Error('the first transaction from an address must include its public key');
+    pub = state.pubkeys.bytes(tx.from);
+    if (!pub) throw new Error('the first transaction from an address must include its public key');
   }
   if (!pruned) {
     const ok = TX_SIG_OK.get(tx);
-    if (!(ok && ok.id === id && ok.sig === tx.sig && ok.pubHex === pubHex)) {
+    if (!(ok && ok.id === id && ok.sig === tx.sig && samePub(ok.pub, pub))) {
       // decode only when the signature really has to be checked
-      if (!verifySig(C.fromHex(pubHex), C.fromHex(id), decodeBin(tx.sig, v2))) throw new Error('bad signature');
-      TX_SIG_OK.set(tx, { id, sig: tx.sig, pubHex }); // same contents, signature and key: skip next time
+      if (!verifySig(pub, C.fromHex(id), decodeBin(tx.sig, v2))) throw new Error('bad signature');
+      TX_SIG_OK.set(tx, { id, sig: tx.sig, pub }); // same contents, signature and key: skip next time
     }
   }
   if (!Number.isSafeInteger(tx.fee) || tx.fee < PARAMS.MIN_FEE) throw new Error('fee too low');
+  if (tx.type !== 'shielded' && U.isOn(state.upgrades, 'fee-by-size', height)) {
+    const need = sizeFee(tx);
+    if (tx.fee < need)
+      throw new Error(`fee too low for its size: ${txBytes(tx)} bytes of a block pay at least ${need / DECIMALS} UMB`);
+  }
   const amt = tx.amount || 0;
   if (!Number.isSafeInteger(amt) || amt < 0) throw new Error('bad amount');
   // a private payment pays its fee out of the notes it spends, not from the sender's balance
@@ -579,14 +713,29 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
     case 'stake':
       if (amt <= 0 || state.bal(tx.from) < amt + tx.fee) throw new Error('insufficient balance');
       state.add(tx.from, -amt);
-      state.stakes.set(tx.from, state.stake(tx.from) + amt);
+      state.setStake(tx.from, state.stake(tx.from) + amt);
       break;
-    case 'unstake':
+    case 'unstake': {
       if (amt <= 0 || state.stake(tx.from) < amt) throw new Error('not enough staked');
-      state.stakes.set(tx.from, state.stake(tx.from) - amt);
-      state.unbonding.push({ address: tx.from, amount: amt, release: height + PARAMS.UNBONDING_BLOCKS });
+      // With the "unstake-wait" rule the coins wait unbondingBlocks (21 days), and for as
+      // long a penalty for signing twice can still reach them (the 'evidence' case below).
+      const wait = U.isOn(state.upgrades, 'unstake-wait', height) ? P.unbondingBlocks : null;
+      // (a second unstake in the same block joins the first: it takes no place of its own)
+      if (
+        wait !== null &&
+        state.unbondsOf(tx.from).length >= PARAMS.MAX_UNSTAKES_WAITING &&
+        !state.unbondJoins(tx.from, height + wait, height)
+      )
+        throw new Error(
+          `${PARAMS.MAX_UNSTAKES_WAITING} unstakes of this address are waiting already: the next can follow when one of them has been released`,
+        );
+      state.setStake(tx.from, state.stake(tx.from) - amt);
+      if (wait === null)
+        state.unbonding.push({ address: tx.from, amount: amt, release: height + PARAMS.UNBONDING_BLOCKS });
+      else state.unbond(tx.from, amt, height + wait, height);
       if (state.stake(tx.from) < PARAMS.MIN_WEBHOST_STAKE) state.webhosts.delete(tx.from);
       break;
+    }
     case 'register_webhost': {
       if (state.stake(tx.from) < PARAMS.MIN_WEBHOST_STAKE) throw new Error('webhost requires 100,000 UMB staked');
       const d = tx.data || {};
@@ -616,13 +765,24 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
       break;
     }
     case 'evidence': {
-      const { offender, key } = checkEvidence(state, chainId, tx.data, height);
-      const penalty = Math.floor((state.stake(offender) * PARAMS.SLASH_PERCENT) / 100);
-      state.stakes.set(offender, state.stake(offender) - penalty);
+      // With the "unstake-wait" rule, the penalty takes its share of the offender's stake
+      // and of every amount that left the stake at the height of the offence or later: the
+      // coins that stood behind the two signatures, wherever they are by now. (Before, it
+      // took its share of the stake as it was when the proof arrived: a validator that
+      // unstaked in time lost nothing.) What left the stake before the offence did not
+      // stand behind it, and no coin pays twice: several proofs of one incident are usual
+      // (a prevote and a precommit, a second round), and the first one settles it.
+      const wait = U.isOn(state.upgrades, 'unstake-wait', height) ? P.unbondingBlocks : null;
+      const { offender, key } = checkEvidence(state, chainId, tx.data, height, wait);
+      let penalty = Math.floor((state.stake(offender) * PARAMS.SLASH_PERCENT) / 100);
+      state.setStake(offender, state.stake(offender) - penalty);
+      if (wait !== null) penalty += state.cutUnbonds(offender, tx.data.a.height, PARAMS.SLASH_PERCENT);
       state.add(RESERVE_ADDRESS, penalty);
-      state.eject(offender, height);
+      state.eject(offender, height, wait); // (after the cut: what is left of the stake has paid)
       state.jailed.delete(offender);
-      state.slashed.add(key);
+      // (remembered, so that the same two votes cannot be used against coins staked later)
+      if (wait === null) state.slashed.add(key);
+      else state.proven.set(key, 1);
       break;
     }
     case 'service_claim': {
@@ -632,15 +792,35 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
         throw new Error(`claim 1 to ${P.maxReceiptsPerClaim} receipts`);
       const cur = epochOf(height, P);
       const minBal = Math.round(P.receiptMinBalanceUmb * DECIMALS);
+      // With the "pay-leaves" rule a customer counts once for a webhost in a period, and a
+      // receipt that would count it again is refused, whatever its number. Before, every
+      // receipt with a number of its own was taken and its number kept: a customer signs one
+      // for every tunnel (every 45 seconds), each is 10 KB of block for nothing, and a webhost
+      // with one customer wallet of its own could fill every block with them for the fee of a
+      // few hundred payments. With the rule, each receipt in a block is a customer more.
+      const leaves = U.isOn(state.upgrades, 'pay-leaves', height);
+      const knownPub = leaves ? (a) => state.pubkeys.bytes(a) : null;
       const inClaim = new Set();
       for (const r of rs) {
         // check everything first...
-        if (!verifyReceipt(r, chainId)) throw new Error('invalid receipt signature');
+        if (!verifyReceipt(r, chainId, knownPub)) throw new Error('invalid receipt signature');
         if (r.host !== tx.from) throw new Error('receipt is for another webhost');
         if (!(r.epoch === cur || (r.epoch === cur - 1 && height % P.serviceEpoch < P.serviceGrace)))
           throw new Error('receipt epoch is closed');
         if (state.bal(r.client) + state.stake(r.client) < minBal)
           throw new Error(`customer wallet holds less than ${P.receiptMinBalanceUmb} UMB`);
+        if (leaves) {
+          const hosts = state.payHosts(r.epoch, r.client);
+          const pair = r.epoch + ':' + r.client; // (every receipt of a claim is for the webhost that sends it)
+          if (hosts.includes(r.host) || inClaim.has(pair))
+            throw new Error('receipt already claimed: this customer counts for this webhost in that period');
+          if (hosts.length >= PARAMS.MAX_HOSTS_PER_CUSTOMER)
+            throw new Error(
+              `this customer counts for ${PARAMS.MAX_HOSTS_PER_CUSTOMER} webhosts in that period already`,
+            );
+          inClaim.add(pair);
+          continue;
+        }
         const seen = state.service[r.epoch];
         if ((seen && seen.sids[r.sid]) || inClaim.has(r.epoch + ':' + r.sid))
           throw new Error('receipt already claimed');
@@ -648,6 +828,10 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
       }
       for (const r of rs) {
         // ...then record
+        if (leaves) {
+          state.payAdd(r.epoch, r.client, r.host);
+          continue;
+        }
         const L = serviceEpochForWrite(state, r.epoch);
         L.sids[r.sid] = 1;
         const hosts = L.clients[r.client] || (L.clients[r.client] = []);
@@ -679,7 +863,7 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
       // never be spent again, so the transaction can't be replayed without a nonce either
       if (!oneTime) {
         state.nonces.set(tx.from, tx.nonce);
-        if (!state.pubkeys.has(tx.from)) state.pubkeys.set(tx.from, pubHex);
+        if (!state.pubkeys.has(tx.from)) state.pubkeys.set(tx.from, pub);
       }
       return tx.fee;
     }
@@ -695,7 +879,7 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
   }
   state.add(tx.from, -tx.fee);
   state.nonces.set(tx.from, tx.nonce);
-  if (!state.pubkeys.has(tx.from)) state.pubkeys.set(tx.from, pubHex);
+  if (!state.pubkeys.has(tx.from)) state.pubkeys.set(tx.from, pub);
   return tx.fee;
 }
 
@@ -718,9 +902,6 @@ function signTx(unsigned, keypair, chainId, { withPubKey = true } = {}) {
   tx.id = id;
   return tx;
 }
-// A transaction's size for the block limit: its binary size, the bytes that actually travel
-// between nodes (txcodec), or its JSON size if it has no binary form (older formats).
-const TX_SIZE = new WeakMap();
 /**
  * A transaction's weight towards the block limit: one per payment it makes (a batch payment
  * counts once per recipient). A private payment weighs nothing here: a block has separate
@@ -742,15 +923,22 @@ const shieldedUnits = (tx) =>
   tx && tx.type === 'shielded'
     ? SH.unitsOf(tx.data && Array.isArray(tx.data.nf) && SH.SHAPES.includes(tx.data.nf.length) ? tx.data.nf.length : 2)
     : 0;
-const txBytes = (tx) => {
-  let n = TX_SIZE.get(tx);
-  if (n === undefined) {
-    const b = encodeTx(tx);
-    n = b ? b.length : JSON.stringify(tx).length;
-    TX_SIZE.set(tx, n);
-  }
-  return n;
-};
+
+/**
+ * Sign a transaction with the least fee it needs, or with unsigned.fee if that is more.
+ * The fee is the one "fee-by-size" asks for whether or not that rule is in force yet: a
+ * transaction made around the block where it switches on is good on both sides of it, and
+ * paying for size early costs only a webhost's claim a few thousandths of a UMB (every
+ * ordinary payment is under 8 KB). A signature has a fixed length and the fee a fixed
+ * width, so the size does not change when the fee does.
+ */
+function signTxWithFee(unsigned, keypair, chainId, opts) {
+  const base = { ...unsigned, timestamp: unsigned.timestamp || Date.now() };
+  let tx = signTx({ ...base, fee: unsigned.fee ?? PARAMS.MIN_FEE }, keypair, chainId, opts);
+  for (let i = 0; i < 3 && tx.fee < sizeFee(tx); i++)
+    tx = signTx({ ...base, fee: sizeFee(tx) }, keypair, chainId, opts);
+  return tx;
+}
 
 /**
  * Block building: the mempool as one queue per sender (nonce order), in a binary heap keyed
@@ -886,6 +1074,10 @@ class Chain {
     this.alsoSignal = new Set(); // experimental features its operator asked it to signal for
     if (!Number.isInteger(P.stakingRewardPercent) || P.stakingRewardPercent < 0 || P.stakingRewardPercent > 100)
       throw new Error('stakingRewardPercent must be a whole number 0-100');
+    // (21 days is 453,600 blocks at one every 4 s; tests use less. Under 10 there would be
+    // no time to get proof of a double signature into a block.)
+    if (!Number.isInteger(P.unbondingBlocks) || P.unbondingBlocks < 10 || P.unbondingBlocks > 10_000_000)
+      throw new Error('unbondingBlocks must be a whole number 10-10,000,000');
     if (
       !Number.isInteger(P.serviceEpoch) ||
       P.serviceEpoch < 2 ||
@@ -903,6 +1095,13 @@ class Chain {
       throw new Error('bad network params');
     if (P.stateTree !== undefined && P.stateTree !== 1 && P.stateTree !== 2)
       throw new Error('stateTree must be 1 or 2');
+    // How many buckets the state tree has (2^stateTreeBits): part of how every state root is
+    // worked out, so it is the genesis's to say, once (core/state-tree.js).
+    if (
+      P.stateTreeBits !== undefined &&
+      !(P.stateTree === 2 && Number.isInteger(P.stateTreeBits) && P.stateTreeBits >= 16 && P.stateTreeBits <= 24)
+    )
+      throw new Error('stateTreeBits must be 16 to 24, with stateTree 2');
     // Block capacity is a network rule (every validator must use the same), so it lives in
     // genesis. Defaults: 25,000 payments and 80 MB of transactions per block, so 5,000+
     // transactions a second fit with either signature set at 4 s blocks (about 23,600
@@ -938,17 +1137,23 @@ class Chain {
     this.maxShieldedPendingUnits = Math.max(64 * SH.UNIT, 3 * this.shieldedRoom);
     this.maxShieldedPending = Math.floor(this.maxShieldedPendingUnits / SH.MIN_UNITS); // (as a count, at most)
     const treeV2 = P.stateTree === 2;
+    const treeBits = P.stateTreeBits === undefined ? 16 : P.stateTreeBits;
+    this.treeBits = treeBits;
     this.store = store;
     this.mempool = new Map();
     this.cache = new Map();
     this.prevVals = null;
     this.state = new State();
     this.state.treeV2 = treeV2;
+    this.state.treeBits = treeBits;
     this._applyGenesis(genesis);
     if (store.count() === 0) store.append(genesis);
     else if (store.get(0).hash !== genesis.hash) throw new Error('stored chain belongs to a different genesis');
+    // The committed state keeps its public keys in the block store's key log (2 KB less
+    // memory per account): a store without one (tests, tools) leaves them in memory.
+    const keyLog = typeof store.keyStore === 'function' ? store.keyStore() : null;
     if (snapshot) {
-      this.state = State.fromJSON(snapshot.state, treeV2);
+      this.state = State.fromJSON(snapshot.state, treeV2, treeBits, keyLog);
       this.prevVals = snapshot.prevVals ? valSetFromList(snapshot.prevVals) : null;
       const b = store.get(this.state.height);
       if (!b || b.hash !== this.state.lastHash) throw new Error('snapshot does not match stored blocks');
@@ -958,8 +1163,10 @@ class Chain {
         );
       if (this.state.root() !== b.stateRoot) throw new Error('snapshot state root mismatch');
     }
+    if (keyLog && !this.state.pubkeys.store) this.state.pubkeys.attach(keyLog);
     if (treeV2) this.state.root(); // build the tree once; later blocks only update it
     this._tip = store.get(this.state.height);
+    this._codec();
   }
 
   static buildGenesis({ chainId, timestamp, founder, founderPubKey, bootstrap, sites, params, founderLock }) {
@@ -1000,7 +1207,7 @@ class Chain {
     let staked = 0;
     for (const b of g.bootstrap) {
       if (C.addressFromPub(C.fromHex(b.pubKey)) !== b.address) throw new Error('bootstrap key mismatch');
-      s.stakes.set(b.address, s.stake(b.address) + b.stake);
+      s.setStake(b.address, s.stake(b.address) + b.stake);
       s.pubkeys.set(b.address, b.pubKey);
       staked += b.stake;
       if (b.webhost) s.webhosts.set(b.address, { ...b.webhost, since: 0 });
@@ -1071,8 +1278,9 @@ class Chain {
   totalStake() {
     return this.state.valSet().total;
   }
+  /** A validator's public key, hex. (From the validator set's own copy: the same text every time it is asked for.) */
   validatorPub(addr) {
-    return this.state.pubkeys.get(addr);
+    return this.state.valSet().pubkeys.get(addr) || this.state.pubkeys.get(addr);
   }
 
   /** Run a block against a copy of state. */
@@ -1095,6 +1303,9 @@ class Chain {
       }
       return true;
     });
+    s.releaseDue(h); // (the "unstake-wait" rule's own queue; the list above empties for good 30 blocks after it starts)
+    // the block that switches "pay-leaves" on moves the pay ledger into leaves of its own, once
+    if (U.isOn(s.upgrades, 'pay-leaves', h) && Object.keys(s.service).length) s.payAdopt();
     // downtime accounting from the (hash-committed) lastCommit. Only signatures that verify
     // count as signed: checkCommit skips entries that don't, so a proposer could otherwise
     // list a validator that never signed and spare it from downtime jailing. (The checks are
@@ -1116,56 +1327,45 @@ class Chain {
     const toPool = reward - toStaking;
     s.add(RESERVE_ADDRESS, -reward);
     s.add(block.proposer, toStaking + fees);
+    const payLeaves = U.isOn(s.upgrades, 'pay-leaves', h);
     if (toPool > 0) {
       const ep = epochOf(h, P);
-      const L = s.service[ep] || serviceEpochForWrite(s, ep); // only its pool changes here: the epoch object is this copy's own
-      L.pool += toPool;
+      if (payLeaves) s.pools.addTo(String(ep), toPool);
+      else {
+        const L = s.service[ep] || serviceEpochForWrite(s, ep); // only its pool changes here: the epoch object is this copy's own
+        L.pool += toPool;
+      }
     }
     s.proposed.set(block.proposer, (s.proposed.get(block.proposer) || 0) + 1);
     // pay out the epoch that closed `serviceGrace` blocks ago
     const payouts = [];
     if (h >= P.serviceEpoch + P.serviceGrace && (h - P.serviceGrace) % P.serviceEpoch === 0) {
       const ep = (h - P.serviceGrace) / P.serviceEpoch - 1;
-      const L = s.service[ep];
-      if (L) {
-        // with "pay-holders" on, a customer counts only if its wallet still holds the minimum
-        // now: at claim time the same coins could be moved from wallet to wallet and counted
-        // for each, but they can't be in two wallets in this one block
-        const minBal = U.isOn(s.upgrades, 'pay-holders', h) ? Math.round(P.receiptMinBalanceUmb * DECIMALS) : 0;
-        const clients = Object.keys(L.clients)
-          .sort()
-          .filter((c) => !minBal || s.bal(c) + s.stake(c) >= minBal);
-        let paid = 0;
-        if (clients.length) {
-          const perClient = Math.floor(L.pool / clients.length);
-          const byHost = new Map();
-          for (const c of clients) {
-            const hosts = L.clients[c];
-            const each = Math.floor(perClient / hosts.length);
-            for (const host of hosts) byHost.set(host, (byHost.get(host) || 0) + each);
-          }
-          for (const [host, amt] of [...byHost].sort()) {
-            s.add(host, amt);
-            paid += amt;
-            payouts.push({
-              epoch: ep,
-              host,
-              amount: amt,
-              customers: clients.filter((c) => L.clients[c].includes(host)).length,
-            });
-          }
+      if (payLeaves) {
+        if (s.pools.has(String(ep)) || s.payCount(ep)) {
+          payOutPool(s, P, h, ep, s.pools.get(String(ep)) || 0, (fn) => s.payEach(ep, fn), payouts);
+          s.payClose(ep);
         }
-        s.add(RESERVE_ADDRESS, L.pool - paid); // unclaimed pool and rounding dust go back to the reserve
-        delete s.service[ep];
+      } else {
+        const L = s.service[ep];
+        if (L) {
+          const each = (fn) => {
+            for (const c of Object.keys(L.clients)) fn(c, L.clients[c]);
+          };
+          payOutPool(s, P, h, ep, L.pool, each, payouts);
+          delete s.service[ep];
+        }
       }
     }
+    // (entries of periods that have been paid out go a few a block: see State.payClear)
+    if (payLeaves) s.payClear(PARAMS.PAY_CLEAR_PER_BLOCK);
     const jailedNow = [];
     if (h % P.livenessWindow === 0) {
       const maxMissed = Math.floor((P.livenessWindow * (100 - P.minSignedPercent)) / 100);
       for (const [a, m] of s.missed) {
         if (m > maxMissed && s.stake(a) > 0 && !s.jailed.has(a)) {
           const penalty = Math.floor((s.stake(a) * P.downtimeSlashBps) / 10_000);
-          s.stakes.set(a, s.stake(a) - penalty);
+          s.setStake(a, s.stake(a) - penalty);
           s.add(RESERVE_ADDRESS, penalty);
           s.jailed.set(a, h + P.jailBlocks);
           jailedNow.push({ address: a, missed: m, penalty });
@@ -1368,6 +1568,10 @@ class Chain {
   featureOn(name, height = this.height + 1) {
     return U.isOn(this.state.upgrades, name, height);
   }
+  /** Blocks that coins taken out of a stake wait before they are released, by the rules of the next block. */
+  unstakeWait() {
+    return this.featureOn('unstake-wait') ? this.params.unbondingBlocks : PARAMS.UNBONDING_BLOCKS;
+  }
   /** Features this validator won't signal for: 'all', 'none'/'' or a list of names. */
   setSignal(noSignal, also) {
     this.noSignal = noSignal === 'none' ? new Set() : U.skipSet(noSignal);
@@ -1406,9 +1610,10 @@ class Chain {
         for (const k of Object.keys(t)) if (TX_FIELDS.has(k)) plain[k] = t[k];
         return plain;
       });
-    if (res.state.valHash() !== this.state.valHash())
-      block.vals = res.state.validators().map(([a, st]) => [a, st, res.state.pubkeys.get(a)]);
-    else delete block.vals;
+    if (res.state.valHash() !== this.state.valHash()) {
+      const keys = res.state.valSet().pubkeys;
+      block.vals = res.state.validators().map(([a, st]) => [a, st, keys.get(a)]);
+    } else delete block.vals;
     if (opts.persist !== false) this.store.append(block);
     this.prevVals = this.state.valSet(); // before the merge below: it reads the current state
     res.state.commitFork();
@@ -1417,7 +1622,12 @@ class Chain {
     this._validated = null;
     for (const tx of block.txs) this.mempool.delete(tx.id);
     this._rebuildPending();
+    this._codec();
     return res;
+  }
+  /** With "pay-leaves" on, this node writes claims in their shorter form (core/txcodec.js); every node reads both. */
+  _codec() {
+    compactClaims(U.isOn(this.state.upgrades, 'pay-leaves', this.height + 1));
   }
 
   /** Replay blocks that are already in the store (after a snapshot). */
@@ -1426,11 +1636,14 @@ class Chain {
     for (let h = this.height + 1; h < n; h++) this.addBlock(this.store.get(h), { persist: false });
   }
 
-  /** Snapshot of the current state, for fast restarts. */
-  snapshot() {
+  /**
+   * Snapshot of the current state, for fast restarts. rawKeys: public keys as bytes, for the
+   * block store (as text, the default, a snapshot can be turned into JSON).
+   */
+  snapshot({ rawKeys = false } = {}) {
     return {
       height: this.height,
-      state: this.state.toJSON(),
+      state: this.state.toJSON({ rawKeys }),
       prevVals: this.prevVals ? [...this.prevVals.stakes].map(([a, s]) => [a, s, this.prevVals.pubkeys.get(a)]) : null,
     };
   }
@@ -1563,6 +1776,7 @@ class Chain {
     }
     const by = this.earlyBy.get(from);
     const p = this._pend;
+    // eslint-disable-next-line no-unmodified-loop-condition -- (_dropEarly takes from it)
     while (by && by.size) {
       const id = by.get(p.state.nonce(from) + 1);
       if (id === undefined) return;
@@ -1594,7 +1808,8 @@ class Chain {
   }
   /** Public key from the chain or from a waiting tx. */
   pubKeyOf(address) {
-    return this.state.pubkeys.get(address) || (this._pend && this._pend.state.pubkeys.get(address));
+    // (its bytes, as the state keeps them: what a signature check takes)
+    return this.state.pubkeys.bytes(address) || (this._pend && this._pend.state.pubkeys.bytes(address));
   }
 
   static fromBlocks(blocks) {
@@ -1621,6 +1836,8 @@ module.exports = {
   ADDR_RE,
   WG_KEY_RE,
   signTx,
+  signTxWithFee,
+  sizeFee,
   txId,
   txBytes,
   txWeight,

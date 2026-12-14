@@ -36,6 +36,47 @@ function deserializePlain(o) {
   return { address: o.address, publicKey: C.fromHex(o.publicKey), secretKey: C.fromHex(o.secretKey) };
 }
 
+/**
+ * Write a file that must never be found half written: to a file beside it, made durable,
+ * then renamed over it. excl: refuse if the file is there already (a keystore is never
+ * written over).
+ */
+function writeDurably(file, text, { mode = 0o600, excl = false } = {}) {
+  if (excl && fs.existsSync(file)) throw new Error(`${path.basename(file)} exists already`);
+  const tmp = `${file}.${process.pid}.tmp`;
+  const fd = fs.openSync(tmp, 'w', mode);
+  try {
+    fs.writeSync(fd, text);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (excl && fs.existsSync(file)) {
+    fs.rmSync(tmp, { force: true });
+    throw new Error(`${path.basename(file)} exists already`);
+  }
+  fs.renameSync(tmp, file);
+}
+
+/**
+ * A node's network identity (not a wallet: it holds no coins), kept in `file`; made anew if
+ * the file is missing or damaged, rather than leaving the node unable to start.
+ */
+function loadNodeKey(file, log = () => {}) {
+  if (fs.existsSync(file)) {
+    try {
+      const k = deserializePlain(JSON.parse(fs.readFileSync(file, 'utf8')));
+      if (k.address === C.addressFromPub(k.publicKey) && k.secretKey.length) return k;
+      throw new Error('its keys do not belong together');
+    } catch (e) {
+      log(`${path.basename(file)} could not be read (${e.message}): this node gets a new network identity`);
+    }
+  }
+  const k = newKeypair();
+  writeDurably(file, JSON.stringify(serializePlain(k), null, 2));
+  return k;
+}
+
 class Keystore {
   constructor(dir) {
     this.dir = dir;
@@ -88,7 +129,8 @@ class Keystore {
       kemCrypto: C.encryptWithPassword(password, kem.secretKey),
     };
     fs.mkdirSync(this.dir, { recursive: true });
-    fs.writeFileSync(this.file, JSON.stringify(record, null, 2), { mode: 0o600 });
+    // never half written, and never written over another wallet's keystore
+    writeDurably(this.file, JSON.stringify(record, null, 2), { excl: true });
     return kp;
   }
 
@@ -111,4 +153,4 @@ class Keystore {
   }
 }
 
-module.exports = { Keystore, newKeypair, sigName, serializePlain, deserializePlain };
+module.exports = { Keystore, newKeypair, sigName, serializePlain, deserializePlain, writeDurably, loadNodeKey };

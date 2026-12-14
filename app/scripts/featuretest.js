@@ -17,6 +17,7 @@ const {
   PARAMS,
   DECIMALS,
   signTx,
+  signTxWithFee,
   signVote,
   signReceipt,
   __applyTx: applyTx,
@@ -101,7 +102,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     // before lock-in: every validator signals, nothing changes in the state tree
     for (let h = 1; h <= 9; h++) {
       const res = step();
-      assert.equal(ch.tip.signal, 0b10100111, 'a validator signals the features it knows');
+      assert.equal(ch.tip.signal, 0b111110100111, 'a validator signals the features it knows');
       assert.equal(res.state.leafValue('x:upgrades'), undefined);
     }
     assert.throws(() => ch.submitTx(peek(ks[0], shared)), /not switched on/);
@@ -109,7 +110,18 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     let st = ch.upgradeStatus();
     assert.deepEqual(
       st.features.map((f) => f.state),
-      ['locked-in', 'locked-in', 'locked-in', 'signaling', 'locked-in', 'locked-in'],
+      [
+        'locked-in',
+        'locked-in',
+        'locked-in',
+        'signaling',
+        'locked-in',
+        'locked-in',
+        'locked-in',
+        'locked-in',
+        'locked-in',
+        'locked-in',
+      ],
     );
     // the experimental one (private payments) is known but not voted for unless an operator asks
     assert.deepEqual(
@@ -145,6 +157,10 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
       memos: 15,
       'strict-blocks': 15,
       'proposer-rotation': 15,
+      'key-leaves': 15,
+      'pay-leaves': 15,
+      'fee-by-size': 15,
+      'unstake-wait': 15,
     });
     // the rotation starts with the block that switches it on: block 16 is the first whose
     // proposer it picks, and every validator starts level
@@ -184,7 +200,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     for (let h = 1; h <= 10; h++) {
       t2b.step();
       if (!no.has(t2b.ch.tip.proposer)) yes++;
-      else assert.equal(t2b.ch.tip.signal, 0b10100101, 'declining one feature still signals the others');
+      else assert.equal(t2b.ch.tip.signal, 0b111110100101, 'declining one feature still signals the others');
     }
     const st2 = t2b.ch.upgradeStatus().features;
     assert.equal(st2.find((f) => f.name === 'memos').state, 'locked-in');
@@ -203,17 +219,352 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     assert.equal(t3.ch.upgradeStatus().unknownLockedIn[0].activatesAround, 25);
     assert.deepEqual(
       t3.ch.upgradeStatus().features.map((f) => f.state),
-      ['signaling', 'signaling', 'signaling', 'signaling', 'signaling', 'signaling'],
+      [
+        'signaling',
+        'signaling',
+        'signaling',
+        'signaling',
+        'signaling',
+        'signaling',
+        'signaling',
+        'signaling',
+        'signaling',
+        'signaling',
+      ],
     );
     // a genesis can switch features on from the start; unknown names are refused
     const t4 = testChain({ params: { features: ['shared-accounts', 'memos'] } });
     assert.ok(t4.ch.featureOn('shared-accounts') && t4.ch.featureOn('memos') && !t4.ch.featureOn('pay-holders'));
     assert.equal(t4.ch.tip.height, 0);
-    assert.equal(U.signalFor(t4.ch.state.upgrades, new Set()), 0b10100001, 'only what is not on yet is signalled');
+    assert.equal(U.signalFor(t4.ch.state.upgrades, new Set()), 0b111110100001, 'only what is not on yet is signalled');
     assert.throws(() => testChain({ params: { features: ['teleport'] } }), /doesn't know: update Umbra/);
     assert.throws(() => testChain({ params: { upgradeThreshold: 60 } }), /67-100/);
     ok(
       'upgrade signals: junk values are ignored (never a reason to refuse a block); a bit this release does not know is reported when it locks in; validators can decline to signal; genesis can switch features on',
+    );
+  }
+
+  /* ---------------- unstaked coins wait, and the penalty for signing twice still reaches them ---------------- */
+  {
+    const { RESERVE_ADDRESS, verifyStateProof, verifyAbsence } = require('../src/core/chain');
+    const { hoursOf, waitingView } = require('../src/core/amount');
+    const WAIT = 20;
+    /** Two votes of one validator for different blocks in the same slot. */
+    const proofOf = (g, k, height, type = 'prevote', round = 0) => ({
+      a: signVote(k, g.chainId, height, round, type, 'aa'.repeat(32)),
+      b: signVote(k, g.chainId, height, round, type, 'bb'.repeat(32)),
+    });
+    const share = (x) => Math.floor((x * PARAMS.SLASH_PERCENT) / 100);
+    {
+      const t = testChain({
+        params: { features: ['proposer-rotation', 'unstake-wait'], unbondingBlocks: WAIT },
+        count: 6,
+      });
+      const { ch, ks, g, step, tx, peek } = t;
+      const st = () => ch.state;
+      assert.equal(ch.unstakeWait(), WAIT);
+      // a staker that is no validator: nothing but its own transactions moves its balance
+      const s1 = newKeypair();
+      step([tx(ks[0], { type: 'transfer', to: s1.address, amount: UMB(10_000) })]);
+      step([tx(s1, { type: 'stake', amount: UMB(9_000) })]);
+      const bal = () => st().bal(s1.address);
+      const b0 = bal();
+      step([tx(s1, { type: 'unstake', amount: UMB(1_000) }), tx(s1, { type: 'unstake', amount: UMB(500) })]);
+      const h1 = ch.height;
+      const first = [UMB(1_500), h1 + WAIT, h1, 0];
+      assert.deepEqual(st().unbondsOf(s1.address), [first], 'two unstakes in one block wait as one');
+      assert.equal(bal(), b0 - 2 * PARAMS.MIN_FEE, 'nothing is back yet');
+      assert.equal(st().stake(s1.address), UMB(7_500));
+      assert.equal(st().unbonding.length, 0);
+      assert.equal(st().leafValue('x:unbonding'), undefined, 'the one list for everybody is not used any more');
+      assert.deepEqual(st().leafValue('u:' + s1.address), [first]);
+      assert.equal(st().leafValue('d:' + (h1 + WAIT)), 1);
+      assert.equal(st().leafValue(`d:${h1 + WAIT}:0`), s1.address);
+      assert.equal(st().waiting, UMB(1_500));
+      // what a wallet is shown: its own leaf, by proof (and proof that an address has nothing waiting)
+      assert.ok(verifyStateProof(ch.tip.stateRoot, st().proof('u:' + s1.address)));
+      assert.ok(verifyAbsence(ch.tip.stateRoot, st().absenceProof('u:' + ks[5].address)));
+      assert.equal(st().absenceProof('u:' + s1.address), null);
+      assert.deepEqual(waitingView([], st().unbondsOf(s1.address), ch.height, 4000), {
+        unbonding: 1_500,
+        unbondingNext: { amount: 1_500, release: h1 + WAIT, blocks: WAIT, hours: 0 },
+      });
+      assert.deepEqual([hoursOf(64_800, 4000), hoursOf(PARAMS.UNBONDING_BLOCKS, 4000)], [72, 0]);
+      // at most 8 wait per address; one more in a block that already has one joins it
+      for (let i = 0; i < 6; i++) step([tx(s1, { type: 'unstake', amount: UMB(100) })]);
+      step([tx(s1, { type: 'unstake', amount: UMB(100) }), tx(s1, { type: 'unstake', amount: UMB(50) })]);
+      assert.equal(st().unbondsOf(s1.address).length, PARAMS.MAX_UNSTAKES_WAITING);
+      assert.deepEqual(st().unbondsOf(s1.address)[7], [UMB(150), ch.height + WAIT, ch.height, 0]);
+      assert.throws(
+        () => ch.submitTx(peek(s1, { type: 'unstake', amount: UMB(1) })),
+        /8 unstakes of this address are waiting already/,
+      );
+      // a node that stops and starts again has the same state
+      {
+        const again = new Chain(g, { store: t.store, snapshot: JSON.parse(JSON.stringify(ch.snapshot())) });
+        assert.equal(again.state.root(), ch.state.root());
+        assert.equal(again.state.waiting, st().waiting);
+        assert.equal(again.state.totalSupply(), PARAMS.TOTAL_SUPPLY);
+      }
+      // not a block early
+      while (ch.height < h1 + WAIT - 1) step();
+      assert.equal(st().unbondsOf(s1.address).length, 8);
+      const b1 = bal();
+      step(); // block h1 + WAIT begins by releasing what is due
+      assert.equal(bal(), b1 + UMB(1_500));
+      assert.equal(st().unbondsOf(s1.address).length, 7);
+      assert.equal(st().leafValue('d:' + (h1 + WAIT)), undefined);
+      assert.equal(st().leafValue(`d:${h1 + WAIT}:0`), undefined);
+      // and there is room for the next (the block that takes it also releases the second one)
+      step([tx(s1, { type: 'unstake', amount: UMB(1) })]);
+      assert.equal(st().unbondsOf(s1.address).length, 7);
+      assert.deepEqual(st().unbondsOf(s1.address)[6], [UMB(1), ch.height + WAIT, ch.height, 0]);
+
+      /* --- signing twice, then unstaking: the penalty finds the coins --- */
+      const evidence = (k, height, type, round) =>
+        tx(ks[0], { type: 'evidence', data: proofOf(g, k, height, type, round) });
+      const V = ks[1];
+      const S = st().stake(V.address);
+      const H = ch.height + 1; // V signs two blocks at this height, and its whole stake leaves in that very block
+      step([tx(V, { type: 'unstake', amount: S })]);
+      assert.equal(ch.height, H);
+      assert.deepEqual(st().unbondsOf(V.address), [[S, H + WAIT, H, 0]]);
+      step();
+      {
+        // (exact amounts on a copy of the state: a block also pays its reward out of the reserve)
+        const c = st().clone();
+        const r0 = c.bal(RESERVE_ADDRESS);
+        applyTx(c, peek(ks[0], { type: 'evidence', data: proofOf(g, V, H) }), ch.height + 1, ch.chainId, ch.params);
+        assert.equal(c.bal(RESERVE_ADDRESS) - r0, share(S), 'the penalty goes to the reserve');
+        assert.equal(c.waiting, st().waiting - share(S));
+      }
+      step([evidence(V, H)]);
+      const hV = ch.height;
+      assert.deepEqual(st().unbondsOf(V.address), [[S - share(S), H + WAIT, H, 1]], '5% of the coins that left');
+      assert.equal(st().stake(V.address), 0);
+      // the record of it is a leaf of its own (the list every block had to read is not used)
+      assert.equal(st().leafValue(`k:${V.address}:${H}:0:prevote`), 1);
+      assert.equal(st().slashed.size, 0);
+      assert.equal(st().leafValue('x:slashed'), undefined);
+      // more proof of the same incident (another vote, another round) finds nothing left to
+      // act on and is not taken: no coin pays twice, and nobody fills blocks with it
+      for (const again of [proofOf(g, V, H, 'precommit'), proofOf(g, V, H, 'prevote', 1)])
+        assert.throws(
+          () => ch.submitTx(peek(ks[0], { type: 'evidence', data: again })),
+          /nothing at stake behind these votes/,
+        );
+      assert.throws(() => ch.submitTx(peek(ks[0], { type: 'evidence', data: proofOf(g, V, H) })), /already slashed/);
+      // nor is proof against an address that never staked, or votes that are no real votes
+      const stranger = newKeypair();
+      step([tx(ks[0], { type: 'transfer', to: stranger.address, amount: UMB(5) })]);
+      step([tx(stranger, { type: 'transfer', to: ks[0].address, amount: UMB(1) })]); // (its key is known now)
+      assert.throws(
+        () => ch.submitTx(peek(ks[0], { type: 'evidence', data: proofOf(g, stranger, ch.height) })),
+        /nothing at stake behind these votes/,
+      );
+      for (const odd of [ch.height - 0.5, String(ch.height)])
+        assert.throws(
+          () => ch.submitTx(peek(ks[0], { type: 'evidence', data: proofOf(g, ks[5], odd) })),
+          /bad vote in evidence/,
+        );
+      assert.throws(
+        () => ch.submitTx(peek(ks[0], { type: 'evidence', data: proofOf(g, ks[5], ch.height, 'prevote', -1) })),
+        /bad vote in evidence/,
+      );
+      assert.deepEqual(st().unbondsOf(V.address), [[S - share(S), H + WAIT, H, 1]]);
+      assert.equal(st().proven.size, 1);
+      assert.ok(hV > H);
+
+      // coins that left the stake before the offence did not stand behind it
+      const W = ks[2];
+      const SW = st().stake(W.address);
+      const q = UMB(250_000);
+      step([tx(W, { type: 'unstake', amount: q })]);
+      const hq = ch.height;
+      step();
+      const HW = ch.height + 1; // W signs twice here
+      step();
+      step([evidence(W, HW)]);
+      const hW = ch.height;
+      const rest = SW - q;
+      assert.deepEqual(st().unbondsOf(W.address), [
+        [q, hq + WAIT, hq, 0],
+        [rest - share(rest), hW + WAIT, hW, 1],
+      ]);
+      assert.equal(st().stake(W.address), 0);
+      assert.ok(
+        !st()
+          .validators()
+          .some(([a]) => a === W.address || a === V.address),
+      );
+
+      // proof is taken as long as the coins wait, to the block
+      const X = ks[3];
+      const Y = ks[4];
+      const [SX, SY] = [st().stake(X.address), st().stake(Y.address)];
+      const H3 = ch.height + 1;
+      step([tx(X, { type: 'unstake', amount: SX }), tx(Y, { type: 'unstake', amount: SY })]);
+      assert.equal(ch.height, H3);
+      while (ch.height < H3 + WAIT - 2) step();
+      const [bx, by] = [st().bal(X.address), st().bal(Y.address)];
+      step([evidence(X, H3)]); // block H3 + WAIT - 1: the last that takes it
+      assert.equal(ch.height, H3 + WAIT - 1);
+      assert.deepEqual(st().unbondsOf(X.address), [[SX - share(SX), H3 + WAIT, H3, 1]]);
+      assert.throws(
+        () => ch.submitTx(peek(ks[0], { type: 'evidence', data: proofOf(g, Y, H3) })),
+        /evidence too old/,
+        'block H + wait is too late: it begins by releasing those coins',
+      );
+      step();
+      assert.equal(st().bal(X.address), bx + SX - share(SX));
+      assert.equal(st().bal(Y.address), by + SY);
+      assert.equal(st().unbondsOf(X.address).length + st().unbondsOf(Y.address).length, 0);
+      // everything else comes back too, and nothing is left behind in the tree
+      while (st().unbonds.size) step();
+      assert.equal(st().due.size, 0);
+      assert.equal(st().waiting, 0);
+      assert.equal(st().totalSupply(), PARAMS.TOTAL_SUPPLY);
+      assert.equal(ch.height, H3 + WAIT, 'the last of them were the newest');
+    }
+    {
+      // the rule before it, unchanged while "unstake-wait" is off: the coins are back after 30
+      // blocks, and a validator that unstaked before the proof arrived lost nothing
+      const t = testChain({ params: { features: ['proposer-rotation'] }, count: 5 });
+      const { ch, ks, g, step, tx } = t;
+      assert.equal(ch.unstakeWait(), PARAMS.UNBONDING_BLOCKS);
+      const V = ks[1];
+      step([tx(ks[0], { type: 'transfer', to: V.address, amount: UMB(10) })]); // (for its fee)
+      const S = ch.state.stake(V.address);
+      const H = ch.height + 1;
+      step([tx(V, { type: 'unstake', amount: S })]);
+      assert.deepEqual(ch.state.unbonding, [{ address: V.address, amount: S, release: H + PARAMS.UNBONDING_BLOCKS }]);
+      assert.equal(ch.state.unbonds.size + ch.state.due.size, 0);
+      step([tx(ks[0], { type: 'evidence', data: proofOf(g, V, H) })]);
+      assert.equal(ch.state.unbonding[0].amount, S, 'nothing taken');
+      assert.ok(ch.state.slashed.has(`${V.address}:${H}:0:prevote`));
+      assert.equal(ch.state.proven.size, 0);
+    }
+    {
+      // switched on by the validators of a running network: what was waiting keeps its two
+      // minutes, what is unstaked from then on waits the new time
+      const params = { upgradeWindow: 10, upgradeThreshold: 80, upgradeDelay: 5, unbondingBlocks: 40 };
+      const t = testChain({ params });
+      const { ch, ks, step, tx } = t;
+      const s1 = newKeypair();
+      step([tx(ks[0], { type: 'transfer', to: s1.address, amount: UMB(1_000) })]);
+      step([tx(s1, { type: 'stake', amount: UMB(900) })]);
+      while (ch.height < 11) step();
+      step([tx(s1, { type: 'unstake', amount: UMB(100) })]); // block 12: locked in, not active yet
+      assert.deepEqual(ch.state.unbonding, [
+        { address: s1.address, amount: UMB(100), release: 12 + PARAMS.UNBONDING_BLOCKS },
+      ]);
+      assert.equal(ch.unstakeWait(), PARAMS.UNBONDING_BLOCKS);
+      while (ch.height < 14) step();
+      assert.equal(ch.unstakeWait(), 40, 'the mempool already uses the rules of block 15');
+      while (ch.height < 15) step();
+      step([tx(s1, { type: 'unstake', amount: UMB(200) })]); // block 16
+      assert.deepEqual(ch.state.unbondsOf(s1.address), [[UMB(200), 56, 16, 0]]);
+      assert.equal(ch.state.unbonding.length, 1);
+      assert.deepEqual(waitingView(ch.state.unbonding, ch.state.unbondsOf(s1.address), ch.height, 4000), {
+        unbonding: 300,
+        unbondingNext: { amount: 100, release: 42, blocks: 26, hours: 0 },
+      });
+      while (ch.height < 41) step();
+      const b0 = ch.state.bal(s1.address);
+      step();
+      assert.equal(ch.state.bal(s1.address), b0 + UMB(100));
+      assert.equal(ch.state.leafValue('x:unbonding'), undefined);
+      while (ch.height < 55) step();
+      assert.equal(ch.state.bal(s1.address), b0 + UMB(100));
+      step();
+      assert.equal(ch.state.bal(s1.address), b0 + UMB(300));
+      assert.equal(ch.state.unbonds.size + ch.state.due.size, 0);
+    }
+    assert.throws(
+      () => testChain({ params: { unbondingBlocks: 5 } }),
+      /unbondingBlocks must be a whole number 10-10,000,000/,
+    );
+    assert.throws(() => testChain({ params: { unbondingBlocks: 64_800.5 } }), /unbondingBlocks/);
+    assert.equal(new Chain(testChain().g).params.unbondingBlocks, 453_600, '21 days at one block every 4 seconds');
+    ok(
+      `unstaked coins wait ("unstake-wait"): released after the set number of blocks (21 days by default) and not one earlier, each address's waiting coins in a leaf of its own, at most ${PARAMS.MAX_UNSTAKES_WAITING} at a time; a validator that signs twice and unstakes loses ${PARAMS.SLASH_PERCENT}% of the coins that left, once (further proof of the incident, proof against an address with nothing at stake and votes that are no real votes are refused); coins that left before the offence are not touched; proof is taken until the block before the coins are released; each penalty's record is a leaf of its own; the earlier rule is unchanged until the validators switch this one on`,
+    );
+  }
+
+  /* ---------------- an account's public key in a leaf of its own ---------------- */
+  {
+    const { verifyStateProof, verifyAbsence } = require('../src/core/chain');
+    const { State } = require('../src/core/state');
+    /** The same two payments on a chain with the given rules: a new account is paid, then pays (its key is known from there). */
+    const run = (features) => {
+      const t = testChain({ params: { features } });
+      const a = newKeypair();
+      t.step([t.tx(t.ks[0], { type: 'transfer', to: a.address, amount: UMB(50) })]);
+      t.step([t.tx(a, { type: 'transfer', to: t.ks[1].address, amount: UMB(1) })]);
+      return { ...t, a };
+    };
+    const rebuilt = (ch) => State.fromJSON(JSON.parse(JSON.stringify(ch.state.toJSON())), true).root();
+    const off = run(['proposer-rotation']);
+    const on = run(['proposer-rotation', 'key-leaves']);
+    const key = (t) => t.ch.state.pubkeys.get(t.a.address);
+    // under the first rule the key is in the account's leaf
+    const before = off.ch.state.leafValue('a:' + off.a.address);
+    assert.equal(before.k, key(off));
+    assert.equal(off.ch.state.leafValue('p:' + off.a.address), undefined);
+    assert.equal(off.ch.state.proof('p:' + off.a.address), null);
+    assert.ok(verifyAbsence(off.ch.tip.stateRoot, off.ch.state.absenceProof('p:' + off.a.address)));
+    // with "key-leaves" the account's leaf says the key is known, and the key is a leaf of its own
+    const after = on.ch.state.leafValue('a:' + on.a.address);
+    assert.deepEqual({ ...after, k: 0 }, { ...before, k: 0 }, 'nothing else about the account differs');
+    assert.equal(after.k, 1);
+    assert.equal(on.ch.state.leafValue('p:' + on.a.address), key(on));
+    assert.equal(JSON.stringify(before).length - JSON.stringify(after).length, key(on).length + 1);
+    assert.equal(
+      on.ch.state.leafValue('p:' + on.ks[1].address),
+      C.toHex(on.ks[1].publicKey),
+      'a key from the genesis too',
+    );
+    assert.equal(on.ch.state.leafValue('p:' + newKeypair().address), undefined);
+    for (const k of ['a:' + on.a.address, 'p:' + on.a.address, 'p:' + on.ks[0].address])
+      assert.ok(verifyStateProof(on.ch.tip.stateRoot, on.ch.state.proof(k)));
+    assert.ok(verifyStateProof(off.ch.tip.stateRoot, off.ch.state.proof('a:' + off.a.address)));
+    // what a light wallet is sent to check a balance
+    const proofBytes = (t) => JSON.stringify(t.ch.state.proof('a:' + t.a.address)).length;
+    assert.ok(proofBytes(on) < proofBytes(off) - key(on).length + 8);
+    // the tree a node keeps from block to block is the tree of the state it would save, under both rules
+    assert.equal(rebuilt(off.ch), off.ch.state.root());
+    assert.equal(rebuilt(on.ch), on.ch.state.root());
+    assert.notEqual(on.ch.state.root(), off.ch.state.root());
+    {
+      // switched on by the validators of a running chain: the block that does it carries the
+      // tree in its new form, and a node that stopped before it gets there too
+      const t = testChain({ params: { upgradeWindow: 10, upgradeThreshold: 80, upgradeDelay: 5 } });
+      const a = newKeypair();
+      t.step([t.tx(t.ks[0], { type: 'transfer', to: a.address, amount: UMB(50) })]);
+      t.step([t.tx(a, { type: 'transfer', to: t.ks[1].address, amount: UMB(1) })]);
+      while (t.ch.height < 14) t.step();
+      assert.equal(t.ch.state.leafValue('a:' + a.address).k, t.ch.state.pubkeys.get(a.address));
+      const stopped = JSON.parse(JSON.stringify(t.ch.snapshot()));
+      t.step(); // block 15
+      assert.equal(t.ch.state.leafValue('a:' + a.address).k, 1);
+      assert.equal(t.ch.state.leafValue('p:' + a.address), t.ch.state.pubkeys.get(a.address));
+      assert.equal(rebuilt(t.ch), t.ch.state.root());
+      const again = new Chain(t.g, { store: t.store, snapshot: stopped });
+      assert.equal(again.height, 14);
+      again.replayStored();
+      assert.deepEqual([again.height, again.state.root()], [15, t.ch.state.root()]);
+      // from there on a new account gets both leaves as it goes
+      const b = newKeypair();
+      t.step([t.tx(t.ks[0], { type: 'transfer', to: b.address, amount: UMB(5) })]);
+      assert.equal(t.ch.state.leafValue('a:' + b.address).k, undefined);
+      assert.equal(t.ch.state.leafValue('p:' + b.address), undefined);
+      t.step([t.tx(b, { type: 'transfer', to: a.address, amount: UMB(1) })]);
+      assert.equal(t.ch.state.leafValue('a:' + b.address).k, 1);
+      assert.ok(verifyStateProof(t.ch.tip.stateRoot, t.ch.state.proof('p:' + b.address)));
+      assert.equal(rebuilt(t.ch), t.ch.state.root());
+    }
+    ok(
+      `an account's public key in a leaf of its own ("key-leaves"): the account's leaf says only that the key is known, so a light wallet's proof of a balance is ${proofBytes(on).toLocaleString('en-US')} bytes instead of ${proofBytes(off).toLocaleString('en-US')} and a change of balance hashes that much less; both leaves prove against the state root, the tree kept from block to block equals one rebuilt from a saved state under either rule, and the switch on a running chain gives every node the same root`,
     );
   }
 
@@ -599,6 +950,87 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     }
     ok(
       'nothing extra: a transaction with a field of its own (same ID and signature, 60 times the size) is taken by no node as a new payment; with "strict-blocks" on, no block may hold one, a header is limited in size and the previous commit in it lists valid precommits only (under the old rules all of that is still valid); either way a node keeps and passes on a block\'s own commit and its transactions in their plain form',
+    );
+  }
+
+  /* ---------------- how long a light wallet's trust lasts ---------------- */
+  {
+    const { LightClient, trustWindowMs, parseCheckpoint } = require('../src/light/client');
+    const { headerOf } = require('../src/core/chain');
+    const t = testChain({ params: { features: U.standardFeatures() } });
+    const { ch, g, store } = t;
+    const sets = [ch.state.validators().map(([a, st]) => [a, st, ch.state.pubkeys.get(a)])];
+    for (let i = 0; i < 20; i++) {
+      t.step();
+      sets.push(ch.state.validators().map(([a, st]) => [a, st, ch.state.pubkeys.get(a)]));
+    }
+    const one = (h) => {
+      const b = store.get(h);
+      return JSON.parse(
+        JSON.stringify({ header: headerOf(b), hash: b.hash, sig: b.sig, commit: b.commit, vals: b.vals }),
+      );
+    };
+    const cpItem = (h) => {
+      const b = store.get(h);
+      return JSON.parse(JSON.stringify({ header: headerOf(b), hash: b.hash, vals: sets[h] }));
+    };
+    const W = trustWindowMs(g);
+    assert.equal(W, 14 * 86_400_000, 'two thirds of 21 days');
+    let now = Date.now();
+    const lc = new LightClient(g, null, { now: () => now });
+    for (let h = 1; h <= 10; h++) lc.apply(one(h));
+    const t10 = store.get(10).timestamp;
+    assert.equal(lc.trust().until, t10 + W);
+    assert.equal(lc.trust().expired, false);
+    // away for longer than the window: neither the next header nor a jump is taken
+    now = t10 + W + 1;
+    assert.throws(
+      () => lc.apply(one(11)),
+      (e) => e.code === 'EXPIRED',
+    );
+    const tip = { ...one(20), prev: headerOf(store.get(19)), signers: sets[19] };
+    assert.throws(
+      () => lc.skipTo(JSON.parse(JSON.stringify(tip))),
+      (e) => e.code === 'EXPIRED',
+    );
+    assert.equal(lc.height, 10);
+    assert.equal(lc.trust().expired, true);
+    // a checkpoint from a trusted source: "height:hash"
+    const b15 = store.get(15);
+    const cp = parseCheckpoint(` 15:${b15.hash.toUpperCase()} `);
+    assert.deepEqual(cp, { height: 15, hash: b15.hash });
+    assert.throws(() => parseCheckpoint('15:abc'), /a checkpoint is a block height and its hash/);
+    const refused = (item, re, c = cp) => {
+      const before = JSON.stringify(lc.trusted);
+      assert.throws(() => lc.useCheckpoint(c, item), re);
+      assert.equal(JSON.stringify(lc.trusted), before, 'nothing changed');
+    };
+    refused(cpItem(14), /not the checkpoint/);
+    refused(cpItem(15), (e) => e.code === 'OTHER_BLOCK', { height: 15, hash: store.get(14).hash });
+    const forged = cpItem(15);
+    forged.header.stateRoot = '00'.repeat(32);
+    refused(forged, (e) => e.code === 'OTHER_BLOCK');
+    const wrongVals = cpItem(15);
+    wrongVals.vals[0][1] += 1;
+    refused(wrongVals, /validator set does not match the checkpoint/);
+    // a checkpoint itself too old to start from
+    const later = now;
+    now = b15.timestamp + W + 1;
+    refused(cpItem(15), (e) => e.code === 'OLD');
+    now = later;
+    lc.useCheckpoint(cp, cpItem(15));
+    assert.equal(lc.height, 15);
+    assert.equal(lc.trusted.stateRoot, b15.stateRoot);
+    assert.deepEqual(lc.trusted.valList, sets[15]);
+    assert.equal(lc.trust().until, b15.timestamp + W);
+    for (let h = 16; h <= 20; h++) lc.apply(one(h)); // and follows from there
+    assert.equal(lc.trusted.hash, store.get(20).hash);
+    // a new wallet on a network older than the window needs one from the start
+    const oldNet = new LightClient(g, null, { now: () => g.timestamp + W + 60_000 });
+    assert.equal(oldNet.trust().expired, true);
+    assert.equal(new LightClient(g).trust().expired, false, 'one made a few hours ago does not');
+    ok(
+      `a light wallet's trust lasts two thirds of the unstaking wait (14 days with the default 21-day wait) from the last header it took, after which it takes no header and no jump until it is given a checkpoint ("height:hash" from a source its user trusts); a checkpoint's block must have that hash, its validators the header's hash, and be younger than the window; a new wallet on an older network needs one too`,
     );
   }
 
@@ -997,7 +1429,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
         bytes: 1,
       });
     const claim = (nonce, receipts) =>
-      signTx({ type: 'service_claim', data: { receipts }, nonce, fee }, host, g.chainId);
+      signTxWithFee({ type: 'service_claim', data: { receipts }, nonce, fee }, host, g.chainId);
     step([claim(1, [rc(w[0], 1), rc(honest, 9)])]);
     step([signTx({ type: 'transfer', to: w[1].address, amount: UMB(100) + fee, nonce: 1, fee }, w[0], g.chainId)]);
     step([claim(2, [rc(w[1], 2)])]);
@@ -1013,6 +1445,610 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     if (on)
       ok(
         'webhost pay with "pay-holders" on: one 100 UMB balance moved through 3 wallets counts once (2 customers paid, not 4); without it the old rule still applies',
+      );
+  }
+
+  /* ---------------- fees by size ---------------- */
+  {
+    const { sizeFee, txBytes } = require('../src/core/chain');
+    const std = U.standardFeatures();
+    assert.ok(std.includes('fee-by-size'), 'a new network has it from its first block');
+    const t = testChain({ params: { features: std } });
+    const t0 = testChain({ params: { features: std.filter((x) => x !== 'fee-by-size') } });
+    // every ordinary payment is under 8 KB: the first one from an address, with its key and
+    // the longest note there is room for, still pays the least fee
+    const fresh = newKeypair();
+    t.step([t.tx(t.ks[0], { type: 'transfer', to: fresh.address, amount: UMB(5) })]);
+    const memo = 'A'.repeat(2036);
+    const first = t.tx(fresh, { type: 'transfer', to: t.ks[1].address, amount: UMB(1), data: { memo } });
+    // (7.4 KB with ML-DSA-65; the stand-in crypto of a Node without ML-DSA has smaller keys)
+    assert.ok(
+      first.pubKey && (txBytes(first) > 7000 || !real) && txBytes(first) < PARAMS.FEE_BYTES,
+      String(txBytes(first)),
+    );
+    assert.equal(sizeFee(first), PARAMS.MIN_FEE);
+    t.step([first]);
+    assert.equal(t.ch.state.bal(t.ks[1].address) > 0, true);
+    // a claim of three receipts (each with its customer's key: about 35 KB) pays for each started 8 KB
+    // (with the stand-in crypto, whose keys and signatures are small, twenty: over 8 KB)
+    const host = t.ks[2];
+    const receipts = [];
+    for (let i = 0; i < 20 && (i < 3 || JSON.stringify(receipts).length < 2.5 * PARAMS.FEE_BYTES); i++) {
+      const c = i < t.ks.length ? t.ks[i] : newKeypair();
+      receipts.push(
+        signReceipt(c, {
+          chainId: t.g.chainId,
+          host: host.address,
+          sid: String(i % 10).repeat(32),
+          epoch: 0,
+          bytes: 1000,
+        }),
+      );
+    }
+    const fields = { type: 'service_claim', data: { receipts } };
+    const cheap = t.peek(host, fields);
+    const units = Math.ceil(txBytes(cheap) / PARAMS.FEE_BYTES);
+    assert.ok(units >= (real ? 3 : 2), String(txBytes(cheap)));
+    const why = `fee too low for its size: ${txBytes(cheap)} bytes of a block pay at least ${(units * PARAMS.MIN_FEE) / DECIMALS} UMB`;
+    assert.throws(
+      () => t.ch.submitTx(cheap),
+      (e) => e.message === why,
+    );
+    const paid = signTxWithFee({ ...fields, nonce: t.ch.nextNonce(host.address) }, host, t.g.chainId, {
+      withPubKey: false,
+    });
+    assert.equal(paid.fee, units * PARAMS.MIN_FEE);
+    assert.equal(txBytes(paid), txBytes(cheap), 'the fee does not change the size');
+    assert.throws(
+      () => t.ch.submitTx(paid),
+      (e) => !/fee too low/.test(e.message),
+      'refused only for its receipts',
+    );
+    // a fee asked for that is more stays; a batch payment keeps its own rule (more than its size asks)
+    const more = signTxWithFee({ ...fields, nonce: 9, fee: UMB(1) }, host, t.g.chainId);
+    assert.equal(more.fee, UMB(1));
+    const outs = Array.from({ length: 40 }, (_, i) => [newKeypair().address, 1 + i]);
+    const batch = t.tx(t.ks[0], { type: 'multi_transfer', data: { outputs: outs }, fee: PARAMS.MIN_FEE * 10 });
+    assert.ok(sizeFee(batch) < batch.fee);
+    t.step([batch]);
+    assert.equal(t.ch.state.bal(outs[39][0]), 40);
+    // without the rule the claim's fee is not looked at for its size
+    assert.throws(
+      () =>
+        t0.ch.submitTx(signTx({ ...fields, nonce: 1, fee: PARAMS.MIN_FEE }, host, t0.g.chainId, { withPubKey: false })),
+      (e) => !/fee too low/.test(e.message),
+    );
+    ok(
+      `fees by size ("fee-by-size"): a transaction pays 0.001 UMB for every started 8 KB of a block it takes; every ordinary payment is under that (the first from an address, with its key and the longest note: ${txBytes(first)} bytes); a claim of ${receipts.length} receipts (${txBytes(cheap)} bytes) pays ${(units * PARAMS.MIN_FEE) / DECIMALS} UMB and is refused with less; the signer works it out, and a batch payment keeps its own rule`,
+    );
+  }
+
+  /* ---------------- webhost pay: the ledger in leaves of its own ---------------- */
+  {
+    const { State, verifyStateProof, verifyAbsence } = require('../src/core/state');
+    const RESERVE = require('../src/core/chain').RESERVE_ADDRESS;
+    const kem = C.provider().kem.keygen();
+    const ks = Array.from({ length: 4 }, () => newKeypair());
+    const hosts = ks.slice(1); // three webhosts
+    const cs = Array.from({ length: 10 }, () => newKeypair()); // customers
+    const fee = PARAMS.MIN_FEE;
+    const chainId = 'pay-leaves';
+    const make = (features, extra = {}) => {
+      const g = Chain.buildGenesis({
+        chainId,
+        timestamp: Date.now() - 1e7,
+        founder: ks[0].address,
+        founderPubKey: C.toHex(ks[0].publicKey),
+        bootstrap: ks.map((k, i) => ({
+          address: k.address,
+          pubKey: C.toHex(k.publicKey),
+          webhost: i ? { endpoint: `h${i}:7447`, kemPub: C.toHex(kem.publicKey) } : undefined,
+        })),
+        sites: [],
+        params: { serviceEpoch: 10, serviceGrace: 2, features, ...extra },
+      });
+      const store = new MemoryStore();
+      const ch = new Chain(g, { store });
+      let ts = g.timestamp;
+      const step = (txs = []) => {
+        for (const t of txs) ch.submitTx(t);
+        const signer = ks.find((k) => k.address === ch.expectedProposer(0));
+        const b = ch.buildProposal(signer, 0, (ts += 1000));
+        b.commit = {
+          round: 0,
+          sigs: ks.map((k) => ({ v: k.address, s: signVote(k, chainId, b.height, 0, 'precommit', b.hash).sig })),
+        };
+        return ch.addBlock(b);
+      };
+      return { g, ch, store, step };
+    };
+    let sidN = 0;
+    const rc = (customer, host, epoch) =>
+      signReceipt(customer, {
+        chainId,
+        host: host.address,
+        sid: (++sidN).toString(16).padStart(32, '0'),
+        epoch,
+        bytes: 4096,
+      });
+    const hostNonce = new Map();
+    const claim = (host, receipts) => {
+      const nonce = (hostNonce.get(host.address) || 0) + 1;
+      hostNonce.set(host.address, nonce);
+      return signTxWithFee({ type: 'service_claim', data: { receipts }, nonce, fee }, host, chainId);
+    };
+    // One list of transactions for both rules: who is counted for whom over three periods,
+    // one customer that never held enough, one that moves its coins away before the pay-out,
+    // one claimed in the two blocks after its period ended.
+    let fn = 0;
+    const fund = (k, umb) =>
+      signTx({ type: 'transfer', to: k.address, amount: UMB(umb), nonce: ++fn, fee }, ks[0], chainId);
+    const plan = new Map(); // height -> transactions
+    const at = (h, ...txs) => plan.set(h, [...(plan.get(h) || []), ...txs]);
+    const slim = (r) => {
+      const { clientPub, ...rest } = r;
+      void clientPub;
+      return rest;
+    };
+    at(1, ...cs.slice(0, 9).map((c) => fund(c, 102)), fund(cs[9], 50), ...hosts.map((h) => fund(h, 10)));
+    at(
+      2,
+      claim(
+        hosts[0],
+        [0, 1, 2, 3, 4].map((i) => rc(cs[i], hosts[0], 0)),
+      ),
+    );
+    at(
+      3,
+      claim(
+        hosts[1],
+        [0, 2, 5].map((i) => rc(cs[i], hosts[1], 0)),
+      ),
+    );
+    at(
+      4,
+      claim(
+        hosts[2],
+        [5, 6, 7].map((i) => rc(cs[i], hosts[2], 0)),
+      ),
+      claim(hosts[0], [rc(cs[6], hosts[0], 0)]),
+    );
+    at(
+      6,
+      signTx({ type: 'transfer', to: cs[9].address, amount: UMB(40), nonce: 1, fee }, cs[7], chainId), // 7 no longer holds 100
+      signTx({ type: 'transfer', to: cs[9].address, amount: UMB(1), nonce: 1, fee }, cs[2], chainId), // (the chain has 2's key from here on)
+    );
+    at(10, claim(hosts[2], [rc(cs[8], hosts[2], 0)])); // period 0, claimed in the grace blocks of period 1
+    at(
+      11,
+      claim(
+        hosts[1],
+        [1, 3].map((i) => rc(cs[i], hosts[1], 1)),
+      ),
+    );
+    at(
+      13,
+      claim(
+        hosts[0],
+        [3, 4, 8].map((i) => rc(cs[i], hosts[0], 1)),
+      ),
+      claim(hosts[2], [rc(cs[3], hosts[2], 1)]),
+    );
+    // a receipt without the customer's key, which the chain has: the new rule takes it, the older one needs the key
+    const full = rc(cs[2], hosts[1], 1);
+    const lean = slim(full);
+    const leanNonce = (hostNonce.get(hosts[1].address) || 0) + 1;
+    at(14, claim(hosts[1], [lean]));
+    const offPlan14 = [
+      signTxWithFee({ type: 'service_claim', data: { receipts: [full] }, nonce: leanNonce, fee }, hosts[1], chainId),
+    ];
+    at(24, claim(hosts[1], [rc(cs[0], hosts[1], 2)]));
+    const everyone = [...ks, ...cs].map((k) => k.address).concat(RESERVE);
+    const run = (t, upTo) => {
+      const log = [];
+      while (t.ch.height < upTo) {
+        const res = t.step(plan.get(t.ch.height + 1) || []);
+        assert.equal(t.ch.state.totalSupply(), PARAMS.TOTAL_SUPPLY);
+        log.push({ h: t.ch.height, bal: everyone.map((a) => t.ch.state.bal(a)), payouts: res.payouts });
+      }
+      return log;
+    };
+    // (with "proposer-rotation" both chains have the same proposer for each block, so the same fees and rewards)
+    const off = make(['pay-holders', 'proposer-rotation']);
+    const on = make(['pay-holders', 'proposer-rotation', 'pay-leaves']);
+    const a = run(off, 9);
+    const b = run(on, 9);
+    assert.deepEqual(b, a);
+    // the ledger under each rule, part-way through period 0
+    const st = on.ch.state;
+    assert.equal(st.leafValue('x:service'), undefined, 'no ledger in one leaf');
+    assert.equal(
+      Object.keys(off.ch.state.leafValue('x:service')[0].sids).length,
+      12,
+      'the older rule keeps every receipt number',
+    );
+    assert.equal(st.payCount(0), 8);
+    assert.deepEqual(
+      [st.payCountOf(0, hosts[0].address), st.payCountOf(0, hosts[1].address), st.payCountOf(0, hosts[2].address)],
+      [6, 3, 3],
+    );
+    assert.deepEqual(st.payHosts(0, cs[5].address), [hosts[1].address, hosts[2].address]);
+    assert.deepEqual(
+      st.leafValue('q:0:0'),
+      [0, 1, 2, 3, 4, 5, 6, 7].map((i) => cs[i].address),
+      'the queue: the order they came in',
+    );
+    for (const k of ['q:0', 'q:0:0', `q:0:#${hosts[1].address}`, `h:0:${cs[5].address}`, 'v:0'])
+      assert.ok(verifyStateProof(on.ch.tip.stateRoot, st.proof(k)), k);
+    assert.ok(verifyAbsence(on.ch.tip.stateRoot, st.absenceProof(`h:0:${cs[8].address}`)), 'not counted: provably');
+    assert.equal(
+      State.fromJSON(JSON.parse(JSON.stringify(st.toJSON())), true).root(),
+      st.root(),
+      'a saved state has the same tree',
+    );
+    // what the rule refuses (the older one takes all of these, and keeps their numbers)
+    const tryClaim = (host, receipts, ch = on.ch) =>
+      ch.submitTx(
+        signTxWithFee(
+          { type: 'service_claim', data: { receipts }, nonce: ch.nextNonce(host.address), fee },
+          host,
+          chainId,
+        ),
+      );
+    assert.throws(
+      () => tryClaim(hosts[0], [rc(cs[2], hosts[0], 0)]),
+      /already claimed/,
+      'another receipt of a customer that counts',
+    );
+    assert.throws(
+      () => tryClaim(hosts[2], [rc(cs[1], hosts[2], 0), rc(cs[1], hosts[2], 0)]),
+      /already claimed/,
+      'the same customer twice in one claim',
+    );
+    assert.throws(() => tryClaim(hosts[2], [rc(cs[9], hosts[2], 0)]), /holds less than/);
+    // a receipt may leave out the customer's key when the chain has it
+    assert.throws(
+      () => tryClaim(hosts[1], [slim(rc(cs[4], hosts[1], 0))]),
+      /invalid receipt signature/,
+      'no key on the chain for this one',
+    );
+    assert.throws(
+      () => tryClaim(hosts[1], [slim(rc(cs[2], hosts[1], 0))], off.ch),
+      /invalid receipt signature/,
+      'and never under the older rule',
+    );
+    assert.throws(
+      () => tryClaim(hosts[1], [{ ...slim(rc(cs[2], hosts[2], 0)), host: hosts[1].address }]),
+      /invalid receipt signature/,
+      'signed for another webhost',
+    );
+    assert.throws(
+      () => tryClaim(hosts[2], [{ ...slim(rc(cs[2], hosts[2], 0)), client: cs[6].address }]),
+      /invalid receipt signature/,
+      "another customer's name on it",
+    );
+    const withKey = JSON.stringify(full).length;
+    // on from here: the same pay-outs under both rules, block for block
+    const runOff = () => {
+      const log = [];
+      while (off.ch.height < 34) {
+        const h = off.ch.height + 1;
+        const res = off.step(h === 14 ? offPlan14 : plan.get(h) || []);
+        log.push({ h, bal: everyone.map((x) => off.ch.state.bal(x)), payouts: res.payouts });
+      }
+      return log;
+    };
+    const a2 = runOff();
+    const b2 = run(on, 34);
+    assert.deepEqual(b2, a2);
+    const paid = b2.filter((x) => x.payouts.length);
+    assert.deepEqual(
+      paid.map((x) => x.h),
+      [12, 22, 32],
+    );
+    const counted = new Map(paid[0].payouts.map((x) => [x.host, x.customers]));
+    assert.deepEqual(
+      hosts.map((h) => counted.get(h.address)),
+      [6, 3, 3],
+      'customer 7 moved its coins away: not counted',
+    );
+    // once a period is paid out, nothing of it is left in the tree
+    assert.equal(on.ch.state.payCount(0), 0);
+    for (const k of ['q:0', 'q:0:0', 'q:old', 'v:0', `q:0:#${hosts[0].address}`, `h:0:${cs[0].address}`, 'q:1', 'v:2'])
+      assert.equal(on.ch.state.leafValue(k), undefined, k);
+    assert.equal([...on.ch.state.served.keys()].length + [...on.ch.state.payq.keys()].length, 0);
+
+    // 65 webhosts for one customer: the 65th is refused
+    {
+      const t = make(['pay-holders', 'proposer-rotation', 'pay-leaves']);
+      t.step();
+      const s0 = t.ch.state; // (set up by hand: 64 webhosts would each need a stake)
+      s0.balances.set(cs[0].address, UMB(100));
+      s0.balances.set(hosts[0].address, UMB(1));
+      s0.balances.set(ks[0].address, s0.bal(ks[0].address) - UMB(101));
+      for (let i = 0; i < PARAMS.MAX_HOSTS_PER_CUSTOMER; i++) s0.payAdd(0, cs[0].address, newKeypair().address);
+      assert.throws(
+        () =>
+          t.ch.submitTx(
+            signTxWithFee(
+              { type: 'service_claim', data: { receipts: [rc(cs[0], hosts[0], 0)] }, nonce: 1, fee },
+              hosts[0],
+              chainId,
+            ),
+          ),
+        /counts for 64 webhosts/,
+      );
+    }
+    // a period with more customers than one block clears: 512 a block, newest first, the period after it next
+    {
+      const s1 = new State();
+      s1.treeV2 = true;
+      const who = Array.from({ length: 1300 }, (_, i) => 'umb1' + i.toString(16).padStart(40, '0'));
+      for (const c of who) s1.payAdd(7, c, hosts[0].address);
+      for (const c of who.slice(0, 100)) s1.payAdd(7, c, hosts[1].address);
+      for (const c of who.slice(0, 70)) s1.payAdd(8, c, hosts[2].address);
+      s1.pools.set('7', 5);
+      const seen = [];
+      s1.payEach(7, (c, hs) => seen.push([c, hs.length]));
+      assert.deepEqual(
+        seen,
+        who.map((c, i) => [c, i < 100 ? 2 : 1]),
+      );
+      assert.equal(
+        s1.leaves().filter(([k]) => k.startsWith('q:7:') && !k.includes('#')).length,
+        21,
+        '64 customers to a leaf of the queue',
+      );
+      s1.payClose(7);
+      s1.payClose(8);
+      const left = [];
+      for (let i = 0; i < 4; i++) {
+        s1.payClear(PARAMS.PAY_CLEAR_PER_BLOCK);
+        left.push([s1.payCount(7), s1.payCount(8), [...s1.served.keys()].length]);
+        assert.equal(State.fromJSON(JSON.parse(JSON.stringify(s1.toJSON())), true).root(), s1.root());
+      }
+      assert.deepEqual(left, [
+        [788, 70, 858],
+        [276, 70, 346],
+        [0, 0, 0],
+        [0, 0, 0],
+      ]);
+      assert.equal(s1.leaves().length, 0, 'nothing left');
+    }
+    // switched on by the validators of a running chain: what the older ledger holds is taken
+    // over in the block that does it, and the period is paid out as it would have been
+    {
+      const up = { upgradeWindow: 10, upgradeThreshold: 80, upgradeDelay: 5 };
+      const base = ['pay-holders', 'proposer-rotation'];
+      const kept = make(base, { ...up, serviceEpoch: 20, serviceGrace: 2 });
+      const sw = make(base, { ...up, serviceEpoch: 20, serviceGrace: 2 });
+      let f2 = 0;
+      const hn = new Map();
+      const cl = (host, receipts) => {
+        const nonce = (hn.get(host.address) || 0) + 1;
+        hn.set(host.address, nonce);
+        return signTxWithFee({ type: 'service_claim', data: { receipts }, nonce, fee }, host, chainId);
+      };
+      const plan2 = new Map([
+        [
+          1,
+          [
+            ...cs
+              .slice(0, 6)
+              .map((c) =>
+                signTx({ type: 'transfer', to: c.address, amount: UMB(100.01), nonce: ++f2, fee }, ks[0], chainId),
+              ),
+            ...hosts.map((h) =>
+              signTx({ type: 'transfer', to: h.address, amount: UMB(10), nonce: ++f2, fee }, ks[0], chainId),
+            ),
+          ],
+        ],
+        [
+          3,
+          [
+            cl(
+              hosts[0],
+              [0, 1, 2].map((i) => rc(cs[i], hosts[0], 0)),
+            ),
+            cl(hosts[1], [rc(cs[1], hosts[1], 0), rc(cs[3], hosts[1], 0)]),
+          ],
+        ],
+        [17, [cl(hosts[2], [rc(cs[4], hosts[2], 0)])]], // after the switch at block 15
+      ]);
+      const go = (t, signal) => {
+        const log = [];
+        while (t.ch.height < 24) {
+          t.ch.setSignal(signal);
+          const res = t.step(plan2.get(t.ch.height + 1) || []);
+          log.push({ bal: everyone.map((x) => t.ch.state.bal(x)), payouts: res.payouts });
+          if (t.ch.height === 14 && signal !== 'all') {
+            assert.ok(t.ch.state.leafValue('x:service'), 'the older ledger until the switch');
+            t.stopped = JSON.parse(JSON.stringify(t.ch.snapshot()));
+          }
+          if (t.ch.height === 15 && signal !== 'all') {
+            assert.equal(t.ch.state.leafValue('x:service'), undefined);
+            assert.equal(t.ch.state.payCount(0), 4);
+            assert.deepEqual(
+              t.ch.state.leafValue('q:0:0'),
+              [0, 1, 2, 3].map((i) => cs[i].address).sort(),
+              'taken over in the order of the addresses',
+            );
+            assert.deepEqual(t.ch.state.payHosts(0, cs[1].address), [hosts[0].address, hosts[1].address]);
+            assert.equal(t.ch.state.totalSupply(), PARAMS.TOTAL_SUPPLY);
+          }
+        }
+        return log;
+      };
+      const l1 = go(kept, 'all'); // (signals for nothing: the ledger stays as it was)
+      const l2 = go(sw, 'none');
+      assert.ok(!U.isOn(kept.ch.state.upgrades, 'pay-leaves', 24) && U.isOn(sw.ch.state.upgrades, 'pay-leaves', 24));
+      assert.deepEqual(l2, l1, 'the same pay-out whether or not the ledger moved in between');
+      assert.equal(l2[21].payouts.length, 3);
+      // a node that stopped before the switch gets there too
+      const again = new Chain(sw.g, { store: sw.store, snapshot: sw.stopped });
+      again.replayStored();
+      assert.deepEqual([again.height, again.state.root()], [24, sw.ch.state.root()]);
+    }
+    ok(
+      `the pay ledger in leaves of its own ("pay-leaves"): the same pay-outs as the older rule over three periods, block for block; a customer counts once for a webhost in a period and a second receipt is refused, where the older rule took and kept every one; a receipt may leave out the customer's key when the chain has it (${JSON.stringify(lean).length.toLocaleString('en-US')} bytes instead of ${withKey.toLocaleString('en-US')}); head counts and entries prove against the state root; a paid-out period is cleared 512 customers a block; the switch on a running chain takes the older ledger over`,
+    );
+  }
+
+  /* ---------------- a webhost's node and its receipts ---------------- */
+  for (const leaves of [false, true]) {
+    const { UmbraEngine } = require('../src/core/engine');
+    const kem = C.provider().kem.keygen();
+    const ks = [newKeypair(), newKeypair()];
+    const host = ks[1];
+    const cs = Array.from({ length: 7 }, () => newKeypair());
+    const fee = PARAMS.MIN_FEE;
+    const chainId = 'receipts';
+    const g = Chain.buildGenesis({
+      chainId,
+      timestamp: Date.now() - 1e7,
+      founder: ks[0].address,
+      founderPubKey: C.toHex(ks[0].publicKey),
+      bootstrap: ks.map((k, i) => ({
+        address: k.address,
+        pubKey: C.toHex(k.publicKey),
+        webhost: i ? { endpoint: 'h:7447', kemPub: C.toHex(kem.publicKey) } : undefined,
+      })),
+      sites: [],
+      params: {
+        serviceEpoch: 30,
+        serviceGrace: 3,
+        maxReceiptsPerClaim: 4,
+        features: ['pay-holders', ...(leaves ? ['pay-leaves'] : [])],
+      },
+    });
+    const ch = new Chain(g);
+    let ts = g.timestamp;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-rc-'));
+    // the engine's own code for holding and claiming receipts, on a chain made by hand
+    const logs = [];
+    const e = Object.assign(Object.create(UmbraEngine.prototype), {
+      chain: ch,
+      chainId,
+      wallet: host,
+      running: true,
+      mode: 'test',
+      receiptsFile: path.join(dir, 'service-receipts.log'),
+      receiptsOldFile: path.join(dir, 'service-receipts.json'),
+      receipts: new Map(),
+      receiptFor: new Map(),
+      receiptsWait: new Map(),
+      receiptsChecked: new WeakSet(),
+      receiptsStale: 0,
+      _log: (kind, text) => logs.push(`${kind}: ${text}`),
+      _ownTx: () => {},
+    });
+    const claims = []; // the claims that made it into blocks
+    const step = (txs = []) => {
+      for (const t of txs) ch.submitTx(t);
+      const signer = ks.find((k) => k.address === ch.expectedProposer(0));
+      const b = ch.buildProposal(signer, 0, (ts += 1000));
+      b.commit = {
+        round: 0,
+        sigs: ks.map((k) => ({ v: k.address, s: signVote(k, chainId, b.height, 0, 'precommit', b.hash).sig })),
+      };
+      const res = ch.addBlock(b);
+      for (const t of b.txs) if (t.type === 'service_claim') claims.push(t);
+      e._maybeClaim(); // (as the engine does after every block)
+      return { res, block: b };
+    };
+    let sidN = 0;
+    const rc = (c, epoch = 0) =>
+      signReceipt(c, { chainId, host: host.address, sid: (++sidN).toString(16).padStart(32, '0'), epoch, bytes: 1 });
+    const arrive = (r) => e._onReceipt(r); // (what the mesh hands the engine when a customer's tunnel closes)
+    let fn = 0;
+    step([
+      ...cs
+        .slice(0, 6)
+        .map((c) => signTx({ type: 'transfer', to: c.address, amount: UMB(101), nonce: ++fn, fee }, ks[0], chainId)),
+      signTx({ type: 'transfer', to: host.address, amount: UMB(5), nonce: ++fn, fee }, ks[0], chainId),
+    ]);
+    // every tunnel of a customer ends with a receipt: one per customer and period is kept
+    assert.ok(arrive(rc(cs[0])));
+    for (let i = 0; i < 5; i++)
+      assert.ok(!arrive(rc(cs[0])), 'a second receipt of the same customer in the same period');
+    for (const c of cs.slice(1, 6)) assert.ok(arrive(rc(c)));
+    assert.ok(arrive(rc(cs[6])), 'a customer that does not hold the minimum yet: kept for later');
+    assert.equal(e.receipts.size, 7);
+    // customer 5 sends its coins on in the block the first claim is waiting for: the claim is dropped whole
+    step(); // the engine claims four (the most in one claim here)
+    const first = [...ch.mempool.values()].filter((t) => t.type === 'service_claim');
+    assert.equal(first.length, 1);
+    assert.equal(first[0].data.receipts.length, 4);
+    assert.equal(e.receipts.size, 7, 'receipts are held until the chain counts them');
+    const counted = () =>
+      leaves
+        ? ch.state.payCountOf(0, host.address)
+        : Object.keys((ch.state.service[0] || { clients: {} }).clients).length;
+    step();
+    assert.equal(counted(), 4);
+    assert.equal(e.receipts.size, 3, 'the four the chain counts are let go');
+    // more receipts of customers already counted: nothing to keep
+    assert.ok(!arrive(rc(cs[1])));
+    // the next claim holds a receipt that has gone bad (its customer's coins are on their way
+    // out in a transaction that is waiting): refused, tried in halves, the good one claimed
+    ch.submitTx(signTx({ type: 'transfer', to: cs[6].address, amount: UMB(50), nonce: 1, fee }, cs[5], chainId));
+    e._claimMost = 2; // (two are enough for a claim, so that one is made now)
+    e._maybeClaim();
+    assert.ok(
+      logs.some((l) => /Service claim failed: customer wallet holds less than/.test(l)),
+      logs.join(' | '),
+    );
+    assert.equal(e.receipts.size, 3, 'nothing is let go because a claim was refused');
+    e._maybeClaim(); // half of it: customer 4 alone
+    const second = [...ch.mempool.values()].filter((t) => t.type === 'service_claim');
+    assert.deepEqual(
+      second.map((t) => t.data.receipts.map((r) => r.client)),
+      [[cs[4].address]],
+    );
+    step();
+    assert.equal(counted(), 5, 'customer 4 is counted although the claim it first went in was refused');
+    assert.equal(e.receipts.size, 2);
+    // a claim that was sent keeps the customer's key only where the chain lacks it
+    const sent = [...first[0].data.receipts];
+    assert.ok(
+      sent.every((r) => typeof r.clientPub === 'string'),
+      'no customer has sent a payment yet',
+    );
+    if (leaves) {
+      // customer 3 has a key on the chain now (it pays someone): its receipt for the next period goes without
+      step([signTx({ type: 'transfer', to: cs[2].address, amount: UMB(0.5), nonce: 1, fee }, cs[3], chainId)]);
+      while (ch.height < 29) step();
+      assert.ok(arrive(rc(cs[3], 1)));
+      assert.ok(arrive(rc(cs[2], 1)));
+      while (ch.state.payCountOf(1, host.address) < 2 && ch.height < 45) step();
+      assert.equal(ch.state.payCountOf(1, host.address), 2);
+      const by = new Map(claims.flatMap((t) => t.data.receipts.filter((r) => r.epoch === 1)).map((r) => [r.client, r]));
+      assert.equal(by.get(cs[3].address).clientPub, undefined);
+      assert.equal(typeof by.get(cs[2].address).clientPub, 'string');
+    }
+    // what is held is on disk, a line each, and a restart reads it back (one per customer and period)
+    {
+      const again = Object.assign(Object.create(UmbraEngine.prototype), {
+        receiptsFile: e.receiptsFile,
+        receiptsOldFile: e.receiptsOldFile,
+        receipts: new Map(),
+        receiptFor: new Map(),
+        receiptsWait: new Map(),
+        receiptsChecked: new WeakSet(),
+        receiptsStale: 0,
+      });
+      again._loadReceipts();
+      for (const sid of e.receipts.keys()) assert.ok(again.receipts.has(sid), 'a held receipt is in the journal');
+      assert.equal(again.receiptFor.size, again.receipts.size);
+    }
+    // the period closes: what is still held for it is let go
+    while (ch.height < 36) step();
+    assert.equal([...e.receipts.values()].filter((r) => r.epoch === 0).length, 0);
+    assert.equal(ch.state.totalSupply(), PARAMS.TOTAL_SUPPLY);
+    fs.rmSync(dir, { recursive: true, force: true });
+    if (leaves)
+      ok(
+        "a webhost's node keeps one receipt per customer and period (a customer signs one for every tunnel), holds it until the chain counts that customer, and finds the receipt that has gone bad in a refused claim by halves, so the others are claimed; under both ledger rules",
       );
   }
 
@@ -1063,9 +2099,25 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
       assert.equal(HD.mainKey(back.seed, m.alg).address, kp.address, 'the phrase gives back the same wallet');
       // the first four letters are enough; a wrong word is caught by the checksum
       assert.equal(HD.mainKey(fromPhrase(words.map((w) => w.slice(0, 4)).join(' ')).seed, m.alg).address, kp.address);
-      const wrong = [...words];
-      wrong[5] = wrong[5] === 'abandon' ? 'ability' : 'abandon';
-      assert.throws(() => fromPhrase(wrong.join(' ')), /mistake|not in/);
+      // (The checksum of 24 words is 8 bits: one wrong word in 256 passes it. This check used
+      // to change a single word and so failed one run in 256 for each kind of key; it tries
+      // forty words now, of which at most a few may pass.)
+      let caught = 0;
+      const tried = require('../src/core/bip39-english')
+        .slice(0, 41)
+        .filter((w) => w !== words[5])
+        .slice(0, 40);
+      for (const w of tried) {
+        const wrong = [...words];
+        wrong[5] = w;
+        try {
+          fromPhrase(wrong.join(' '));
+        } catch (e) {
+          assert.match(e.message, /mistake|not in/);
+          caught++;
+        }
+      }
+      assert.ok(caught >= tried.length - 4, `a wrong word is caught by the checksum (${caught} of ${tried.length})`);
       assert.equal(HD.receiveKey(m, 3).address, HD.receiveKey(HD.masterOf(kp.secretKey), 3).address);
     }
     assert.throws(() => fromPhrase('abandon '.repeat(23)), /24 words/);
@@ -1245,8 +2297,101 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
         ),
       /absence proof/,
     );
+    // How many buckets the tree has is the genesis's to say (params.stateTreeBits), and a
+    // light wallet takes it from there. A network with a million buckets:
+    {
+      const { State } = require('../src/core/state');
+      const big = testChain({ params: { stateTreeBits: 20 } });
+      const some = Array.from({ length: 30 }, () => newKeypair().address);
+      big.step(some.map((x) => big.tx(big.ks[0], { type: 'transfer', to: x, amount: 1000 })));
+      const r20 = big.ch.tip.stateRoot;
+      const s20 = big.ch.state;
+      assert.equal(s20._t.bits, 20);
+      const here = s20.proof('a:' + some[7]);
+      assert.ok(verifyStateProof(r20, here));
+      assert.ok(here.proof.length >= 20, 'twenty levels above the bucket');
+      const gone = s20.absenceProof('a:' + nobody);
+      assert.equal(gone.path.length, 20);
+      assert.ok(verifyAbsence(r20, gone, 20));
+      assert.ok(!verifyAbsence(r20, gone), 'not with the 65,536 buckets of a genesis that names no number');
+      assert.ok(!verifyAbsence(r20, gone, 21) && !verifyAbsence(r20, gone, 19) && !verifyAbsence(r20, gone, 99));
+      assert.ok(!verifyAbsence(root, a, 20), 'nor the other way round');
+      const lc20 = new LightClient(big.ch.genesis);
+      lc20.rootAt = () => r20;
+      assert.equal(
+        lc20.verifyProofs({ height: big.ch.height, items: [gone, here] }, { strict: true }).get('a:' + nobody),
+        null,
+      );
+      const lc16 = new LightClient(ch.genesis); // (a wallet of the other network)
+      lc16.rootAt = () => r20;
+      assert.throws(
+        () => lc16.verifyProofs({ height: big.ch.height, items: [gone] }, { strict: true }),
+        /absence proof/,
+      );
+      assert.equal(
+        State.fromJSON(JSON.parse(JSON.stringify(s20.toJSON())), true, 20).root(),
+        r20,
+        'a saved state has the same tree',
+      );
+      assert.notEqual(
+        State.fromJSON(JSON.parse(JSON.stringify(s20.toJSON())), true).root(),
+        r20,
+        'which depends on the number',
+      );
+      const again = new Chain(big.g, { store: big.store, snapshot: JSON.parse(JSON.stringify(big.ch.snapshot())) });
+      assert.equal(again.state.root(), r20);
+      for (const bad of [
+        { stateTreeBits: 15 },
+        { stateTreeBits: 25 },
+        { stateTreeBits: 16.5 },
+        { stateTree: 1, stateTreeBits: 20 },
+      ])
+        assert.throws(() => testChain({ params: bad }), /stateTreeBits/);
+    }
+    // Why never from the proof itself: a path one step longer, begun at one of the two
+    // leaves of a bucket, hashes up to the same root. A check that took the tree to have
+    // as many levels as the path is long would accept it as proof that the other leaf is
+    // absent whenever the next bit of the two keys' hashes fits (one case in four).
+    {
+      const { State } = require('../src/core/state');
+      const { canonical } = require('../src/core/canonical');
+      const M = require('../src/core/merkle');
+      const s2 = new State();
+      s2.treeV2 = true;
+      const keys = Array.from({ length: 1500 }, (_, i) => 'a:umb1' + C.hashHex('pair' + i).slice(0, 40));
+      for (const k of keys) s2.balances.set(k.slice(2), 7);
+      const r2 = s2.root();
+      let tried = 0;
+      let passed17 = 0;
+      for (const k of keys) {
+        const bp2 = s2._t.bucketProof(k);
+        if (bp2.keys.length !== 2 || bp2.keys[0] !== k) continue; // (each two-leaf bucket once)
+        const [k1, k2] = bp2.keys;
+        const leaf = (x) => M.leafHash(canonical([x, s2.leafValue(x)]));
+        // "k1 is absent": the bucket is said to hold k2 alone, one level further down
+        const hideFirst = {
+          key: k1,
+          absent: true,
+          bucket: [[k2, s2.leafValue(k2)]],
+          path: [['L', leaf(k1)], ...bp2.path],
+        };
+        const hideSecond = {
+          key: k2,
+          absent: true,
+          bucket: [[k1, s2.leafValue(k1)]],
+          path: [['R', leaf(k2)], ...bp2.path],
+        };
+        for (const f of [hideFirst, hideSecond]) {
+          tried++;
+          assert.ok(!verifyAbsence(r2, f), 'a key that is there, "proven" absent');
+          if (verifyAbsence(r2, f, 17)) passed17++;
+        }
+      }
+      assert.ok(tried >= 8, `two-leaf buckets to try: ${tried}`);
+      assert.ok(passed17 > 0, 'the forgery is a real one: it passes a check that takes the size from the proof');
+    }
     ok(
-      'light wallets: a node can prove an account does not exist (its bucket and path), and forged absence proofs (hidden or changed entries, another bucket, a key that exists) are refused; a light wallet treats an unproven "absent" as unknown',
+      'light wallets: a node can prove an account does not exist (its bucket and path), and forged absence proofs (hidden or changed entries, another bucket, a key that exists, a path of another length than the network\'s tree) are refused; the number of buckets comes from the genesis (a network with a million of them is checked end to end); a light wallet treats an unproven "absent" as unknown',
     );
   }
 
@@ -1285,7 +2430,10 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
       if (b.height % 10 === 0) store.saveSnapshot(c.snapshot(), 2, { sync: true });
     };
     for (let i = 0; i < 64; i++) step();
-    while (store.pruneStep(ch.height)) await new Promise((r) => setTimeout(r, 20));
+    while (store.pruneStep(ch.height))
+      await new Promise((r) => {
+        setTimeout(r, 20);
+      });
     assert.equal(store.firstFullBlock(), 30, 'segments wholly older than 25 blocks keep headers only');
     assert.equal(store.get(12), null);
     assert.equal(store.getHeader(12).hash, all[12].hash);
@@ -1305,16 +2453,44 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     assert.deepEqual(store.checkpointHeights(), [40, 50, 60]);
     // a new node starts from the checkpoint at 50: everything checked against the hash alone
     const cp = { height: 50, hash: all[50].hash };
-    const text = store.snapshotText(50);
     const { _txn, ...prev } = store.getHeader(49);
     void _txn;
     const block = store.get(50);
-    const snap = verifySnapshot(g, cp, block, prev, text);
+    const snap = verifySnapshot(g, cp, block, prev, store.readSnapshot(50));
+    const text = JSON.stringify(store.readSnapshot(50)); // (as one text: how releases before 1.0.0 sent it)
+    assert.equal(verifySnapshot(g, cp, block, prev, text).height, 50);
     const tampered = JSON.parse(text);
     tampered.state.balances[0][1] += 1;
-    assert.throws(() => verifySnapshot(g, cp, block, prev, JSON.stringify(tampered)), /state root|supply/);
+    assert.throws(() => verifySnapshot(g, cp, block, prev, tampered), /state root|supply/);
+    const otherKey = store.readSnapshot(50);
+    otherKey.state.pubkeys[0][1] = otherKey.state.pubkeys[1][1];
+    assert.throws(() => verifySnapshot(g, cp, block, prev, otherKey), /state root/, "a key that is not the account's");
     assert.throws(() => verifySnapshot(g, { ...cp, hash: all[51].hash }, block, prev, text), /checkpoint hash/);
     assert.throws(() => verifySnapshot(g, cp, block, store.getHeader(48), text), /parent/);
+    // the two files a node starting there is sent, a part at a time
+    const info = store.snapshotInfo(50);
+    assert.ok(info && info.lines > 0 && info.keys > 0 && info.keyCount === snap.state.pubkeys.length);
+    assert.equal(store.snapshotInfo(45), null, 'no snapshot at that height');
+    const fetched = { lines: [], keys: [] };
+    for (const f of ['lines', 'keys'])
+      for (let o = 0; o < info[f]; o += 1000) fetched[f].push(store.snapshotPart(50, f, o, 1000, info[f]));
+    assert.equal(Buffer.concat(fetched.lines).length, info.lines);
+    assert.equal(Buffer.concat(fetched.keys).length, info.keys, 'no more of the key log than belongs to this snapshot');
+    assert.equal(store.snapshotPart(50, 'keys', info.keys, 1000, info.keys), null, 'nothing past the end');
+    // (the lines have no list of keys: the only keys in them are the validators', in the list of who signed)
+    assert.ok(!Buffer.concat(fetched.lines).toString().includes('"f":"pubkeys"'), 'the keys are not in the lines');
+    // for a node of a release before 1.0.0: the same snapshot as one text, made from the two files
+    const quick = { maxChars: 64 * 1024 * 1024, part: 1000, pause: async () => {} };
+    const older = await store.olderSnapshotText(50, { ...quick, check: () => {} });
+    assert.ok(older.parts.length > 3 && older.parts.every((x) => x.length && x.length <= 1000));
+    assert.deepEqual(JSON.parse(older.parts.join('')), JSON.parse(text), 'what releases before 1.0.0 sent');
+    assert.equal(verifySnapshot(g, cp, block, prev, older.parts.join('')).height, 50);
+    await assert.rejects(store.olderSnapshotText(50, { ...quick, maxChars: 4000 }), /too large/);
+    const refuse = () => {
+      throw new Error('not for this network');
+    };
+    await assert.rejects(store.olderSnapshotText(50, { ...quick, check: refuse }), /not for this network/);
+    assert.equal(await store.olderSnapshotText(45, quick), null, 'no snapshot at that height');
     const fresh = new BlockStore(path.join(root, 'b'), opts);
     fresh.initBase(g, block);
     fresh.saveSnapshot(snap, 2, { sync: true });
@@ -1331,7 +2507,414 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
     ok(
-      'storage: old segments keep headers only (genesis whole, old signatures removed); a new node starts from a checkpoint (height + block hash): the snapshot, block, parent header and commit are checked, tampering is caught, and it then follows the chain to the same state root',
+      'storage: old segments keep headers only (genesis whole, old signatures removed); a new node starts from a checkpoint (height + block hash): the snapshot, block, parent header and commit are checked, tampering is caught, and it then follows the chain to the same state root; a node of a release before 1.0.0 is given the same snapshot as one text',
+    );
+  }
+
+  /* ---------------- snapshots: two files, keys written once ---------------- */
+  {
+    const { BlockStore } = require('../src/storage/blockstore');
+    const { State } = require('../src/core/state');
+    const { KeyMap } = require('../src/core/layer-map');
+    const { keyRecord, readKeys } = require('../src/storage/snapfile');
+    const nodeCrypto = require('crypto');
+    const addr = (i) => 'umb1' + C.hashHex('snap' + i).slice(0, 40);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-snap-'));
+    const snapDir = path.join(dir, 'db', 'snapshots');
+    const open = () => new BlockStore(path.join(dir, 'db'), { syncWrites: true, segmentSize: 10 });
+    let store = open();
+    // a state larger than one line of every kind: accounts, keys of both sizes, the older pay ledger, an old list
+    const s = new State();
+    s.treeV2 = true;
+    s.height = 10;
+    s.lastHash = 'ab'.repeat(32);
+    const N = 5000;
+    for (let i = 0; i < N; i++) {
+      s.balances.set(addr(i), 1000 + i);
+      if (i % 2) {
+        s.nonces.set(addr(i), i);
+        s.pubkeys.set(addr(i), nodeCrypto.randomBytes(i % 4 === 1 ? 1952 : 1312).toString('hex'));
+      }
+    }
+    s.service = { 3: { pool: 77, clients: {}, sids: {} }, 4: { pool: 5, clients: {}, sids: {} } };
+    for (let i = 0; i < 4500; i++) {
+      s.service[3].clients[addr(i)] = [addr(i + 1), addr(i + 2)];
+      s.service[3].sids[nodeCrypto.randomBytes(16).toString('hex')] = 1;
+      s.service[3].sids[nodeCrypto.randomBytes(16).toString('hex')] = 1;
+    }
+    for (let i = 0; i < 3000; i++) s.slashed.add(addr(i) + ':5:0:prevote');
+    const root1 = s.root();
+    // (a node hands its keys over as bytes; a tool that made the snapshot into JSON first, as text: both are taken)
+    const snap = (rawKeys) => ({ height: s.height, state: s.toJSON({ rawKeys }), prevVals: [[addr(1), 5, 'aa']] });
+    assert.equal(store.saveSnapshot(snap(true)), true);
+    const keyFile = path.join(snapDir, 'keys.bin');
+    const kb1 = fs.statSync(keyFile).size;
+    const asText = store.latestSnapshot(Infinity, { keyBytes: false });
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(asText)),
+      JSON.parse(JSON.stringify(snap(false))),
+      'everything comes back as it went in',
+    );
+    assert.equal(State.fromJSON(store.latestSnapshot().state, true).root(), root1, 'and with the keys as bytes');
+    const lines = fs.readFileSync(path.join(snapDir, 'snap-000000000010.jsonl'), 'utf8').split('\n');
+    const longest = Math.max(...lines.map((l) => l.length));
+    assert.ok(longest < 1 << 20, 'no line over a megabyte');
+    assert.ok(lines.length > 12 && !lines.some((l) => l.includes('"pubkeys"')));
+    // 300 accounts later: the key log grows by their keys and by nothing else
+    for (let i = N; i < N + 300; i++) {
+      s.balances.set(addr(i), 5);
+      s.pubkeys.set(addr(i), nodeCrypto.randomBytes(1952).toString('hex'));
+    }
+    s.height = 20;
+    store.saveSnapshot(snap(false));
+    const kb2 = fs.statSync(keyFile).size;
+    assert.equal(kb2 - kb1, 300 * (1 + 44 + 5 + 1952));
+    assert.equal(State.fromJSON(store.latestSnapshot().state, true).root(), s.root());
+    assert.equal(
+      State.fromJSON(store.readSnapshot(10).state, true).root(),
+      root1,
+      'the older one names a shorter part of the same log',
+    );
+    // damage: a snapshot file cut short is passed over; so is one whose keys the log no longer has
+    const f20 = path.join(snapDir, 'snap-000000000020.jsonl');
+    const whole = fs.readFileSync(f20);
+    fs.writeFileSync(f20, whole.subarray(0, whole.length - 30));
+    assert.equal(store.latestSnapshot().height, 10);
+    const all20 = whole.toString('utf8').split('\n');
+    fs.writeFileSync(f20, all20.filter((_, i) => i !== 5).join('\n')); // a line gone from the middle
+    assert.equal(store.latestSnapshot().height, 10);
+    fs.writeFileSync(f20, whole);
+    const keysWhole = fs.readFileSync(keyFile);
+    store.close();
+    fs.writeFileSync(keyFile, keysWhole.subarray(0, kb2 - 10));
+    store = open();
+    assert.equal(store.latestSnapshot().height, 10);
+    store.close();
+    // a changed byte in a key: the snapshot reads, and its state root gives it away (the chain then starts over)
+    const damaged = Buffer.from(keysWhole);
+    damaged[60] ^= 1;
+    fs.writeFileSync(keyFile, damaged);
+    store = open();
+    assert.notEqual(State.fromJSON(store.latestSnapshot().state, true).root(), s.root());
+    store.forgetKeys(); // (what the engine does when a snapshot turns out unusable)
+    store.saveSnapshot(snap(true));
+    assert.ok(fs.readFileSync(keyFile).equals(keysWhole), 'the key log is written out again, the same');
+    assert.equal(State.fromJSON(store.latestSnapshot().state, true).root(), s.root());
+    // a key log that was written for another list of keys (a tool that read a snapshot and then
+    // saved some other state) is noticed and written anew
+    {
+      const other = new State();
+      other.treeV2 = true;
+      other.height = 25;
+      for (let i = 0; i < 40; i++) {
+        other.balances.set(addr(9000 + i), 3);
+        other.pubkeys.set(addr(9000 + i), nodeCrypto.randomBytes(1312).toString('hex'));
+      }
+      store.latestSnapshot(); // (the log is in step with the 5,300 keys of that snapshot)
+      store.saveSnapshot({ height: 25, state: other.toJSON({ rawKeys: true }), prevVals: null });
+      assert.equal(State.fromJSON(store.readSnapshot(25).state, true).root(), other.root());
+      fs.rmSync(path.join(snapDir, 'snap-000000000025.jsonl'));
+      store.forgetKeys();
+      store.saveSnapshot(snap(true)); // (and back, for what follows)
+      assert.equal(State.fromJSON(store.latestSnapshot().state, true).root(), s.root());
+    }
+    // a snapshot from before 1.0.0 (one text of everything) is still read; the next one starts the key log afresh
+    s.height = 30;
+    fs.writeFileSync(path.join(snapDir, 'snap-000000000030.json'), JSON.stringify(snap(false)));
+    assert.equal(store.latestSnapshot().height, 30);
+    assert.equal(State.fromJSON(store.latestSnapshot().state, true).root(), s.root());
+    s.height = 40;
+    store.saveSnapshot(snap(true));
+    assert.equal(State.fromJSON(store.latestSnapshot().state, true).root(), s.root());
+    assert.deepEqual(store.checkpointHeights(), [20, 40], 'the older kind is not offered to new nodes');
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    // the records of the key log: any value comes back exactly
+    {
+      const vals = [
+        'ab'.repeat(10),
+        'AB'.repeat(10),
+        'abc',
+        '',
+        'zz',
+        'ab cd',
+        'é'.repeat(5),
+        '00',
+        Buffer.from([1, 2, 3]),
+      ];
+      const f = path.join(os.tmpdir(), `umbra-keys-${process.pid}.bin`);
+      fs.writeFileSync(f, Buffer.concat(vals.map((v, i) => keyRecord('umb1' + i, v))));
+      const size = fs.statSync(f).size;
+      const read = (count, bytes, asBytes) => {
+        const fd = fs.openSync(f, 'r');
+        try {
+          return readKeys(fd, count, bytes, asBytes);
+        } finally {
+          fs.closeSync(fd);
+        }
+      };
+      read(vals.length, size).forEach(([, v], i) =>
+        assert.strictEqual(v, Buffer.isBuffer(vals[i]) ? vals[i].toString('hex') : vals[i]),
+      );
+      assert.ok(Buffer.isBuffer(read(vals.length, size, true)[0][1]));
+      assert.throws(() => read(vals.length - 1, size), /more keys|does not end/);
+      assert.throws(() => read(vals.length, size - 1), /does not end/);
+      assert.throws(() => read(vals.length - 1, size - 1), /does not end/, 'part of another record after the last');
+      assert.throws(() => read(vals.length, size + 1), /ends before/);
+      fs.rmSync(f, { force: true });
+    }
+    // the map the state keeps its keys in: hex text out, whatever went in; bytes for the signature check
+    {
+      const m = new KeyMap();
+      const big = Array.from({ length: 700 }, (_, i) => nodeCrypto.randomBytes(1952).toString('hex')); // more than one slab
+      big.forEach((k, i) => m.set('a' + i, k));
+      m.set('caps', 'AB'.repeat(8));
+      m.set('odd', 'xyz');
+      assert.ok(m.slabs.length >= 2);
+      big.forEach((k, i) => assert.strictEqual(m.get('a' + i), k));
+      assert.ok(m.bytes('a5').equals(Buffer.from(big[5], 'hex')));
+      assert.strictEqual(m.get('caps'), 'AB'.repeat(8), 'text that is not lower-case hex is kept as it is');
+      assert.strictEqual(m.get('odd'), 'xyz');
+      assert.strictEqual(m.get('nobody'), undefined);
+      assert.strictEqual(m.bytes('nobody'), undefined);
+      const f = m.fork();
+      const fresh = nodeCrypto.randomBytes(1312);
+      f.set('new', fresh);
+      assert.ok(f.has('new') && !m.has('new') && f.get('a3') === big[3] && f.size === m.size + 1);
+      assert.strictEqual(f.bytes('new'), fresh, 'a layer above holds the bytes it was given');
+      const merged = f.mergeIntoBase();
+      assert.strictEqual(merged, m);
+      assert.strictEqual(m.get('new'), fresh.toString('hex'));
+      assert.equal([...m].length, 703);
+      assert.deepEqual([...m.keptEntries()].slice(-1)[0][1], fresh);
+      assert.throws(() => m.set('x', 5), /hex text or bytes/);
+    }
+    ok(
+      `snapshots: a state's public keys are written once, as bytes, to a log that only grows, and a snapshot is the rest of the state in lines (the longest ${longest.toLocaleString('en-US')} characters) naming how much of the log is its own; damaged files are passed over or given away by the state root; snapshots from before 1.0.0 are still read`,
+    );
+  }
+
+  /* ---------------- public keys on disk ---------------- */
+  {
+    const { BlockStore } = require('../src/storage/blockstore');
+    const { PLACE } = require('../src/storage/snapfile');
+    const ks = [newKeypair()];
+    const g = Chain.buildGenesis({
+      chainId: 'keys-on-disk',
+      timestamp: Date.now() - 1e7,
+      founder: ks[0].address,
+      founderPubKey: C.toHex(ks[0].publicKey),
+      bootstrap: [{ address: ks[0].address, pubKey: C.toHex(ks[0].publicKey) }],
+      sites: [],
+      params: { features: U.standardFeatures(), stateTreeBits: 18 },
+    });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-keys-'));
+    const opts = { syncWrites: true, segmentSize: 10 };
+    let store = new BlockStore(path.join(dir, 'db'), opts);
+    let ch = new Chain(g, { store });
+    const ref = new Chain(g); // the same chain with its keys in memory
+    const keyFile = path.join(dir, 'db', 'snapshots', 'keys.bin');
+    const km = () => ch.state.pubkeys;
+    assert.ok(km().store && km().slabs.length === 0, 'a chain with a block store keeps its keys on disk');
+    assert.ok(!ref.state.pubkeys.store && ref.state.pubkeys.slabs.length > 0);
+    assert.equal(typeof km().own.get(ks[0].address), 'number', 'the map holds where a key is, not the key');
+    // accounts that send for the first time: their keys come with their payments
+    const people = Array.from({ length: 30 }, (_, i) => newKeypair(i % 3 ? {} : { sig: 'ml-dsa-44' }));
+    let ts = g.timestamp;
+    let nonce = 0;
+    const blocks = [];
+    const make = (txs) => {
+      for (const t of txs) ch.submitTx(t);
+      const b = ch.buildProposal(ks[0], 0, (ts += 1000));
+      b.commit = {
+        round: 0,
+        sigs: [{ v: ks[0].address, s: signVote(ks[0], g.chainId, b.height, 0, 'precommit', b.hash).sig }],
+      };
+      ch.addBlock(b);
+      ref.addBlock(JSON.parse(JSON.stringify(b)));
+      blocks.push(JSON.parse(JSON.stringify(b)));
+      assert.equal(ch.state.root(), ref.state.root(), 'the same state root as with the keys in memory');
+    };
+    const pay = (from, to, umb, n, withPubKey) =>
+      signTx({ type: 'transfer', to, amount: UMB(umb), nonce: n, fee: PARAMS.MIN_FEE }, from, g.chainId, {
+        withPubKey,
+      });
+    make(people.map((p) => pay(ks[0], p.address, 10, ++nonce, nonce === 1)));
+    const before = fs.statSync(keyFile).size;
+    make(people.slice(0, 20).map((p) => pay(p, ks[0].address, 1, 1, true)));
+    const rec = (p) => 1 + p.address.length + 5 + p.publicKey.length;
+    assert.equal(
+      fs.statSync(keyFile).size - before,
+      people.slice(0, 20).reduce((t, p) => t + rec(p), 0),
+      'written as the block is',
+    );
+    for (const p of people.slice(0, 20)) {
+      assert.equal(km().get(p.address), C.toHex(p.publicKey));
+      assert.ok(km().bytes(p.address).equals(Buffer.from(p.publicKey)));
+      assert.equal(km().bytes(p.address), km().bytes(p.address), 'the same bytes object each time it is asked for');
+      const at = km().own.get(p.address);
+      assert.equal(at % PLACE, p.publicKey.length);
+    }
+    // a second payment from them needs no key: it is read from disk to check the signature
+    make(people.slice(0, 10).map((p) => pay(p, ks[0].address, 1, 2, false)));
+    for (let i = 0; i < 8; i++) make(i === 3 ? people.slice(20).map((p) => pay(p, ks[0].address, 1, 1, true)) : []);
+    assert.equal(ch.height, 11);
+    // a snapshot names its part of the log and writes no key
+    const size11 = fs.statSync(keyFile).size;
+    assert.equal(store.saveSnapshot(ch.snapshot({ rawKeys: true }), 2, { sync: true }), true);
+    assert.equal(fs.statSync(keyFile).size, size11);
+    assert.equal(store.snapshotInfo(11).keys, size11, 'all of the log so far is its own');
+    const later = people.map((p) => newKeypair());
+    make(later.slice(0, 5).map((p) => pay(ks[0], p.address, 3, ++nonce, false)));
+    make(later.slice(0, 5).map((p) => pay(p, ks[0].address, 1, 1, true)));
+    const size13 = fs.statSync(keyFile).size;
+    const root13 = ch.state.root();
+    // a chain opened after this one on the same store takes the log over
+    const ch2 = new Chain(g, { store, snapshot: store.latestSnapshot(Infinity, { keyBytes: 'places' }) });
+    assert.throws(() => km().get(later[0].address), /taken over/);
+    assert.equal(ch2.height, 11, 'from the snapshot');
+    assert.equal(fs.statSync(keyFile).size, size11, 'the log cut back to the snapshot');
+    ch2.replayStored();
+    assert.equal(ch2.height, 13);
+    assert.equal(ch2.state.root(), root13);
+    assert.equal(fs.statSync(keyFile).size, size13, 'and the keys after it written again');
+    assert.ok(fs.readFileSync(keyFile).length === size13);
+    store.close();
+    assert.equal(
+      ch2.state.pubkeys.get(later[0].address),
+      C.toHex(later[0].publicKey),
+      'still readable once the store is closed',
+    );
+    // a restart after a crash that left part of a record at the end of the log
+    fs.appendFileSync(keyFile, Buffer.from([44, 1, 2, 3, 4, 5]));
+    store = new BlockStore(path.join(dir, 'db'), opts);
+    ch = new Chain(g, { store, snapshot: store.latestSnapshot(Infinity, { keyBytes: 'places' }) });
+    ch.replayStored();
+    assert.equal(ch.state.root(), root13);
+    assert.equal(fs.statSync(keyFile).size, size13, 'what came after the snapshot was cut and written again');
+    // a key log damaged inside the snapshot's part: the state root says so
+    store.close();
+    const whole = fs.readFileSync(keyFile);
+    const bad = Buffer.from(whole);
+    bad[200] ^= 1;
+    fs.writeFileSync(keyFile, bad);
+    store = new BlockStore(path.join(dir, 'db'), opts);
+    assert.throws(
+      () => new Chain(g, { store, snapshot: store.latestSnapshot(Infinity, { keyBytes: 'places' }) }),
+      /state root mismatch/,
+    );
+    // and then (as the engine does) from the genesis: the log is written anew from the blocks
+    ch = new Chain(g, { store });
+    ch.replayStored();
+    assert.equal(ch.state.root(), root13);
+    assert.ok(fs.readFileSync(keyFile).equals(whole), 'the same log as before the damage');
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    ok(
+      `public keys on disk: a node's committed keys stay in the key log, and its memory holds where each lies (${people.length + 6} accounts here, keys of both sizes); state roots equal those of a chain with its keys in memory; a key is written when its block is, a snapshot only names its part of the log, a restart cuts the log back to the snapshot and adds the later keys again (also after a crash left half a record), a damaged key is caught by the state root`,
+    );
+  }
+
+  /* ---------------- a claim's receipts in binary ---------------- */
+  {
+    const TXC = require('../src/core/txcodec');
+    const { txId, txBytes } = require('../src/core/chain');
+    const host = newKeypair();
+    const cs = Array.from({ length: 4 }, () => newKeypair());
+    const chainId = 'codec';
+    const rc = (c, i) =>
+      signReceipt(c, { chainId, host: host.address, sid: i.toString(16).padStart(32, '0'), epoch: 3, bytes: 4096 * i });
+    const slim = (r) => {
+      const { clientPub, ...rest } = r;
+      void clientPub;
+      return rest;
+    };
+    const receipts = [rc(cs[0], 1), slim(rc(cs[1], 2)), rc(cs[2], 3), slim(rc(cs[3], 4))];
+    const mk = () =>
+      signTxWithFee(
+        { type: 'service_claim', data: { receipts: receipts.map((r) => ({ ...r })) }, nonce: 7, fee: 1000 },
+        host,
+        chainId,
+      );
+    const plainJson = (t) => JSON.parse(JSON.stringify({ ...t, id: undefined }));
+    TXC.compactClaims(false); // (as on a network without "pay-leaves")
+    const a = mk();
+    const long = TXC.encodeTx(a);
+    assert.ok(!(long[2] & 128) && long[2] & 4, 'receipts as JSON: the form every release reads');
+    assert.deepEqual(plainJson(TXC.decodeTx(long, chainId)), plainJson(a));
+    TXC.compactClaims(true); // (and with it)
+    const b = mk();
+    const short = TXC.encodeTx(b);
+    assert.ok(short[2] & 128);
+    const back = TXC.decodeTx(short, chainId, { remember: true });
+    assert.deepEqual(plainJson(back), plainJson(b));
+    assert.equal(txId(back), txId(b));
+    assert.ok(TXC.encodeTx(back).equals(short));
+    // a block counts the same room for it whichever form a node holds or writes
+    assert.equal(txBytes(b), long.length);
+    assert.equal(txBytes(back), long.length);
+    assert.equal(txBytes(TXC.decodeTx(long, chainId, { remember: true })), long.length);
+    TXC.compactClaims(false);
+    assert.equal(txBytes(mk()), long.length);
+    const readOff = TXC.decodeTx(short, chainId, { remember: true });
+    assert.equal(txId(readOff), txId(b), 'the short form is read whether or not this node writes it');
+    assert.ok(!(TXC.encodeTx(readOff)[2] & 128), 'and passed on the long way while the rule is off');
+    TXC.compactClaims(true);
+    // shapes with no short form go the long way and come back as they were
+    const odd = [
+      (t) => (t.data.receipts[0].extra = 1),
+      (t) => (t.data.receipts[0].sig = t.data.receipts[0].sig.toUpperCase()),
+      (t) => (t.data.receipts[0].epoch = 1.5),
+      (t) => (t.data.receipts[0].bytes = -1),
+      (t) => (t.data.receipts[0].host = cs[3].address),
+      (t) => (t.data.receipts[0].chainId = 'other'),
+      (t) => (t.data.receipts[0].sid = 'zz'),
+      (t) => (t.data.more = 1),
+      (t) => (t.data.receipts = []),
+      (t) => (t.data.receipts[1].clientPub = ''),
+      (t) => delete t.data.receipts[0].sid,
+      (t) => (t.data.receipts[0] = [1]),
+    ];
+    for (const f of odd) {
+      const t = mk();
+      f(t);
+      const e = TXC.encodeTx(t);
+      assert.ok(e && !(e[2] & 128), String(f));
+      assert.deepEqual(plainJson(TXC.decodeTx(e, chainId)), plainJson(t));
+    }
+    // bytes that no transaction encodes to are refused
+    let at = 3 + 20 + 32;
+    if (short[2] & 2) at += 2 + short.readUInt16BE(at);
+    assert.equal(short[at], 4, 'four receipts');
+    const changed = (f) => () => {
+      const x = Buffer.from(short);
+      f(x);
+      return TXC.decodeTx(x, chainId);
+    };
+    assert.throws(
+      changed((x) => (x[at] = 0)),
+      /bad transaction encoding|truncated|trailing/,
+    );
+    assert.throws(
+      changed((x) => (x[at + 21] = 2)),
+      /bad transaction encoding|truncated|trailing/,
+    );
+    // (the second receipt has no key: a mark that means nothing there would otherwise be read past)
+    const first = 20 + 1 + 2 + receipts[0].clientPub.length / 2 + 16 + 16 + 2 + receipts[0].sig.length / 2;
+    assert.equal(short[at + 1 + first + 20], 0);
+    assert.throws(
+      changed((x) => (x[at + 1 + first + 20] = 2)),
+      /bad transaction encoding/,
+    );
+    assert.throws(
+      changed((x) => (x[1] = 0)),
+      /bad transaction encoding/,
+      'receipts on a payment',
+    );
+    assert.throws(() => TXC.decodeTx(short.subarray(0, short.length - 5), chainId), /truncated/);
+    TXC.compactClaims(false);
+    ok(
+      `a claim's receipts in binary once "pay-leaves" is on: ${short.length.toLocaleString('en-US')} bytes for a claim of 4 (2 without the customer's key) instead of ${long.length.toLocaleString('en-US')}; read by every node at any time, written the long way before the rule, and counted against a block's room as the long form either way`,
     );
   }
 
@@ -1362,7 +2945,9 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
       const end = Date.now() + ms;
       while (!f()) {
         if (Date.now() > end) throw new Error('timed out: ' + what);
-        await new Promise((r) => setTimeout(r, 50));
+        await new Promise((r) => {
+          setTimeout(r, 50);
+        });
       }
     };
     await until(() => v.checkpoint().height >= 20, 60_000, 'validator checkpoint');
@@ -1399,7 +2984,9 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     assert.equal(n2.chain.getHeader(target).hash, v.chain.getHeader(target).hash);
     v.stop();
     n2.stop();
-    await new Promise((r) => setTimeout(r, 300));
+    await new Promise((r) => {
+      setTimeout(r, 300);
+    });
     fs.rmSync(root, { recursive: true, force: true });
     ok(
       `state sync over the network: a new node fetched the state at checkpoint #${cp.height} from a running validator (a wrong hash was refused), then caught up block by block`,

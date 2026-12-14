@@ -53,6 +53,17 @@ const path = require('path');
 const { blockRecord, decodeBlock, decodeHeader, headerLength, txSlot, decodeTx } = require('./blockcodec');
 const { forgetEncoded } = require('../core/txcodec');
 const { withoutProof } = require('../core/shielded');
+const {
+  PLACE,
+  keyRecord,
+  readKeys,
+  readKeyPlaces,
+  readFully,
+  snapshotLines,
+  readSnapshotLines,
+  readSnapshotHead,
+  olderText,
+} = require('./snapfile');
 
 const CACHE_BYTES = 96 * 1024 * 1024; // recently used blocks, counted by record size
 const HEADER_CACHE_MAX = 4096; // recently used headers
@@ -60,6 +71,134 @@ const OPEN_SEGMENTS = 16;
 const pad = (n) => String(n).padStart(12, '0');
 let txIdFn = null;
 const txIdOf = (t) => (txIdFn || (txIdFn = require('../core/chain').txId))(t);
+
+/**
+ * The key log (snapshots/keys.bin) as the place where a node's committed state keeps its
+ * public keys (core/layer-map.js, KeyMap with a store): in memory it holds only where each
+ * key lies, one number (2 KB fewer per account than the keys themselves). Keys are added in
+ * the order the chain commits them, which every node shares, so the log always holds the
+ * keys of the newest committed state, and a snapshot only says how much of it is its own.
+ *
+ * Keys come in through append (written out by flush, once a block is merged) and go out
+ * through read. reset(count, bytes) cuts the log back to that much: a node that starts from
+ * a snapshot cuts it to the snapshot's, then adds the keys of the blocks after it again as
+ * it applies them. Nothing read here is trusted: the state root covers every key.
+ *
+ * One chain at a time: a store's log is handed to the newest chain opened on it, and the
+ * handle an older chain holds stops working.
+ */
+class KeyLogHandle {
+  constructor(k, readOnly = false) {
+    this.k = k; // the store's {fd, count, bytes, last}
+    this.dead = false; // taken over by a chain opened on the same store after this one's
+    this.closed = readOnly; // the store was closed, or the log is only to be read: reads only
+    this.pending = []; // records added and not yet written
+    this.pendingBytes = 0;
+    this.flushed = k.bytes; // how much of the log is written
+  }
+  _alive(write = true) {
+    if (this.dead) throw new Error('the key log was taken over by a chain opened after this one');
+    if (write && this.closed) throw new Error('the block store is closed');
+  }
+  /**
+   * A log that is only read: a snapshot's keys being checked before they are kept (a node
+   * starting from a checkpoint: scripts/lib/state-sync.js). fd: open for reading; keys:
+   * {count, bytes}, all of the file.
+   */
+  static readOnly(fd, keys) {
+    return new KeyLogHandle({ fd, count: keys.count, bytes: keys.bytes, last: null }, true);
+  }
+  /** Cut the log back to its first `count` records (`bytes` bytes, the last for `last`). */
+  reset(count, bytes, last = null) {
+    if (this.closed && !this.dead && count === this.k.count && bytes === this.k.bytes) {
+      this.k.last = last; // (read only: the log stays as it is)
+      return;
+    }
+    this._alive();
+    fs.ftruncateSync(this.k.fd, bytes);
+    Object.assign(this.k, { count, bytes, last });
+    this.pending = [];
+    this.pendingBytes = 0;
+    this.flushed = bytes;
+  }
+  /** Add a key at the end; returns its place (a number), or null for a value kept as it is. */
+  append(address, value) {
+    this._alive();
+    const rec = keyRecord(address, value);
+    const al = rec[0];
+    const kind = rec[1 + al];
+    const len = rec.readUInt32BE(2 + al);
+    const at = this.k.bytes + 6 + al;
+    this.pending.push(rec);
+    this.pendingBytes += rec.length;
+    this.k.bytes += rec.length;
+    this.k.count++;
+    this.k.last = address;
+    if (this.pendingBytes >= 8 * 1024 * 1024) this.flush();
+    return kind === 0 && len < PLACE ? at * PLACE + len : null;
+  }
+  /** Write what was added. (Made durable with the next snapshot, which fsyncs the log first.) */
+  flush() {
+    if (!this.pendingBytes) return;
+    this._alive();
+    const b = this.pending.length === 1 ? this.pending[0] : Buffer.concat(this.pending, this.pendingBytes);
+    let done = 0;
+    while (done < b.length) done += fs.writeSync(this.k.fd, b, done, b.length - done, this.flushed + done);
+    this.flushed += b.length;
+    this.pending = [];
+    this.pendingBytes = 0;
+  }
+  /** The key at `place`, as a buffer of its own. */
+  read(place) {
+    this._alive(false);
+    const at = Math.floor(place / PLACE);
+    const len = place % PLACE;
+    const out = Buffer.allocUnsafeSlow(len);
+    if (at < this.flushed) readFully(this.k.fd, out, 0, len, at);
+    else {
+      // (added and not yet written: still among the records waiting)
+      let o = this.flushed;
+      let found = false;
+      for (const rec of this.pending) {
+        if (at + len <= o + rec.length) {
+          rec.copy(out, 0, at - o, at - o + len);
+          found = true;
+          break;
+        }
+        o += rec.length;
+      }
+      if (!found) throw new Error('no key at that place of the key log');
+    }
+    return out;
+  }
+  /**
+   * A reader for keys asked for in the order they lie in the log (all of them, to build the
+   * state tree): it reads ahead 4 MB at a time. Each key it gives is good for as long as it
+   * is kept.
+   */
+  reader() {
+    this._alive(false);
+    if (!this.closed) this.flush();
+    let win = null;
+    let from = 0;
+    return (place) => {
+      const at = Math.floor(place / PLACE);
+      const len = place % PLACE;
+      if (!win || at < from || at + len > from + win.length) {
+        const size = Math.max(len, Math.min(4 * 1024 * 1024, this.flushed - at));
+        win = Buffer.allocUnsafeSlow(size);
+        readFully(this.k.fd, win, 0, size, at);
+        from = at;
+      }
+      return win.subarray(at - from, at - from + len);
+    };
+  }
+  /** How much of the log the keys of the committed state take: { count, bytes } (written first). */
+  position() {
+    if (!this.closed) this.flush();
+    return { count: this.k.count, bytes: this.k.bytes };
+  }
+}
 
 class BlockStore {
   /**
@@ -480,8 +619,12 @@ class BlockStore {
     const len = Buffer.allocUnsafe(4);
     len.writeUInt32BE(payload.length, 0);
     const off = s.logSize;
-    fs.writeSync(s.logFd, len, 0, 4, off);
-    fs.writeSync(s.logFd, payload, 0, payload.length, off + 4);
+    // (length and record in one call to the system; a short write is finished off below)
+    let done = fs.writevSync(s.logFd, [len, payload], off);
+    while (done < 4 + payload.length) {
+      const rest = done < 4 ? Buffer.concat([len.subarray(done), payload]) : payload.subarray(done - 4);
+      done += fs.writeSync(s.logFd, rest, 0, rest.length, off + done);
+    }
     s.logSize += 4 + payload.length;
     this.bytesWritten += 12 + payload.length; // length prefix + record + index entry
     s.offs.push(off);
@@ -623,7 +766,7 @@ class BlockStore {
           if (!t || typeof t !== 'object') return t;
           t = withoutProof(t); // a private payment keeps the hash of its proof (same ID)
           if (t.sig === undefined) return t;
-          const { sig, ...rest } = t;
+          const { sig: _sig, ...rest } = t;
           return rest;
         });
       const rec = blockRecord(b);
@@ -734,78 +877,335 @@ class BlockStore {
     return true;
   }
 
-  /* ---------- snapshots ---------- */
-  /**
-   * Save a state snapshot. The text is made at once (a consistent copy of the state); the
-   * write to disk happens in the background (tmp file, then rename, so a crash leaves the
-   * old snapshot or the new one), so a large state doesn't hold up the node while it writes.
-   * sync: write before returning (tests, tools).
+  /* ---------- snapshots ---------- *
+   * A snapshot is two files (storage/snapfile.js): snapshots/keys.bin, to which every
+   * public key is appended once, and snapshots/snap-<height>.jsonl with the rest of the
+   * state. Snapshots written before 1.0.0 (snap-<height>.json: one text of everything) are
+   * still read.
    */
-  saveSnapshot(snap, keep = 2, { sync = false } = {}) {
-    const file = path.join(this.snapDir, `snap-${String(snap.height).padStart(12, '0')}.json`);
-    const text = JSON.stringify(snap);
-    const tidy = () => {
-      const all = fs
-        .readdirSync(this.snapDir)
-        .filter((f) => /^snap-\d+\.json$/.test(f))
-        .sort();
-      // also kept: the 3 newest at a segment boundary, which other nodes can start from (state sync)
-      const boundary = all.filter((f) => parseInt(f.slice(5, 17), 10) % this.segmentSize === 0).slice(-3);
-      for (const f of all.slice(0, Math.max(0, all.length - keep)))
-        if (!boundary.includes(f)) fs.rmSync(path.join(this.snapDir, f), { force: true });
-    };
-    if (sync || this.syncWrites) {
-      fs.writeFileSync(file + '.tmp', text);
-      fs.renameSync(file + '.tmp', file);
-      tidy();
-      return;
+  _snapName(h, ext = 'jsonl') {
+    return path.join(this.snapDir, `snap-${pad(h)}.${ext}`);
+  }
+  /** Saved snapshots, oldest first: [{ h, name }] (of two at one height, the newer format last). */
+  _snapList() {
+    const out = [];
+    for (const f of fs.readdirSync(this.snapDir)) {
+      const m = /^snap-(\d{12})\.(json|jsonl)$/.exec(f);
+      if (m) out.push({ h: parseInt(m[1], 10), name: f });
     }
-    if (this.snapWriting) return; // the previous one is still being written: skip this one
-    this.snapWriting = true;
-    fs.writeFile(file + '.tmp', text, (err) => {
-      try {
-        if (!err) {
-          fs.renameSync(file + '.tmp', file);
-          tidy();
-        }
-      } catch (_) {
-        /* the next snapshot will do */
-      }
-      this.snapWriting = false;
-    });
+    return out.sort((x, y) => x.h - y.h || (x.name < y.name ? -1 : 1));
   }
 
-  /** The saved snapshot's text at exactly height h (for peers starting from a checkpoint), or null. */
-  snapshotText(h) {
+  /**
+   * The key log: { fd, count, bytes, last }. Its first `count` records (`bytes` bytes) are
+   * the first `count` public keys of the state this node works with, the last of them for
+   * address `last`. They get there in two ways: a snapshot was read (latestSnapshot), or
+   * one was written (_logKeys).
+   */
+  _keyLog() {
+    if (!this.keys) {
+      const file = path.join(this.snapDir, 'keys.bin');
+      let fd;
+      try {
+        fd = fs.openSync(file, 'r+');
+      } catch (_) {
+        fd = fs.openSync(file, 'w+');
+      }
+      this.keys = { fd, count: 0, bytes: 0, last: null };
+    }
+    return this.keys;
+  }
+  /**
+   * The key log as the home of the committed state's keys (see KeyLogHandle): for the chain
+   * opened on this store. A chain opened later takes it over.
+   */
+  keyStore() {
+    const k = this._keyLog();
+    if (k.handle) k.handle.dead = true;
+    k.handle = new KeyLogHandle(k);
+    return k.handle;
+  }
+  /**
+   * The key log no longer matches the state (a snapshot read from it was not used after
+   * all): the next snapshot writes every key out again.
+   */
+  forgetKeys() {
+    if (this.keys) Object.assign(this.keys, { count: 0, bytes: 0, last: null });
+  }
+  /**
+   * Bring the key log up to `entries`, the state's [address, key] pairs in the state's own
+   * order: the order the keys came in, which never changes, since no key is ever replaced
+   * or dropped. So what the log lacks is the end of the list, and only that is written.
+   * (Should the list ever not be the one the log was written from, all of it is written
+   * again; and whatever is read back from here is checked against a state root before it is
+   * used.) Returns how much of the log belongs to this list: { count, bytes }.
+   */
+  _logKeys(entries) {
+    const k = this._keyLog();
+    const n = entries.length;
+    if (k.handle && !k.handle.dead) {
+      // the log is the state's own (KeyLogHandle): it already holds these keys, in this order
+      if (n !== k.count || (n && entries[n - 1][0] !== k.last))
+        throw new Error('these keys are not the ones of the state that keeps its keys in this log');
+      return k.handle.position();
+    }
+    if (k.count > n || (k.count > 0 && entries[k.count - 1][0] !== k.last)) Object.assign(k, { count: 0, bytes: 0 });
+    let parts = [];
+    let size = 0;
+    const flush = () => {
+      if (!size) return;
+      const b = parts.length === 1 ? parts[0] : Buffer.concat(parts, size);
+      let done = 0;
+      while (done < b.length) done += fs.writeSync(k.fd, b, done, b.length - done, k.bytes + done);
+      k.bytes += b.length;
+      parts = [];
+      size = 0;
+    };
+    for (let i = k.count; i < n; i++) {
+      const rec = keyRecord(entries[i][0], entries[i][1]);
+      parts.push(rec);
+      size += rec.length;
+      if (size >= 4 * 1024 * 1024) flush();
+    }
+    flush();
+    k.count = n;
+    k.last = n ? entries[n - 1][0] : null;
+    return { count: k.count, bytes: k.bytes };
+  }
+
+  /**
+   * Keep a snapshot that came as its two files, fetched and checked by a node that starts
+   * from a checkpoint (scripts/lib/state-sync.js), as they are: no key is written again.
+   * files: {lines, keys}, in this store's folder. The key log is made durable and put in
+   * place first, then the snapshot that names it.
+   */
+  adoptSnapshotFiles(h, files) {
+    if (this.keys) {
+      if (this.keys.handle) this.keys.handle.dead = true;
+      fs.closeSync(this.keys.fd);
+      this.keys = null;
+    }
+    for (const f of [files.keys, files.lines]) {
+      const fd = fs.openSync(f, 'r+');
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    fs.renameSync(files.keys, path.join(this.snapDir, 'keys.bin'));
+    fs.renameSync(files.lines, this._snapName(h));
+  }
+
+  /** The part of the key log a state that keeps its keys there says is its own: checked against the log. */
+  _loggedKeys(lg) {
+    const k = this._keyLog();
+    if (!k.handle || k.handle.dead) throw new Error('no state keeps its keys in this key log');
+    const at = k.handle.position();
+    if (lg.count !== at.count || lg.bytes !== at.bytes) throw new Error('the key log has moved on since that snapshot');
+    return at;
+  }
+
+  /**
+   * Save a state snapshot ({height, state, prevVals}: core/chain.js). What the key log lacks
+   * is added to it, and the rest of the state is turned into lines of text, at once (a
+   * consistent copy of the state). Writing those lines to disk happens in the background:
+   * the key log is made durable first, then the lines go to a tmp file that is renamed, so
+   * a crash leaves the old snapshot or the new one, and a snapshot never names keys that
+   * are not on disk. Returns false if the snapshot before this one is still being written
+   * (this one is then skipped). sync: write before returning (tests, tools).
+   */
+  saveSnapshot(snap, keep = 2, { sync = false } = {}) {
+    const now = sync || this.syncWrites;
+    if (!now && this.snapWriting) return false;
+    const file = this._snapName(snap.height);
+    const tmp = file + '.tmp';
+    const pk = snap.state.pubkeys;
+    // (a state that keeps its keys in the log says how much of it is its own: {logged})
+    const keys = pk && !Array.isArray(pk) && pk.logged ? this._loggedKeys(pk.logged) : this._logKeys(pk || []);
+    const lines = snapshotLines(snap, keys);
+    const tidy = () => {
+      fs.rmSync(this._snapName(snap.height, 'json'), { force: true }); // the same height in the older format
+      const all = this._snapList();
+      // also kept: the 3 newest at a segment boundary, which other nodes can start from (state sync)
+      const boundary = all.filter((x) => x.h % this.segmentSize === 0).slice(-3);
+      for (const x of all.slice(0, Math.max(0, all.length - keep)))
+        if (!boundary.includes(x)) fs.rmSync(path.join(this.snapDir, x.name), { force: true });
+    };
+    if (now) {
+      fs.fsyncSync(this.keys.fd);
+      const fd = fs.openSync(tmp, 'w');
+      try {
+        for (const l of lines) fs.writeSync(fd, l);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, file);
+      tidy();
+      return true;
+    }
+    this.snapWriting = true;
+    const finish = (err, fd) => {
+      const end = () => {
+        try {
+          if (!err) {
+            fs.renameSync(tmp, file);
+            tidy();
+          } else fs.rmSync(tmp, { force: true });
+        } catch (_) {
+          /* the next snapshot will do */
+        }
+        this.snapWriting = false;
+      };
+      if (fd === undefined) return end();
+      fs.close(fd, end);
+    };
+    fs.fsync(this.keys.fd, (e0) => {
+      if (e0 || this.closed) return finish(e0 || new Error('closed'));
+      fs.open(tmp, 'w', (e1, fd) => {
+        if (e1) return finish(e1);
+        // a few megabytes at a time, each write after the one before it
+        let i = 0;
+        const next = (err) => {
+          if (err) return finish(err, fd);
+          if (i >= lines.length) return fs.fsync(fd, (e2) => finish(e2, fd));
+          const part = [];
+          let size = 0;
+          while (i < lines.length && size < 8 * 1024 * 1024) {
+            size += lines[i].length;
+            part.push(lines[i++]);
+          }
+          fs.write(fd, part.join(''), next);
+        };
+        next(null);
+      });
+    });
+    return true;
+  }
+
+  /** Read the snapshot saved at exactly height h, or null: { height, state, prevVals }. */
+  readSnapshot(h, { keyBytes = false } = {}) {
+    for (const ext of ['jsonl', 'json']) {
+      try {
+        return this._readSnapFile(`snap-${pad(h)}.${ext}`, keyBytes).snap;
+      } catch (_) {
+        /* not there, or damaged */
+      }
+    }
+    return null;
+  }
+  /**
+   * keyBytes: false, keys as hex text; true, as bytes; 'places': where each lies in the key
+   * log, for a state that keeps them there (then state.pubkeys is {logged, places, last}).
+   */
+  _readSnapFile(name, keyBytes = false) {
+    const file = path.join(this.snapDir, name);
+    if (name.endsWith('.json')) return { snap: JSON.parse(fs.readFileSync(file, 'utf8')), keys: null };
+    const s = readSnapshotLines(file);
+    const fd = this._keyLog().fd;
+    if (keyBytes === 'places') {
+      const places = readKeyPlaces(fd, s.keys.count, s.keys.bytes);
+      s.state.pubkeys = {
+        logged: { count: s.keys.count, bytes: s.keys.bytes },
+        places,
+        last: places.length ? places[places.length - 1][0] : null,
+      };
+    } else s.state.pubkeys = readKeys(fd, s.keys.count, s.keys.bytes, keyBytes);
+    return { snap: { height: s.height, state: s.state, prevVals: s.prevVals }, keys: s.keys };
+  }
+
+  /**
+   * The snapshot at height h as one JSON text, for a node of a release before 1.0.0 that
+   * starts from a checkpoint: a snapshot in that older form as it is, or one made from the
+   * two files (storage/snapfile.js, olderText; o as there). Resolves to { parts, state }
+   * (state: without its keys, or null for a snapshot sent as it is), or null if there is
+   * no snapshot at h. Throws if the text would be too long, or if o.check refuses.
+   */
+  async olderSnapshotText(h, o) {
+    const old = this._snapName(h, 'json');
+    if (fs.existsSync(old)) {
+      // (written by a release before 1.0.0, under that release's rules)
+      if (fs.statSync(old).size > o.maxChars)
+        throw new Error('the state is too large for the form releases before 1.0.0 read');
+      const text = fs.readFileSync(old, 'utf8');
+      const parts = [];
+      for (let i = 0; i < text.length || !parts.length; i += o.part) parts.push(text.slice(i, i + o.part));
+      return { parts, state: null };
+    }
+    const file = this._snapName(h);
+    if (!fs.existsSync(file)) return null;
+    return olderText(file, this._keyLog().fd, o);
+  }
+
+  /**
+   * The two files of the snapshot at height h, for sending to a node that starts from that
+   * checkpoint: { height, lines: bytes of the .jsonl file, keys: bytes of the key log that
+   * belong to it }, or null (no snapshot there, or only one in the older format).
+   */
+  snapshotInfo(h) {
     try {
-      return fs.readFileSync(path.join(this.snapDir, `snap-${String(h).padStart(12, '0')}.json`), 'utf8');
+      const file = this._snapName(h);
+      const s = readSnapshotHead(file); // (a file under this name is whole: it was renamed into place when it was)
+      const k = this._keyLog();
+      if (fs.fstatSync(k.fd).size < s.keys.bytes) return null;
+      return { height: h, lines: fs.statSync(file).size, keys: s.keys.bytes, keyCount: s.keys.count };
     } catch (_) {
       return null;
     }
   }
-  /** Heights of saved snapshots at segment boundaries (checkpoints this node can serve). */
-  checkpointHeights() {
-    return fs
-      .readdirSync(this.snapDir)
-      .filter((f) => /^snap-\d+\.json$/.test(f))
-      .map((f) => parseInt(f.slice(5, 17), 10))
-      .filter((h) => h > 0 && h % this.segmentSize === 0 && h >= this.firstFullBlock())
-      .sort((a, b) => a - b);
+  /** Up to `length` bytes of one of those two files ('lines' or 'keys') from `offset`, or null. */
+  snapshotPart(h, which, offset, length, limit) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= limit) return null;
+    const len = Math.min(length, limit - offset);
+    const b = Buffer.allocUnsafe(len);
+    let fd = null;
+    try {
+      fd = which === 'keys' ? this._keyLog().fd : fs.openSync(this._snapName(h), 'r');
+      readFully(fd, b, 0, len, offset);
+      return b;
+    } catch (_) {
+      return null;
+    } finally {
+      if (fd !== null && which !== 'keys') fs.closeSync(fd);
+    }
   }
 
-  latestSnapshot(maxHeight = Infinity) {
-    const all = fs
-      .readdirSync(this.snapDir)
-      .filter((f) => /^snap-\d+\.json$/.test(f))
-      .sort()
-      .reverse();
-    for (const f of all) {
-      const h = parseInt(f.slice(5, 17), 10);
-      if (h > maxHeight) continue;
+  /** Heights of saved snapshots at segment boundaries (checkpoints this node can serve). */
+  checkpointHeights() {
+    const first = this.firstFullBlock();
+    const hs = this._snapList()
+      .filter((x) => x.name.endsWith('.jsonl') && x.h > 0 && x.h % this.segmentSize === 0 && x.h >= first)
+      .map((x) => x.h);
+    return [...new Set(hs)];
+  }
+
+  /**
+   * The newest usable snapshot at or below maxHeight, or null (its public keys as bytes,
+   * unless keyBytes is false: then as hex text, as JSON would carry them). The key log is then in step
+   * with that snapshot's state: a chain that resumes from it adds its new keys after those.
+   * (A caller that does not use what it gets calls forgetKeys.)
+   */
+  latestSnapshot(maxHeight = Infinity, { keyBytes = true } = {}) {
+    const all = this._snapList().reverse();
+    for (const x of all) {
+      if (x.h > maxHeight) continue;
       try {
-        return JSON.parse(fs.readFileSync(path.join(this.snapDir, f), 'utf8'));
+        // (public keys as bytes, which is how the state keeps them: as hex text a million are 4 GB)
+        const { snap, keys } = this._readSnapFile(x.name, keyBytes);
+        const k = this._keyLog();
+        const pk = snap.state.pubkeys;
+        const list = Array.isArray(pk) ? pk : pk.places;
+        if (keys)
+          Object.assign(k, {
+            count: keys.count,
+            bytes: keys.bytes,
+            last: list.length ? list[list.length - 1][0] : null,
+          });
+        else Object.assign(k, { count: 0, bytes: 0, last: null });
+        return snap;
       } catch (_) {
-        /* corrupt: try older */
+        /* damaged: try an older one */
       }
     }
     return null;
@@ -848,6 +1248,20 @@ class BlockStore {
       this.pruneJob = null;
     } // tmp files go at next open
     if (!this.flushing) this._closeFiles(); // else the running flush closes them once its disk call returns
+    const h = this.keys && this.keys.handle;
+    if (h && !h.dead) {
+      // a chain still keeps its keys here: they stay readable (its state can still be
+      // looked at), and nothing more is written; the file is closed when the process ends
+      h.flush();
+      h.closed = true;
+    } else if (this.keys) {
+      try {
+        fs.closeSync(this.keys.fd);
+      } catch (_) {
+        /* closed */
+      }
+      this.keys = null;
+    }
   }
 
   _closeFiles() {
@@ -855,4 +1269,4 @@ class BlockStore {
   }
 }
 
-module.exports = { BlockStore };
+module.exports = { KeyLogHandle, BlockStore };

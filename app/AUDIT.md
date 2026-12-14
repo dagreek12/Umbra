@@ -1,6 +1,6 @@
 # Umbra security review guide
 
-This is the starting point for an outside security review of Umbra 0.6.2. It covers what
+This is the starting point for an outside security review of Umbra 1.0.0. It covers what
 to review, what each part must guarantee, where the risk is concentrated, and what is
 already known. Everything here can be checked against the code and the tests.
 
@@ -32,20 +32,20 @@ inside HTTPS with cover traffic.
 
 ## Scope, by priority
 
-Line counts are for 0.6.2. Paths are relative to the app folder.
+Line counts are for 1.0.0. Paths are relative to the app folder.
 
 ### 1. Consensus and ledger rules (a bug here can lose or create money, or split the network)
 
 | File | Lines | What it does |
 |---|---|---|
-| `src/core/chain.js` | 1,544 | Transaction rules (`applyTx`) and IDs, blocks and what fits in one (ordinary payments and private payments have separate room), commits, slashing, downtime, rewards, webhost pay pool |
-| `src/core/rotation.js` | 211 | Whose turn it is to propose (feature `proposer-rotation`, new in 0.6.2): turns in proportion to stake from the validator set alone, following Tendermint's rotation, with its rules for validators that join and leave |
-| `src/core/state.js`, `params.js`, `canonical.js` | 482 | The ledger state and its tree leaves (the rotation's record among them), protocol numbers, canonical JSON |
-| `src/core/upgrades.js` | 268 | Feature signalling, lock-in and activation (new in 0.6.0) |
+| `src/core/chain.js` | 1,874 | Transaction rules (`applyTx`) and IDs, blocks and what fits in one (ordinary payments and private payments have separate room), commits, slashing, downtime, rewards, webhost pay pool |
+| `src/core/rotation.js` | 212 | Whose turn it is to propose (feature `proposer-rotation`, new in 0.6.2): turns in proportion to stake from the validator set alone, following Tendermint's rotation, with its rules for validators that join and leave |
+| `src/core/state.js`, `params.js`, `canonical.js` | 891 | The ledger state and its tree leaves (the rotation's record among them, and since 1.0.0 the coins waiting after an unstake and the webhost pay ledger, each in leaves of their own), protocol numbers, canonical JSON |
+| `src/core/upgrades.js` | 298 | Feature signalling, lock-in and activation (new in 0.6.0) |
 | `src/core/shared.js` | 186 | Shared (m-of-n) accounts (new in 0.6.0) |
-| `src/core/shielded.js` | 521 | Private payments: the rules around the proof (the three payment sizes and the block room each takes, rings, nullifiers, the pool's turnstile, what the proof is bound to), the running hash over payment records that light wallets check against, and the ID that covers a proof by its hash so that old proofs can be removed. New in 0.6.0 and experimental |
-| `src/consensus/tendermint.js` | 399 | Rounds, votes, locking, timeouts |
-| `src/core/state-tree.js`, `merkle.js`, `layer-map.js` | 344 | State Merkle tree, proofs, copy-on-write state layers |
+| `src/core/shielded.js` | 562 | Private payments: the rules around the proof (the three payment sizes and the block room each takes, rings, nullifiers, the pool's turnstile, what the proof is bound to), the running hash over payment records that light wallets check against, and the ID that covers a proof by its hash so that old proofs can be removed. New in 0.6.0 and experimental |
+| `src/consensus/tendermint.js` | 416 | Rounds, votes, locking, timeouts |
+| `src/core/state-tree.js`, `merkle.js`, `layer-map.js` | 967 | State Merkle tree (rewritten in 1.0.0: hashes as bytes, a number of buckets the genesis sets), proofs, copy-on-write state layers, and the map that keeps public keys as bytes (on disk, in the key log, for a node) |
 
 ### 2. Cryptography use
 
@@ -57,28 +57,29 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 
 | File | Lines | What it does |
 |---|---|---|
-| `src/core/crypto.js` | 574 | Three providers: native OpenSSL 3.5, noble (pure JavaScript), and a test-only stand-in refused unless `UMBRA_TEST_CRYPTO=1`. Seeds, keystore encryption (scrypt + GCM) |
-| `src/core/sig-check.js`, `verify-pool.js` | 415 | Signature checks off the main thread, result caching and ordering |
+| `src/core/crypto.js` | 591 | Three providers: native OpenSSL 3.5, noble (pure JavaScript), and a test-only stand-in refused unless `UMBRA_TEST_CRYPTO=1`. Seeds, keystore encryption (scrypt + GCM) |
+| `src/core/sig-check.js`, `verify-pool.js` | 434 | Signature checks off the main thread, result caching and ordering |
 | `src/core/snap.js` | 78 | How a transaction's remembered ID and encoding tell that `tx.data` is still what they were computed from (by its shape and leaves, where 0.6.0 compared its JSON) |
 | `src/core/hd.js`, `phrase.js`, `memo.js` | ~250 | Key derivation (HKDF-SHA256), BIP-39 recovery phrase, private notes (ML-KEM + GCM) |
-| `src/p2p/node.js` | 718 | Link handshake (ML-KEM + ML-DSA), per-direction AES-GCM keys, counters, framing, rate limits |
-| `src/network/mesh.js`, `net-mesh.js` | 762 | Tunnel key exchange and the derived WireGuard pre-shared key |
-| `src/zk/proof.js` | 698 | The proof system: GGM tree commitments, the consistency check, the QuickSilver check, the Fiat-Shamir transcript |
-| `src/zk/transfer.js` | 631 | The statement of a private payment as constraints, for 0, 1, 2, 4 or 8 notes spent: 2 to 26 SHA3-256 calls, ring membership, amounts |
-| `src/vpn/controller.js`, `outside.js` | 395 | Which addresses a tunnel's routes leave outside it, and the rule that Umbra's own links and the payments that show a wallet's address never go through the system-wide VPN |
+| `src/p2p/node.js` | 767 | Link handshake (ML-KEM + ML-DSA), per-direction AES-GCM keys, counters, framing, rate limits |
+| `src/network/mesh.js`, `net-mesh.js` | 769 | Tunnel key exchange and the derived WireGuard pre-shared key |
+| `src/zk/proof.js` | 707 | The proof system: GGM tree commitments, the consistency check, the QuickSilver check, the Fiat-Shamir transcript |
+| `src/zk/transfer.js` | 632 | The statement of a private payment as constraints, for 0, 1, 2, 4 or 8 notes spent: 2 to 26 SHA3-256 calls, ring membership, amounts |
+| `src/vpn/controller.js`, `outside.js` | 414 | Which addresses a tunnel's routes leave outside it, and the rule that Umbra's own links and the payments that show a wallet's address never go through the system-wide VPN |
 | `src/zk/gf128.js`, `keccak.js`, `keccak-wasm.js` | 668 | GF(2^128) arithmetic; Keccak on lanes, on bits and on field elements; a WebAssembly Keccak assembled at start-up for runtimes without SHA-3 |
 | `src/zk/kernel.js`, `field-wasm.js` | 753 | The proof system's inner loops a second time, in WebAssembly assembled at start-up: two SHAKE128 streams per SIMD vector and the row sums; Keccak rounds on field elements, GF(2^128) multiplication on 64-bit words and the ring lookup. Used after reproducing the JavaScript results on test inputs; verification depends on them wherever they run |
-| `src/zk/pool.js`, `worker.js` | 263 | Proofs made and checked on worker threads: one check per payment, a waiting block's proofs first |
-| `src/core/shielded-wallet.js` | 734 | Private addresses, note encryption (ML-KEM + HKDF + GCM), finding and spending the wallet's notes, choosing notes and combining them; shared by full nodes and light wallets |
-| `src/light/shielded.js` | 606 | Private payments in a light wallet: what it asks nodes for and what it accepts (records checked against the state tree, encrypted notes against the records, rings built only from verified commitments) |
-| `src/core/shielded-node.js`, `src/storage/notelog.js` | 519 | A full node's store of payment records, how it is rebuilt from blocks, and what it sends light wallets |
+| `src/zk/pool.js`, `worker.js` | 270 | Proofs made and checked on worker threads: one check per payment, a waiting block's proofs first |
+| `src/core/shielded-wallet.js` | 752 | Private addresses, note encryption (ML-KEM + HKDF + GCM), finding and spending the wallet's notes, choosing notes and combining them; shared by full nodes and light wallets |
+| `src/light/shielded.js` | 610 | Private payments in a light wallet: what it asks nodes for and what it accepts (records checked against the state tree, encrypted notes against the records, rings built only from verified commitments) |
+| `src/core/shielded-node.js`, `src/storage/notelog.js` | 537 | A full node's store of payment records, how it is rebuilt from blocks, and what it sends light wallets |
 
 ### 3. Parsing of untrusted bytes
 
 | File | What it parses |
 |---|---|
-| `src/core/txcodec.js` | Binary transactions and batches from peers and wallets, with a binary form for a private payment's data (0.6.2) |
-| `src/storage/blockcodec.js`, `blockstore.js` | Block records (store and catch-up sync); the rewrite of old segments without signatures and proofs |
+| `src/core/txcodec.js` | Binary transactions and batches from peers and wallets, with a binary form for a private payment's data (0.6.2) and for a claim's receipts (1.0.0) |
+| `src/storage/blockcodec.js`, `blockstore.js` | Block records (store and catch-up sync); the rewrite of old segments without signatures and proofs; the key log as the place a node keeps its committed public keys (`KeyLogHandle`, 1.0.0) |
+| `src/storage/snapfile.js`, `scripts/lib/state-sync.js` | A snapshot's two files (the state in lines, the public keys as records), read from disk and, by a node starting from a checkpoint, fetched from a peer part by part and written to disk before anything is checked |
 | `src/p2p/ws.js` | WebSocket framing for the disguised (Apache2) links |
 | `src/core/engine.js` | Message handlers (`_direct`, catch-up sync, compact block rebuilding) |
 | `src/light/client.js` | Header and proof verification in light wallets, and the one-step catch-up (`skipTo`) |
@@ -124,7 +125,23 @@ Umbra where a specialist's time is best spent, and it is switched off by default
    - replaying from genesis;
    - starting from a saved snapshot, including one saved by 0.5.0 (the upgrade counts are
      rebuilt from headers);
-   - receiving the block compact or whole, or with old signatures and proofs removed.
+   - receiving the block compact or whole, or with old signatures and proofs removed;
+   - keeping the tree from block to block or building it from a saved state. The tree
+     (`state-tree.js`, rewritten in 1.0.0) keeps hashes as bytes in one-byte texts: a bucket
+     is its sorted keys and one text with every level of its small tree, which is rewritten
+     when a leaf changes value (`updateBucket`); above the buckets the tree lies in blocks
+     of four levels, one text each; and a new tree shares every page it does not write to
+     with the tree it was made from. The claims to test: this gives the root and the proofs
+     of a tree built from scratch with `merkle.js`, for every number of buckets a genesis
+     may set (the fuzzer's `tree` target does that, 16 to 24 bits); with 65,536 buckets the
+     roots and proofs are those of every release since 0.4.0; and a tree never changes once
+     another has been made from it;
+   - with any number of buckets the genesis names (`params.stateTreeBits`, 16 to 24; 16 if
+     it names none). The number is read from the genesis by every node and light wallet
+     and from nowhere else;
+   - under `key-leaves`, where an account's leaf holds `k: 1` and its key is the leaf
+     `p:<address>`. The block that switches the rule on makes the tree anew
+     (`State._syncTree`), and what a node saves is the same maps either way.
 5. Network upgrades:
    - no block is ever refused because of its `signal` field;
    - a feature's rules apply exactly from its activation height;
@@ -132,11 +149,32 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 6. Shared accounts: nothing can move coins out of one except a proposal approved by
    `need` current members, and no key can sign for the account address.
 7. Webhost pay (with `pay-holders` on): a customer counts only if it holds the minimum in
-   the payout block.
+   the payout block. With `pay-leaves` on (1.0.0), the ledger is kept in leaves of its own
+   (`State.payAdd`, `payEach`, `payClose`, `payClear`) and:
+   - every webhost is paid what the older rule pays it for the same customers
+     (`payOutPool` is the one pay-out for both; the tests run two chains side by side);
+   - a customer counts once for a webhost in a period: a claim with a receipt that would
+     count it again, or the same customer twice, is refused whole; no customer counts for
+     more than 64 webhosts in a period;
+   - a receipt without the customer's key verifies against the key the chain holds for
+     that address and against no other;
+   - the queue of a period, the entries of its customers and the head counts say the same
+     thing at every block (the fuzzer's `ledger` target holds them against a model), a
+     paid-out period is cleared 512 customers a block, and what is left of it is never read
+     again (claims for it are refused from the block that pays it out);
+   - the pools are part of the supply check (`State.pools`, a running total).
 8. An encoding that decodes is either the exact encoding of the decoded object or has
-   none. No transaction can change on the wire.
+   none. No transaction can change on the wire. A claim has two encodings since 1.0.0 (its
+   receipts as JSON, or as bytes once `pay-leaves` is on: `txcodec.js`, `compactClaims`);
+   both decode to the same transaction, and what it takes of a block's room is counted by
+   the JSON form whichever a node holds (`roomBytes`), so nodes that write different forms
+   agree on whether a block is too large.
 9. An absence proof verifies only if the bucket it shows is complete, sorted, all in the
-   right bucket, without the key, and hashes up to the trusted state root.
+   right bucket, without the key, and hashes up to the trusted state root by a path of
+   exactly as many steps as the network's tree has levels. That number comes from the
+   genesis. (A path one step longer, begun at one of the two leaves of a bucket, reaches the
+   same root: a check that took the size from the proof would accept it as proof that the
+   other leaf is absent in one case out of four. `featuretest.js` builds that forgery.)
 10. The link handshake gives forward-secret, mutually authenticated session keys. A frame is
    never processed before its GCM tag checks out, and counters never repeat.
 11. Light wallets accept no header without a valid commit from the previous validator set,
@@ -201,6 +239,60 @@ Umbra where a specialist's time is best spent, and it is switched off by default
     wallet's address is sent or announced only on links outside the tunnel. While routes
     are being changed, and after a change has failed, an address counts as outside only if
     it is outside both before and after.
+17. With `unstake-wait` on, every coin that stood behind a validator's votes at a height can
+    be reached by the penalty for as long as proof of a double signature at that height is
+    accepted. Coins leave a stake only by an unstake, a penalty or an ejection
+    (`stakes.set` in `chain.js` and `State.eject`); an unstake or ejection at height h puts
+    them in a waiting entry marked with h and released at the start of block h + wait;
+    proof of an offence at height H is accepted up to block H + wait - 1 and takes 5% of
+    the stake and of every waiting entry marked H or later. An entry pays at most once
+    (its `cut` mark), and the same two votes are never used twice (`proven`). The total of
+    what is waiting (`State.waiting`) is part of the supply check.
+18. A snapshot gives back the state it was taken of, or is not used. Since 1.0.0 it is two
+    files (`storage/snapfile.js`): the public keys in a log that only grows, and the rest
+    of the state in lines, the first of which says how much of the log is its own. Nothing
+    in either file is trusted: `Chain` works out the state root of what it read and compares
+    it with the block's, and the root covers every key (under either rule for where keys
+    sit in the tree). The same holds for a node that starts from a checkpoint: it checks the
+    block against the hash its operator gave before it fetches anything, writes what a peer
+    sends to disk, and uses it only if the root, the validator sets, the commit and the
+    supply fit (it checks the keys where they were written, and keeps the two files as its
+    first snapshot). What to look for: a way to make a node keep or serve a snapshot whose
+    keys the log does not hold (the log is made durable before the snapshot is renamed into
+    place), and a peer that makes a starting node write without end (sizes are announced
+    first and capped, and a part that does not fit what was announced ends the attempt).
+    A node of a release before 1.0.0 is sent the same state as one text, made from the two
+    files (`snapfile.js`, `olderText`), and only on a network whose rules it knows; one
+    such text at a time, at most 256 MB, kept five minutes.
+19. A public key reads back as the text it was stored as. Keys are kept as bytes
+    (`layer-map.js`, `KeyMap`) and handed out as lower-case hex, which is what the tree's
+    leaves are hashed from; a value that is not lower-case hex (a genesis written by hand)
+    is kept as the text it is. The bytes a signature is checked against (`bytes`) are those
+    of the key stored for that address and no other. A node keeps the committed keys on
+    disk, in the key log (`blockstore.js`, `KeyLogHandle`), and holds for each only where it
+    lies; a test or tool without a block store keeps them in memory, in slabs. The claims to
+    test: the log holds exactly the committed keys, in the order they were committed (each
+    is added when its block is merged, and a restart cuts the log back to the snapshot it
+    starts from before applying the blocks after it); a place always reads back the key it
+    was given for; and a chain whose log another chain has taken over, or whose store is
+    closed, writes nothing more.
+20. With `fee-by-size` on, a transaction other than a private payment pays at least
+    MIN_FEE for every started 8 KB (`FEE_BYTES`) of block room it takes, counted by
+    `txBytes`, the same measure a block's size limit uses. Every node must count the same
+    size for the same transaction, or one would refuse what another accepts: `txBytes` is
+    the length of the binary encoding (a claim's by its JSON form whichever form a node
+    writes, invariant 8), and of the JSON text for the old formats that have none.
+
+21. A light wallet takes no header once its newest trusted block is older than its
+    trust window (`trustWindowMs`: two thirds of `unbondingBlocks` × the block time; 48
+    hours by default), and no header more than 10 minutes ahead of its own clock or not
+    later than the one before it. Past the window it moves only to a checkpoint the user
+    gave (`height:hash`), and only if the block a node sends for it hashes to that hash,
+    its validator list hashes to the header's `valHash`, and its time is within the window
+    of now. A node's answer for another hash is refused without the node being cut off
+    (it may be honest and the user's text wrong). A full node started with `--trust
+    height:hash` takes no other block at that height and refuses to open a stored chain
+    that has one.
 
 ## Where the risk is concentrated
 
@@ -212,6 +304,43 @@ Umbra where a specialist's time is best spent, and it is switched off by default
   is skipped. The ID and encoding memos remember `tx.data` by its shape and leaves
   (`snap.js`); the claim to test is that this never passes for unchanged a value whose
   JSON differs.
+- **Bytes where 1.0.0 used to keep text.** Tree hashes live in one-byte texts and are
+  worked on in buffers that are reused from one bucket to the next (`state-tree.js`: `WORK`,
+  `PREV`, `BLOCK`, the two root buffers); public keys live in slabs, and the map hands out
+  views into them (`KeyMap.bytes`, one view per key, kept for the last 100,000 asked for).
+  Look for a view or a work buffer that is read after something else was written over it,
+  and for a key's view surviving the key's replacement (keys are never replaced by the
+  chain; `_put` and `delete` drop the view all the same). A view must never be posted to a
+  worker thread as it is: the message would carry the megabyte behind it
+  (`verify-pool.js` sends keys as text).
+- **The key log as the home of the committed keys (`blockstore.js`, `KeyLogHandle`, with
+  `KeyMap` in `layer-map.js`).** The node holds a number per key, the place of its bytes in
+  the log, so the log and the map must never part: a restart cuts the log back to the
+  snapshot's part (`reset`), keys are added when a block is merged and written then
+  (`flush`), and a second chain opened on the same store takes the log over (the first
+  one's reads then throw). Look for a way to make a place point at other bytes (a log
+  rewritten under a live map, a truncation the map does not know of), and at what the
+  engine does when the snapshot it read turns out unusable (it starts again from the
+  genesis, which writes the log anew). A key the chain refuses to read stops the node
+  rather than changing what it accepts.
+- **The pay ledger's bookkeeping (`state.js`, `pay*`).** Four kinds of leaf that must agree,
+  changed by claims, the pay-out and the clearing that follows it over many blocks; and the
+  one block that takes the older ledger over (`payAdopt`), where the order of customers is
+  fixed by sorting their addresses because the older ledger kept them in an order that
+  nodes started from different snapshots do not share.
+- **Three things 1.0.0 keeps instead of working out again** (all in `chain.js` and
+  `state.js`), each of which would skip a check or change a result if it went stale:
+  - `VOTE_OK`: votes whose signature checked out, by the signature's text. An entry
+    answers only for the same key, chain, height, round, type and block hash, compared as
+    plain numbers and strings; a vote with anything else in those fields takes the long way.
+  - The validator list. It is made from an index of validator-sized stakes (`State._big`,
+    kept by `setStake`) and carried from a state to its copies. The claims to test: every
+    change of a stake goes through `setStake` (a state whose `stakes` map was written
+    directly notices by the map's write count and reads all stakes once), and the list is
+    made again when a stake, a jail term, or the key of an address that has the stake
+    changes.
+  - `TX_STATIC`: the length of a transaction's data, measured with its content-only checks
+    and kept with its ID.
 - **Compact blocks and catch-up sync (engine.js).** A block is rebuilt from mempool
   transactions, and a proposer signature is checked before rebuilding. Look for ways to
   make a node do unbounded work, or to accept a block with different transactions. A
@@ -273,7 +402,30 @@ Umbra where a specialist's time is best spent, and it is switched off by default
   proves that a key is absent (its bucket of the state tree and the bucket's path), and a
   light wallet talking to such a peer treats an unproven "absent" as unknown. On networks
   still using the legacy tree, or with only older peers, an unproven absence is accepted as
-  before. A bucket whose values exceed 1 MB isn't sent, and the key then stays unknown.
+  before. A bucket whose values exceed 1 MB isn't sent, and the key then stays unknown:
+  with 65,536 buckets that is reached at about fifteen million accounts (a bucket then holds
+  250 public keys of 4 KB), with the million buckets of a genesis made by 1.0.0 sixteen
+  times later.
+- **The state other than the public keys is held in memory.** About 0.9 KB per account
+  that has ever sent a payment (its public key stays on disk since 1.0.0) and 0.4 KB per
+  account that has only received. Nothing a rule depends on, but it sets how much memory
+  a node needs: 0.9 GB per million sending accounts, nearly all of it in Node's heap.
+  Accounts are never removed, and making one costs its maker two fees (0.002 UMB).
+- **Before 1.0.0 a snapshot was one text, and none could be written once about 138,000
+  accounts had sent a payment** (the text of their keys passed 512 MB). A node then
+  restarts from its last snapshot and replays every block since, and no new node can start
+  from a checkpoint. 1.0.0 writes snapshots that have no such limit; a network on an older
+  release has it.
+- **Networks without `pay-leaves` read the whole webhost pay ledger for every block**, and
+  a webhost can make it as large as it likes for a flat fee (invariant 7 and LAUNCH.md,
+  "Network rules that changed"). New networks have the rule from block 0.
+- **Networks without `fee-by-size` let a transaction of any size pay the least fee.** A
+  claim of 20 receipts takes 140 to 220 KB of a block's room for the fee of a payment.
+  New networks have the rule from block 0 (invariant 20).
+- **Releases before 1.0.0 start from a 1.0.0 checkpoint only while the state is small**
+  (they read it as one text: up to 256 MB, about 60,000 accounts with keys) and only while
+  no rule they do not know is in force. They follow the chain block by block as before,
+  until such a rule is switched on.
 - **Ordinary payments are visible on the ledger.** Fresh receive addresses keep payers from
   linking payments to the same recipient, and private notes hide what a note says. Sender,
   recipient address and amount remain public. Moving coins between one's own addresses
@@ -312,13 +464,25 @@ Umbra where a specialist's time is best spent, and it is switched off by default
   Such a validator takes every proposer reward and fee, chooses the transactions, and casts
   every upgrade signal, so it can also keep the switch to `proposer-rotation` from locking
   in. Blocks stay valid and final, since the other validators still sign them.
-- **Unstaked coins are out of reach of a slashing after 30 blocks.** Evidence of
-  double-signing is accepted for 10,000 blocks, but the penalty is taken from the stake the
-  offender has when the evidence arrives, and unstaked coins are released after 30 blocks
-  (two minutes). A validator that double-signs and unstakes at once loses nothing. A longer
-  unbonding period, with the penalty also taken from coins still unbonding, would close
-  this; it is a change to the network's rules and to what stakers can expect, and has not
-  been made.
+- **Networks without `unstake-wait` release unstaked coins after 30 blocks.** There the
+  penalty for a double signature is taken from the stake the offender has when the proof
+  arrives, and unstaked coins are back after two minutes: a validator that signs twice and
+  unstakes at once loses nothing. 1.0.0 closes this with `unstake-wait` (invariant 17):
+  coins wait 21 days and the penalty reaches them. New networks have it from block 0; a
+  running one has the gap until its validators switch the rule on.
+- **What the penalty for a double signature still does not do** (with `unstake-wait` on):
+  - It is a flat 5%, once per coin, whatever the offence was meant to achieve. Validators
+    with more than 1/3 of the stake who sign two chains lose 5% of it; whether that is
+    enough is for the network to decide before launch (`PARAMS.SLASH_PERCENT`).
+  - It takes 5% of the stake as it is when the proof arrives, coins added after the
+    offence included.
+  - Proof has to reach a block within the wait (21 days less a block). Every validator
+    that sees two votes submits it and any proposer can include it, so keeping it out
+    takes every proposer of 21 days.
+  - The wait is counted in blocks. A network whose blocks come slower than every 4 seconds
+    waits longer than 21 days, and one whose blocks come faster waits less; a genesis for
+    another block time sets `unbondingBlocks` to match.
+  - Records of penalties (`proven`) are kept for good: one small leaf per penalty.
 - **A light wallet that was away relies on the validators it knew.** From 0.6.2 it goes to
   the newest block in one step when validators it already trusts, with more than 2/3 of the
   stake it trusts them with, signed that block (before, it read every header: about 13 KB
@@ -328,6 +492,18 @@ Umbra where a specialist's time is best spent, and it is switched off by default
   guarding after they leave (see the next point but one). When more than a third of the
   trusted stake has left the validator set, or the node asked is older than 0.6.2, the
   wallet reads the headers one by one as before; it does not yet try a block halfway.
+  A wallet trusts what it knows for two thirds of the unstaking wait (14 days with the
+  21-day wait), counted from the time of the newest block it checked; past that it takes
+  no header and asks for a checkpoint (invariant 21). So a wallet can no longer be led onto
+  a second chain signed by validators whose coins have left. The cost falls on the user:
+  a wallet away for longer than the window needs a `height:hash` from a source they trust
+  (the website, another wallet, a node operator) before it shows a balance. The length of
+  the wait, and so of the window, is a decision for mainnet (MAINNET.md).
+- **A full node that catches up from the genesis has the same weak spot.** It checks every
+  commit with the keys of the validators of the time, and those may have left long ago.
+  `--state-sync` and `--trust height:hash` close it with a hash from a source the operator
+  trusts; a node started with neither believes the first chain it is shown that is valid
+  from the genesis. Seed nodes and validators should be started with one.
 - **Commits are stored twice, as text.** Each block record holds its own commit and the
   previous block's, with signatures in hexadecimal: about 13 KB per validator per block
   (0.3 GB a day per validator), whatever the traffic. Neither is removed from old blocks.
@@ -342,12 +518,12 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 
 | Area | What exists |
 |---|---|
-| Unit and integration tests | `scripts/selftest.js` (25 checks), `scripts/featuretest.js` (16; the proposer rotation among them: exact shares, the old rule steered by a timestamp and the new one not, validators joining, snapshots; and a light wallet's one-step catch-up: the same trusted state as header by header, every changed part refused, a made-up chain with a full commit by unknown keys refused, the fall-back when validators have left; and the `strict-blocks` rules beside the old ones), `scripts/nettest.js` (26: four networked validators taking turns by the rotation, a pending payment sent ahead with a broken signature, private payments between them, a light wallet that makes and receives private payments and is lied to by nodes, a light wallet that joins 60 blocks late and catches up in one step, a full node that catches up on those blocks with its worker threads, another that catches up from a node which has removed old proofs, six payments made one right after another by one account all reaching a block, the command-line wallet, a disguised entrance, the VPN with a payment sent while it is up), `scripts/vpntest.js` (13: among them what a tunnel's routes leave outside it, on stand-ins and on a running wallet, that a failed change of routes leaves only what is certain, and on real sockets that a link sends nothing before it has been asked about), `scripts/traffictest.js`. All run in CI on Node 24 (native crypto) and Node 22 (JavaScript crypto) |
+| Unit and integration tests | `scripts/selftest.js` (25 checks), `scripts/featuretest.js` (25; the proposer rotation among them: exact shares, the old rule steered by a timestamp and the new one not, validators joining, snapshots; and a light wallet's one-step catch-up: the same trusted state as header by header, every changed part refused, a made-up chain with a full commit by unknown keys refused, the fall-back when validators have left; and the `strict-blocks` rules beside the old ones; and `unstake-wait`: release at the block and not one earlier, the limit of 8, a validator that signs twice and unstakes in the same block losing 5% of the coins that left, once, coins that left before the offence untouched, proof taken in the last block of the window and refused in the next, the old rule unchanged beside it, and the switch on a running chain; and `key-leaves`: both leaves proving against the root, the tree kept from block to block equal to one rebuilt from a saved state under either rule, and a node stopped before the switch reaching the same root), `scripts/nettest.js` (27: four networked validators taking turns by the rotation, a pending payment sent ahead with a broken signature, private payments between them, a light wallet that makes and receives private payments and is lied to by nodes, a light wallet that joins 60 blocks late and catches up in one step, a full node that catches up on those blocks with its worker threads, another that catches up from a node which has removed old proofs, six payments made one right after another by one account all reaching a block, a light wallet that stakes, unstakes and sees its waiting coins and their return by proof, a double signature that costs a validator 5% and puts the rest of its stake in line, the command-line wallet, a disguised entrance, the VPN with a payment sent while it is up), `scripts/vpntest.js` (13: among them what a tunnel's routes leave outside it, on stand-ins and on a running wallet, that a failed change of routes leaves only what is certain, and on real sockets that a link sends nothing before it has been asked about), `scripts/traffictest.js`. New in `featuretest.js` with the second round of 1.0.0: the pay ledger under both rules side by side over three periods, and the switch between them on a running chain; a webhost's node and its receipts; snapshots in two files, with damage of every kind; a claim's two encodings; a network with a million buckets end to end, and a forged proof of absence that only the genesis's number refuses. With the third: fees by size (the largest ordinary transactions still pay the least fee, a claim pays for its size and is refused with less); public keys on disk (the same state roots as with keys in memory, the log cut back and written again on a restart, after a crash that left half a record, and when a second chain takes the log over); the one-text snapshot for older releases. All run in CI on Node 24 (native crypto) and Node 22 (JavaScript crypto). Not in CI, run by hand for 1.0.0 on both: `tools/upgrade-from-062.js`, with the code of 0.6.2 beside this release's: a data folder left by a 0.6.2 node is taken over (and given back), a 0.6.2 node starts from a checkpoint this release serves (and is told there is none once the new rules are in force), and a network of a 0.6.2 validator and a 1.0.0 validator makes blocks ("How to run everything") |
 | Private payments | `scripts/zktest.js` (32 checks): field arithmetic against a bit-by-bit reference; Keccak in three forms against OpenSSL; the tag correlation; honest proofs verify; a prover that skips its own check and breaks any single rule is refused (coins from nothing, a note outside the ring, a note without its key, single changed wires); no committed wire is unconstrained (any one flipped bit breaks a rule); every field of a proof and of its public input is bound; a known-answer proof pins the format across platforms and hashing back ends; the same for the four-note and eight-note sizes; the one-note and no-note sizes with their own forgeries (among them totals that wrap around by 2^53, shown to break exactly one rule), every wire constrained, and their own known answers; the WebAssembly kernels against the JavaScript (each step, whole proofs byte for byte, the same verdict on changed proofs); the chain rules (double spends, replays, rings, the turnstile, fees, the separate block room of private and ordinary payments, snapshots, replay from genesis; for a payment without nullifiers that its notes are numbered from its sender and transaction number, that it is refused from a sender that pays nothing in, and that its proof serves no other sender or number); the ID that covers a proof by its hash, the form without the proof refused as a new payment and in a proposal and accepted in a final block with nothing else changeable, the block store removing old proofs and a node catching up from it; proofs of a block checked on worker threads before the chain looks at it, and only for a block whose signed hash matches its body; the wallet (choosing notes, combining more than eight by itself); the node's store of records (rebuilt when lost, cut short, damaged or interrupted); and a light wallet on a made-up pool of 8,492 payments: what it reads, and that it refuses a changed, missing or reordered record, a false encrypted note, an unproven pool size, and drops the node that sent it |
 | Interoperability | `scripts/interoptest.js`: native and JavaScript implementations verify and decrypt each other's output, both parameter sets |
-| Fuzzing | `tools/fuzz.js` (30 s in CI): mutated input to the transaction and block codecs, `applyTx` (all types), the link before and after the handshake, WebSocket framing, a node's request handlers, payment requests, recovery phrases, notes and upgrade signals, private payments with real proofs, private addresses and encrypted notes, and the answers a light wallet is sent about private payments (it must never throw, and never keep anything that isn't true of the chain); the memo check for `tx.data` (a changed value must never pass for the unchanged one); and the proposer rotation under validators joining, leaving and changing stake at random, against a second implementation written out plainly. Invariants: refusals leave state untouched, accepted transactions move only their fee, decoded data re-encodes exactly, no input takes over a second, nothing throws past the link. Run it longer with `node tools/fuzz.js --seconds 3600`; replay a failure with `--seed` |
+| Fuzzing | `tools/fuzz.js` (30 s in CI): mutated input to the transaction and block codecs, `applyTx` (all types), the link before and after the handshake, WebSocket framing, a node's request handlers, payment requests, recovery phrases, notes and upgrade signals, private payments with real proofs, private addresses and encrypted notes, and the answers a light wallet is sent about private payments (it must never throw, and never keep anything that isn't true of the chain); the memo check for `tx.data` (a changed value must never pass for the unchanged one); the proposer rotation under validators joining, leaving and changing stake at random, against a second implementation written out plainly; and the coins waiting after an unstake (per-address lists and a queue per height) against a plain model over runs of blocks that are committed or thrown away, with penalties at random, where the tree kept from block to block must have the root of one built from scratch, also across the block that switches `key-leaves` on; and the state tree itself (`tree`): leaves set, changed and removed in crowded buckets over trees made one from another, against a second implementation that builds from scratch (twelve mistakes planted in that code one at a time were each caught). Since the second round of 1.0.0: the tree with every number of buckets a genesis may set, with proofs of absence held to that number and trees made earlier checked for not having changed; the webhost pay ledger in leaves of its own against a plain model (who counts for whom, the order of the queue, the head counts, clearing, the older ledger taken over), over blocks that are committed or thrown away; and a claim in both of its encodings. Fifty-three mistakes were planted one at a time in the ledger, the tree, the key map, the snapshot files, the claim codec and a webhost's handling of receipts: every one that changes a result was caught by a test or a fuzz target (one only costs time). Invariants: refusals leave state untouched, accepted transactions move only their fee, decoded data re-encodes exactly, no input takes over a second, nothing throws past the link. Run it longer with `node tools/fuzz.js --seconds 3600`; replay a failure with `--seed` |
 | QR codes | `tools/qr-check.py`: every version (1-40) and error-correction level decoded exactly by an independent reader (ZXing via OpenCV) |
-| Internal reviews | Two code reviews (0.5.0 and 0.6.0), and the reading that went with the 0.6.2 changes, which found that a proposer could steer the choice of the next proposer to itself, that an unchecked copy of a transaction could stand in for the real one, and that a transaction (and a block) could carry megabytes that no hash covered. Fixes are listed in LAUNCH.md. In 0.6.0 the review found that the transaction codec looked type names up on an object with a prototype (`'constructor' in CODE`), so a transaction with such a type could encode as a different type. It would still have been refused by signature, but the codec now uses a prototype-free table |
+| Internal reviews | Two code reviews (0.5.0 and 0.6.0), and the reading that went with the 0.6.2 changes, which found that a proposer could steer the choice of the next proposer to itself, that an unchecked copy of a transaction could stand in for the real one, and that a transaction (and a block) could carry megabytes that no hash covered. Fixes are listed in LAUNCH.md. In 0.6.0 the review found that the transaction codec looked type names up on an object with a prototype (`'constructor' in CODE`), so a transaction with such a type could encode as a different type. It would still have been refused by signature, but the codec now uses a prototype-free table. The reading for 1.0.0 looked for work done more often than needed, in two rounds. The first found, besides wasted work, that unstaked coins were out of a penalty's reach after two minutes. The second asked what grows with the network and found that no snapshot could be written once about 138,000 accounts had sent a payment; that the webhost pay ledger was read whole for every block and could be filled at will by a webhost; that a webhost's node claimed (and the chain kept) a receipt for every tunnel of every customer; that receipts were lost when a claim was refused; and that a proof of absence must not say for itself how large the tree is. The fixes and measurements are in LAUNCH.md ("Network rules that changed", "The same work with less effort"). A last review for 1.0.0 went over the code for bugs: it gave light wallets and full nodes their trust window (above), limited how often a peer may ask for costly answers, made every random choice that an observer could learn from (cover traffic, peer choice, timing) come from the system's secure random source instead of `Math.random()`, made the amount parser refuse "1,5", "1e3" and more than 6 decimals instead of guessing, wrote keystores and node keys so that a crash cannot leave half a file, escaped every value from the network shown in the app, and capped the proposals a validator keeps for rounds ahead. Details in LAUNCH.md ("1.0.0") |
 
 ## How to run everything
 
@@ -362,6 +538,23 @@ node tools/loadtest-private.js     # throughput of private payments on a local n
 UMBRA_ZK_KERNEL=off node scripts/zktest.js   # the same checks without the WebAssembly kernels
 node tools/qr-dump.js | python3 tools/qr-check.py   # needs python3 with opencv-contrib
 ```
+
+One test needs the code of the release before this one, which the repository has in its
+history: a node of 0.6.2 runs a small network for 51 blocks and stops, and this release
+takes its data folder over (snapshots, unclaimed receipts, an unstake that is waiting, an
+open pay period), switches the rules of 1.0.0 on by signalling, and then applies every
+block again from the genesis.
+
+```sh
+mkdir /tmp/umbra-062 && git archive eaf63f4 app | tar -x -C /tmp/umbra-062
+node tools/upgrade-from-062.js old /tmp/umbra-062/app /tmp/upgrade
+node tools/upgrade-from-062.js new . /tmp/upgrade && node tools/upgrade-from-062.js replay . /tmp/upgrade
+```
+
+The same tool tries the way back (`quiet`, `back`, `forth`: this release without signalling,
+0.6.2 on the same folder again, then this release once more), a 0.6.2 node starting from a
+checkpoint this release serves (`serve`), and a network of one validator of each release
+(`mixed`); its first lines say how.
 
 `UMBRA_TEST_CRYPTO=1` lets the tests run with classical stand-in crypto where no
 post-quantum library is installed. Never use it for a real network.

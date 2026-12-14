@@ -31,6 +31,7 @@
  * whose keys are new begins at the pool as it is when it first connects, because nothing
  * older can be for it; one restored from its 24 words looks through everything.
  */
+const { random } = require('../core/rand');
 const fs = require('fs');
 const path = require('path');
 const C = require('../core/crypto');
@@ -186,7 +187,7 @@ const methods = {
     // one that is up to date, when there is one
     const top = Math.max(...peers.map((p) => p.height || 0));
     const best = peers.filter((p) => (p.height || 0) >= top);
-    const p = best[Math.floor(Math.random() * best.length)];
+    const p = best[Math.floor(random() * best.length)];
     ls.req = { type, id: ++ls.seq, peer: p.id, at: Date.now(), reading, ...body };
     p.send(type, { id: ls.req.id, ...body });
   },

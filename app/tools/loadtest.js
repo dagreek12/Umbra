@@ -9,6 +9,10 @@
  *                          [--batch <n>]   every transaction pays n recipients (batch payments)
  *                          [--sig ml-dsa-44]   senders' wallets use ML-DSA-44 (default ML-DSA-65)
  *                          [--json]        submit as older wallets do (JSON gossip, not binary frames)
+ *                          [--features standard]   the test network has the rules a new network starts with,
+ *                                          and its state tree of a million buckets
+ *                                          (or a list of names; without it, none)
+ *                          [--tree-bits <16-24>]   a state tree of 2^n buckets (65,536 unless --features standard)
  *
  *   node tools/loadtest.js --remote --genesis genesis.json --seeds a.example:7447,b.example:7447
  *                          --api https://a.example/api-base,http://10.0.0.2:8080 --funder <wallet folder>
@@ -53,7 +57,10 @@ const SENDERS = +args.senders || 200;
 const PER = +args.per || 25;
 const BLOCK_MS = +args['block-ms'] || 4000;
 const ROOT = path.resolve(__dirname, '..');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) =>
+  new Promise((r) => {
+    setTimeout(r, ms);
+  });
 const BASE = 31000 + Math.floor(Math.random() * 500);
 
 function cpuOf(pid) {
@@ -119,6 +126,17 @@ async function localRun(tmp, P) {
   const params = {};
   if (args['block-mb']) params.maxBlockTxBytes = Math.round(+args['block-mb'] * 1024 * 1024);
   if (args['block-txs']) params.maxTxsPerBlock = +args['block-txs'];
+  // --features standard: the rules a network made with this release has from its first block
+  // (make-genesis.js), or a list of names. Without it the test network has none switched on,
+  // as a network that started before any of them.
+  if (args.features)
+    params.features =
+      args.features === 'standard'
+        ? require('../src/core/upgrades').standardFeatures()
+        : String(args.features).split(',').filter(Boolean);
+  // the size of the state tree: what make-genesis.js writes for a new network, or as asked
+  if (args['tree-bits']) params.stateTreeBits = +args['tree-bits'];
+  else if (args.features === 'standard') params.stateTreeBits = 20;
   const genesis = Chain.buildGenesis({
     chainId: 'umbra-load',
     timestamp: Date.now(),

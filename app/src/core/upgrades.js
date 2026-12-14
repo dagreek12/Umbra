@@ -77,6 +77,30 @@ const FEATURES = Object.freeze({
     about:
       "The validator that proposes each block is picked by a rotation weighted by stake, which nothing in a block can influence. Before, the pick was drawn from the previous block's hash, and a proposer could choose its block's timestamp so that the draw fell on itself again.",
   }),
+  'key-leaves': Object.freeze({
+    bit: 9,
+    title: "An account's public key in a leaf of its own",
+    about:
+      "The state tree keeps an account's public key in a leaf of its own, written once; the account's leaf only says that the key is known. Before, every account's leaf carried its whole key (4 KB), which was read and hashed again whenever the balance changed, and sent to light wallets with every proof of a balance: most of the work of a full block's state root, and three quarters of a light wallet's balance check.",
+  }),
+  'pay-leaves': Object.freeze({
+    bit: 10,
+    title: 'The webhost pay ledger in leaves of its own',
+    about:
+      'Each customer of a pay period is a leaf of its own in the state tree, a customer counts once for a webhost in a period, and a receipt that would count it again is refused. Before, the whole ledger was one leaf that every node read and hashed again for every block, it kept the number of every receipt ever claimed in the period, and a webhost could have the same customer counted block after block: 10 KB of block each time, for a fee that did not grow with them.',
+  }),
+  'fee-by-size': Object.freeze({
+    bit: 11,
+    title: 'Fees by size',
+    about:
+      "A transaction pays the least fee, 0.001 UMB, for every 8 KB of a block's room it takes (counted as a block counts it). Every ordinary payment is smaller than that and pays as before; a webhost's claim of many receipts pays for the room it takes. Before, a transaction of 200 KB paid what a payment of 3 KB pays. Private payments keep the fee they have, which already pays for the work of checking their proof.",
+  }),
+  'unstake-wait': Object.freeze({
+    bit: 8,
+    title: 'Unstaked coins wait 21 days',
+    about:
+      'Coins taken out of a stake are released after 21 days instead of two minutes, proof that a validator signed twice is accepted for as long, and the penalty also takes its share of coins that left the stake after the offence. Before, a validator could sign twice, unstake, and have its coins back long before the proof was in a block.',
+  }),
 });
 
 const BITS = 31; // signal is a whole number below 2^31

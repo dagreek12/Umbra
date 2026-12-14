@@ -40,10 +40,21 @@ function knownPub(hex) {
   return p;
 }
 
-/** job: { kenc: 'hex'|'b64', key, own, from, msg (tx id hex), sig, v2 } -> { ok, pubHex } */
+/**
+ * job: { kenc: 'bin'|'raw'|'hex'|'b64', key, own, from, msg (tx id hex), sig, v2 } -> { ok, pubHex }
+ * 'bin', 'raw': the chain's stored key, as a one-byte text (how it comes to a worker thread) or
+ * as bytes; 'hex' without `own`: the same as hex text.
+ */
 function checkJob(j) {
   try {
-    const pub = j.kenc === 'hex' && !j.own ? knownPub(j.key) : bin(j.key, j.kenc === 'b64'); // !own + hex = the chain's stored key
+    const pub =
+      j.kenc === 'bin' && !j.own
+        ? new Uint8Array(Buffer.from(j.key, 'latin1'))
+        : j.kenc === 'raw' && !j.own
+          ? j.key
+          : j.kenc === 'hex' && !j.own
+            ? knownPub(j.key)
+            : bin(j.key, j.kenc === 'b64');
     let pubHex;
     if (j.own) {
       if (C.addressFromPub(pub) !== j.from) return { ok: false };

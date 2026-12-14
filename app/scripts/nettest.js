@@ -13,7 +13,7 @@ const { UmbraEngine } = require('../src/core/engine');
 const { LightEngine } = require('../src/light/engine');
 const { VpnHelper } = require('./vpn-helper');
 const { VpnController } = require('../src/vpn/controller');
-const { Chain, DECIMALS, signVote, signTx } = require('../src/core/chain');
+const { Chain, DECIMALS, PARAMS, signVote, signTx } = require('../src/core/chain');
 const SH = require('../src/core/shielded');
 const Z = require('../src/zk/transfer');
 const { Keystore } = require('../src/core/wallet');
@@ -23,7 +23,10 @@ const BASE = 27440 + Math.floor(Math.random() * 400);
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-net-'));
 let n = 0;
 const ok = (m) => console.log(`  ✓ ${++n}. ${m}`);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) =>
+  new Promise((r) => {
+    setTimeout(r, ms);
+  });
 async function waitFor(fn, ms, what) {
   const end = Date.now() + ms;
   while (Date.now() < end) {
@@ -34,6 +37,7 @@ async function waitFor(fn, ms, what) {
 }
 
 const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit: 700, delta: 300 } };
+const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network (ten seconds)
 
 (async () => {
   await C.init();
@@ -62,7 +66,18 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     params: {
       serviceEpoch: 20,
       serviceGrace: 3,
-      features: ['shared-accounts', 'memos', 'shielded', 'proposer-rotation', 'strict-blocks'],
+      features: [
+        'shared-accounts',
+        'memos',
+        'shielded',
+        'proposer-rotation',
+        'strict-blocks',
+        'unstake-wait',
+        'key-leaves',
+        'pay-leaves',
+      ],
+      unbondingBlocks: UNSTAKE_WAIT, // (21 days' worth on a real network)
+      stateTreeBits: 20, // a million buckets in the state tree, as a network made with make-genesis.js has
     },
   });
 
@@ -128,7 +143,6 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
   // refuse every block that includes it).
   {
     const { encodeTx, encodeBatch } = require('../src/core/txcodec');
-    const { PARAMS } = require('../src/core/chain');
     const w = nodes[0].wallet;
     const real = signTx(
       {
@@ -332,6 +346,9 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     // (every node of this test is on this computer; the wallet's VPN treats that address as
     // any other, so that it has to route it around the tunnel as it would a real one)
     vpnController: new VpnController({ helper, local: () => false }),
+    // coins wait ten seconds on this network, so a header would be trusted for under seven:
+    // this wallet gets ten minutes (the wallet after it shows what happens without)
+    trustWindowMs: 10 * 60_000,
   });
   await cust.init();
   cust.setup(PASS);
@@ -354,6 +371,113 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     `light wallet joined through the disguised WebSocket entrance, caught up to #${cust.lc.height} in one step (${cust.lc.headers.length - 1} headers read, each checked by its commit) and verified its account by Merkle proof`,
   );
 
+  // 6a. a light wallet that comes later than its trust lasts: here, any new one, as this
+  // network's genesis is older than the window (two thirds of the ten-second unstaking wait).
+  // It follows nothing until it is given a checkpoint; a wrong one is not used.
+  {
+    const late = new LightEngine(path.join(root, 'customer-late'), {
+      network: {
+        genesis,
+        seeds: [`127.0.0.1:${BASE + 2}`],
+        blockMs: FAST.blockMs,
+        lightPollMs: 500,
+        meshTickMs: 100000,
+      },
+    });
+    await late.init();
+    late.setup(PASS);
+    await waitFor(
+      () => late.trustStatus().needsCheckpoint && late.p2p.peers.size > 0,
+      15000,
+      'the wallet to ask for a checkpoint',
+    );
+    await sleep(1500);
+    assert.equal(late.lc.height, 0, 'it took no header');
+    assert.ok(late.events.some((e) => /needs a checkpoint/.test(e.text)));
+    const at = nodes[2].chain.height - 2;
+    const wrong = `${at}:${nodes[2].chain.getHeader(at - 1).hash}`;
+    late.useCheckpoint(wrong);
+    await waitFor(() => late.trustStatus().problem, 15000, 'the wrong checkpoint to be refused');
+    assert.match(late.trustStatus().problem, /No node connected has a block/);
+    assert.ok(late.p2p.peers.size > 0, 'the node that sent the real block was not cut off');
+    assert.equal(late.lc.height, 0);
+    const good = `${at}:${nodes[2].chain.getHeader(at).hash}`;
+    late.useCheckpoint(good);
+    await waitFor(
+      () => late.lc.height >= nodes[0].chain.height - 1 && late.accountHeight === late.lc.height,
+      30000,
+      'the wallet to follow from the checkpoint',
+    );
+    assert.equal(late.lc.trusted.hash, nodes[0].chain.getHeader(late.lc.height).hash);
+    assert.equal(late.trustStatus().needsCheckpoint, false);
+    assert.ok(late.lc.headers[0].height === at, 'nothing older than the checkpoint is kept');
+    late.stop();
+    ok(
+      `a new light wallet on a network older than its trust window took no header until it was given a checkpoint: a wrong one ("${wrong.slice(0, 10)}…") was refused without cutting off the node, the right one was fetched from a node, checked against its hash, and followed to #${late.lc.height}`,
+    );
+  }
+
+  // 6b. a full node that catches up from the genesis, told which block to expect at a height
+  // ("--trust height:hash"): with the right one it follows; with another one it stops there
+  // and drops the node that sent it, and a node whose stored chain differs does not start
+  {
+    const at = 20;
+    const real = nodes[0].chain.getHeader(at).hash;
+    const fresh = async (name, hash) => {
+      const dir = path.join(root, name);
+      new Keystore(dir).create(PASS);
+      const e = new UmbraEngine(dir, {
+        mode: 'network',
+        blockMs: FAST.blockMs,
+        network: {
+          genesis,
+          port: BASE + 70 + (name === 'trusting' ? 0 : 1),
+          host: '127.0.0.1',
+          seeds: [`127.0.0.1:${BASE + 3}`],
+          timeouts: FAST.timeouts,
+          blockMs: FAST.blockMs,
+          listen: false,
+          trust: `${at}:${hash}`,
+        },
+      });
+      await e.init();
+      e.unlock(PASS);
+      return e;
+    };
+    const good = await fresh('trusting', real);
+    await waitFor(
+      () => good.chain.height >= nodes[0].chain.height - 2,
+      30000,
+      'a node told the right block to catch up',
+    );
+    const other = await fresh('misled', 'ab'.repeat(32));
+    await waitFor(
+      () => other.events.some((e) => /another hash than the one this node was told/.test(e.text)),
+      30000,
+      'the other block to be refused',
+    );
+    await sleep(1000);
+    assert.equal(other.chain.height, at - 1, 'it took nothing from that height on');
+    await good.stop();
+    await other.stop();
+    const again = new UmbraEngine(path.join(root, 'trusting'), {
+      mode: 'network',
+      network: {
+        genesis,
+        port: BASE + 72,
+        host: '127.0.0.1',
+        seeds: [],
+        listen: false,
+        trust: `${at}:${'cd'.repeat(32)}`,
+      },
+    });
+    await again.init();
+    assert.throws(() => again.unlock(PASS), /has another block at #20 than the one this node was told to expect/);
+    ok(
+      `a full node catching up from the genesis with --trust ${at}:<hash> followed the chain when the hash was the block's, stopped at #${at - 1} and dropped the node when it was not, and a node whose stored chain differs from it would not start`,
+    );
+  }
+
   // link shaping on the disguised link: what an observer of the HTTPS stream gets to see
   {
     const link = [...cust.p2p.peers.values()].find((p) => p.shaped);
@@ -366,7 +490,9 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     }; // each write = one encrypted frame
     const chaffBefore = link.coverOut;
     link.send('getstatus', {}); // a tiny real message
-    await new Promise((r) => setTimeout(r, 3000)); // the link sits idle apart from that
+    await new Promise((r) => {
+      setTimeout(r, 3000);
+    }); // the link sits idle apart from that
     link.socket.write = write;
     const classes = new Set([1024, 2048, 3072, 4096, 8192, 12288, 16384]);
     const odd = sizes.filter((n) => !classes.has(n - 4 - 16) && (n - 4 - 16) % 16384 !== 0); // length prefix + GCM tag around the padded frame
@@ -394,7 +520,7 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
   // 0.6.0 wallet features in a light wallet: everything it shows is verified by proof
   {
     await waitFor(
-      () => cust.upgrades().features.filter((f) => f.state === 'active').length === 5,
+      () => cust.upgrades().features.filter((f) => f.state === 'active').length === 8,
       30000,
       'upgrade status by proof',
     );
@@ -551,6 +677,7 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     const words = phrase.words.join(' ');
     const twin = new LightEngine(path.join(root, 'customer-restored'), {
       network: { genesis, seeds: [`127.0.0.1:${BASE}`], blockMs: FAST.blockMs, lightPollMs: 500, meshTickMs: 100000 },
+      trustWindowMs: 10 * 60_000, // (see the first light wallet)
     });
     await twin.init();
     twin.restore({ password: PASS, words, sig: phrase.sig }); // one phrase in 256 fits both kinds of wallet
@@ -685,11 +812,27 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
         seeds: [`127.0.0.1:${BASE}`, `127.0.0.1:${BASE + 3}`],
       }),
     );
+    // a recent block for the command-line wallet to start from: on this network a header is
+    // trusted for under seven seconds (see 6a), so every run is given one, as a user would be
+    const lightCp = () => {
+      const h = nodes[0].chain.height - 2;
+      return `${h}:${nodes[0].chain.getHeader(h).hash}`;
+    };
     const cli = (...args) =>
       new Promise((res, rej) => {
         execFile(
           process.execPath,
-          [path.join(__dirname, 'wallet.js'), ...args, '--network', netFile, '--data', cliDir, '--json'],
+          [
+            path.join(__dirname, 'wallet.js'),
+            ...args,
+            '--network',
+            netFile,
+            '--data',
+            cliDir,
+            '--json',
+            '--checkpoint',
+            lightCp(),
+          ],
           { env: { ...process.env, UMBRA_PASSPHRASE: PASS }, timeout: 300000 },
           (err, stdout, stderr) => {
             if (err) return rej(new Error(`wallet.js ${args.join(' ')}: ${(stderr || err.message).trim()}`));
@@ -739,7 +882,17 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
         new Promise((res) => {
           execFile(
             process.execPath,
-            [path.join(__dirname, 'wallet.js'), ...args, '--network', netFile, '--data', bothDir, '--json'],
+            [
+              path.join(__dirname, 'wallet.js'),
+              ...args,
+              '--network',
+              netFile,
+              '--data',
+              bothDir,
+              '--json',
+              '--checkpoint',
+              lightCp(),
+            ],
             {
               env: { ...process.env, UMBRA_PASSPHRASE: PASS, UMBRA_PHRASE: toPhrase(seed, 'ml-dsa-65').join(' ') },
               timeout: 60000,
@@ -759,6 +912,30 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     }
     ok(
       'the command-line wallet: private, shield, send-private (with a note the recipient read), unshield and combine, each waiting for its block; a payment it cannot cover is refused with the reason; a recovery phrase that fits both kinds of wallet is restored once the kind is named, with both addresses shown first',
+    );
+  }
+
+  // staking in a light wallet. What it has waiting after an unstake is a leaf of its own in
+  // the state tree ("unstake-wait"), which it is shown by proof like its balance
+  {
+    const w = () => cust.overview().founder;
+    assert.deepEqual([cust.overview().params.unbonding, w().unbonding, w().unbondingNext], [UNSTAKE_WAIT, 0, null]);
+    cust.stake({ amount: 30 });
+    await waitFor(() => w().staked === 30, 30000, 'the light wallet to see its stake');
+    const bal0 = cust.account.b;
+    cust.unstake({ amount: 12 });
+    await waitFor(() => w().unbonding === 12, 30000, 'the light wallet to see its waiting coins by proof');
+    const [entry] = nodes[0].chain.state.unbondsOf(cust.wallet.address);
+    assert.deepEqual(entry, [12 * DECIMALS, entry[2] + UNSTAKE_WAIT, entry[2], 0]);
+    const nx = w().unbondingNext;
+    assert.deepEqual([nx.amount, nx.release, w().staked], [12, entry[1], 18]);
+    assert.ok(nx.blocks > 0 && nx.blocks <= UNSTAKE_WAIT);
+    assert.equal(cust.account.b, bal0 - PARAMS.MIN_FEE, 'nothing is back yet');
+    await waitFor(() => w().unbonding === 0, 60000, 'the coins to return');
+    assert.ok(nodes[0].chain.height >= entry[1]);
+    assert.deepEqual([cust.account.b, w().unbondingNext], [bal0 - PARAMS.MIN_FEE + 12 * DECIMALS, null]);
+    ok(
+      `light wallet staking: 12 UMB taken out of its stake waited ${UNSTAKE_WAIT} blocks (the wait set for this test network) and came back, each step shown by Merkle proof of its own leaves`,
     );
   }
 
@@ -821,8 +998,12 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
   });
   const relayPort = +/Endpoint = 127\.0\.0\.1:(\d+)/.exec(conf)[1];
   const localWg = dgram.createSocket('udp4');
-  const reply = new Promise((res) => localWg.on('message', (m) => res(m.toString())));
-  await new Promise((r) => localWg.bind(0, '127.0.0.1', r));
+  const reply = new Promise((res) => {
+    localWg.on('message', (m) => res(m.toString()));
+  });
+  await new Promise((r) => {
+    localWg.bind(0, '127.0.0.1', r);
+  });
   for (let k = 0; k < 3; k++) {
     localWg.send(Buffer.from('wireguard-handshake'), relayPort, '127.0.0.1');
     await sleep(150);
@@ -852,15 +1033,15 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
   // public API for the website
   const api = async (p) =>
     JSON.parse(
-      await new Promise((res, rej) =>
+      await new Promise((res, rej) => {
         require('http')
           .get(`http://127.0.0.1:${BASE + 50}${p}`, (r) => {
             let d = '';
             r.on('data', (c) => (d += c));
             r.on('end', () => res(d));
           })
-          .on('error', rej),
-      ),
+          .on('error', rej);
+      }),
     );
   const status = await api('/api/status');
   const blocks = await api('/api/blocks?limit=5');
@@ -888,8 +1069,15 @@ const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit:
     nodes[0].consensus.handle(m);
   }
   await waitFor(() => nodes[0].chain.state.stake(v1.address) === 0, 30000, 'slashing');
-  const ub = nodes[0].chain.state.unbonding.filter((u) => u.address === v1.address).reduce((t, u) => t + u.amount, 0);
-  assert.equal(ub, victimStake - Math.floor(victimStake * 0.05));
+  // the rest waits like any coins taken out of a stake, marked as having paid the penalty
+  const ub = nodes[0].chain.state.unbondsOf(v1.address);
+  assert.equal(ub.length, 1);
+  assert.deepEqual(
+    [ub[0][0], ub[0][1] - ub[0][2], ub[0][3]],
+    [victimStake - Math.floor(victimStake * 0.05), UNSTAKE_WAIT, 1],
+  );
+  assert.ok(ub[0][2] >= H);
+  assert.equal(nodes[0].chain.state.unbonding.length, 0);
   assert.equal(nodes[0].chain.state.totalSupply(), 1e9 * DECIMALS);
   ok('double-signing validator detected, 5% of its stake slashed to the reserve and the rest ejected');
   base = nodes[0].chain.height;

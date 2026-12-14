@@ -60,7 +60,9 @@ class VerifyPool {
 
   /** Resolves true/false; resolves null if the pool is overloaded or gone (caller checks inline). */
   verify(pub, msg, sig) {
-    return this._enqueue({ pub, msg, sig }).then((r) => (r ? r.ok : null));
+    // (a view into a larger buffer goes as a copy of its own bytes: a message carries the whole buffer behind a view)
+    const whole = (b) => (b && b.buffer && b.byteLength !== b.buffer.byteLength ? new Uint8Array(b) : b);
+    return this._enqueue({ pub: whole(pub), msg: whole(msg), sig: whole(sig) }).then((r) => (r ? r.ok : null));
   }
 
   /**
@@ -69,6 +71,12 @@ class VerifyPool {
    */
   check(job) {
     const { sigBytes: _bytes, ...j } = job; // workers decode the text themselves; no need to copy bytes over
+    // The chain's own key comes as bytes that may be a view into a megabyte of other keys, and
+    // a message to a worker carries the whole buffer behind a view: it goes as a one-byte text.
+    if (j.kenc === 'raw') {
+      j.key = Buffer.from(j.key.buffer, j.key.byteOffset, j.key.length).toString('latin1');
+      j.kenc = 'bin';
+    }
     return this._enqueue(j);
   }
 
@@ -282,7 +290,7 @@ class NativeVerifier {
       key = this._key(j.from, () => pub, P);
     } else {
       // the chain's stored key for this address, checked when it was stored
-      key = this._key(j.from, () => bin(j.key, false, true), P);
+      key = this._key(j.from, () => (j.kenc === 'raw' ? j.key : bin(j.key, false, true)), P);
     }
     // the signature: its bytes as received when the tx came in binary, else decoded from its text
     return { key, msg: Buffer.from(j.msg, 'hex'), sig: j.sigBytes || bin(j.sig, j.v2), pubHex };

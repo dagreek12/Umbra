@@ -457,9 +457,11 @@ function provider() {
  * so the app falls back to the provider's implementation. Checked against it on init. */
 let fastSha3 = null;
 let fastSha3Hex = null;
+let fastOneShot = false; // Node's one-shot hash is there: its hex form is the cheapest way to get a digest
 function setupFastHash() {
   fastSha3 = null;
   fastSha3Hex = null;
+  fastOneShot = false;
   try {
     const nc = require('crypto');
     if (!nc.getHashes().includes('sha3-256')) return;
@@ -485,13 +487,24 @@ function setupFastHash() {
     }
     fastSha3 = f;
     fastSha3Hex = fh;
+    fastOneShot = oneShot;
   } catch (_) {
     fastSha3 = null;
     fastSha3Hex = null;
+    fastOneShot = false;
   }
 }
 const hash = (d) => (fastSha3 ? fastSha3(d) : provider().hash(d));
 const hashHex = (d) => (fastSha3Hex ? fastSha3Hex(d) : toHex(provider().hash(d)));
+/**
+ * SHA3-256 of `d`, written into `target` (a Buffer) at `offset`. For the state tree, which
+ * keeps its hashes as bytes: with Node's one-shot hash the digest is taken as hex text and
+ * written from that (0.6 µs; taking it as a Buffer costs 1.7 µs, most of it making the Buffer).
+ */
+const hashInto = (d, target, offset) => {
+  if (fastOneShot) target.write(fastSha3Hex(d), offset, 'hex');
+  else target.set(fastSha3 ? fastSha3(d) : provider().hash(d), offset);
+};
 
 /** Address = "umb1" + first 20 bytes of SHA3-256(public key). */
 const addressFromPub = (pubU8) => 'umb1' + toHex(hash(pubU8).slice(0, 20));
@@ -561,6 +574,7 @@ module.exports = {
   implementations,
   hash,
   hashHex,
+  hashInto,
   addressFromPub,
   dsaAlgOfPub,
   dsaSeedOf,

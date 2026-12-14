@@ -13,6 +13,7 @@
 const fs = require('fs');
 const C = require('../src/core/crypto');
 const { Chain, DECIMALS, PARAMS, DEFAULT_LIVENESS, RESERVE_ADDRESS } = require('../src/core/chain');
+const { hoursOf, aboutHours } = require('../src/core/amount');
 const { args, die } = require('./lib/cli');
 
 (async () => {
@@ -68,11 +69,39 @@ const { args, die } = require('./lib/cli');
     warn.push(
       'strict-blocks is not switched on: a proposer could add data to its blocks that no rule reads and every node stores. Make the genesis again with this release',
     );
+  if (!on.includes('key-leaves'))
+    warn.push(
+      "key-leaves is not switched on: every account's leaf in the state tree carries its 4 KB public key, which costs validators most of a full block's state root and light wallets three quarters of every balance check. Make the genesis again with this release",
+    );
+  if (!on.includes('pay-leaves'))
+    warn.push(
+      'pay-leaves is not switched on: the webhost pay ledger is one leaf of the state tree that every node reads and hashes again for every block (a second of work per block with 10,000 customers connected for an hour), and a webhost can have one customer counted block after block for a fee that does not grow. Make the genesis again with this release',
+    );
+  if (!on.includes('fee-by-size'))
+    warn.push(
+      'fee-by-size is not switched on: a transaction pays the least fee whatever its size, so a claim of 200 KB costs what a payment of 3 KB costs. Make the genesis again with this release (make-genesis.js switches it on)',
+    );
+  const treeBits = (g.params && g.params.stateTreeBits) || 16;
+  if ((g.params || {}).stateTree === 2 && treeBits < 20)
+    warn.push(
+      `the state tree has ${(2 ** treeBits).toLocaleString('en-US')} buckets (stateTreeBits ${treeBits}): enough for a few million accounts, after which every new account and every proof that an address is unused costs more and more. A genesis made with this release has 1,048,576 (stateTreeBits 20); the number cannot be changed on a running network`,
+    );
   if (on.includes('shielded'))
     warn.push(
       'private payments (shielded) are on from the first block: they are experimental and have not been audited',
     );
   const P = { ...DEFAULT_LIVENESS, ...(g.params || {}) };
+  // the penalty for signing two blocks only bites if the coins are still there when proof of
+  // it reaches a block: without "unstake-wait" they are back after 30 blocks (two minutes)
+  if (!on.includes('unstake-wait')) {
+    const why =
+      'unstake-wait is not switched on: a validator could sign two blocks, unstake, and have its coins back two minutes later, before the penalty can reach them. Make the genesis again with this release (make-genesis.js switches it on)';
+    if (a.mainnet) problems.push(why);
+    else warn.push(why);
+  } else if (a.mainnet && P.unbondingBlocks < DEFAULT_LIVENESS.unbondingBlocks)
+    warn.push(
+      `unstaked coins wait ${P.unbondingBlocks.toLocaleString('en-US')} blocks: ${aboutHours(hoursOf(P.unbondingBlocks, 4000))} at one block every 4 seconds, less than the 21 days (${DEFAULT_LIVENESS.unbondingBlocks.toLocaleString('en-US')} blocks) a network gets by default`,
+    );
   console.log(`chain id      ${g.chainId}`);
   console.log(`genesis hash  ${g.hash}`);
   console.log(`start time    ${new Date(g.timestamp).toISOString()}`);
@@ -92,7 +121,15 @@ const { args, die } = require('./lib/cli');
     `downtime      sign ${P.minSignedPercent}% of each ${P.livenessWindow} blocks, else -${(P.downtimeSlashBps / 100).toFixed(2)}% and ${P.jailBlocks} blocks jailed`,
   );
   console.log(
+    on.includes('unstake-wait')
+      ? `unstaking     coins wait ${P.unbondingBlocks.toLocaleString('en-US')} blocks (${hoursOf(P.unbondingBlocks, 4000)} hours at one block every 4 seconds); signing two blocks costs ${PARAMS.SLASH_PERCENT}% of the stake behind it, coins that are waiting included`
+      : `unstaking     coins wait ${PARAMS.UNBONDING_BLOCKS} blocks; ${P.unbondingBlocks.toLocaleString('en-US')} once the validators switch "unstake-wait" on`,
+  );
+  console.log(
     `block limits  ${chain.maxTxsPerBlock.toLocaleString('en-US')} payments, ${(chain.maxBlockTxBytes / 1048576).toLocaleString('en-US')} MB of transactions, ${chain.maxShieldedPerBlock} private payments (if they are switched on)`,
+  );
+  console.log(
+    `state tree    ${(g.params || {}).stateTree === 2 ? `${(2 ** treeBits).toLocaleString('en-US')} buckets` : 'the first kind (every account hashed again for every block)'}`,
   );
   console.log(`rules on      ${on.length ? on.join(', ') : 'none beyond the first release'}`);
   console.log(`sites         ${g.sites.length} decoy sites`);

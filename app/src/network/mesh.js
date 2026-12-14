@@ -16,15 +16,16 @@
  * (opt-in). Nothing here scans or connects to arbitrary internet addresses. In this
  * devnet the peers are simulated in-process; the crypto on every tunnel is real.
  */
+const { random } = require('../core/rand');
 const { EventEmitter } = require('events');
 const nodeCrypto = require('crypto');
 const C = require('../core/crypto');
+const { sample } = require('../core/sample');
 
 const FRAME_SIZE = 1024; // every tunnel frame padded to this many bytes
-const rand = (a, b) => a + Math.random() * (b - a);
-const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
-const overlayIp = () =>
-  `10.${(Math.random() * 255) | 0}.${(Math.random() * 255) | 0}.${1 + ((Math.random() * 253) | 0)}`;
+const rand = (a, b) => a + random() * (b - a);
+const pick = (arr) => arr[Math.floor(random() * arr.length)];
+const overlayIp = () => `10.${(random() * 255) | 0}.${(random() * 255) | 0}.${1 + ((random() * 253) | 0)}`;
 
 class Mesh extends EventEmitter {
   constructor({ getSites, getWebhosts, getKemSecret, coverNodes = 18, clients = 10, tickMs = 600 }) {
@@ -134,18 +135,18 @@ class Mesh extends EventEmitter {
 
     // 1) cover nodes: decoy page loads + random dials
     for (const n of this.cover) {
-      if (sites.length && Math.random() < this.p.coverLoad) {
+      if (sites.length && random() < this.p.coverLoad) {
         const bytes = Math.round(rand(20e3, 900e3));
         n.loads++;
         this.stats.coverLoads++;
         this.stats.coverBytes += bytes;
-        if (Math.random() < 0.15)
+        if (random() < 0.15)
           this.emit('event', {
             kind: 'cover',
             text: `${n.id} loaded ${pick(sites).replace(/^https?:\/\//, '')} (${(bytes / 1024).toFixed(0)} KB decoy)`,
           });
       }
-      if (n.peers.size && Math.random() < this.p.coverDial) {
+      if (n.peers.size && random() < this.p.coverDial) {
         const target = this.byIp.get(pick([...n.peers]));
         if (!target || target === n) continue;
         this.stats.dials++;
@@ -164,7 +165,7 @@ class Mesh extends EventEmitter {
 
     // 2) webhosts: dial random IPs from their logs + gossip logs to other hosts
     for (const h of hosts) {
-      if (h.peers.size && Math.random() < this.p.hostDial) {
+      if (h.peers.size && random() < this.p.hostDial) {
         const target = this.byIp.get(pick([...h.peers]));
         if (target && target !== h) {
           this.stats.dials++;
@@ -175,10 +176,9 @@ class Mesh extends EventEmitter {
           }
         }
       }
-      if (hosts.length > 1 && Math.random() < this.p.gossip) {
+      if (hosts.length > 1 && random() < this.p.gossip) {
         const other = pick(hosts.filter((x) => x !== h));
-        const share = [...h.peers].sort(() => Math.random() - 0.5).slice(0, 5);
-        share.forEach((ip) => other.peers.add(ip));
+        for (const ip of sample([...h.peers], 5)) other.peers.add(ip);
       }
       if (h.peers.size > 400) h.peers = new Set([...h.peers].slice(-300));
     }
@@ -195,7 +195,7 @@ class Mesh extends EventEmitter {
         });
         continue;
       }
-      const frames = 1 + ((Math.random() * 6) | 0);
+      const frames = 1 + ((random() * 6) | 0);
       for (let i = 0; i < frames; i++) this._frame(t);
       c.bytes += frames * FRAME_SIZE;
     }
@@ -204,7 +204,7 @@ class Mesh extends EventEmitter {
   }
 
   _maybeEncounter(coverNode, host) {
-    if (Math.random() > this.p.handshake) return;
+    if (random() > this.p.handshake) return;
     this.stats.encounters++;
     host.encounters++;
     const client = this.clients.find((c) => c.coverId === coverNode.id);
@@ -250,7 +250,7 @@ class Mesh extends EventEmitter {
 
   /** One padded frame: client seals, host opens and checks. */
   _frame(t) {
-    const payload = nodeCrypto.randomBytes((Math.random() * (FRAME_SIZE - 2)) | 0);
+    const payload = nodeCrypto.randomBytes((random() * (FRAME_SIZE - 2)) | 0);
     const framed = Buffer.alloc(FRAME_SIZE); // 2-byte length + payload + random padding
     framed.writeUInt16BE(payload.length, 0);
     payload.copy(framed, 2);

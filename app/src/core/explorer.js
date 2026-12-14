@@ -62,7 +62,7 @@ class Views {
       params: {
         blockReward: fmt(PARAMS.BLOCK_REWARD),
         minStake: fmt(PARAMS.MIN_VALIDATOR_STAKE),
-        unbondingBlocks: PARAMS.UNBONDING_BLOCKS,
+        unbondingBlocks: this.chain.unstakeWait(),
         minFee: fmt(PARAMS.MIN_FEE),
         ...this.chain.params,
       },
@@ -192,9 +192,11 @@ class Views {
     const h = this.chain.height;
     const bal = s.bal(a);
     const locked = s.locked(a, h);
-    const unbonding = s.unbonding
-      .filter((u) => u.address === a)
-      .map((u) => ({ amount: fmt(u.amount), release: u.release }));
+    // (both kinds: unstaked before the "unstake-wait" rule, and with it)
+    const unbonding = [
+      ...s.unbonding.filter((u) => u.address === a).map((u) => ({ amount: fmt(u.amount), release: u.release })),
+      ...s.unbondsOf(a).map(([amount, release]) => ({ amount: fmt(amount), release })),
+    ];
     const wh = s.webhosts.get(a);
     const ex = this._explorer();
     const refs = (ex.addr.get(a) || []).slice(-50).reverse();

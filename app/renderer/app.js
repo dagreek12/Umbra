@@ -1,4 +1,5 @@
 'use strict';
+/* global FormData */
 /* Umbra renderer. Talks to the main process only through window.umbra (preload). */
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -6,6 +7,13 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const nf = new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 });
 const nf2 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const nf0 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+/** A wait in words, from hours: "about 5 hours", "about 21 days". */
+const aboutHours = (h) => (h >= 48 ? `about ${Math.round(h / 24)} days` : `about ${h} hour${h === 1 ? '' : 's'}`);
+/** How long unstaked UMB waits, from the overview's params: "about 21 days (453,600 blocks)", or blocks alone on a quick test network. */
+const unstakeWaitText = (p) =>
+  p.unbondingHours >= 1
+    ? `${aboutHours(p.unbondingHours)} (${nf0.format(p.unbonding)} blocks)`
+    : `${nf0.format(p.unbonding)} blocks`;
 const short = (a, n = 10) => (a && a.length > n + 6 ? a.slice(0, n) + '…' + a.slice(-4) : a || '');
 const esc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -18,6 +26,10 @@ async function api(method, args) {
 }
 
 const S = { status: null, overview: null, mesh: null, view: 'overview', selectedBlock: null, feed: [] };
+// (for refresh(), below)
+let lastRefresh = 0;
+let refreshing = false;
+let refreshAgain = false;
 
 /* ================= gate ================= */
 async function boot() {
@@ -210,7 +222,10 @@ async function enterApp() {
   window.umbra.on('mesh', onMesh);
   window.umbra.on('vpn', renderVpn);
   refreshVpn();
-  setInterval(refresh, 2500);
+  // (a block refreshes the screen as it arrives; the timer only fills in when none has for a while)
+  setInterval(() => {
+    if (performance.now() - lastRefresh >= 2400) refresh();
+  }, 2500);
   startOrbit();
 }
 
@@ -227,11 +242,26 @@ function go(view) {
   }
 }
 
+// One request for the overview at a time. A block and the timer often ask within a moment of
+// each other: the second asker waits for the answer already on its way, and one more request
+// follows it only if something asked while it was out.
 async function refresh() {
+  if (refreshing) {
+    refreshAgain = true;
+    return;
+  }
+  refreshing = true;
+  lastRefresh = performance.now();
   try {
     S.overview = await api('overview');
   } catch (_) {
     return;
+  } finally {
+    refreshing = false;
+    if (refreshAgain) {
+      refreshAgain = false;
+      setTimeout(refresh, 0);
+    }
   }
   const o = S.overview;
   $('#rail-height').textContent = 'Block ' + nf0.format(o.height);
@@ -247,6 +277,7 @@ async function refresh() {
     $('#faucet-panel').hidden = o.founder.isFounder || !/test|dev|preview/i.test(o.chainId || '');
     if (o.founder.isFounder) $('#ov-kicker').textContent = 'Founder wallet';
   }
+  renderTrust(o.trust);
   $('#ov-balance').textContent = nf2.format(o.founder.balance);
   $('#ov-staked').textContent = o.founder.staked
     ? `${nf.format(o.founder.staked)} UMB staked · ${o.founder.isValidator ? 'validating' : 'below validator minimum'}`
@@ -257,6 +288,28 @@ async function refresh() {
     renderIsp();
   }
 }
+
+/* A light wallet that was away too long needs a checkpoint from a source its user trusts. */
+function renderTrust(t) {
+  const box = $('#trust');
+  box.hidden = !(t && (t.needsCheckpoint || t.pending));
+  if (box.hidden) return;
+  const last = new Date(t.until - t.windowMs).toLocaleDateString();
+  $('#trust-text').textContent = t.pending
+    ? t.problem
+      ? `${t.problem}. You can enter another checkpoint.`
+      : `Fetching block ${t.pending.split(':')[0]} from the network to start from…`
+    : `${t.problem ? t.problem + '. ' : ''}This wallet last checked the chain on ${last}, longer ago than validators can be held to what they sign. To go on safely, enter a recent checkpoint from someone you trust who runs a node, or from the project's website.`;
+}
+$('#trust').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    renderTrust(await api('useCheckpoint', { checkpoint: $('#trust-cp').value }));
+    $('#trust-cp').value = '';
+  } catch (err) {
+    toast(err.message);
+  }
+});
 
 function onBlock(b) {
   const p = $('.pulse');
@@ -326,6 +379,12 @@ function renderWallet() {
   $('#w-balance').innerHTML = `${nf.format(o.founder.balance)} <span class="unit">UMB</span>`;
   $('#w-staked').innerHTML = `${nf.format(o.founder.staked)} <span class="unit">UMB</span>`;
   $('#w-unbonding').innerHTML = `${nf.format(o.founder.unbonding)} <span class="unit">UMB</span>`;
+  // when the first of it comes back (unstaked coins wait: 21 days on a real network)
+  const nx = o.founder.unbondingNext;
+  $('#w-unbonding-when').hidden = !nx;
+  if (nx)
+    $('#w-unbonding-when').textContent =
+      `${nf.format(nx.amount)} UMB returns ${nx.hours >= 1 ? `in ${aboutHours(nx.hours)}` : `in ${nf0.format(nx.blocks)} block${nx.blocks === 1 ? '' : 's'}`} (block ${nf0.format(nx.release)})`;
   $('#w-proposed').textContent = nf0.format(o.founder.blocksProposed);
   if (!$('#alloc-bar').children.length) {
     const total = o.allocation.reduce((t, a) => t + a.value, 0);
@@ -338,9 +397,11 @@ function renderWallet() {
       .map((a, i) => `<li><i style="background:${ALLOC_COLORS[i]}"></i>${a.label} <b>${nf0.format(a.value)}</b></li>`)
       .join('');
   }
+  // (said before anyone stakes, not only after: what is staked takes this long to get back)
+  const wait = `Unstaked UMB returns after ${unstakeWaitText(o.params)}.`;
   $('#stake-hint').textContent = o.founder.isValidator
-    ? `You're a validator with ${(100 * (o.validators.find((v) => v.you) || { share: 0 }).share).toFixed(1)}% of stake. Unstaked UMB returns after ${o.params.unbonding} blocks.`
-    : `Stake at least ${nf0.format(o.params.minValidatorStake)} UMB to become a validator and earn ${o.service ? +((o.params.blockReward * o.service.stakingPercent) / 100).toFixed(3) : o.params.blockReward} UMB per block you propose, plus fees.`;
+    ? `You're a validator with ${(100 * (o.validators.find((v) => v.you) || { share: 0 }).share).toFixed(1)}% of stake. ${wait}`
+    : `Stake at least ${nf0.format(o.params.minValidatorStake)} UMB to become a validator and earn ${o.service ? +((o.params.blockReward * o.service.stakingPercent) / 100).toFixed(3) : o.params.blockReward} UMB per block you propose, plus fees. ${wait}`;
   renderEarn(o);
   $('#wh-btn').textContent = o.founder.isWebhost ? 'Update endpoint' : 'Register webhost';
   const jail = o.founder.jailedUntil;
@@ -379,7 +440,7 @@ $$('form.panel').forEach((form) => {
       }[action];
       msg.className = 'form-msg ok';
       msg.textContent = r.id
-        ? `${done}. Transaction ${r.id.slice(0, 10)}… will be in the next block.`
+        ? `${done}. Transaction ${r.id.slice(0, 10)}… will be in the next block.${action === 'unstake' && S.overview ? ` The UMB returns to your balance after ${unstakeWaitText(S.overview.params)}.` : ''}`
         : `${done}. If a faucet is online, test UMB arrives within a few blocks.`;
       form.reset();
     } catch (e) {
@@ -569,7 +630,7 @@ function renderMesh() {
             const role =
               [vals.has(p.wallet) && 'validator', hosts.has(p.wallet) && 'webhost'].filter(Boolean).join(', ') ||
               (p.wallet ? 'wallet' : 'node');
-            return `<tr><td class="code">${esc(short(p.id, 12))}</td><td>${esc(p.host)}${p.port ? ':' + p.port : ''}</td><td class="num">${nf0.format(p.height || 0)}</td><td>${esc(role)}</td><td>${p.inbound ? 'inbound' : 'outbound'}</td></tr>`;
+            return `<tr><td class="code">${esc(short(p.id, 12))}</td><td>${esc(p.host)}${p.port ? ':' + esc(p.port) : ''}</td><td class="num">${nf0.format(p.height || 0)}</td><td>${esc(role)}</td><td>${p.inbound ? 'inbound' : 'outbound'}</td></tr>`;
           })
           .join('')
       : '<tr><td colspan="5" class="muted">No peers yet. Check the seeds in network.json and your internet connection.</td></tr>';
@@ -578,7 +639,7 @@ function renderMesh() {
   $('#t-hosts').innerHTML = m.hosts
     .map((h) => {
       const you = h.address === o.founder.address;
-      return `<tr class="${you ? 'me' : ''}"><td>${esc(h.id)}${you ? '<span class="tag">you</span>' : ''}</td><td class="code">${esc(h.endpoint)}</td><td class="num">${h.peers}</td><td class="num">${h.encounters}</td></tr>`;
+      return `<tr class="${you ? 'me' : ''}"><td>${esc(h.id)}${you ? '<span class="tag">you</span>' : ''}</td><td class="code">${esc(h.endpoint)}</td><td class="num">${+h.peers || 0}</td><td class="num">${+h.encounters || 0}</td></tr>`;
     })
     .join('');
   $('#t-clients').innerHTML = m.clients
@@ -596,7 +657,7 @@ function renderMesh() {
     $('#sites').innerHTML = sites
       .map(
         (s) =>
-          `<li>${esc(s.url.replace(/^https?:\/\//, ''))}${s.addedBy !== 'genesis' ? `<small>block ${s.height}</small>` : ''}</li>`,
+          `<li>${esc(s.url.replace(/^https?:\/\//, ''))}${s.addedBy !== 'genesis' ? `<small>block ${esc(s.height)}</small>` : ''}</li>`,
       )
       .join('');
   }
@@ -613,10 +674,10 @@ async function renderLedger(freshHeight) {
   $('#t-blocks').innerHTML = blocks
     .map((b) => {
       const you = S.overview && b.proposer === S.overview.founder.address;
-      return `<tr data-h="${b.height}" class="${b.height === S.selectedBlock ? 'sel' : ''} ${b.height === freshHeight ? 'fresh' : ''} ${you ? 'me' : ''}">
-      <td class="num">${nf0.format(b.height)}</td><td class="code">${b.hash.slice(0, 16)}…</td>
-      <td class="code">${b.proposer === 'genesis' ? 'genesis' : short(b.proposer, 12)}${you ? '<span class="tag">you</span>' : ''}</td>
-      <td class="num">${b.txCount}</td><td class="num">${Math.max(0, Math.round((now - b.timestamp) / 1000))} s</td></tr>`;
+      return `<tr data-h="${+b.height}" class="${b.height === S.selectedBlock ? 'sel' : ''} ${b.height === freshHeight ? 'fresh' : ''} ${you ? 'me' : ''}">
+      <td class="num">${nf0.format(b.height)}</td><td class="code">${esc(String(b.hash).slice(0, 16))}…</td>
+      <td class="code">${b.proposer === 'genesis' ? 'genesis' : esc(short(b.proposer, 12))}${you ? '<span class="tag">you</span>' : ''}</td>
+      <td class="num">${+b.txCount || 0}</td><td class="num">${Math.max(0, Math.round((now - b.timestamp) / 1000))} s</td></tr>`;
     })
     .join('');
   $$('#t-blocks tr').forEach((tr) => tr.addEventListener('click', () => showBlock(+tr.dataset.h)));
@@ -642,14 +703,14 @@ async function showBlock(h) {
       <span>fee ${t.fee} · proof of ${nf0.format(t.data.proofBytes)} bytes${t.data.proofRemoved ? ', checked by the validators and not kept here' : ''}${t.data.places > 1 ? ` · could spend up to ${t.data.places} notes` : t.data.places === 1 ? ' · could spend one note' : ' · spends no note'}</span></div>`
             : `<div class="tx"><b>${esc(t.type.replace('_', ' '))}</b>
       <span class="muted">from ${esc(short(t.from, 14))}${t.to ? ' to ' + esc(short(t.to, 14)) : ''}</span>
-      <span>${t.amount ? nf.format(t.amount) + ' UMB · ' : ''}fee ${t.fee} · nonce ${t.nonce}${t.data && t.data.url ? ' · ' + esc(t.data.url) : ''}${t.data && t.data.endpoint ? ' · ' + esc(t.data.endpoint) : ''}</span></div>`,
+      <span>${t.amount ? nf.format(t.amount) + ' UMB · ' : ''}fee ${esc(t.fee)} · nonce ${esc(t.nonce)}${t.data && t.data.url ? ' · ' + esc(t.data.url) : ''}${t.data && t.data.endpoint ? ' · ' + esc(t.data.endpoint) : ''}</span></div>`,
         )
         .join('')
     : '<p class="muted">No transactions in this block.</p>';
   $('#block-detail').innerHTML = `<h3>Block ${nf0.format(b.height)}</h3>
-    <dl><dt>Hash</dt><dd>${b.hash}</dd><dt>Previous</dt><dd>${b.prevHash}</dd><dt>Proposer</dt><dd>${esc(b.proposer)}</dd>
-    <dt>State root</dt><dd>${b.stateRoot || '—'}</dd><dt>Signature</dt><dd>${b.sigBytes ? nf0.format(b.sigBytes) + ' bytes' : b.height ? 'checked by your light wallet' : 'none (genesis)'}</dd>
-    <dt>Finality</dt><dd>${b.commitSigs ? `${b.commitSigs} validator signatures (round ${b.round})` : 'genesis'}</dd>
+    <dl><dt>Hash</dt><dd>${esc(b.hash)}</dd><dt>Previous</dt><dd>${esc(b.prevHash)}</dd><dt>Proposer</dt><dd>${esc(b.proposer)}</dd>
+    <dt>State root</dt><dd>${esc(b.stateRoot || '—')}</dd><dt>Signature</dt><dd>${b.sigBytes ? nf0.format(b.sigBytes) + ' bytes' : b.height ? 'checked by your light wallet' : 'none (genesis)'}</dd>
+    <dt>Finality</dt><dd>${b.commitSigs ? `${+b.commitSigs} validator signatures (round ${+b.round})` : 'genesis'}</dd>
     <dt>Time</dt><dd>${new Date(b.timestamp).toLocaleString()}</dd></dl>${txs}`;
 }
 
@@ -698,9 +759,13 @@ function startOrbit() {
     FLARE = '245,212,140',
     LILAC = '169,155,214';
 
+  // The picture turns slowly: thirty frames a second show it as well as sixty do, for half the work.
+  let drawn = 0;
   function frame(now) {
     requestAnimationFrame(frame);
     if (S.view !== 'overview' || !W) return;
+    if (now - drawn < 30) return;
+    drawn = now;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
     const cx = W / 2,

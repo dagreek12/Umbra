@@ -23,7 +23,8 @@
  *   send-many <file>               pay 2-500 recipients in one transaction (one signature):
  *                                  a file of "address,amount" lines (or "address amount")
  *   stake <amount>                 stake UMB (100,000+ makes you a validator)
- *   unstake <amount>               start unstaking (returns after 30 blocks)
+ *   unstake <amount>               start unstaking: the coins return to the balance after 21 days
+ *                                  (453,600 blocks; two minutes on a network without that rule yet)
  *   unjail                         rejoin as a validator after a downtime jail
  *   register-webhost <address> [--vpn-port <n>]
  *                                  offer tunnels as a webhost (needs 100,000 staked). <address> is
@@ -98,6 +99,11 @@
  * Options
  *   --network <file>     network settings (default: ./network.json, then next to the wallet, then the app's)
  *   --seed <a,b,…>       extra entrances to connect to (host:port or wss://domain/secret), comma-separated
+ *   --checkpoint <height:hash>   start from this block (from a source you trust): needed by a wallet
+ *                        that has not checked the chain for longer than validators can be held to
+ *                        what they sign (two thirds of the unstaking wait), and by a new wallet on an
+ *                        older network. Nodes print one ("light wallets can start here with --checkpoint ..."). It can
+ *                        also be set as "checkpoint" in the network settings
  *   --data <dir>         wallet folder (default: the app's folder for this network)
  *   --passphrase-file <f> or UMBRA_PASSPHRASE   avoid the prompt (for scripts)
  *   --json               machine-readable output
@@ -109,6 +115,7 @@ const path = require('path');
 const C = require('../src/core/crypto');
 const { Keystore } = require('../src/core/wallet');
 const { ADDR_RE } = require('../src/core/chain');
+const { aboutHours } = require('../src/core/amount');
 const { args, passphrase, secretLine, die } = require('./lib/cli');
 
 const a = args();
@@ -118,7 +125,10 @@ const out = (human, obj) => {
   if (json) console.log(JSON.stringify(obj));
   else console.log(human);
 };
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) =>
+  new Promise((r) => {
+    setTimeout(r, ms);
+  });
 const nf = (n) => Number(n).toLocaleString('en-US', { maximumFractionDigits: 6 });
 
 function appDir() {
@@ -398,7 +408,7 @@ async function waitFor(fn, ms, what) {
       }
   }
   const engine = new LightEngine(dataDir, {
-    network: { ...net, lightPollMs: 700 },
+    network: { ...net, lightPollMs: 700, ...(typeof a.checkpoint === 'string' ? { checkpoint: a.checkpoint } : {}) },
     ephemeralNodeKey: true,
     extraSeeds,
     via: cmd === 'vpn' ? a.via : undefined,
@@ -432,8 +442,15 @@ async function waitFor(fn, ms, what) {
       30_000,
       `connecting to any node; check the seeds in ${net.file}${a.via ? ` and that ${a.via} is reachable` : ''}`,
     );
+    // a checkpoint given here is used even when the wallet is behind it by little
+    if (typeof a.checkpoint === 'string') engine.useCheckpoint(a.checkpoint);
     await waitFor(
       () => {
+        const t = engine.trustStatus();
+        if (t.needsCheckpoint)
+          throw new Error(
+            `${t.problem ? t.problem + '. ' : ''}this wallet last checked the chain at block ${t.height}, longer ago than validators can be held to what they sign (${require('../src/light/client').span(t.windowMs)}). Get a recent checkpoint from someone you trust who runs a node (it prints "light wallets can start here with --checkpoint <height:hash>") and run again with --checkpoint <height:hash>`,
+          );
         const best = Math.max(0, ...[...engine.p2p.peers.values()].map((p) => p.height || 0));
         return best > 0 && engine.lc.height >= best && engine.accountHeight === engine.lc.height;
       },
@@ -457,6 +474,11 @@ async function waitFor(fn, ms, what) {
           `Wallet     ${f.address}${roles.length ? '  (' + roles.join(', ') + ')' : ''}`,
           `Balance    ${nf(f.balance)} UMB`,
           `Staked     ${nf(f.staked)} UMB${f.unbonding ? `   unbonding ${nf(f.unbonding)} UMB` : ''}`,
+          ...(f.unbondingNext
+            ? [
+                `           ${nf(f.unbondingNext.amount)} UMB returns at block ${f.unbondingNext.release}${f.unbondingNext.hours >= 1 ? `, in ${aboutHours(f.unbondingNext.hours)}` : `, in ${f.unbondingNext.blocks} blocks`}`,
+              ]
+            : []),
           `Network    ${x.chainId}, block ${x.height}, ${x.network.peers.length} peer(s), verified by light client`,
         ].join('\n'),
         {
@@ -464,6 +486,7 @@ async function waitFor(fn, ms, what) {
           balance: f.balance,
           staked: f.staked,
           unbonding: f.unbonding,
+          unbondingNext: f.unbondingNext,
           roles,
           chainId: x.chainId,
           height: x.height,
@@ -662,7 +685,7 @@ async function waitFor(fn, ms, what) {
           () =>
             cmd === 'stake'
               ? `Staked ${nf(amt)} UMB. Total staked ${nf(o().founder.staked)} UMB.`
-              : `Unstaking ${nf(amt)} UMB; it returns to your balance after 30 blocks.`,
+              : `Unstaking ${nf(amt)} UMB; it returns to your balance after ${o().params.unbonding} blocks${o().params.unbondingHours >= 1 ? ` (${aboutHours(o().params.unbondingHours)})` : ''}.`,
         );
         break;
       }

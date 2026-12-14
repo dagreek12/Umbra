@@ -18,9 +18,10 @@
  *                                                         blocks, never on the relay;
  *                                                         32 = batch outputs, binary: data is exactly
  *                                                         {outputs: [[address, amount], ...]};
- *                                                         64 = a private payment's data, binary)
+ *                                                         64 = a private payment's data, binary;
+ *                                                         128 = a claim's receipts, binary)
  *   20B from             [20B to]               f64 amount   f64 fee   f64 nonce   f64 timestamp
- *   [u16 len + pubKey]   [u32 len + data JSON | u16 n + n x (20B address + f64 amount) | private data]
+ *   [u16 len + pubKey]   [u32 len + data JSON | u16 n + n x (20B address + f64 amount) | private data | receipts]
  *   [u16 len + signature]
  * chainId is not sent: a link only ever carries one chain.
  *
@@ -33,6 +34,17 @@
  *   [f64 out]     u8 n + n x (u16 len + encrypted note)     u32 len + proof  |  32B ph
  * The codec doesn't judge the payment (how many of each, what sizes: the chain does that); it
  * takes any data of this shape that it can give back exactly, and anything else goes as JSON.
+ *
+ * A webhost's claim (service_claim) is nearly all receipts, and a receipt nearly all key and
+ * signature, which JSON carries as hex: 10.6 KB for 5.3 KB of bytes. The binary form:
+ *   u8 n, then n x ( 20B customer   u8 marks (1 = the customer's key is there)
+ *                    [u16 len + key]   16B receipt number   f64 period   f64 bytes
+ *                    u16 len + signature )
+ * (the chain and the webhost are the transaction's own, and not repeated). It is written
+ * only once the network has the "pay-leaves" rule (compactClaims): releases before 1.0.0
+ * cannot read it, and with that rule on none of them is following the chain any more. It is
+ * read whenever it comes. What a claim takes of a block's room is counted by the JSON form
+ * either way (roomBytes), so nodes that write the two forms agree on every block.
  */
 const { snapshot, unchanged } = require('./snap');
 
@@ -127,6 +139,54 @@ function privateData(tx) {
   }
   return { d, hasOut, enc, proof, size };
 }
+let CLAIMS = false;
+/** Write claims in their binary form from now on (the chain says when: "pay-leaves" is on). */
+function compactClaims(on) {
+  CLAIMS = !!on;
+}
+const RECEIPT_KEYS = new Set(['chainId', 'host', 'client', 'clientPub', 'sid', 'epoch', 'bytes', 'sig']);
+const SID = /^[0-9a-f]{32}$/;
+/** The bytes of lower-case hex text of 1 to 65,535 bytes, or null. */
+const lowHex = (s) => {
+  if (typeof s !== 'string' || !s.length || s.length % 2 || s.length > 131070) return null;
+  const b = Buffer.from(s, 'hex');
+  return b.length * 2 === s.length && s.toLowerCase() === s ? b : null;
+};
+const count = (x) => Number.isSafeInteger(x) && x >= 0 && !Object.is(x, -0);
+/** A claim's data in exactly the shape that has a binary form, as the pieces to write, or null. */
+function claimReceipts(tx) {
+  const d = tx.data;
+  if (tx.type !== 'service_claim' || !d || typeof d !== 'object' || Array.isArray(d)) return null;
+  const keys = Object.keys(d);
+  if (keys.length !== 1 || keys[0] !== 'receipts' || !Array.isArray(d.receipts)) return null;
+  if (!d.receipts.length || d.receipts.length > 255) return null;
+  const list = [];
+  let size = 1;
+  for (const r of d.receipts) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
+    for (const k of Object.keys(r)) if (!RECEIPT_KEYS.has(k) || r[k] === undefined) return null;
+    if (r.chainId !== tx.chainId || r.host !== tx.from || typeof r.client !== 'string' || !ADDR.test(r.client))
+      return null;
+    if (typeof r.sid !== 'string' || !SID.test(r.sid) || !count(r.epoch) || !count(r.bytes)) return null;
+    const sig = lowHex(r.sig);
+    const pub = r.clientPub === undefined ? null : lowHex(r.clientPub);
+    if (!sig || (r.clientPub !== undefined && !pub)) return null;
+    list.push({ r, pub, sig });
+    size += 20 + 1 + (pub ? 2 + pub.length : 0) + 16 + 8 + 8 + 2 + sig.length;
+  }
+  return { list, size };
+}
+/**
+ * What a transaction takes of a block's room, given its encoding b: the length of b, except
+ * for a claim written in the binary form, which counts as the form with its receipts in
+ * JSON does (so that every node, whichever form it holds, counts the same).
+ */
+function roomBytes(tx, b) {
+  if (!(b[2] & 128)) return b.length;
+  const c = claimReceipts(tx);
+  return b.length - c.size + 4 + Buffer.byteLength(JSON.stringify(tx.data), 'utf8');
+}
+
 /** A batch payment's data in exactly the shape that has a binary form (28 bytes per recipient instead of ~60 as JSON). */
 function batchOutputs(tx) {
   const d = tx.data;
@@ -246,7 +306,8 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}, out = null) {
   }
   const outs = batchOutputs(tx);
   const priv = outs ? null : privateData(tx);
-  const data = tx.data === undefined || outs || priv ? null : Buffer.from(JSON.stringify(tx.data), 'utf8');
+  const claim = CLAIMS && !outs && !priv ? claimReceipts(tx) : null;
+  const data = tx.data === undefined || outs || priv || claim ? null : Buffer.from(JSON.stringify(tx.data), 'utf8');
   if (data && JSON.stringify(JSON.parse(data.toString('utf8'))) !== data.toString('utf8')) return null;
   const hasAmount = tx.amount !== undefined;
   const flags =
@@ -256,7 +317,8 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}, out = null) {
     (hasAmount ? 8 : 0) |
     (sig ? 0 : 16) |
     (outs ? 32 : 0) |
-    (priv ? 64 : 0);
+    (priv ? 64 : 0) |
+    (claim ? 128 : 0);
   const size =
     3 +
     20 +
@@ -266,6 +328,7 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}, out = null) {
     (data ? 4 + data.length : 0) +
     (outs ? 2 + 28 * outs.length : 0) +
     (priv ? priv.size : 0) +
+    (claim ? claim.size : 0) +
     (sig ? 2 + sig.length : 0);
   const b = Buffer.allocUnsafe(size);
   let o = 0;
@@ -346,6 +409,29 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}, out = null) {
       o += 32;
     }
   }
+  if (claim) {
+    b[o++] = claim.list.length;
+    for (const { r, pub, sig: rs } of claim.list) {
+      b.write(r.client.slice(4), o, 'hex');
+      o += 20;
+      b[o++] = pub ? 1 : 0;
+      if (pub) {
+        b.writeUInt16BE(pub.length, o);
+        o += 2;
+        pub.copy(b, o);
+        o += pub.length;
+      }
+      b.write(r.sid, o, 'hex');
+      o += 16;
+      b.writeDoubleBE(r.epoch, o);
+      b.writeDoubleBE(r.bytes, o + 8);
+      o += 16;
+      b.writeUInt16BE(rs.length, o);
+      o += 2;
+      rs.copy(b, o);
+      o += rs.length;
+    }
+  }
   if (sig) {
     b.writeUInt16BE(sig.length, o);
     o += 2;
@@ -377,11 +463,12 @@ function decodeTx(b, chainId, { allowNoSig = false, remember: keep = false } = {
   const v = b[o++];
   const code = b[o++];
   const flags = b[o++];
-  // (at most one kind of data: JSON, batch outputs or a private payment's)
-  const kinds = (flags & 4 ? 1 : 0) + (flags & 32 ? 1 : 0) + (flags & 64 ? 1 : 0);
-  if (v !== 2 || code >= TYPES.length || flags > 127 || (flags & 16 && !allowNoSig) || kinds > 1)
+  // (at most one kind of data: JSON, batch outputs, a private payment's or a claim's receipts)
+  const kinds = (flags & 4 ? 1 : 0) + (flags & 32 ? 1 : 0) + (flags & 64 ? 1 : 0) + (flags & 128 ? 1 : 0);
+  if (v !== 2 || code >= TYPES.length || flags > 255 || (flags & 16 && !allowNoSig) || kinds > 1)
     throw new Error('bad transaction encoding');
   if (flags & 64 && TYPES[code] !== 'shielded') throw new Error('bad transaction encoding');
+  if (flags & 128 && TYPES[code] !== 'service_claim') throw new Error('bad transaction encoding');
   need(20);
   const from = 'umb1' + b.toString('hex', o, o + 20);
   o += 20;
@@ -494,6 +581,48 @@ function decodeTx(b, chainId, { allowNoSig = false, remember: keep = false } = {
     }
     data.rings = rings;
   }
+  if (flags & 128) {
+    need(1);
+    const n = b[o++];
+    // (the encoder writes neither no receipts nor a count that is not a whole number: such bytes are nobody's encoding)
+    if (!n) throw new Error('bad transaction encoding');
+    const receipts = new Array(n);
+    for (let i = 0; i < n; i++) {
+      need(21);
+      const client = 'umb1' + b.toString('hex', o, o + 20);
+      const marks = b[o + 20];
+      o += 21;
+      if (marks > 1) throw new Error('bad transaction encoding');
+      let clientPub;
+      if (marks & 1) {
+        need(2);
+        const len = b.readUInt16BE(o);
+        o += 2;
+        if (!len) throw new Error('bad transaction encoding');
+        need(len);
+        clientPub = b.toString('hex', o, o + len);
+        o += len;
+      }
+      need(34);
+      const sid = b.toString('hex', o, o + 16);
+      const epoch = b.readDoubleBE(o + 16);
+      const bytes = b.readDoubleBE(o + 24);
+      const len = b.readUInt16BE(o + 32);
+      o += 34;
+      if (!count(epoch) || !count(bytes) || !len) throw new Error('bad transaction encoding');
+      need(len);
+      /** @type {Record<string, any>} */
+      const r = { chainId, host: from, client };
+      if (clientPub !== undefined) r.clientPub = clientPub;
+      r.sid = sid;
+      r.epoch = epoch;
+      r.bytes = bytes;
+      r.sig = b.toString('hex', o, o + len);
+      o += len;
+      receipts[i] = r;
+    }
+    data = { receipts };
+  }
   let sig;
   let sigAt = b.length;
   if (!(flags & 16)) {
@@ -525,7 +654,9 @@ function decodeTx(b, chainId, { allowNoSig = false, remember: keep = false } = {
     Number.isFinite(timestamp) &&
     (flags & 8 ? Number.isFinite(amount) : amount === 0 && !Object.is(amount, -0) && tx.type !== 'transfer') &&
     (!(flags & 32) ||
-      (tx.type === 'multi_transfer' && data.outputs.every((x) => Number.isFinite(x[1]) && !Object.is(x[1], -0))))
+      (tx.type === 'multi_transfer' && data.outputs.every((x) => Number.isFinite(x[1]) && !Object.is(x[1], -0)))) &&
+    // (a claim's binary form is this node's encoding of it only while it writes that form itself)
+    (!(flags & 128) || CLAIMS)
   )
     remember(tx, keep === 'view' ? b : Buffer.from(b), b.length - sigAt, proofLen);
   return tx;
@@ -563,4 +694,14 @@ function decodeBatch(b, max = 20_000) {
   return out;
 }
 
-module.exports = { encodeTx, decodeTx, encodeBatch, decodeBatch, forgetEncoded, sigBytesOf, proofBytesOf };
+module.exports = {
+  encodeTx,
+  decodeTx,
+  encodeBatch,
+  decodeBatch,
+  forgetEncoded,
+  sigBytesOf,
+  proofBytesOf,
+  compactClaims,
+  roomBytes,
+};

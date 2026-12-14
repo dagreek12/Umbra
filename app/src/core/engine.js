@@ -21,6 +21,7 @@ const {
   RESERVE_ADDRESS,
   ADDR_RE,
   signTx,
+  signTxWithFee,
   headerOf,
   epochOf,
   verifyReceipt,
@@ -35,12 +36,13 @@ const {
   txSigJob,
   TX_VERSION,
   verifySig,
+  valHashOf,
 } = require('./chain');
 const { createVerifier } = require('./verify-pool');
 const { TxRelay } = require('../network/txrelay');
 const { Reporter, checkReport, TrafficBook, REPORT_EVERY_MS } = require('../network/traffic');
 const { hostOf } = require('../p2p/dns-cache');
-const { Keystore, newKeypair, serializePlain, deserializePlain } = require('./wallet');
+const { Keystore, newKeypair, serializePlain, deserializePlain, loadNodeKey, writeDurably } = require('./wallet');
 const { BlockStore } = require('../storage/blockstore');
 const { decodeBlock } = require('../storage/blockcodec');
 const { Mesh } = require('../network/mesh');
@@ -60,8 +62,10 @@ const { TXPOS, BLOCK_TX_VIEW, sigBytes, sigAlgOf } = require('./explorer');
 const SNAPSHOT_EVERY = 200;
 // a devnet made by an older version is replaced (4: private payments on from block 0; 5: their
 // rules changed: payments of three sizes, and the records light wallets read; 6: a private
-// payment's ID covers its proof by hash, and proposers take turns by stake)
-const DEVNET_VERSION = 6;
+// payment's ID covers its proof by hash, and proposers take turns by stake; 7: unstaked coins
+// wait (now 21 days), and an account's public key is a leaf of its own; 8: the webhost pay ledger
+// in leaves of its own, and a state tree of a million buckets, as a new network has)
+const DEVNET_VERSION = 8;
 // --cover levels: decoy visits (core/cover-traffic), contacts per mesh tick, chaff gap on disguised links
 const COVER_LEVELS = {
   off: { boost: 1, chaffMs: 400 },
@@ -72,13 +76,36 @@ const COVER_LEVELS = {
 };
 // catch-up blocks travel as parts of at most this size (frames are capped at 32 MB)
 const SYNC_PART = 8 * 1024 * 1024;
+/** What a service receipt is good for: one customer in one pay period (the webhost is the node itself). */
+const pairOf = (r) => r.epoch + ':' + r.client;
+// requests whose answers cost this node work or bandwidth (see _direct)
+const HEAVY = new Set([
+  'getblocks',
+  'getheaders',
+  'gettip',
+  'getproof',
+  'getsites',
+  'getblock',
+  'getlightcp',
+  'getnotes',
+  'getnoteenc',
+]);
+const SNAP_PART = 3 * 1024 * 1024; // of a snapshot's files, sent to a node starting from a checkpoint
+// A node of a release before 1.0.0 asks for the state as one JSON text, holds all of it and
+// reads it in one piece: such a text is sent only up to this length, in parts of 4 MB as
+// those releases sent theirs. And only on a network whose rules they know: none whose bit
+// is 8 or higher in force (the rules that came with 1.0.0 and later), and the state tree
+// of 65,536 buckets that they build.
+const OLDER_TEXT_MAX = 256 * 1024 * 1024;
+const OLDER_TEXT_PART = 4 * 1024 * 1024;
+const OLDER_RULE_BITS = 8;
 const SYNC_REPLY_BYTES = 32 * 1024 * 1024; // per getblocks reply (at least one block)
 const SYNC_MAX_PARTS = 64;
 const MAX_REPLY_JSON = 24 * 1024 * 1024; // JSON replies older peers and light wallets can take
 const HEX64 = /^[0-9a-f]{64}$/;
 const headerView = (b) => {
   if (!b || typeof b !== 'object') return b;
-  const { txs, txIds, ...h } = b;
+  const { txs: _txs, txIds: _txIds, ...h } = b;
   return h;
 }; // what light wallets get
 const CHAIN_IDS = { founder: 'umbra-devnet-1', customer: 'umbra-preview-1' };
@@ -107,7 +134,7 @@ const DEFAULT_SITES = [
   'https://www.apache.org',
 ];
 
-const { fmt, toMicro, batchPayment } = require('./amount');
+const { fmt, toMicro, batchPayment, hoursOf, waitingView } = require('./amount');
 const { addWalletTools } = require('./wallet-tools');
 const { addShieldedWallet } = require('./shielded-wallet');
 const { addShieldedNode } = require('./shielded-node');
@@ -139,8 +166,21 @@ class UmbraEngine extends EventEmitter {
     this.devnetFile = path.join(dataDir, 'devnet-validators.json');
     this.nodeKeyFile = path.join(dataDir, 'node-key.json');
     this.faucetFile = path.join(dataDir, 'faucet-log.json');
-    this.receiptsFile = path.join(dataDir, 'service-receipts.json');
-    this.receipts = new Map(); // sid -> receipt waiting to be claimed (webhosts)
+    // Customer receipts waiting to be claimed (webhosts). On disk as a journal: each receipt is
+    // added as one line when it arrives, and the file is written out again only once more
+    // lines than receipts have gone stale. (It used to be one JSON file written whole for
+    // every receipt: 11 KB a receipt, so megabytes per tunnel on a busy webhost.)
+    this.receiptsFile = path.join(dataDir, 'service-receipts.log');
+    this.receiptsOldFile = path.join(dataDir, 'service-receipts.json'); // as 0.6.2 and older kept them
+    // a block this node must find at its height when it catches up ("height:hash", from
+    // a source its operator trusts): network.trust, or --trust for scripts/node.js
+    this._trustCp = null;
+    if ((opts.network || {}).trust) this._trustCp = require('../light/client').parseCheckpoint(opts.network.trust);
+    this.receipts = new Map(); // sid -> receipt
+    this.receiptFor = new Map(); // "<period>:<customer>" -> the sid of the receipt held for it (one each)
+    this.receiptsWait = new Map(); // sid -> the height before which a receipt is not tried again
+    this.receiptsChecked = new WeakSet(); // receipts whose signature has been checked in this run
+    this.receiptsStale = 0; // lines in the journal for receipts no longer held
     this.earnings = { lastPayout: null, total: 0 };
     this.wallet = null;
     this.faucet = null;
@@ -245,7 +285,10 @@ class UmbraEngine extends EventEmitter {
       founderPubKey: C.toHex(founder.publicKey),
       bootstrap,
       sites: DEFAULT_SITES,
-      params: { features: Object.keys(U.FEATURES) }, // a new test network starts with every feature on
+      // a new test network starts with every feature on, and with the rules of a real one,
+      // its state tree of a million buckets included (make-genesis.js writes the same)
+      // (devnetParams: for tests that cannot wait, such as 21 days for unstaked coins)
+      params: { features: Object.keys(U.FEATURES), stateTreeBits: 20, ...(this.opts.devnetParams || {}) },
     });
     const record = {
       note: 'DEVNET ONLY - unencrypted local validator keys',
@@ -255,7 +298,7 @@ class UmbraEngine extends EventEmitter {
     };
     if (faucet) record.faucet = serializePlain(faucet);
     fs.rmSync(this.dbDir, { recursive: true, force: true });
-    fs.writeFileSync(this.devnetFile, JSON.stringify(record, null, 2), { mode: 0o600 });
+    writeDurably(this.devnetFile, JSON.stringify(record, null, 2));
     this.needsPreviewFaucet = !!faucet;
   }
 
@@ -287,7 +330,8 @@ class UmbraEngine extends EventEmitter {
       archive: !!(n.archive || this.opts.archive),
       syncWrites: this.mode === 'devnet',
     });
-    const snap = store.count() ? store.latestSnapshot(store.count() - 1) : null;
+    // (the keys stay in the key log: only where each lies is read)
+    const snap = store.count() ? store.latestSnapshot(store.count() - 1, { keyBytes: 'places' }) : null;
     try {
       const chain = new Chain(genesis, { store, snapshot: snap });
       chain.replayStored();
@@ -301,6 +345,7 @@ class UmbraEngine extends EventEmitter {
         throw e;
       }
       this._log('chain', `Snapshot unusable (${e.message}); re-verifying from genesis`);
+      store.forgetKeys(); // (the key log was read for that snapshot: the next one writes it out again)
       const chain = new Chain(genesis, { store });
       chain.replayStored();
       return chain;
@@ -328,9 +373,13 @@ class UmbraEngine extends EventEmitter {
             ? 'Devnet reset: this version adds private payments, which a test network has from its first block, so a fresh devnet was created around your wallet'
             : was === 4
               ? 'Devnet reset: the rules for private payments changed in this version (a payment can spend up to eight notes, and light wallets can use them), so a fresh devnet was created around your wallet'
-              : was === 5
-                ? 'Devnet reset: in this version validators take turns proposing blocks by stake, and old proofs of private payments can be removed from storage. A test network has both from its first block, so a fresh devnet was created around your wallet'
-                : 'Devnet reset: this version uses a new block format, so a fresh devnet was created around your wallet',
+              : was === 7
+                ? 'Devnet reset: in this version the webhost pay ledger is kept in leaves of its own (a customer counts once for a webhost in a pay period), and a new network has a state tree of a million buckets. A test network has both from its first block, so a fresh devnet was created around your wallet'
+                : was === 6
+                  ? "Devnet reset: in this version unstaked coins wait 21 days (and the penalty for signing two blocks reaches them), the state tree keeps an account's public key in a leaf of its own, the webhost pay ledger is kept in leaves of its own, and a large payment pays the minimum fee once for every 8 KB it takes up. A test network has all of these from its first block, so a fresh devnet was created around your wallet"
+                  : was === 5
+                    ? 'Devnet reset: in this version validators take turns proposing blocks by stake, and old proofs of private payments can be removed from storage. A test network has both from its first block, so a fresh devnet was created around your wallet'
+                    : 'Devnet reset: this version uses a new block format, so a fresh devnet was created around your wallet',
         );
       }
       this.devnetRecord = dv;
@@ -346,6 +395,13 @@ class UmbraEngine extends EventEmitter {
       }
     } else {
       this.chain = this._openChain(this.genesis);
+      // a chain this node already holds past the block it was told to expect: it must be that block
+      const cp = this._trustCp;
+      const hd = cp && cp.height <= this.chain.height ? this.chain.getHeader(cp.height) : null;
+      if (hd && hd.hash !== cp.hash)
+        throw new Error(
+          `the chain stored in ${this.dir} has another block at #${cp.height} than the one this node was told to expect (${cp.hash.slice(0, 16)}…): it is not the network's chain. Move that folder away and start again.`,
+        );
     }
     this._log(
       'chain',
@@ -374,14 +430,7 @@ class UmbraEngine extends EventEmitter {
     const noSignal = n.noSignal ?? this.opts.noSignal;
     const signal = n.signal ?? this.opts.signal; // experimental upgrades this validator does vote for
     if (noSignal || signal) this.chain.setSignal(noSignal || 'none', signal || ''); // see core/upgrades.js
-    const sitesCache = { h: -1, list: [] };
-    const getSites = () => {
-      if (sitesCache.h !== this.chain.height) {
-        sitesCache.list = [...this.chain.state.sites.keys()];
-        sitesCache.h = this.chain.height;
-      }
-      return sitesCache.list;
-    };
+    const getSites = () => this._siteList();
     this.cover = new CoverTraffic(getSites);
     this.cover.on('event', (e) => this._log(e.kind, e.text));
 
@@ -415,11 +464,26 @@ class UmbraEngine extends EventEmitter {
     return this.status();
   }
 
+  /**
+   * A list made from one of the state's maps, made again only when that map has changed
+   * (the committed state keeps its map objects from block to block, and each counts its writes).
+   */
+  _derived(name, map, make) {
+    const all = this._derivedLists || (this._derivedLists = {});
+    const c = all[name];
+    if (c && c.map === map && c.version === map.version) return c.list;
+    const list = make();
+    all[name] = { map, version: map.version, list };
+    return list;
+  }
+  /** The registered decoy sites. */
+  _siteList() {
+    const sites = this.chain.state.sites;
+    return this._derived('sites', sites, () => [...sites.keys()]);
+  }
+
   _nodeKey() {
-    if (fs.existsSync(this.nodeKeyFile)) return deserializePlain(JSON.parse(fs.readFileSync(this.nodeKeyFile, 'utf8')));
-    const k = newKeypair();
-    fs.writeFileSync(this.nodeKeyFile, JSON.stringify(serializePlain(k), null, 2), { mode: 0o600 });
-    return k;
+    return loadNodeKey(this.nodeKeyFile, (t) => this._log('error', t));
   }
 
   _setupNetwork() {
@@ -517,16 +581,8 @@ class UmbraEngine extends EventEmitter {
           .map(hostOf)
           .filter(Boolean),
     });
-    try {
-      for (const r of JSON.parse(fs.readFileSync(this.receiptsFile, 'utf8'))) this.receipts.set(r.sid, r); // as on disk: not dirty
-    } catch (_) {
-      /* none yet */
-    }
-    this.mesh.on('receipt', (r) => {
-      this.receipts.set(r.sid, r);
-      this._receiptsDirty = true;
-      this._saveReceipts();
-    });
+    this._loadReceipts();
+    this.mesh.on('receipt', (r) => this._onReceipt(r));
 
     this.p2p.on('peer', (p) => {
       this._log('net', `Connected to peer ${p.id.slice(0, 14)}... at ${p.remoteHost} (post-quantum handshake ok)`);
@@ -727,18 +783,99 @@ class UmbraEngine extends EventEmitter {
     return block;
   }
 
-  /** Write the receipts file, only when receipts were added or removed since the last write. */
-  _saveReceipts() {
-    if (!this._receiptsDirty) return;
-    this._receiptsDirty = false;
+  /** Read the receipts journal (and the file an older version kept, once). */
+  _loadReceipts() {
+    let lines = 0;
     try {
-      fs.writeFileSync(this.receiptsFile, JSON.stringify([...this.receipts.values()]));
+      for (const line of fs.readFileSync(this.receiptsFile, 'utf8').split('\n')) {
+        if (!line) continue;
+        lines++;
+        try {
+          const r = JSON.parse(line);
+          if (r && typeof r.sid === 'string') this.receipts.set(r.sid, r);
+        } catch (_) {
+          /* a line cut short by a crash */
+        }
+      }
     } catch (_) {
-      /* best effort */
+      /* none yet */
+    }
+    let old = false;
+    try {
+      for (const r of JSON.parse(fs.readFileSync(this.receiptsOldFile, 'utf8')))
+        if (r && typeof r.sid === 'string' && !this.receipts.has(r.sid)) this.receipts.set(r.sid, r);
+      old = true;
+    } catch (_) {
+      /* no file from an older version */
+    }
+    // one per customer and period (an older version kept, and claimed, every one)
+    for (const [sid, r] of [...this.receipts]) {
+      if (this.receiptFor.has(pairOf(r))) this.receipts.delete(sid);
+      else this.receiptFor.set(pairOf(r), sid);
+    }
+    this.receiptsStale = lines - this.receipts.size;
+    if (old) {
+      this._rewriteReceipts();
+      fs.rmSync(this.receiptsOldFile, { force: true });
+    }
+  }
+  /**
+   * A customer's receipt for a tunnel this webhost served (the mesh has checked its
+   * signature: net-mesh.js, 'tun-receipt'). One receipt per customer and period is all a
+   * webhost can be paid for, and a customer signs one for every tunnel (every 45 seconds
+   * while it is connected): the others are not kept, not written to disk and not claimed.
+   * Returns whether this one was kept.
+   */
+  _onReceipt(r) {
+    if (this.receipts.has(r.sid) || this.receiptFor.has(pairOf(r)) || this._counted(this.chain.state, r)) return false;
+    this.receiptsChecked.add(r);
+    this.receipts.set(r.sid, r);
+    this.receiptFor.set(pairOf(r), r.sid);
+    try {
+      fs.appendFileSync(this.receiptsFile, JSON.stringify(r) + '\n');
+    } catch (_) {
+      /* best effort: the receipt is still held in memory */
+    }
+    return true;
+  }
+  /** A held receipt is gone (counted, closed, or no good): its line in the journal is stale. */
+  _dropReceipt(sid) {
+    const r = this.receipts.get(sid);
+    if (!r) return;
+    this.receipts.delete(sid);
+    this.receiptsWait.delete(sid);
+    if (this.receiptFor.get(pairOf(r)) === sid) this.receiptFor.delete(pairOf(r));
+    this.receiptsStale++;
+  }
+  /** Whether the chain already counts this receipt's customer for this webhost in the receipt's period. */
+  _counted(st, r) {
+    const me = this.wallet ? this.wallet.address : null;
+    if (U.isOn(st.upgrades, 'pay-leaves', st.height)) return st.payHosts(r.epoch, r.client).includes(me);
+    const L = st.service[r.epoch];
+    return !!L && (!!L.sids[r.sid] || (L.clients[r.client] || []).includes(me));
+  }
+  /** Write the journal out again with only the receipts still held, when most of it is stale. */
+  _tidyReceipts() {
+    if (this.receiptsStale > 64 && this.receiptsStale > this.receipts.size) this._rewriteReceipts();
+  }
+  _rewriteReceipts() {
+    try {
+      const tmp = this.receiptsFile + '.tmp';
+      fs.writeFileSync(tmp, [...this.receipts.values()].map((r) => JSON.stringify(r) + '\n').join(''));
+      fs.renameSync(tmp, this.receiptsFile);
+      this.receiptsStale = 0;
+    } catch (_) {
+      /* best effort: the next tidy tries again */
     }
   }
 
-  /** Webhosts: submit collected customer receipts so this webhost is paid from the pool. */
+  /**
+   * Webhosts: submit collected customer receipts so this webhost is paid from the pool.
+   * A receipt is held until the chain counts its customer (or its period closes): a claim
+   * that never makes it into a block loses nothing, where receipts used to be let go the
+   * moment a claim was sent. A claim that is refused is tried again in halves, so the one
+   * receipt that is wrong is found and the others are claimed.
+   */
   _maybeClaim() {
     if (!this.receipts.size || !this.chain.state.webhosts.has(this.wallet.address)) return;
     const P = this.chain.params;
@@ -747,34 +884,50 @@ class UmbraEngine extends EventEmitter {
     const inGrace = h % P.serviceEpoch < P.serviceGrace;
     const minBal = Math.round(P.receiptMinBalanceUmb * DECIMALS);
     const st = this.chain.state;
+    const leaves = U.isOn(st.upgrades, 'pay-leaves', h); // the rules of the block a claim would be in
     const usable = [];
     for (const [sid, r] of this.receipts) {
       const open = r.epoch === cur || (r.epoch === cur - 1 && inGrace);
-      const L = st.service[r.epoch];
-      if (!open || (L && L.sids[sid]) || !verifyReceipt(r, this.chainId)) {
-        this.receipts.delete(sid);
-        this._receiptsDirty = true;
+      // (a signature is checked once: when the receipt arrives, or here for one read from disk)
+      const good =
+        open &&
+        !this._counted(st, r) &&
+        !(leaves && st.payHosts(r.epoch, r.client).length >= PARAMS.MAX_HOSTS_PER_CUSTOMER) &&
+        (this.receiptsChecked.has(r) || verifyReceipt(r, this.chainId));
+      if (!good) {
+        this._dropReceipt(sid);
         continue;
       }
+      this.receiptsChecked.add(r);
       if (st.bal(r.client) + st.stake(r.client) < minBal) continue; // may become eligible later in the epoch
+      if ((this.receiptsWait.get(sid) || 0) > h) continue;
       usable.push(r);
     }
     const pendingClaim = !!(this._claimId && this.chain.mempool.has(this._claimId)); // our last claim still waiting
+    const most = Math.min(P.maxReceiptsPerClaim, this._claimMost || P.maxReceiptsPerClaim);
     const closing = P.serviceEpoch - (h % P.serviceEpoch) <= 10 || (inGrace && usable.some((r) => r.epoch === cur - 1));
-    if (pendingClaim || !usable.length || !(usable.length >= P.maxReceiptsPerClaim || closing || h % 25 === 0)) {
-      this._saveReceipts();
-      return;
-    }
-    const batch = usable.slice(0, P.maxReceiptsPerClaim);
+    if (pendingClaim || !usable.length || !(usable.length >= most || closing || h % 25 === 0))
+      return void this._tidyReceipts();
+    const batch = usable.slice(0, most);
+    // (with "pay-leaves" a receipt goes without the customer's key when the chain has it: 4 KB of its 10)
+    const receipts = batch.map((r) => {
+      if (!leaves || !st.pubkeys.has(r.client)) return r;
+      const { clientPub, ...rest } = r;
+      void clientPub;
+      return rest;
+    });
     try {
-      this._claimId = this._submit({ type: 'service_claim', data: { receipts: batch } }).id;
-      for (const r of batch) this.receipts.delete(r.sid);
-      this._receiptsDirty = true;
+      this._claimId = this._submit({ type: 'service_claim', data: { receipts } }).id;
+      this._claimMost = Math.min(P.maxReceiptsPerClaim, most * 2);
       this._log('tx', `Claimed ${batch.length} tunnel receipt(s) for the webhost pool`);
     } catch (e) {
-      this._log('error', `Service claim failed: ${e.message}`);
+      if (batch.length > 1) this._claimMost = Math.ceil(batch.length / 2);
+      else if (/holds less than/.test(e.message))
+        this.receiptsWait.set(batch[0].sid, h + 10); // (coins on their way out)
+      else this._dropReceipt(batch[0].sid);
+      this._log(batch.length > 1 ? 'info' : 'error', `Service claim failed: ${e.message}`);
     }
-    this._saveReceipts();
+    this._tidyReceipts();
   }
 
   _onCommitted(block, via, res) {
@@ -785,10 +938,20 @@ class UmbraEngine extends EventEmitter {
     if (mc.lastTs) mc.lastInterval = block.timestamp - mc.lastTs;
     mc.lastTs = block.timestamp;
     if (block.height % (this.opts.snapshotEvery || SNAPSHOT_EVERY) === 0) {
-      try {
-        this.chain.store.saveSnapshot(this.chain.snapshot());
-      } catch (e) {
-        this._log('error', `Snapshot failed: ${e.message}`);
+      // Copying the state out stops the node for as long as it takes (about half a
+      // millisecond per 1,000 accounts). With a very large state snapshots are taken less
+      // often, so that they stay under a hundredth of the node's time; the one at a segment
+      // boundary is always taken, because new nodes start from those.
+      const t0 = Date.now();
+      const last = this._snapCost;
+      const boundary = block.height % (this.chain.store.segmentSize || 1000) === 0;
+      if (!last || boundary || t0 - last.at >= 100 * last.ms) {
+        try {
+          if (this.chain.store.saveSnapshot(this.chain.snapshot({ rawKeys: true })) !== false)
+            this._snapCost = { at: t0, ms: Date.now() - t0 };
+        } catch (e) {
+          this._log('error', `Snapshot failed: ${e.message}`);
+        }
       }
     }
     this.mesh.syncWebhosts();
@@ -1190,7 +1353,7 @@ class UmbraEngine extends EventEmitter {
         if (!t || !this._usable(t)) return null;
         txs.push(t);
       }
-      const { txIds, ...rest } = cblock;
+      const { txIds: _txIds, ...rest } = cblock;
       return { ...rest, txs };
     };
     const full = build();
@@ -1198,11 +1361,14 @@ class UmbraEngine extends EventEmitter {
     if (!this.waitingTx) this.waitingTx = new Map();
     const key = cblock.hash + ':' + (from ? from.id : '');
     if (this.waitingTx.has(key) || this.waitingTx.size >= 32) return; // bounded: each holds its ID list
-    const missing = ids.filter((id) => {
-      const t = this._findTx(id);
-      return !t || !this._usable(t);
-    });
-    this.waitingTx.set(key, { build, done, until: Date.now() + 8000 });
+    const lacking = (list) =>
+      list.filter((id) => {
+        const t = this._findTx(id);
+        return !t || !this._usable(t);
+      });
+    const missing = lacking(ids);
+    // (missing: what is still looked for as batches arrive; the block is put together once they are all here)
+    this.waitingTx.set(key, { build, done, ids, missing, lacking, until: Date.now() + 8000 });
     if (!(this.relay && this.relay.request(missing, from)))
       for (let i = 0; i < missing.length; i += 1000) if (from) from.send('gettxs', { ids: missing.slice(i, i + 1000) });
     setTimeout(() => this.waitingTx.delete(key), 8000).unref?.();
@@ -1220,11 +1386,15 @@ class UmbraEngine extends EventEmitter {
   _fillWaiting() {
     if (!this.waitingTx) return;
     for (const [key, w] of this.waitingTx) {
+      // Only what was missing is looked for (a batch brings a few hundred of a block's 25,000),
+      // and the block is put together once, when nothing is missing any more.
+      w.missing = w.lacking(w.missing);
+      if (w.missing.length) continue;
       const full = w.build();
       if (full) {
         this.waitingTx.delete(key);
         w.done(full);
-      }
+      } else w.missing = w.lacking(w.ids); // one that was held is gone again (a copy that turned out bad)
     }
   }
 
@@ -1292,6 +1462,18 @@ class UmbraEngine extends EventEmitter {
         try {
           for (const b of blocks) {
             if (!b || b.height !== this.chain.height + 1) continue;
+            // a block its operator was told to expect at this height (network.trust): a node
+            // catching up from the genesis cannot otherwise tell the real chain from one signed
+            // with the keys of validators who left long ago (see src/light/client.js)
+            const want = this._trustCp && this._trustCp.height === b.height ? this._trustCp.hash : null;
+            if (want && b.hash !== want) {
+              this._log(
+                'error',
+                `Sync stopped at #${b.height}: ${peer ? 'node ' + peer.id.slice(0, 12) : 'a node'} sent a block with another hash than the one this node was told to expect there; that node is on another chain`,
+              );
+              if (peer) peer.close('sent a block that is not the trusted one');
+              return;
+            }
             try {
               this.chain.verifyCommit(b);
             } catch (e) {
@@ -1332,7 +1514,7 @@ class UmbraEngine extends EventEmitter {
     for (const t of b.txs)
       if (t && typeof t.pubKey === 'string' && !keys.has(t.from))
         keys.set(t.from, { key: t.pubKey, v2: t.v === TX_VERSION });
-    const known = (a) => this.chain.state.pubkeys.get(a);
+    const known = (a) => this.chain.state.pubkeys.bytes(a);
     const jobs = [];
     for (const t of b.txs) {
       if (!t || typeof t.sig !== 'string') continue; // signature removed: the commit covers it
@@ -1375,33 +1557,124 @@ class UmbraEngine extends EventEmitter {
   }
 
   /**
-   * State sync: send a peer the snapshot saved at a checkpoint height, with the block at
-   * that height and the header before it, so it can check everything against the block hash
-   * its operator trusts (scripts/lib/state-sync.js). In parts of 4 MB; one at a time per peer.
+   * State sync: a peer that starts from a checkpoint asks for the snapshot saved at that
+   * height. It is told first how large the snapshot's two files are, with the block at that
+   * height and the header before it, so that it can check everything against the block hash
+   * its operator trusts (scripts/lib/state-sync.js); then it asks for the files a part at a
+   * time (3 MB), each when it has the one before. Nothing is read into memory beyond the
+   * part being sent, and a peer that stops reading gets no more.
+   * (Until 1.0.0 the whole snapshot was one text, read in at once and sent in one go: past
+   * 512 MB, about 138,000 accounts with keys, there was nothing to send.)
    */
   _serveSnapshot(p, d) {
     const h = Number(d && d.height);
     const store = this.chain.store;
     const now = Date.now();
-    if (!Number.isInteger(h) || !store.snapshotText || (p._snapAt && now - p._snapAt < 30_000)) return;
-    const text = store.snapshotText(h);
-    const block = text && this.chain.getBlock(h);
+    if (!Number.isInteger(h) || !store.snapshotInfo) return;
+    if (d.file !== undefined) {
+      // a part: only of the snapshot this peer was just told about, and no faster than a link carries them
+      const s = p._snap;
+      if (!s || s.h !== h || (d.file !== 'lines' && d.file !== 'keys')) return;
+      if (now - s.t0 > 1000) Object.assign(s, { t0: now, n: 0 });
+      if (++s.n > 8) return; // (the peer asks again when nothing comes)
+      const data = store.snapshotPart(h, d.file, d.offset, SNAP_PART, s[d.file]);
+      if (!data) return;
+      return p.send('snapshot', { id: d.id, height: h, file: d.file, offset: d.offset, data: data.toString('base64') });
+    }
+    if (p._snapAt && now - p._snapAt < 30_000) return;
+    if (d.v !== 2) {
+      p._snapAt = now;
+      this._serveOlderSnapshot(p, d, h).catch(() => {});
+      return;
+    }
+    const info = store.snapshotInfo(h);
+    const block = info && this.chain.getBlock(h);
     const prev = block && this.chain.getHeader(h - 1);
     if (!block || !prev)
       return p.send('snapshot', { id: d.id, height: h, missing: true, have: store.checkpointHeights() });
     p._snapAt = now;
-    const PART = 4 * 1024 * 1024;
-    const parts = Math.max(1, Math.ceil(text.length / PART));
+    p._snap = { h, lines: info.lines, keys: info.keys, t0: now, n: 0 };
     const { _txn, ...prevHeader } = prev;
-    for (let i = 0; i < parts; i++)
+    p.send('snapshot', {
+      id: d.id,
+      height: h,
+      v: 2,
+      lines: info.lines,
+      keys: info.keys,
+      keyCount: info.keyCount,
+      part: SNAP_PART,
+      block,
+      prev: prevHeader,
+    });
+  }
+
+  /**
+   * The same for a node of a release before 1.0.0, which asks for the state as one JSON
+   * text (see OLDER_TEXT_MAX for when there is one). The text is made from the two files
+   * once and kept for five minutes, for the next node that asks for the same height; one is
+   * made at a time. Its parts go out no faster than the link takes them.
+   */
+  async _serveOlderSnapshot(p, d, h) {
+    const store = this.chain.store;
+    const tell = (why) => p.send('snapshot', { id: d.id, height: h, missing: true, have: [], why });
+    if (this.chain.treeBits !== 16)
+      return tell('this network keeps its state in a tree that releases before 1.0.0 cannot build');
+    const block = this.chain.getBlock(h);
+    const prev = block && this.chain.getHeader(h - 1);
+    if (!block || !prev)
+      return p.send('snapshot', { id: d.id, height: h, missing: true, have: store.checkpointHeights() });
+    let got = this._older && this._older.h === h ? this._older : null;
+    if (!got) {
+      if (this._olderMaking) return tell('busy making a snapshot for another node; ask again in a minute');
+      const check = (state) => {
+        const up = state.upgrades;
+        const on = Object.keys(U.FEATURES).filter(
+          (name) => U.FEATURES[name].bit >= OLDER_RULE_BITS && up && U.isOn(up, name, h + 1),
+        );
+        if (on.length) throw new Error(`rules that releases before 1.0.0 do not know are in force: ${on.join(', ')}`);
+      };
+      this._olderMaking = true;
+      try {
+        const t = await store.olderSnapshotText(h, {
+          maxChars: OLDER_TEXT_MAX,
+          part: OLDER_TEXT_PART,
+          pause: () =>
+            new Promise((r) => {
+              setImmediate(r);
+            }),
+          check,
+        });
+        if (!t) return p.send('snapshot', { id: d.id, height: h, missing: true, have: store.checkpointHeights() });
+        got = this._older = { h, parts: t.parts };
+      } catch (e) {
+        return tell(e.message);
+      } finally {
+        this._olderMaking = false;
+      }
+    }
+    clearTimeout(this._olderTimer);
+    this._olderTimer = setTimeout(() => {
+      this._older = null;
+    }, 5 * 60_000);
+    if (this._olderTimer.unref) this._olderTimer.unref();
+    const { _txn, ...prevHeader } = prev;
+    const parts = got.parts;
+    for (let i = 0; i < parts.length; i++) {
+      // (no more than 16 MB waiting to go out to this peer)
+      while (!p.closed && p.socket && p.socket.writableLength > 16 * 1024 * 1024)
+        await new Promise((r) => {
+          setTimeout(r, 50);
+        });
+      if (p.closed) return;
       p.send('snapshot', {
         id: d.id,
         height: h,
         part: i,
-        parts,
-        data: text.slice(i * PART, (i + 1) * PART),
+        parts: parts.length,
+        data: parts[i],
         ...(i === 0 ? { block, prev: prevHeader } : {}),
       });
+    }
   }
 
   /** Checkpoints this node can serve: the newest snapshot at a segment boundary, with its block hash. */
@@ -1456,6 +1729,16 @@ class UmbraEngine extends EventEmitter {
   _direct(t, d, p) {
     if (this.relay && this.relay.onDirect(t, d, p)) return;
     d = d || {};
+    // what costs work or bandwidth to answer is answered only so often (p2p/node.js, heavyOk);
+    // a request over that is dropped, and the peer asks again or asks another node
+    if (HEAVY.has(t) && !p.heavyOk()) {
+      if (t === 'getproof' || t === 'getsites' || t === 'getblock' || t === 'getlightcp')
+        p.send(t === 'getproof' ? 'proof' : t === 'getsites' ? 'sites' : t === 'getblock' ? 'block' : 'lightcp', {
+          id: d && d.id,
+          busy: true,
+        });
+      return;
+    }
     if (this._shServe(t, d, p)) return; // records of private payments, for light wallets
     if (t === 'getstatus') p.send('status', { height: this.chain.height });
     else if (t === 'gettxs') {
@@ -1513,6 +1796,12 @@ class UmbraEngine extends EventEmitter {
       p.send('headers', out);
     } else if (t === 'gettip') {
       p.send('tip', this._tipItem());
+    } else if (t === 'getlightcp') {
+      // a block a light wallet starts from (a checkpoint): its header and the validators after it
+      const now = Date.now();
+      if (p._cpAt && now - p._cpAt < 2_000) return p.send('lightcp', { busy: true });
+      p._cpAt = now;
+      p.send('lightcp', this._checkpointItem(d.height));
     } else if (t === 'getproof') {
       // each key once (asking for one large leaf 64 times must not get it 64 times)
       const keys = Array.isArray(d.keys)
@@ -1524,7 +1813,7 @@ class UmbraEngine extends EventEmitter {
     } else if (t === 'getsnapshot') {
       this._serveSnapshot(p, d);
     } else if (t === 'getsites') {
-      p.send('sites', { id: d.id, sites: [...this.chain.state.sites.keys()].slice(0, 5000) });
+      p.send('sites', { id: d.id, sites: this._siteList().slice(0, 5000) });
     } else if (t === 'getblock') {
       // block details for a wallet: transactions without their signatures, and private
       // payments with the hash of their proof in its place (the wallet checks them against the
@@ -1536,7 +1825,7 @@ class UmbraEngine extends EventEmitter {
           ...b,
           txs: b.txs.map((x) => {
             if (!x || typeof x !== 'object') return x;
-            const { sig, ...rest } = x;
+            const { sig: _sig, ...rest } = x;
             return SH.withoutProof(rest);
           }),
         };
@@ -1567,9 +1856,46 @@ class UmbraEngine extends EventEmitter {
     };
     if (b.valHash !== prev.valHash) {
       const st = ch.state;
-      item.vals = st.validators().map(([a, x]) => [a, x, st.pubkeys.get(a)]);
+      const keys = st.valSet().pubkeys;
+      item.vals = st.validators().map(([a, x]) => [a, x, keys.get(a)]);
     }
     return item;
+  }
+
+  /**
+   * The block at height h with the validator list that follows it (the one its valHash
+   * names), for a light wallet starting from a checkpoint: { header, hash, vals }, or
+   * { none } if this node does not have it. Headers carry the list only when it changes, so
+   * it is the newest list at or below h (the genesis's if none), looked for back to 20,000
+   * blocks; the current one is tried first.
+   */
+  _checkpointItem(h) {
+    const ch = this.chain;
+    if (!Number.isSafeInteger(h) || h < 1 || h > ch.height) return { none: true };
+    const b = ch.getHeader(h);
+    if (!b) return { none: true };
+    const item = (vals) => (vals && valHashOf(vals) === b.valHash ? { header: headerOf(b), hash: b.hash, vals } : null);
+    if (!this._curVals || this._curVals.height !== ch.height) {
+      const st = ch.state;
+      const keys = st.valSet().pubkeys;
+      this._curVals = { height: ch.height, list: st.validators().map(([a, x]) => [a, x, keys.get(a)]) };
+    }
+    const now = item(this._curVals.list);
+    if (now) return now;
+    for (let x = h; x >= Math.max(0, h - 20_000); x--) {
+      if (x === 0) {
+        if (!this._genesisVals) {
+          const g = new Chain(this.chain.genesis);
+          const keys = g.state.valSet().pubkeys;
+          this._genesisVals = g.state.validators().map(([a, s]) => [a, s, keys.get(a)]);
+        }
+        return item(this._genesisVals) || { none: true };
+      }
+      const hd = ch.getHeader(x);
+      if (!hd) break;
+      if (hd.vals) return item(hd.vals) || { none: true };
+    }
+    return { none: true };
   }
 
   _reportEvidence(ev) {
@@ -1580,30 +1906,60 @@ class UmbraEngine extends EventEmitter {
     try {
       this._submit({ type: 'evidence', data: ev });
     } catch (e) {
-      this._log('error', `Could not submit evidence: ${e.message}`);
+      // (a prevote and a precommit usually come as a pair, and every validator reports them:
+      // the first proof in a block settles it)
+      if (/nothing at stake|already slashed/.test(e.message))
+        this._log('info', 'The penalty for it is already on its way: nothing more to report.');
+      else this._log('error', `Could not submit evidence: ${e.message}`);
     }
   }
 
   _serveFaucet(d) {
     const cfg = (this.opts.network || {}).faucet;
     if (!cfg || !d || !ADDR_RE.test(d.address)) return;
-    let log = {};
-    try {
-      log = JSON.parse(fs.readFileSync(this.faucetFile, 'utf8'));
-    } catch (_) {
-      /* first use */
+    // Who was paid, and when: read from disk once and kept in memory. (Every request, a
+    // repeated one included, used to read and parse the whole file, and anybody can send requests.)
+    if (!this._faucet) {
+      let log = {};
+      try {
+        log = JSON.parse(fs.readFileSync(this.faucetFile, 'utf8'));
+      } catch (_) {
+        /* first use */
+      }
+      this._faucet = { log, day: '', count: 0 };
     }
+    const f = this._faucet;
+    if (f.log[d.address]) return;
     const today = new Date().toISOString().slice(0, 10);
-    const countToday = Object.values(log).filter((x) => x.startsWith(today)).length;
-    if (log[d.address] || countToday >= (cfg.perDay || 500)) return;
+    if (f.day !== today) {
+      f.day = today;
+      f.count = 0;
+      for (const at of Object.values(f.log)) if (typeof at === 'string' && at.startsWith(today)) f.count++;
+    }
+    if (f.count >= (cfg.perDay || 500)) return;
     try {
       this._submit({ type: 'transfer', to: d.address, amount: toMicro(cfg.amountUmb || 1000) });
-      log[d.address] = new Date().toISOString();
-      fs.writeFileSync(this.faucetFile, JSON.stringify(log));
+      f.log[d.address] = new Date().toISOString();
+      f.count++;
+      this._saveFaucet();
       this._log('tx', `Faucet sent ${cfg.amountUmb || 1000} test UMB to ${d.address.slice(0, 14)}...`);
     } catch (e) {
       this._log('error', `Faucet failed: ${e.message}`);
     }
+  }
+
+  /** Write the faucet's log (whole, in the background; one write at a time, the newest state last). */
+  _saveFaucet() {
+    const f = this._faucet;
+    if (f.writing) return void (f.again = true);
+    f.writing = true;
+    fs.writeFile(this.faucetFile, JSON.stringify(f.log), () => {
+      f.writing = false;
+      if (f.again) {
+        f.again = false;
+        this._saveFaucet();
+      }
+    });
   }
 
   requestFaucet() {
@@ -1624,16 +1980,18 @@ class UmbraEngine extends EventEmitter {
   _wtSubmitAs(signer, fields) {
     if (!this.running) throw new Error('wallet locked');
     const nonce = this.chain.nextNonce(signer.address);
-    const tx = signTx({ ...fields, nonce, fee: fields.fee ?? PARAMS.MIN_FEE }, signer, this.chainId, {
+    // (the least fee for its size, or the fee asked for if that is more: core/chain.js)
+    const tx = signTxWithFee({ ...fields, nonce }, signer, this.chainId, {
       withPubKey: !this.chain.knowsKey(signer.address),
     });
     this._ownTx(tx);
     this.chain.submitTx(tx);
     if (this.mode === 'network')
       this.p2p.gossip('tx', tx, showsSender(tx) ? (p) => !this.outsideVpn.viaVpn(p) : undefined);
+    // (its size as it travels and as blocks count it: worked out once per transaction and kept)
     this._log(
       'tx',
-      `Submitted ${tx.type} ${tx.id.slice(0, 10)}... (${sigBytes(tx)}-byte ${sigAlgOf(sigBytes(tx)) || 'ML-DSA'} signature, ${JSON.stringify(tx).length} bytes in all)`,
+      `Submitted ${tx.type} ${tx.id.slice(0, 10)}... (${sigBytes(tx)}-byte ${sigAlgOf(sigBytes(tx)) || 'ML-DSA'} signature, ${txBytes(tx)} bytes in all)`,
     );
     return { id: tx.id, nonce };
   }
@@ -1824,7 +2182,13 @@ class UmbraEngine extends EventEmitter {
         address: f,
         balance: fmt(s.bal(f)),
         staked: fmt(s.stake(f)),
-        unbonding: fmt(s.unbonding.filter((u) => u.address === f).reduce((t, u) => t + u.amount, 0)),
+        // coins waiting after an unstake, and when the first of them are released
+        ...waitingView(
+          s.unbonding.filter((u) => u.address === f),
+          s.unbondsOf(f),
+          this.chain.height,
+          this.mode === 'network' ? ((this.opts.network || {}).blockMs ?? this.opts.blockMs) : this.opts.blockMs,
+        ),
         isValidator: vals.some(([a]) => a === f),
         isWebhost: s.webhosts.has(f),
         blocksProposed: s.proposed.get(f) || 0,
@@ -1854,14 +2218,19 @@ class UmbraEngine extends EventEmitter {
       jailed: [...s.jailed.entries()].map(([a, until]) => ({ address: a, until })),
       liveness: this.chain.params,
       service: this._serviceView(),
-      webhosts: [...s.webhosts.entries()].map(([a, w]) => ({
-        address: a,
-        endpoint: w.endpoint,
-        since: w.since,
-        you: a === f,
-        vpn: !!w.wg,
-      })),
-      sites: [...s.sites.entries()].map(([url, m]) => ({ url, addedBy: m.addedBy, height: m.height })),
+      // (the two registries change rarely, and the app asks every few seconds)
+      webhosts: this._derived('webhostView', s.webhosts, () =>
+        [...s.webhosts.entries()].map(([a, w]) => ({
+          address: a,
+          endpoint: w.endpoint,
+          since: w.since,
+          you: a === f,
+          vpn: !!w.wg,
+        })),
+      ),
+      sites: this._derived('siteView', s.sites, () =>
+        [...s.sites.entries()].map(([url, m]) => ({ url, addedBy: m.addedBy, height: m.height })),
+      ),
       mempool: this.chain.mempool.size,
       // private payments: whether they are on, what the pool holds, and this wallet's share
       shielded: (() => {
@@ -1897,7 +2266,12 @@ class UmbraEngine extends EventEmitter {
         minWebhostStake: fmt(PARAMS.MIN_WEBHOST_STAKE),
         blockReward: fmt(PARAMS.BLOCK_REWARD),
         minFee: fmt(PARAMS.MIN_FEE),
-        unbonding: PARAMS.UNBONDING_BLOCKS,
+        // blocks unstaked coins wait, and about how many hours that is here
+        unbonding: this.chain.unstakeWait(),
+        unbondingHours: hoursOf(
+          this.chain.unstakeWait(),
+          this.mode === 'network' ? ((this.opts.network || {}).blockMs ?? this.opts.blockMs) : this.opts.blockMs,
+        ),
       },
     };
   }
@@ -1907,18 +2281,37 @@ class UmbraEngine extends EventEmitter {
     const st = this.chain.state;
     const h = this.chain.height;
     const cur = epochOf(h, P);
-    const L = st.service[cur] || { pool: 0, clients: {} };
     const me = this.wallet ? this.wallet.address : null;
-    const myCustomers = Object.values(L.clients).filter((hosts) => hosts.includes(me)).length;
+    let n;
+    let pool;
+    if (U.isOn(st.upgrades, 'pay-leaves', st.height)) {
+      // the head counts are kept by the chain: nothing to count here
+      n = { all: st.payCount(cur), mine: me ? st.payCountOf(cur, me) : 0 };
+      pool = st.pools.get(String(cur)) || 0;
+    } else {
+      const L = st.service[cur] || { pool: 0, clients: {} };
+      pool = L.pool;
+      // (the customers are counted once per block: the app and the public API ask far more often)
+      n = this._svcCount;
+      if (!n || n.state !== st || n.me !== me) {
+        let mine = 0;
+        let all = 0;
+        for (const c in L.clients) {
+          all++;
+          if (L.clients[c].includes(me)) mine++;
+        }
+        n = this._svcCount = { state: st, me, all, mine };
+      }
+    }
     return {
       stakingPercent: P.stakingRewardPercent,
       webhostPercent: 100 - P.stakingRewardPercent,
       epoch: cur,
       epochBlocks: P.serviceEpoch,
       blocksLeft: P.serviceEpoch - (h % P.serviceEpoch),
-      pool: fmt(L.pool),
-      customers: Object.keys(L.clients).length,
-      myCustomers,
+      pool: fmt(pool),
+      customers: n.all,
+      myCustomers: n.mine,
       pendingReceipts: this.receipts.size,
       earnings: {
         total: fmt(this.earnings.total),

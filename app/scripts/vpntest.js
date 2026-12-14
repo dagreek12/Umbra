@@ -39,7 +39,10 @@ const { newKeypair } = require('../src/core/wallet');
 
 const BASE = 29100 + Math.floor(Math.random() * 400);
 const PASS = 'vpn test passphrase 1';
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) =>
+  new Promise((r) => {
+    setTimeout(r, ms);
+  });
 const FAST = { blockMs: 800, timeouts: { propose: 1200, prevote: 600, precommit: 600, delta: 300 } };
 let passed = 0;
 const ok = (m) => {
@@ -608,7 +611,9 @@ async function waitFor(fn, ms, what) {
     p.stderr.on('data', (d) => {
       p.text += d;
     });
-    p.done = new Promise((r) => p.on('exit', (code) => r(code)));
+    p.done = new Promise((r) => {
+      p.on('exit', (code) => r(code));
+    });
     return p;
   };
   const run = async (args) => {
@@ -648,7 +653,9 @@ async function waitFor(fn, ms, what) {
   const client = dgram.createSocket('udp4');
   const got = [];
   client.on('message', (m) => got.push(String(m)));
-  await new Promise((res) => client.bind(0, '127.0.0.1', res));
+  await new Promise((res) => {
+    client.bind(0, '127.0.0.1', res);
+  });
   for (let k = 0; k < 5 && !got.length; k++) {
     client.send(Buffer.from('wg-packet'), relay, '127.0.0.1');
     await sleep(300);
@@ -852,7 +859,9 @@ async function waitFor(fn, ms, what) {
   reg.stderr.on('data', (d) => {
     regText += d;
   });
-  const regCode = await new Promise((res) => reg.on('exit', res));
+  const regCode = await new Promise((res) => {
+    reg.on('exit', res);
+  });
   if (regCode !== 0 && process.env.VPNTEST_DEBUG) {
     for (const [k, e] of nodes.entries()) {
       const early = e.chain.early

@@ -17,6 +17,7 @@
  * All of it except Umbra's own links, which stay outside the tunnel: a node's links name
  * its wallet, and so do the public payments it sends.
  */
+const { random } = require('../core/rand');
 const { EventEmitter } = require('events');
 const nodeCrypto = require('crypto');
 const dgram = require('dgram');
@@ -26,7 +27,7 @@ const { signReceipt, verifyReceipt } = require('../core/chain');
 
 const FRAME_SIZE = 1024;
 const WG_RELAY = 0x10; // binary channel: [0x10][16-byte session id][WireGuard UDP packet]
-const rand = (a, b) => a + Math.random() * (b - a);
+const rand = (a, b) => a + random() * (b - a);
 
 class NetMesh extends EventEmitter {
   /**
@@ -128,8 +129,8 @@ class NetMesh extends EventEmitter {
       : [];
     const pool = eager && (vpnHosts.length || this.prefer) ? vpnHosts : peers;
     for (let k = 0; k < Math.max(1, Math.round(this.coverBoost)); k++) {
-      if (!pool.length || Math.random() >= (eager ? 1 : 0.6)) continue;
-      const p = pool[(Math.random() * pool.length) | 0];
+      if (!pool.length || random() >= (eager ? 1 : 0.6)) continue;
+      const p = pool[(random() * pool.length) | 0];
       this.stats.dials++;
       contacts.push(['you', 'peer-' + p.id.slice(4, 10)]);
       p.send('ping', { t: now });
@@ -137,7 +138,7 @@ class NetMesh extends EventEmitter {
         this._isWebhost(p.wallet) &&
         p.wallet !== this.wallet.address &&
         !this.tunnel &&
-        Math.random() < (vpnHosts.length ? 0.8 : 0.5)
+        random() < (vpnHosts.length ? 0.8 : 0.5)
       ) {
         this.stats.encounters++;
         this._open(p);
@@ -185,7 +186,7 @@ class NetMesh extends EventEmitter {
         }
         this.tunnel = null;
       } else if (t.ok) {
-        const n = (1 + ((Math.random() * 3) | 0)) * Math.max(1, Math.round(this.coverBoost));
+        const n = (1 + ((random() * 3) | 0)) * Math.max(1, Math.round(this.coverBoost));
         for (let i = 0; i < n; i++)
           this.p2p.sendTo(t.peerId, 'tun-frame', { sid: t.sid, box: this._seal(t.c2s, t.sid) });
         t.bytes += n * FRAME_SIZE;
@@ -245,7 +246,7 @@ class NetMesh extends EventEmitter {
   }
 
   _seal(key, sid) {
-    const payload = nodeCrypto.randomBytes((Math.random() * (FRAME_SIZE - 2)) | 0);
+    const payload = nodeCrypto.randomBytes((random() * (FRAME_SIZE - 2)) | 0);
     const framed = Buffer.alloc(FRAME_SIZE);
     framed.writeUInt16BE(payload.length, 0);
     payload.copy(framed, 2);
@@ -343,7 +344,9 @@ class NetMesh extends EventEmitter {
           this.stats.relayOut = (this.stats.relayOut || 0) + 1;
         });
         tun.relay.on('error', () => {});
-        await new Promise((r) => tun.relay.bind(0, '127.0.0.1', r));
+        await new Promise((r) => {
+          tun.relay.bind(0, '127.0.0.1', r);
+        });
         const relayEndpoint = `127.0.0.1:${tun.relay.address().port}`;
         // Umbra's own links stay outside the tunnel (vpn/controller.js says why): every peer,
         // every link still being opened, then the nodes the engine names (seeds, webhosts it

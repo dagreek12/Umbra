@@ -14,6 +14,7 @@
  * WsSocket mimics the parts of net.Socket that Peer uses (write, destroy, data/
  * error/close/connect events, remoteAddress), so the rest of the P2P code doesn't care.
  */
+const { random } = require('../core/rand');
 const http = require('http');
 const https = require('https');
 const nodeCrypto = require('crypto');
@@ -110,7 +111,7 @@ class WsSocket extends EventEmitter {
         this._send(0x9, Buffer.alloc(0));
         this._pingLater();
       },
-      this.pingMs * (0.6 + Math.random() * 0.8),
+      this.pingMs * (0.6 + random() * 0.8),
     );
     this.ping.unref?.();
   }
@@ -133,6 +134,11 @@ class WsSocket extends EventEmitter {
   }
 
   setNoDelay() {}
+
+  /** Bytes waiting to go out (as a TCP socket says): what is queued before the link is up and what the socket holds. */
+  get writableLength() {
+    return (this.sock ? this.sock.writableLength : 0) + this.queue.reduce((t, b) => t + b.length, 0);
+  }
 
   write(payload) {
     this._send(0x2, Buffer.isBuffer(payload) ? payload : Buffer.from(payload));

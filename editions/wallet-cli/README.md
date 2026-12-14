@@ -57,6 +57,16 @@ npm link            # or: sudo npm link
 umbra-wallet balance
 ```
 
+## After two weeks away
+
+The wallet trusts the validators it knows for two thirds of the network's unstaking wait (14 days with the usual 21). Away for longer, it needs the height and hash of a recent block from a source you trust (the network's website, a node's log, another wallet) and stops with a message saying so until you give one:
+
+```bash
+./umbra-wallet balance --checkpoint 184000:9f2c…
+```
+
+It checks that block with the nodes before using it. Once it has caught up, it needs no checkpoint again while you use it at least every two weeks.
+
 ## Private payments (experimental)
 
 A private payment shows no sender, no recipient and no amount on the ledger. Coins move into private "notes" first; a payment between notes carries a zero-knowledge proof built from SHA-3 only. The network has to have the `shielded` upgrade switched on (`./umbra-wallet upgrades` shows it).

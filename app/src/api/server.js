@@ -57,7 +57,8 @@ function route(engine, url) {
 
 function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
   const hits = new Map();
-  const cache = new Map(); // path + query -> { at, height, code, body }
+  const cache = new Map(); // path + query -> { at, code, body }, for the block at `cacheHeight`
+  let cacheHeight = -1;
   setInterval(() => hits.clear(), 60_000).unref();
   const server = http.createServer((req, res) => {
     const ip = req.socket.remoteAddress;
@@ -87,8 +88,14 @@ function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
     const key = url.pathname + url.search;
     const height = engine.chain ? engine.chain.height : 0;
     const now = Date.now();
+    // answers are for one block: with the next, none of them is used again, so they all go
+    // (they used to stay until 2,000 had gathered, each up to a few hundred KB)
+    if (height !== cacheHeight) {
+      cache.clear();
+      cacheHeight = height;
+    }
     const c = cache.get(key);
-    if (c && c.height === height && now - c.at < CACHE_MS) return sendText(c.code, c.body);
+    if (c && now - c.at < CACHE_MS) return sendText(c.code, c.body);
     let code;
     let text;
     try {
@@ -100,7 +107,7 @@ function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
     }
     if (key.length <= 256) {
       if (cache.size >= CACHE_MAX) cache.clear();
-      cache.set(key, { at: now, height, code, body: text });
+      cache.set(key, { at: now, code, body: text });
     }
     sendText(code, text);
   });

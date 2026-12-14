@@ -10,7 +10,10 @@ const { Chain } = require('../src/core/chain');
 const { Keystore, newKeypair } = require('../src/core/wallet');
 const { UmbraEngine } = require('../src/core/engine');
 const { checkReport, Reporter } = require('../src/network/traffic');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) =>
+  new Promise((r) => {
+    setTimeout(r, ms);
+  });
 (async () => {
   await C.init();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-traffic-'));
@@ -115,7 +118,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.equal(chk({ ...rc, cover: 1 }), false, 'an edited cover figure breaks the signature');
     assert.equal(chk({ ...rc, chaff: rc.up + 1 }), false, 'chaff cannot exceed what the node sent');
     const { cover: _c, chaff: _h, sig: _s, ...v1 } = { ...rc, v: 1 };
-    const { dsaPub, walletSig, ...v1body } = v1;
+    const { dsaPub: _d, walletSig: _w, ...v1body } = v1;
     const old = {
       ...v1,
       sig: Buffer.from(C.provider().dsa.sign(nodes[2].p2p.identity.secretKey, msgOf(v1body))).toString('base64'),

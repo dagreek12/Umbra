@@ -29,6 +29,18 @@
  *   tip          a light wallet taking a node's newest block in one step (LightClient.skipTo):
  *                the true answer, changed. If it accepts, what it trusts must be the chain's
  *                block at that height
+ *   ledger       the pay ledger in leaves of its own (core/state.js, the "pay-leaves" rule): who
+ *                counts for whom, the order of the queue, the head counts, clearing, against a model
+ *   unbonds      the coins waiting after an unstake (core/state.js: per-address lists and
+ *                a queue per height) against a plain model, over runs of blocks that are
+ *                committed or thrown away: nothing is released early, late or twice, a
+ *                penalty takes its share once, and the tree kept block by block has the
+ *                root of one built from scratch
+ *   tree         the state tree (core/state-tree.js) under leaves set, changed and removed at
+ *                random in crowded buckets, over trees made one from another and sometimes
+ *                thrown away: the root is that of a tree built from scratch by a second,
+ *                plainer implementation, every proof verifies against it, a missing key has
+ *                none, and a tree another was made from never changes
  *   records      a light wallet taking a node's answers about private payments: true
  *                answers, changed. It must never throw, and whatever it keeps must be true
  *                of the chain (its running hash one the chain had, its notes real ones)
@@ -159,7 +171,7 @@ function timed(target, fn, input, limit = SLOW_MS) {
   await C.init();
   const chainMod = require('../src/core/chain');
   const { Chain, signTx, signVote, PARAMS, DECIMALS, __applyTx: applyTx, txId } = chainMod;
-  const { encodeTx, decodeTx, encodeBatch, decodeBatch } = require('../src/core/txcodec');
+  const { encodeTx, decodeTx, encodeBatch, decodeBatch, compactClaims } = require('../src/core/txcodec');
   const { encodeBlock, decodeBlock, decodeHeader } = require('../src/storage/blockcodec');
   const { newKeypair } = require('../src/core/wallet');
   const { sharedAddress } = require('../src/core/shared');
@@ -171,9 +183,18 @@ function timed(target, fn, input, limit = SLOW_MS) {
     timestamp: Date.now() - 1e7,
     founder: ks[0].address,
     founderPubKey: C.toHex(ks[0].publicKey),
-    bootstrap: ks.map((k) => ({ address: k.address, pubKey: C.toHex(k.publicKey) })),
+    // (the second validator is a webhost too: it has a claim among the samples)
+    bootstrap: ks.map((k, i) => ({
+      address: k.address,
+      pubKey: C.toHex(k.publicKey),
+      webhost: i === 1 ? { endpoint: 'fuzz:7447', kemPub: C.toHex(C.provider().kem.keygen().publicKey) } : undefined,
+    })),
     sites: [],
-    params: { features: ['shared-accounts', 'memos', 'pay-holders', 'shielded'] },
+    // (unstaked coins wait long enough to still be waiting when the samples below are tried)
+    params: {
+      features: ['shared-accounts', 'memos', 'pay-holders', 'shielded', 'unstake-wait', 'key-leaves', 'pay-leaves'],
+      unbondingBlocks: 5000,
+    },
   });
   const ch = new Chain(g);
   let ts = g.timestamp;
@@ -216,8 +237,38 @@ function timed(target, fn, input, limit = SLOW_MS) {
         fee: PARAMS.MIN_FEE,
       }),
     ]),
-    step([mk(ks[0], { type: 'shared_propose', data: { account: acct, to: users[1].address, amount: 10 * DECIMALS } })]),
+    step([
+      mk(ks[0], { type: 'shared_propose', data: { account: acct, to: users[1].address, amount: 10 * DECIMALS } }),
+      mk(ks[0], { type: 'transfer', to: ks[1].address, amount: 10 * DECIMALS }),
+    ]),
+    // a validator takes coins out of its stake: they wait, and a penalty can still reach them
+    step([mk(ks[1], { type: 'unstake', amount: 1000 * DECIMALS })]),
+    // both users hold enough to count as a webhost's customers, and the webhost has the fee for its claim
+    step([
+      mk(ks[0], { type: 'transfer', to: users[0].address, amount: 150 * DECIMALS }),
+      mk(ks[0], { type: 'transfer', to: users[1].address, amount: 150 * DECIMALS }),
+      mk(ks[0], { type: 'transfer', to: ks[1].address, amount: 5 * DECIMALS }),
+    ]),
   ];
+  const unstakedAt = ch.height - 1; // (the block with the unstake: the one before the last)
+  /** Proof that `k` signed two blocks in one slot at `height`. */
+  const twoVotes = (k, height, type = 'prevote') => ({
+    a: signVote(k, g.chainId, height, 0, type, 'aa'.repeat(32)),
+    b: signVote(k, g.chainId, height, 0, type, 'bb'.repeat(32)),
+  });
+  const claimReceipts = () => {
+    const rc = (k, n) =>
+      chainMod.signReceipt(k, {
+        chainId: g.chainId,
+        host: ks[1].address,
+        sid: String(n).padStart(32, '0'),
+        epoch: 0,
+        bytes: 4096,
+      });
+    const { clientPub, ...slim } = rc(users[1], 2);
+    void clientPub;
+    return [rc(users[0], 1), slim];
+  };
   // sample transactions of every kind, signed, to mutate
   const samples = [
     ...blocks.flatMap((b) => b.txs),
@@ -232,9 +283,23 @@ function timed(target, fn, input, limit = SLOW_MS) {
       data: { memo: Buffer.alloc(1300, 7).toString('base64') },
     }),
     mk(users[0], { type: 'shared_cancel', data: { account: acct, id: 1 } }),
+    // signing twice: one whose penalty reaches the coins that left the stake in that block, one
+    // from before they left, and one against an address that never staked
+    mk(ks[0], { type: 'evidence', data: twoVotes(ks[1], unstakedAt) }),
+    mk(ks[0], { type: 'evidence', data: twoVotes(ks[1], unstakedAt - 1, 'precommit') }),
+    mk(ks[0], { type: 'evidence', data: twoVotes(users[0], unstakedAt) }),
+    mk(ks[1], { type: 'unstake', amount: 7 }),
+    // a webhost's claim: one receipt with its customer's key, one without
+    mk(ks[1], { type: 'service_claim', data: { receipts: claimReceipts() } }),
   ];
   nonce.clear();
+  compactClaims(false);
   const encoded = samples.map((t) => encodeTx(t)).filter(Boolean);
+  // the claim in its shorter form too (as a network with "pay-leaves" writes it)
+  compactClaims(true);
+  for (const t of samples) if (t.type === 'service_claim') encoded.push(encodeTx({ ...t }));
+  if (!(encoded[encoded.length - 1][2] & 128)) throw new Error('the claim sample has no short form');
+  compactClaims(false);
   /*
    * Private payments (core/shielded.js): seven real ones, each with a valid proof, in every
    * shape. Two are in blocks (replays), two spend their notes (one in the one-note shape),
@@ -439,6 +504,397 @@ function timed(target, fn, input, limit = SLOW_MS) {
       rotRec = rec;
       tally('rotation', 'ok');
     },
+    unbonds() {
+      const { State } = require('../src/core/state');
+      const addrs = Array.from({ length: 1 + ri(5) }, (_, i) => 'umb1' + String(i).padStart(40, '0'));
+      const wait = pick([1, 2, 5, 20]);
+      let st = new State();
+      st.treeV2 = true; // (the tree that is kept from block to block)
+      let h = ri(1000);
+      // the model: per address, a plain list of what waits; balances; what penalties took
+      let model = {
+        lists: new Map(addrs.map((a) => [a, []])),
+        bal: new Map(addrs.map((a) => [a, 0])),
+        taken: 0,
+        put: 0,
+      };
+      const copy = (m) => ({
+        lists: new Map([...m.lists].map(([a, l]) => [a, l.map((e) => ({ ...e }))])),
+        bal: new Map(m.bal),
+        taken: m.taken,
+        put: m.put,
+      });
+      const log = [];
+      const keyLeavesAt = rnd() < 0.5 ? h + 1 + ri(20) : -1; // the block that switches "key-leaves" on, if any
+      for (let block = 0, blocks = 4 + ri(50); block < blocks; block++) {
+        const s = st.clone();
+        const m = copy(model);
+        const at = h + 1;
+        // a block begins by releasing what is due
+        s.releaseDue(at);
+        // public keys arrive as accounts are used, and at some block the validators switch on
+        // "key-leaves" (the tree is then made anew: _syncTree)
+        if (rnd() < 0.3) s.pubkeys.set(pick(addrs) + (rnd() < 0.5 ? '' : 'x'), 'ab'.repeat(8 + ri(8)));
+        if (keyLeavesAt === at) s.upgrades = { ...s.upgrades, active: { ...s.upgrades.active, 'key-leaves': at } };
+        s.height = at;
+        for (const [a, l] of m.lists) {
+          for (const e of l) if (e.release <= at) m.bal.set(a, m.bal.get(a) + e.amount);
+          m.lists.set(
+            a,
+            l.filter((e) => e.release > at),
+          );
+        }
+        for (let k = ri(5); k > 0; k--) {
+          const a = pick(addrs);
+          if (rnd() < 0.65) {
+            // coins leave a stake (cut 1: what an ejection leaves, its penalty paid)
+            const amount = 1 + ri(pick([30, 1e6, 1e13]));
+            const release = at + (rnd() < 0.8 ? wait : 1 + ri(30));
+            const cut = rnd() < 0.15 ? 1 : 0;
+            log.push(['unbond', at, a, amount, release, cut]);
+            s.unbond(a, amount, release, at, cut);
+            const l = m.lists.get(a);
+            const last = l[l.length - 1];
+            if (last && last.release === release && last.since === at && last.cut === cut) last.amount += amount;
+            else l.push({ amount, release, since: at, cut });
+            m.put += amount;
+          } else {
+            const since = at - ri(40);
+            const percent = pick([5, 5, 5, 1, 100]);
+            log.push(['cut', at, a, since, percent]);
+            // (whether there is anything for a penalty to act on: no stakes here, so coins that wait)
+            if (s.answerable(a, since) !== m.lists.get(a).some((e) => !e.cut && e.since >= since))
+              fail('unbonds', 'the state and the model disagree on whether a penalty finds anything', log);
+            const got = s.cutUnbonds(a, since, percent);
+            let want = 0;
+            for (const e of m.lists.get(a))
+              if (!e.cut && e.since >= since) {
+                const c = Math.floor((e.amount * percent) / 100);
+                e.amount -= c;
+                e.cut = 1;
+                want += c;
+              }
+            if (got !== want) fail('unbonds', `a penalty took ${got}, the model says ${want}`, log);
+            m.taken += got;
+          }
+        }
+        if (rnd() < 0.2) {
+          // the block is not the one that gets committed: the state it was run on is as before
+          tally('unbonds', 'refused');
+          continue;
+        }
+        s.commitFork();
+        st = s;
+        model = m;
+        h = at;
+        tally('unbonds', 'ok');
+        let waiting = 0;
+        let balances = 0;
+        const slots = new Map(); // "release address" -> how many entries
+        for (const a of addrs) {
+          const l = model.lists.get(a);
+          const want = l.map((e) => [e.amount, e.release, e.since, e.cut]);
+          if (JSON.stringify(st.unbondsOf(a)) !== JSON.stringify(want))
+            fail('unbonds', `the list of ${a} differs from the model at block ${h}`, {
+              log,
+              have: st.unbondsOf(a),
+              want,
+            });
+          if (!l.length && st.unbonds.has(a)) fail('unbonds', 'an empty list was left in the tree', log);
+          if (st.bal(a) !== model.bal.get(a)) fail('unbonds', 'a balance differs from the model', log);
+          for (const e of l) {
+            if (e.release <= h) fail('unbonds', 'something that was due is still waiting', log);
+            waiting += e.amount;
+            slots.set(`${e.release} ${a}`, (slots.get(`${e.release} ${a}`) || 0) + 1);
+          }
+          balances += st.bal(a);
+        }
+        if (st.waiting !== waiting) fail('unbonds', 'the running total of what waits is off', log);
+        if (balances + waiting + model.taken !== model.put) fail('unbonds', 'coins appeared or vanished', log);
+        // the queues: every entry has its place in its height's queue, and there is nothing else
+        const counts = new Map();
+        for (const [k, v] of st.due) {
+          const [release, i] = k.split(':');
+          if (i === undefined) counts.set(release, (counts.get(release) || 0) + v * 1000);
+          else {
+            counts.set(release, (counts.get(release) || 0) + 1);
+            const key = `${release} ${v}`;
+            if (!slots.get(key)) fail('unbonds', 'a place in a queue has no entry', { log, k, v });
+            slots.set(key, slots.get(key) - 1);
+          }
+        }
+        for (const [key, left] of slots) if (left) fail('unbonds', 'an entry has no place in its queue', { log, key });
+        for (const [release, c] of counts)
+          if (c % 1000 !== Math.floor(c / 1000)) fail('unbonds', `the queue of ${release} miscounts its places`, log);
+        // the tree kept from block to block against one built from what a node would save
+        if (rnd() < 0.3) {
+          const again = State.fromJSON(JSON.parse(JSON.stringify(st.toJSON())), true);
+          if (again.waiting !== st.waiting) fail('unbonds', 'a saved state came back with another total', log);
+          if (again.root() !== st.root()) fail('unbonds', 'the incremental tree differs from a rebuilt one', log);
+        }
+      }
+    },
+    ledger() {
+      // the pay ledger in leaves of its own ("pay-leaves": core/state.js) against a plain model:
+      // who counts for whom, in what order, the head counts, and what clearing leaves behind
+      const { State } = require('../src/core/state');
+      const { PARAMS } = require('../src/core/params');
+      const addr = (c, i) => 'umb1' + c + String(i).padStart(39, '0');
+      const customers = Array.from({ length: 1 + ri(pick([3, 40, 200])) }, (_, i) => addr('c', i));
+      const hosts = Array.from({ length: 1 + ri(5) }, (_, i) => addr('f', i));
+      let st = new State();
+      st.treeV2 = true;
+      // model: period -> { order: [customer], hosts: Map customer -> [webhost], pool }, and the periods being cleared
+      let model = { periods: new Map(), old: [] };
+      const copy = (m) => ({
+        periods: new Map(
+          [...m.periods].map(([p, x]) => [
+            p,
+            { order: x.order.slice(), hosts: new Map([...x.hosts].map(([c, l]) => [c, l.slice()])), pool: x.pool },
+          ]),
+        ),
+        old: m.old.slice(),
+      });
+      const log = [];
+      let period = ri(50);
+      if (rnd() < 0.3) {
+        // a ledger of the older kind, taken over
+        const svc = {};
+        for (const ep of [period, period + 1].slice(0, 1 + ri(2))) {
+          const L = (svc[ep] = { pool: ri(1000), clients: {}, sids: {} });
+          // (in no particular order, as the older ledger kept them: the order they were claimed in)
+          const some = customers.filter(() => rnd() < 0.5);
+          for (let i = some.length - 1; i > 0; i--) {
+            const j = ri(i + 1);
+            [some[i], some[j]] = [some[j], some[i]];
+          }
+          for (const c of some)
+            L.clients[c] = hosts
+              .filter(() => rnd() < 0.6)
+              .slice(0, 3)
+              .concat(hosts[0])
+              .filter((h, i, a) => a.indexOf(h) === i);
+          const m = { order: Object.keys(L.clients).sort(), hosts: new Map(), pool: L.pool };
+          for (const c of m.order) m.hosts.set(c, L.clients[c].slice());
+          model.periods.set(ep, m);
+        }
+        st.service = svc;
+        st.payAdopt();
+        log.push('adopt');
+      }
+      for (let block = 0, blocks = 3 + ri(40); block < blocks; block++) {
+        const s = st.clone();
+        const m = copy(model);
+        const periodWas = period;
+        for (let k = ri(12); k > 0; k--) {
+          const op = rnd();
+          if (op < 0.7) {
+            const ep = period + ri(2);
+            const c = pick(customers);
+            const h = pick(hosts);
+            if (m.old.includes(ep)) continue;
+            const x = m.periods.get(ep) || { order: [], hosts: new Map(), pool: 0 };
+            const have = x.hosts.get(c) || [];
+            if (JSON.stringify(s.payHosts(ep, c)) !== JSON.stringify(have))
+              fail('ledger', 'the webhosts of a customer differ from the model', log);
+            if (have.includes(h) || have.length >= PARAMS.MAX_HOSTS_PER_CUSTOMER) continue;
+            s.payAdd(ep, c, h);
+            if (!have.length) x.order.push(c);
+            x.hosts.set(c, [...have, h]);
+            m.periods.set(ep, x);
+            log.push(`add ${ep} ${c.slice(4, 8)} ${h.slice(4, 8)}`);
+          } else if (op < 0.85) {
+            const ep = period + ri(2);
+            if (m.old.includes(ep)) continue;
+            const n = 1 + ri(50);
+            s.pools.addTo(String(ep), n);
+            const x = m.periods.get(ep) || { order: [], hosts: new Map(), pool: 0 };
+            x.pool += n;
+            m.periods.set(ep, x);
+          } else if (op < 0.95) {
+            // a period is paid out: everybody in the order they came, then closed
+            const ep = period;
+            const x = m.periods.get(ep);
+            const seen = [];
+            s.payEach(ep, (c, hs) => seen.push([c, hs]));
+            if (JSON.stringify(seen) !== JSON.stringify(x ? x.order.map((c) => [c, x.hosts.get(c)]) : []))
+              fail('ledger', 'a pay-out would not see the customers the model has, in their order', { log, seen });
+            if (x) {
+              s.payClose(ep);
+              x.pool = 0;
+              if (x.order.length) m.old.push(ep);
+              else m.periods.delete(ep);
+            }
+            period++;
+            log.push(`close ${ep}`);
+          }
+        }
+        // every block clears some of what was paid out: the newest of the oldest period first
+        let budget = pick([1, 3, 64, 65, PARAMS.PAY_CLEAR_PER_BLOCK]);
+        s.payClear(budget);
+        log.push(`clear ${budget}`);
+        while (budget > 0 && m.old.length) {
+          const x = m.periods.get(m.old[0]);
+          const take = Math.min(budget, x.order.length);
+          for (const c of x.order.splice(x.order.length - take, take)) x.hosts.delete(c);
+          budget -= take;
+          if (x.order.length) break;
+          m.periods.delete(m.old.shift());
+        }
+        // the state after the block against the model
+        let served = 0;
+        let chunks = 0;
+        let pools = 0;
+        for (const [ep, x] of m.periods) {
+          served += x.order.length;
+          chunks += Math.ceil(x.order.length / 64);
+          pools += x.pool;
+          if (s.payCount(ep) !== x.order.length)
+            fail('ledger', `period ${ep} counts ${s.payCount(ep)} customers, the model ${x.order.length}`, log);
+          if ((s.pools.get(String(ep)) || 0) !== x.pool) fail('ledger', 'a pool differs from the model', log);
+          const seen = [];
+          s.payEach(ep, (c, hs) => seen.push([c, hs]));
+          if (JSON.stringify(seen) !== JSON.stringify(x.order.map((c) => [c, x.hosts.get(c)])))
+            fail('ledger', `the queue of period ${ep} differs from the model`, log);
+          if (!m.old.includes(ep))
+            for (const h of hosts) {
+              const want = x.order.filter((c) => x.hosts.get(c).includes(h)).length;
+              if (s.payCountOf(ep, h) !== want)
+                fail('ledger', `the head count of a webhost is ${s.payCountOf(ep, h)}, the model says ${want}`, log);
+            }
+        }
+        if (JSON.stringify(s.payq.get('old') || []) !== JSON.stringify(m.old))
+          fail('ledger', 'the list of periods being cleared differs', log);
+        if (!m.old.length && s.payq.has('old'))
+          fail('ledger', 'an empty list of periods being cleared was left in the tree', log);
+        if ([...s.served.keys()].length !== served)
+          fail('ledger', 'entries of customers without a place in a queue (or the other way round)', log);
+        const q = [...s.payq.keys()];
+        if (q.filter((k) => /^\d+:\d+$/.test(k)).length !== chunks)
+          fail('ledger', 'queue leaves that no count covers', log);
+        if (q.filter((k) => /^\d+$/.test(k)).length !== [...m.periods.values()].filter((x) => x.order.length).length)
+          fail('ledger', 'a count without a queue, or a queue without a count', log);
+        for (const k of q.filter((k) => k.includes('#'))) {
+          const ep = Number(k.split(':')[0]);
+          if (!m.periods.has(ep)) fail('ledger', 'a head count of a period that is gone', { log, k });
+        }
+        if (s.pools.sum !== pools) fail('ledger', 'the running total of the pools is off', log);
+        if (rnd() < 0.25) {
+          const again = State.fromJSON(JSON.parse(JSON.stringify(s.toJSON())), true);
+          if (again.root() !== s.root()) fail('ledger', 'the incremental tree differs from a rebuilt one', log);
+          if (again.pools.sum !== s.pools.sum) fail('ledger', 'a saved state came back with another pool total', log);
+        }
+        if (rnd() < 0.8) {
+          s.root();
+          s.commitFork();
+          st = s;
+          model = m;
+        } else {
+          // a block that is not committed leaves nothing behind (checked through the next block's comparison)
+          period = periodWas;
+          log.push('dropped');
+        }
+        tally('ledger', 'ok');
+      }
+    },
+    tree() {
+      const M = require('../src/core/merkle');
+      const { Tree, bucketOf, emptyAt, verifyAbsence } = require('../src/core/state-tree');
+      // keys that crowd a few buckets (found once), and some spread over the rest
+      if (!targets.tree.pool) {
+        const pool = [];
+        for (let i = 0; pool.length < 400; i++) if (bucketOf('key' + i) < 40) pool.push('key' + i);
+        for (let i = 0; i < 300; i++) pool.push('spread' + i);
+        targets.tree.pool = pool;
+      }
+      const pool = targets.tree.pool;
+      const bits = pick([16, 16, 17, 18, 19, 20, 20, 22, 24]); // how many buckets this tree has: 2^bits
+      /** The root of these leaves (Map key -> leaf hash), built from nothing, level by level. */
+      const plainRoot = (leaves) => {
+        const buckets = new Map();
+        for (const [k, h] of leaves) {
+          const b = bucketOf(k, bits);
+          if (!buckets.has(b)) buckets.set(b, []);
+          buckets.get(b).push([k, h]);
+        }
+        let level = new Map();
+        for (const [b, l] of buckets) {
+          l.sort((x, y) => (x[0] < y[0] ? -1 : 1));
+          level.set(b, M.root(l.map((x) => x[1])));
+        }
+        for (let d = 1; d <= bits; d++) {
+          const next = new Map();
+          for (const i of level.keys()) {
+            const j = i >> 1;
+            if (next.has(j)) continue;
+            next.set(j, M.nodeHash(level.get(2 * j) ?? emptyAt(d - 1), level.get(2 * j + 1) ?? emptyAt(d - 1)));
+          }
+          level = next;
+        }
+        return level.get(0) ?? emptyAt(bits);
+      };
+      const model = new Map();
+      let tree = new Tree(null, bits);
+      const kept = []; // trees made on the way, with the root and leaves each had
+      const log = [bits];
+      for (let step = 0, steps = 3 + ri(12); step < steps; step++) {
+        const changes = new Map();
+        for (let k = 1 + ri(rnd() < 0.1 ? 300 : 30); k > 0; k--) {
+          const key = pick(pool);
+          const r = rnd();
+          if (r < 0.25) changes.set(key, null);
+          else if (r < 0.35 && model.has(key))
+            changes.set(key, model.get(key)); // set to what it is
+          else changes.set(key, bytes(32).toString('hex'));
+        }
+        log.push([...changes]);
+        const was = tree.root;
+        const next = new Tree(tree);
+        next.apply(changes);
+        if (tree.root !== was) fail('tree', 'making a tree from another changed the other', log);
+        if (rnd() < 0.2) {
+          tally('tree', 'refused');
+          continue; // thrown away, as a block that is not committed
+        }
+        kept.push([tree, was, new Map(model)]);
+        for (const [k, h] of changes) {
+          if (h === null) model.delete(k);
+          else model.set(k, h);
+        }
+        tree = next;
+        const want = plainRoot(model);
+        if (tree.root !== want) fail('tree', 'the root differs from a tree built from scratch', log);
+        for (let q = 0; q < 6; q++) {
+          const key = pick(pool);
+          const p = tree.proof(key);
+          if (model.has(key) ? !p || !M.verify(model.get(key), p, want) : p !== null)
+            fail('tree', `the proof for ${key} is wrong`, log);
+          const mine = [...model.keys()].filter((k) => bucketOf(k, bits) === bucketOf(key, bits)).sort();
+          const bp = tree.bucketProof(key);
+          if (JSON.stringify(bp.keys) !== JSON.stringify(mine))
+            fail('tree', `the bucket of ${key} lists other keys than it holds`, log);
+          // absence: the path from the key's bucket, and that a light wallet's check holds it to this tree's size
+          if (!model.has(key)) {
+            if (bp.path.length !== bits) fail('tree', 'a bucket path of another length than the tree has levels', log);
+            if (!M.verify(mine.length ? M.root(mine.map((k) => model.get(k))) : M.EMPTY, bp.path, want))
+              fail('tree', "the path of a missing key's bucket does not reach the root", log);
+            // with the wrong number of bits no proof passes
+            const wrong = bits === 24 ? 23 : bits + 1;
+            if (verifyAbsence(want, key, [], bp.path, (e) => e[1], wrong))
+              fail('tree', 'an absence proof passed for another number of buckets', log);
+          }
+        }
+        // a tree that another was made from keeps its root and its proofs
+        if (kept.length && rnd() < 0.3) {
+          const [t, r, m] = pick(kept);
+          const key = pick(pool);
+          const p = t.proof(key);
+          if (t.root !== r || (m.has(key) ? !p || !M.verify(m.get(key), p, r) : p !== null))
+            fail('tree', 'a tree changed after another was made from it', log);
+        }
+        tally('tree', 'ok');
+      }
+    },
     snap() {
       // A value is the same as its own snapshot; and nothing whose JSON differs is ever taken
       // for the value a snapshot was made from (the memos would then answer for another
@@ -464,6 +920,7 @@ function timed(target, fn, input, limit = SLOW_MS) {
       tally('snap', same ? 'ok' : 'refused');
     },
     txcodec() {
+      compactClaims(rnd() < 0.5); // (a node writes claims the long way or the short way; it reads both)
       const src = rnd() < 0.01 ? pick(privateEncoded) : pick(encoded); // 200 KB each: now and then
       const input = rnd() < 0.1 ? bytes(ri(400)) : mutate(src);
       let tx;
@@ -756,6 +1213,7 @@ function timed(target, fn, input, limit = SLOW_MS) {
     const peer = {
       id: 'fuzz-peer',
       caps: new Set(),
+      heavyOk: () => rnd() < 0.9, // (mostly let through, so the handlers behind it are reached)
       send: (k, body) => sent.push([k, body]),
       close: () => {},
       sendRaw: () => {},

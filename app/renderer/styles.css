@@ -140,6 +140,7 @@ h3 { font-family: var(--serif); font-weight: 400; font-size: 21px; margin: 0 0 1
 .wallet-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px; max-width: 1100px; }
 .holdings { grid-column: span 2; display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; padding-bottom: 22px; border-bottom: 1px solid var(--line); }
 .big { font-family: var(--serif); font-size: 30px; margin: 0; }
+.holdings .when { color: var(--muted); font-size: 13px; margin: 4px 0 0; max-width: 26ch; }
 .alloc { grid-column: span 2; padding-bottom: 8px; }
 .alloc-bar { display: flex; height: 14px; border-radius: 7px; overflow: hidden; margin: 10px 0 12px; }
 .alloc-bar span { display: block; height: 100%; }
@@ -217,6 +218,10 @@ h3 { font-family: var(--serif); font-weight: 400; font-size: 21px; margin: 0 0 1
 
 /* ---------------- toast ---------------- */
 .toast { position: fixed; right: 24px; bottom: 24px; background: var(--dusk); box-shadow: inset 0 0 0 1px var(--corona); padding: 12px 18px; border-radius: 10px; font-size: 14px; max-width: 420px; }
+
+/* a light wallet that needs a checkpoint */
+.trust-block { display: grid; gap: .4rem; margin-bottom: 1rem; }
+.trust-block input { font-family: inherit; font-size: .85rem; }
 
 @media (max-width: 1180px) {
   .overview { grid-template-columns: 1fr 320px; }

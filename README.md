@@ -40,7 +40,7 @@ The wallet has:
 
 New network rules switch on by validator vote, a day after 80% of stake is ready, so nobody has to update at one agreed moment.
 
-Validators take turns proposing blocks in proportion to their stake, in an order nothing in a block can change. A light wallet that was closed for a while catches up in one step instead of reading every block header since.
+Validators take turns proposing blocks in proportion to their stake, in an order nothing in a block can change. A light wallet that was closed for a while catches up in one step instead of reading every block header since. One closed for longer than its trust window (14 days with the 21-day unstaking wait) asks for a recent block's `height:hash` first, so validators whose coins have left can't lead it onto another chain.
 
 ## Performance
 
@@ -130,12 +130,13 @@ What Umbra does not hide: that you run Umbra, your total traffic volume and timi
 ```bash
 cd app
 node scripts/selftest.js      # 25 checks: chain, storage, pruning, batch payments, state layers, wallet, both signature sets
-node scripts/featuretest.js   # 16 checks: upgrades, whose turn it is to propose, nothing extra in blocks, a light wallet catching up in one step, shared accounts, webhost pay, notes, recovery phrase, requests, QR, absence proofs, state sync, releases
+node scripts/featuretest.js   # 25 checks: how long a light wallet trusts what it knows, upgrades, unstaked coins waiting 21 days and the penalty that still reaches them, an account's key in a leaf of its own, the webhost pay ledger in leaves of its own (both rules side by side), fees by size, a webhost's receipts, snapshots in two files, public keys kept on disk, a claim's two encodings, whose turn it is to propose, nothing extra in blocks, a light wallet catching up in one step, shared accounts, webhost pay, notes, recovery phrase, requests, QR, absence proofs, state sync, releases
 node scripts/zktest.js        # 32 checks: the zero-knowledge proof system from the field up (JavaScript and WebAssembly), every size of private payment with its forgeries, private payments on the chain, in the wallet and in a light wallet
-node scripts/nettest.js       # 26 checks: 4 validators taking turns, sync, a broken copy of a payment sent ahead of it, private payments (full nodes, a light wallet, the command-line wallet, a node that catches up, another that catches up from a node without old proofs), receive addresses and shared accounts, link shaping, VPN relay, slashing, API
+node scripts/nettest.js       # 29 checks: a light wallet and a full node that need a checkpoint, 4 validators taking turns, sync, a light wallet that stakes and unstakes, a broken copy of a payment sent ahead of it, private payments (full nodes, a light wallet, the command-line wallet, a node that catches up, another that catches up from a node without old proofs), receive addresses and shared accounts, link shaping, VPN relay, slashing, API
 node scripts/vpntest.js       # 13 checks: CLI wallet VPN through Apache2-style HTTPS webhosts, root helper, webhost firewall, and that Umbra's own links and public payments stay outside the tunnel
 node scripts/traffictest.js   # traffic and cover reports behind the website
-node tools/fuzz.js --seconds 60   # mutated input against every decoder, the transaction rules and the wallet parsers
+node tools/fuzz.js --seconds 60   # mutated input against every decoder, the transaction rules and the wallet parsers; the state tree (every size a genesis may set), the unstaking lists and the webhost pay ledger against plainer second implementations
+node tools/upgrade-from-062.js    # with the 0.6.2 code beside it (the first lines of the file say how): a 0.6.2 node's data folder taken over and given back, a 0.6.2 node starting from this release's checkpoint, a network of one validator of each release
 ```
 
 For outside reviewers, [app/AUDIT.md](app/AUDIT.md) sets out the scope, threat model and invariants.

@@ -195,7 +195,9 @@ class TrafficBook {
     if (old && old.t >= r.t) return false;
     this.latest.set(r.node, bodyOf(r));
     if (this.latest.size > MAX_NODES) {
-      const oldest = [...this.latest.values()].sort((a, b) => a.t - b.t)[0];
+      // (the oldest report: one pass, not a sort of all of them)
+      let oldest = null;
+      for (const x of this.latest.values()) if (!oldest || x.t < oldest.t) oldest = x;
       this.latest.delete(oldest.node);
     }
     return true;

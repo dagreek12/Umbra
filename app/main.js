@@ -101,6 +101,8 @@ const METHODS = [
   'unshield',
   'combineShielded',
   'rescanShielded',
+  // a light wallet that was away too long starts again from a checkpoint (src/light/client.js)
+  'useCheckpoint',
 ];
 
 // Files for the VPN helper live outside the app archive so a root installer can read them.
@@ -153,7 +155,11 @@ function installVpnHelper() {
 }
 
 function send(channel, payload) {
-  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+  if (!win || win.isDestroyed()) return;
+  // the mesh picture's ticks (several a second on a test network) are of no use to a window
+  // nobody can see: the next one after it is shown again brings the picture up to date
+  if (channel === 'umbra:mesh' && (win.isMinimized() || !win.isVisible())) return;
+  win.webContents.send(channel, payload);
 }
 
 function createWindow() {

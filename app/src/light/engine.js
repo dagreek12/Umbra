@@ -5,15 +5,16 @@
  * its balance, stake, nonce and the webhosts it meets through Merkle proofs from
  * full nodes. Storage stays at a few hundred KB however long the chain grows.
  */
+const { random } = require('../core/rand');
 const fs = require('fs');
 const path = require('path');
 const { sigBytes, sigAlgOf } = require('../core/engine');
 const { EventEmitter } = require('events');
 const nodeCrypto = require('crypto');
 const C = require('../core/crypto');
-const { PARAMS, DECIMALS, RESERVE_ADDRESS, DEFAULT_PARAMS, signTx, epochOf } = require('../core/chain');
-const { Keystore, newKeypair, serializePlain, deserializePlain } = require('../core/wallet');
-const { LightClient } = require('./client');
+const { PARAMS, DECIMALS, RESERVE_ADDRESS, DEFAULT_PARAMS, signTxWithFee, epochOf, txBytes } = require('../core/chain');
+const { Keystore, newKeypair, loadNodeKey } = require('../core/wallet');
+const { LightClient, parseCheckpoint, span } = require('./client');
 const { P2PNode } = require('../p2p/node');
 const { encodeTx, encodeBatch } = require('../core/txcodec');
 const { NetMesh } = require('../network/net-mesh');
@@ -24,6 +25,8 @@ const { ispView } = require('../network/isp-view');
 const { VpnController } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
 const { toMicro, fmt } = require('../core/engine');
+const { hoursOf, waitingView } = require('../core/amount');
+const { sample } = require('../core/sample');
 const { addWalletTools } = require('../core/wallet-tools');
 const { addShieldedWallet } = require('../core/shielded-wallet');
 const { addLightShielded } = require('./shielded');
@@ -36,6 +39,7 @@ const U = require('../core/upgrades');
 // next 200 headers (see _askHeaders). A header with its two commits is about 13 KB per
 // validator, so a short gap is cheaper to read than the 28 KB per validator of one step.
 const SKIP_FROM = 20;
+const SAVE_EVERY_MS = 30_000; // the verified headers reach the disk at most this often (and when the wallet stops)
 
 class LightEngine extends EventEmitter {
   constructor(dataDir, opts = {}) {
@@ -54,7 +58,8 @@ class LightEngine extends EventEmitter {
     this.running = false;
     this.account = { b: 0, s: 0, n: 0 };
     this.accountHeight = -1;
-    this.unbonding = [];
+    this.unbonding = []; // this wallet's coins waiting after an unstake (before the unstake-wait rule: from the leaf all share)
+    this.unbonds = []; // the same with the unstake-wait rule: [[amount, release, since, cut]], the wallet's own leaf
     this.reserve = null;
     this.webhosts = new Map(); // verified by proof
     this.sites = [];
@@ -64,6 +69,9 @@ class LightEngine extends EventEmitter {
     this.sharedRecs = new Map(); // shared account -> its record (null: none), verified by proof
     this.upgradesLeaf = undefined; // active network features, verified by proof (x:upgrades)
     this._otherAt = 0; // rotation through the extra addresses, a few per proof request
+    this.whKnown = new Set(); // "w:<validator>" keys a proof has answered (a webhost or not)
+    this._whAt = 0; // rotation through the validators' webhost records once all are known
+    this.savedBytes = 0; // size of the headers file as last written
     this._treeV2 = ((this.genesis.params || {}).stateTree ?? 1) === 2; // absence can be proven on this tree
   }
 
@@ -133,23 +141,36 @@ class LightEngine extends EventEmitter {
     });
     let saved = null;
     try {
-      saved = JSON.parse(fs.readFileSync(this.lightFile, 'utf8'));
+      const text = fs.readFileSync(this.lightFile, 'utf8');
+      this.savedBytes = Buffer.byteLength(text);
+      saved = JSON.parse(text);
     } catch (_) {
       /* first run */
     }
-    this.lc = new LightClient(this.genesis, saved);
+    this.lc = new LightClient(this.genesis, saved, {
+      blockMs: this.net.blockMs || 4000,
+      windowMs: this.opts.trustWindowMs, // (tests only: see LightClient)
+    });
     this._log('chain', `Light wallet: trusting header #${this.lc.height}; storing headers only`);
+    // A checkpoint that came with the app or its network settings ("height:hash"): used when
+    // it is ahead of what this wallet trusts (a new wallet on an old network, or one that
+    // was away too long). One the user gives (useCheckpoint) is used whatever it is.
+    this._cp = null;
+    if (this.net.checkpoint) {
+      try {
+        const cp = parseCheckpoint(this.net.checkpoint);
+        if (cp.height > this.lc.height) this._cp = { ...cp, from: 'settings' };
+      } catch (e) {
+        this._log('error', `The checkpoint in the network settings is not one: ${e.message}`);
+      }
+    }
+    this._cpWarned = false;
+    if (this.lc.trust().expired && !this._cp) this._needCheckpoint();
     // a CLI run can use a throwaway node identity, so it never collides with an app or
     // node that is using the same data folder at the same time
     const nodeKey = this.opts.ephemeralNodeKey
       ? newKeypair()
-      : fs.existsSync(this.nodeKeyFile)
-        ? deserializePlain(JSON.parse(fs.readFileSync(this.nodeKeyFile, 'utf8')))
-        : (() => {
-            const k = newKeypair();
-            fs.writeFileSync(this.nodeKeyFile, JSON.stringify(serializePlain(k)), { mode: 0o600 });
-            return k;
-          })();
+      : loadNodeKey(this.nodeKeyFile, (t) => this._log('error', t));
     const via = this.opts.via || null; // a chosen webhost entrance (wss://… or host:port) for the VPN
     const seeds = [...new Set([...(this.net.seeds || []), ...(this.opts.extraSeeds || []), ...(via ? [via] : [])])];
     this.p2p = new P2PNode({
@@ -162,7 +183,7 @@ class LightEngine extends EventEmitter {
       maxPeers: this.net.maxPeers || 8,
       getHeight: () => 0,
       ws: null,
-      caps: ['light', 'shape1'],
+      caps: ['light', 'shape1', 'lightcp1'],
       relay: false,
     }); // a leaf: passes nothing on
     this.cover = new CoverTraffic(() => this.sites);
@@ -240,9 +261,7 @@ class LightEngine extends EventEmitter {
         !have.has(w.endpoint) &&
         (isWsUrl(w.endpoint) || /^[A-Za-z0-9.-]+:\d{1,5}$/.test(w.endpoint)),
     );
-    for (const [, w] of want
-      .sort(() => Math.random() - 0.5)
-      .slice(0, Math.max(0, (this.net.maxPeers || 8) - this.p2p.peers.size))) {
+    for (const [, w] of sample(want, Math.max(0, (this.net.maxPeers || 8) - this.p2p.peers.size))) {
       this.p2p.book.add(w.endpoint);
       this.p2p.dial(w.endpoint);
     }
@@ -261,6 +280,8 @@ class LightEngine extends EventEmitter {
   stop() {
     clearInterval(this.timer);
     clearInterval(this.webhostTimer);
+    clearTimeout(this.saveTimer);
+    this.saveTimer = null;
     if (this.mesh) this.mesh.stop();
     if (this.cover) this.cover.setEnabled(false);
     if (this.p2p) this.p2p.stop();
@@ -276,10 +297,28 @@ class LightEngine extends EventEmitter {
 
   _save() {
     try {
-      fs.writeFileSync(this.lightFile, JSON.stringify(this.lc.save()));
+      const text = JSON.stringify(this.lc.save());
+      const tmp = this.lightFile + '.tmp';
+      fs.writeFileSync(tmp, text);
+      fs.renameSync(tmp, this.lightFile); // (never a half-written file where the good one was)
+      this.savedBytes = Buffer.byteLength(text);
     } catch (_) {
       /* best effort */
     }
+  }
+  /**
+   * Save the headers within the next half minute, and when the wallet stops. They used to be
+   * written after every block: a quarter of a megabyte and more every four seconds, some
+   * 6 GB a day onto the wallet's disk. What a crash loses now is half a minute of headers,
+   * which the wallet reads again from the network when it next starts.
+   */
+  _saveSoon() {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      if (this.running) this._save();
+    }, SAVE_EVERY_MS);
+    this.saveTimer.unref?.();
   }
 
   _best() {
@@ -297,7 +336,7 @@ class LightEngine extends EventEmitter {
       const able = [...this.p2p.peers.values()].filter(
         (p) => p.ready && p.caps && p.caps.has('absent1') && (p.height || 0) >= top,
       );
-      this._askProofs(able.length ? able[Math.floor(Math.random() * able.length)] : best);
+      this._askProofs(able.length ? able[Math.floor(random() * able.length)] : best);
     }
     if (!this.sites.length || Date.now() - (this.lastSites || 0) > 300_000) {
       this.lastSites = Date.now();
@@ -311,7 +350,7 @@ class LightEngine extends EventEmitter {
   _askProofs(peer) {
     this._needProofs = false;
     this.lastProof = Date.now();
-    const keys = ['a:' + this.wallet.address, 'a:' + RESERVE_ADDRESS, 'w:' + this.wallet.address];
+    const keys = ['a:' + this.wallet.address, 'w:' + this.wallet.address];
     // the private pool's size: when it grows, the wallet reads the new payments (light/shielded.js).
     // Asked from the first proof on, so that a new wallet learns where the pool stands as soon as it connects.
     if (this._sh) keys.push('x:shielded');
@@ -328,8 +367,20 @@ class LightEngine extends EventEmitter {
       this.upgradesLeaf === undefined
     ) {
       this.lastBig = now;
-      keys.push('x:unbonding', 'x:service', 'x:upgrades');
+      keys.push('x:unbonding', 'x:upgrades', 'a:' + RESERVE_ADDRESS);
+      // The pay ledger lists every customer of the hour: megabytes on a busy network. Only a
+      // wallet that is a webhost reads it (for its own customers); the others work the
+      // pool's size out from the block height (overview) and do without the head count.
+      // With the "pay-leaves" rule the head counts are two small leaves of their own.
+      if (this.webhosts.has(this.wallet.address)) {
+        if (this._wtFeature('pay-leaves')) {
+          const ep = epochOf(this.lc.height, this.params);
+          keys.push('q:' + ep, `q:${ep}:#${this.wallet.address}`);
+        } else keys.push('x:service');
+      }
     }
+    // (its own waiting coins are a small leaf of their own with the unstake-wait rule: asked every time)
+    keys.push('u:' + this.wallet.address);
     // addresses being looked for (after a restore) first
     if (this._probe) for (const a of this._probe) keys.push('a:' + a);
     // receive addresses and followed shared accounts, up to 24 keys per request in turn
@@ -342,13 +393,25 @@ class LightEngine extends EventEmitter {
     this._otherAt = extra.length ? (this._otherAt + 24) % extra.length : 0;
     for (const p of this.p2p.peers.values())
       if (p.wallet && !keys.includes('w:' + p.wallet)) keys.push('w:' + p.wallet);
-    // every webhost keeps 100,000 UMB staked, so it is in the validator set: check them all,
-    // so the wallet knows every webhost (and its HTTPS entrance), not just connected ones
-    const vals = this.lc.trusted.valList.map(([a]) => 'w:' + a).sort(() => Math.random() - 0.5);
-    for (const k of vals) {
+    // Every webhost keeps 100,000 UMB staked, so it is in the validator set: check them all,
+    // so the wallet knows every webhost (and its HTTPS entrance), not just connected ones.
+    // Those it has no answer for yet as fast as a request allows; after that four per request,
+    // in turn: a webhost's record seldom changes, and each answer is a few KB (they used to be
+    // asked for 60 at a time every six seconds, a gigabyte a day on a network of a hundred).
+    const all = this.lc.trusted.valList.map(([a]) => 'w:' + a);
+    const fresh = all.filter((k) => !this.whKnown.has(k));
+    let more;
+    if (fresh.length) more = sample(fresh, 64);
+    else {
+      more = [];
+      for (let i = 0; i < Math.min(4, all.length); i++) more.push(all[(this._whAt + i) % all.length]);
+      this._whAt = all.length ? (this._whAt + 4) % all.length : 0;
+    }
+    for (const k of more) {
       if (keys.length >= 64) break;
       if (!keys.includes(k)) keys.push(k);
     }
+    if (this.whKnown.size > 2 * all.length + 64) this.whKnown = new Set(all.filter((k) => this.whKnown.has(k)));
     peer.send('getproof', { keys });
   }
 
@@ -358,6 +421,10 @@ class LightEngine extends EventEmitter {
    * (LightClient.skipTo); close to the top, or when that isn't possible, header by header.
    */
   _askHeaders(p) {
+    if (this._cp) {
+      // (a node too old to answer is still read from when this wallet's trust holds)
+      if (this._askCheckpoint(p) || this._cpPeer || this.lc.trust().expired) return;
+    } else if (this.lc.trust().expired) return this._needCheckpoint();
     const behind = (p.height || 0) - this.lc.height;
     if (behind <= 0) return;
     if (behind > SKIP_FROM && p.caps && p.caps.has('tip1') && Date.now() >= (this._noSkipUntil || 0)) {
@@ -366,6 +433,127 @@ class LightEngine extends EventEmitter {
     }
     p.send('getheaders', { from: this.lc.height + 1, to: Math.min(p.height, this.lc.height + 200) });
   }
+  /** Say once that this wallet needs a checkpoint, and why (the user is asked in the app). */
+  _needCheckpoint() {
+    if (this._cpWarned) return;
+    this._cpWarned = true;
+    const t = this.lc.trust();
+    this._log(
+      'error',
+      `This wallet needs a checkpoint before it can follow the chain again: it last checked block ${t.height} on ${new Date(t.until - t.windowMs).toISOString().slice(0, 10)}, longer ago than validators can be held to what they sign (${span(t.windowMs)}). Ask someone you trust who runs a node, or the project's website, for a recent "height:hash", and enter it.`,
+    );
+    this.emit('trust', this.trustStatus());
+  }
+
+  /** What the app shows about how long this wallet's trust lasts. */
+  trustStatus() {
+    const t = this.lc.trust();
+    return {
+      ...t,
+      needsCheckpoint: t.expired && !this._cp,
+      pending: this._cp ? `${this._cp.height}:${this._cp.hash}` : null,
+      problem: this._cpProblem || null, // why the last checkpoint was not used
+    };
+  }
+
+  /**
+   * Start from a checkpoint the user got from a source they trust: "height:hash". The
+   * block itself is fetched from any node and checked against the hash.
+   */
+  useCheckpoint(text) {
+    if (text && typeof text === 'object') text = text.checkpoint;
+    this._cp = { ...parseCheckpoint(text), from: 'user' };
+    this._cpAsked = new Set();
+    this._cpProblem = null;
+    this._log('chain', `Fetching checkpoint block #${this._cp.height} to start from`);
+    if (this.p2p) for (const p of this.p2p.peers.values()) if (this._askCheckpoint(p)) break;
+    return this.trustStatus();
+  }
+
+  /** Ask a node for the checkpoint's block (each node once): true if asked. */
+  _askCheckpoint(p) {
+    if (!p.caps || !p.caps.has('lightcp1')) return false;
+    if (!this._cpAsked) this._cpAsked = new Set();
+    if (this._cpAsked.has(p.id) || this._cpPeer) return false;
+    this._cpAsked.add(p.id);
+    this._cpPeer = p;
+    p.send('getlightcp', { height: this._cp.height });
+    setTimeout(() => {
+      if (this._cpPeer !== p || !this._cp) return;
+      this._cpPeer = null; // no answer: another node is asked
+      this._cpNext(p, `No node has answered for block #${this._cp.height} yet; asking again as nodes connect`);
+    }, 15_000).unref?.();
+    return true;
+  }
+
+  /** Ask the next node for the checkpoint; with none left, tell the user why it waits. */
+  _cpNext(p, why) {
+    for (const q of this.p2p.peers.values()) if (q !== p && this._askCheckpoint(q)) return;
+    if (this._cpProblem === why) return;
+    this._cpProblem = why;
+    this._log('chain', why);
+    this.emit('trust', this.trustStatus());
+  }
+
+  _onCheckpoint(d, p) {
+    if (this._cpPeer !== p || !this._cp) return; // only answers to what was asked
+    this._cpPeer = null;
+    const cp = this._cp;
+    if (d && d.busy) {
+      // (that node answered another request a moment ago: ask it again shortly)
+      this._cpAsked.delete(p.id);
+      setTimeout(() => this._cp && !this._cpPeer && this._askCheckpoint(p), 2500).unref?.();
+      return;
+    }
+    if (!d || d.none)
+      return this._cpNext(p, `No node connected has block #${cp.height} yet; asking again as nodes connect`);
+    try {
+      this.lc.useCheckpoint(cp, d);
+    } catch (e) {
+      if (e && e.code === 'OLD') {
+        this._cp = null;
+        this._cpProblem = `Checkpoint #${cp.height} not used: ${e.message}`;
+        this._log('error', this._cpProblem);
+        if (this.lc.trust().expired) {
+          this._cpWarned = false;
+          this._needCheckpoint();
+        }
+        return;
+      }
+      if (e && e.code === 'OTHER_BLOCK') {
+        // the node's block at that height is another one: either the checkpoint is wrong or
+        // the node is on another chain. Other nodes are asked; if none has it, the user is told.
+        this._cpOther = (this._cpOther || 0) + 1;
+        for (const q of this.p2p.peers.values()) if (q !== p && this._askCheckpoint(q)) return;
+        this._cp = null;
+        this._cpProblem = `No node connected has a block #${cp.height} with that hash (${this._cpOther} ha${this._cpOther === 1 ? 's' : 've'} another one): check the checkpoint`;
+        this._cpOther = 0;
+        this._log('error', this._cpProblem);
+        if (this.lc.trust().expired) {
+          this._cpWarned = false;
+          this._needCheckpoint();
+        }
+        return;
+      }
+      this._log('error', `Node ${p.id.slice(0, 12)} sent a block that is not checkpoint #${cp.height}: ${e.message}`);
+      return void p.close('sent a block that is not the checkpoint');
+    }
+    this._cpOther = 0;
+    this._cp = null;
+    this._cpAsked = null;
+    this._cpWarned = false;
+    this._cpProblem = null;
+    this._log(
+      'chain',
+      `Started from checkpoint #${cp.height} (${cp.from === 'user' ? 'entered by you' : 'from the network settings'})`,
+    );
+    this.emit('block', this._summary(this.lc.headers[this.lc.headers.length - 1]));
+    this.emit('trust', this.trustStatus());
+    this._needProofs = true;
+    this._save();
+    for (const q of this.p2p.peers.values()) this._askHeaders(q);
+  }
+
   _onTip(d, p) {
     const byOne = (ms) => {
       this._noSkipUntil = Date.now() + ms;
@@ -381,6 +569,7 @@ class LightEngine extends EventEmitter {
       this.lc.skipTo(d);
     } catch (e) {
       // the validators changed too much while this wallet was away: read the headers, as before
+      if (e && e.code === 'EXPIRED') return this._needCheckpoint();
       if (e && e.code === 'OVERLAP') {
         this._log('chain', `Catching up header by header from #${from}: ${e.message}`);
         return byOne(10 * 60_000);
@@ -394,7 +583,7 @@ class LightEngine extends EventEmitter {
     );
     this.emit('block', this._summary(this.lc.headers[this.lc.headers.length - 1]));
     this._needProofs = true;
-    this._save();
+    this._save(); // (a long way caught up in one step: worth keeping at once)
     this._askHeaders(p); // the few blocks made meanwhile
     this._lsTick();
   }
@@ -408,6 +597,10 @@ class LightEngine extends EventEmitter {
         n++;
         this.emit('block', this._summary(this.lc.headers[this.lc.headers.length - 1]));
       } catch (e) {
+        if (e && e.code === 'EXPIRED') {
+          this._needCheckpoint();
+          break;
+        }
         this._log(
           'error',
           `Rejected header #${item.header.height}${from ? ' from ' + from.id.slice(0, 12) : ''}: ${e.message}`,
@@ -417,7 +610,7 @@ class LightEngine extends EventEmitter {
       }
     }
     if (n) {
-      this._save();
+      this._saveSoon();
       this._needProofs = true;
       this._lsTick(); // records that were waiting for this header
     }
@@ -434,6 +627,8 @@ class LightEngine extends EventEmitter {
       if (n && (p.height || 0) > this.lc.height) this._askHeaders(p);
     } else if (t === 'tip') {
       this._onTip(d, p);
+    } else if (t === 'lightcp') {
+      this._onCheckpoint(d, p);
     } else if (t === 'proof') {
       if (d.height !== this.lc.height) {
         this._needProofs = true;
@@ -455,15 +650,27 @@ class LightEngine extends EventEmitter {
       const r = m.get('a:' + RESERVE_ADDRESS);
       if (r) this.reserve = r.b || 0;
       // the network-wide leaves come every minute or so (see _askProofs): keep the last ones
-      if (m.has('x:service')) this.serviceLeaf = m.get('x:service') || {};
+      if (m.has('x:service')) {
+        this.serviceLeaf = m.get('x:service') || {};
+        this._svcCount = null; // (counted again when next asked for)
+      }
+      const ep = epochOf(d.height, this.params);
+      if (m.has('q:' + ep))
+        this.payCounts = { ep, all: m.get('q:' + ep) || 0, own: m.get(`q:${ep}:#${this.wallet.address}`) || 0 };
       if (m.has('x:unbonding')) {
         const ub = m.get('x:unbonding');
         this.unbonding = Array.isArray(ub) ? ub.filter((u) => u.address === this.wallet.address) : [];
+      }
+      if (m.has('u:' + this.wallet.address)) {
+        const ub = m.get('u:' + this.wallet.address);
+        const whole = (x) => Number.isSafeInteger(x) && x >= 0;
+        this.unbonds = Array.isArray(ub) ? ub.filter((e) => Array.isArray(e) && e.length === 4 && e.every(whole)) : [];
       }
       if (m.has('x:upgrades')) this.upgradesLeaf = m.get('x:upgrades') || {};
       if (m.has('x:shielded')) this._lsSeen(d.height, m.get('x:shielded'));
       for (const [k, v] of m)
         if (k.startsWith('w:')) {
+          this.whKnown.add(k); // (answered, whether it is a webhost or not)
           if (v) this.webhosts.set(k.slice(2), v);
           else this.webhosts.delete(k.slice(2));
         } else if (k.startsWith('a:') && k !== 'a:' + this.wallet.address && k !== 'a:' + RESERVE_ADDRESS) {
@@ -505,14 +712,15 @@ class LightEngine extends EventEmitter {
     if (!acct) throw new Error('still checking that address with the network, try again in a moment');
     const mine = [...this.pendingTx.values()].filter((x) => (x.from || this.wallet.address) === signer.address);
     const nonce = Math.max(acct.n, ...mine.map((x) => x.nonce)) + 1;
-    const tx = signTx({ ...fields, nonce, fee: fields.fee ?? PARAMS.MIN_FEE }, signer, this.chainId, {
+    // (the least fee for its size, or the fee asked for if that is more: core/chain.js)
+    const tx = signTxWithFee({ ...fields, nonce }, signer, this.chainId, {
       withPubKey: !acct.k,
     });
     this._sendTx(tx);
     this.pendingTx.set(tx.id, { nonce, t: Date.now(), from: signer.address });
     this._log(
       'tx',
-      `Submitted ${tx.type} ${tx.id.slice(0, 10)}... to the network (${sigBytes(tx)}-byte ${sigAlgOf(sigBytes(tx)) || 'ML-DSA'} signature, ${JSON.stringify(tx).length} bytes in all)`,
+      `Submitted ${tx.type} ${tx.id.slice(0, 10)}... to the network (${sigBytes(tx)}-byte ${sigAlgOf(sigBytes(tx)) || 'ML-DSA'} signature, ${txBytes(tx)} bytes in all)`,
     );
     return { id: tx.id, nonce };
   }
@@ -567,7 +775,9 @@ class LightEngine extends EventEmitter {
     const end = Date.now() + 30_000;
     while (Date.now() < end) {
       if (this._probe.every((a) => this.others.has(a))) break;
-      await new Promise((r) => setTimeout(r, 200));
+      await new Promise((r) => {
+        setTimeout(r, 200);
+      });
     }
     const out = new Map(this._probe.map((a) => [a, this.others.get(a)]));
     this._probe = null;
@@ -676,6 +886,7 @@ class LightEngine extends EventEmitter {
       mode: 'network',
       light: true,
       height: this.lc.height,
+      trust: this.trustStatus(),
       blockMs: this.net.blockMs || 4000,
       supply: PARAMS.TOTAL_SUPPLY / DECIMALS,
       reserve: this.reserve === null ? null : fmt(this.reserve),
@@ -684,7 +895,7 @@ class LightEngine extends EventEmitter {
         address: f,
         balance: fmt(this.account.b),
         staked: fmt(this.account.s),
-        unbonding: fmt(this.unbonding.reduce((t, u) => t + u.amount, 0)),
+        ...waitingView(this.unbonding, this.unbonds, this.lc.height, this.net.blockMs || 4000),
         isValidator: vals.some(([a]) => a === f),
         isWebhost: this.webhosts.has(f),
         blocksProposed: this.account.p || 0,
@@ -716,12 +927,7 @@ class LightEngine extends EventEmitter {
         epoch: epochOf(this.lc.height, this.params),
         epochBlocks: this.params.serviceEpoch,
         blocksLeft: this.params.serviceEpoch - (this.lc.height % this.params.serviceEpoch),
-        pool: fmt(((this.serviceLeaf || {})[epochOf(this.lc.height, this.params)] || {}).pool || 0),
-        customers: Object.keys(((this.serviceLeaf || {})[epochOf(this.lc.height, this.params)] || {}).clients || {})
-          .length,
-        myCustomers: Object.values(
-          ((this.serviceLeaf || {})[epochOf(this.lc.height, this.params)] || {}).clients || {},
-        ).filter((h) => h.includes(this.wallet.address)).length,
+        ...this._poolView(),
         pendingReceipts: 0,
         earnings: { total: 0, last: null },
         minBalance: this.params.receiptMinBalanceUmb,
@@ -740,15 +946,7 @@ class LightEngine extends EventEmitter {
         const v = this.shieldedOverview();
         return { on: v.on, available: v.available, balance: v.balance || 0, pending: v.pending || 0, pool: v.pool };
       })(),
-      storage: {
-        bytes: (() => {
-          try {
-            return fs.statSync(this.lightFile).size;
-          } catch (_) {
-            return 0;
-          }
-        })(),
-      },
+      storage: { bytes: this.savedBytes },
       // (only where the header before is known: a wallet that caught up in one step has a gap)
       blockTimes: hs
         .slice(1)
@@ -774,9 +972,53 @@ class LightEngine extends EventEmitter {
         minWebhostStake: fmt(PARAMS.MIN_WEBHOST_STAKE),
         blockReward: fmt(PARAMS.BLOCK_REWARD),
         minFee: fmt(PARAMS.MIN_FEE),
-        unbonding: PARAMS.UNBONDING_BLOCKS,
+        unbonding: this._unstakeWait(),
+        unbondingHours: hoursOf(this._unstakeWait(), this.net.blockMs || 4000),
       },
     };
+  }
+  /**
+   * The webhost pool of this hour as a light wallet knows it. Its size follows from the
+   * block height (every block of the period adds its share of the block reward), so nothing
+   * is fetched for it. The customers are counted from the pay ledger, which only a wallet
+   * that is a webhost reads (see _askProofs); for the others there is no head count (null).
+   */
+  _poolView() {
+    const P = this.params;
+    const h = this.lc.height;
+    const ep = epochOf(h, P);
+    const L = (this.serviceLeaf || {})[ep];
+    const mine = this.webhosts.has(this.wallet.address);
+    if (L && mine) {
+      let n = this._svcCount;
+      if (!n || n.leaf !== L) {
+        let all = 0;
+        let own = 0;
+        for (const c in L.clients || {}) {
+          all++;
+          if (L.clients[c].includes(this.wallet.address)) own++;
+        }
+        n = this._svcCount = { leaf: L, all, own };
+      }
+      return { pool: fmt(L.pool || 0), customers: n.all, myCustomers: n.own };
+    }
+    // blocks of this period so far (block 0, the genesis, pays nothing), each adding the pool's share
+    const blocks = h - ep * P.serviceEpoch + 1 - (ep === 0 ? 1 : 0);
+    const perBlock = PARAMS.BLOCK_REWARD - Math.floor((PARAMS.BLOCK_REWARD * P.stakingRewardPercent) / 100);
+    const paid = this.reserve === null || this.reserve >= PARAMS.BLOCK_REWARD; // (the reserve still pays the full reward)
+    // (with "pay-leaves" a webhost's wallet has the two head counts by proof: see _askProofs)
+    const n = mine && this.payCounts && this.payCounts.ep === ep ? this.payCounts : null;
+    return {
+      pool: paid ? fmt(Math.max(0, blocks) * perBlock) : null,
+      customers: n ? n.all : null,
+      myCustomers: n ? n.own : 0,
+    };
+  }
+
+  /** Blocks unstaked coins wait, by the rules this wallet has seen proof of. */
+  _unstakeWait() {
+    const P = { ...DEFAULT_PARAMS, ...(this.genesis.params || {}) };
+    return this._wtFeature('unstake-wait') ? P.unbondingBlocks : PARAMS.UNBONDING_BLOCKS;
   }
 
   _summary(h) {

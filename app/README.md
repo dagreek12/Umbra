@@ -113,24 +113,26 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/core/phrase.js`, `bip39-english.js`, `hd.js` | 24-word recovery phrase (BIP-39 encoding, word list checked by its hash); receive and note keys derived from the seed with HKDF. |
 | `src/core/memo.js`, `payreq.js`, `qr.js` | Private notes (ML-KEM-768 + AES-256-GCM, fixed size), `umbra:` payment requests, a QR code encoder (checked against ZXing by `tools/qr-check.py`). |
 | `src/core/release.js`, `release-keys.js`, `updates.js` | Signed release manifests (ML-DSA-65), the release keys this build trusts, on-request update checks. |
-| `src/core/layer-map.js` | Copy-on-write maps behind the state: a block runs on an O(1) fork, and committing merges O(changes). |
-| `src/core/state-tree.js`, `merkle.js` | The incremental state tree (65,536 buckets): roots cost per change, not per account. Merkle proofs for light wallets. |
+| `src/core/layer-map.js` | Copy-on-write maps behind the state: a block runs on an O(1) fork, and committing merges O(changes). The map of public keys keeps them as bytes; in a node, the committed ones stay on disk in the key log, and the map holds where each lies (a number instead of 2 KB, or 4 KB of text before 1.0.0). |
+| `src/core/state-tree.js`, `merkle.js` | The incremental state tree: roots cost per change, not per account. 65,536 buckets, or the number the genesis sets (`stateTreeBits`; a million in a genesis made with this release). Hashes are kept as bytes: each bucket is one text with the levels of its own small tree, so a changed leaf costs the hashes above it and a proof is read off. Merkle proofs for light wallets. |
+| `src/core/sample.js` | A few items of a list picked at random (peers to dial, records to ask for) without sorting the list. |
 | `src/core/txcodec.js` | Binary form of a transaction (about 30% smaller than JSON; 28 bytes per batch recipient; a private payment's proof as bytes, a quarter smaller than base64). Exact round trip, or JSON. Each transaction is encoded at most once per node; bytes received from a peer are reused as its encoding when they are exact. |
 | `src/core/verify-pool.js`, `verify-worker.js`, `sig-check.js` | Signature checks off the main thread: on OpenSSL's own thread pool with native crypto (no copies, about 2 µs of main-thread time each), on worker threads otherwise. Results in order; refusal rather than inline checks when overloaded. |
 | `src/core/engine.js` | `UmbraEngine`, a full node: wires the chain, consensus, store, P2P, relay, mesh, VPN, API and explorer together; sync. |
 | `src/consensus/tendermint.js` | BFT consensus (propose, prevote, precommit, rounds, locking), with double-sign evidence. |
-| `src/storage/blockstore.js`, `blockcodec.js` | Segmented block database: binary records with the header first, a byte-bounded cache, durability off the main thread, pruning (signatures and the proofs of private payments from old blocks; whole bodies if asked), and starting from a checkpoint. |
+| `src/storage/blockstore.js`, `blockcodec.js` | Segmented block database: binary records with the header first, a byte-bounded cache, durability off the main thread, pruning (signatures and the proofs of private payments from old blocks; whole bodies if asked), and starting from a checkpoint. The key log, where a node keeps its committed public keys (`KeyLogHandle`). |
+| `src/storage/snapfile.js` | A snapshot of the state as two files: the public keys in a log that each is written to once, and the rest in lines of a few KB. (One text of everything, as before 1.0.0, could not be written past 138,000 accounts with keys.) |
 | `src/p2p/node.js` | Post-quantum handshake (ML-KEM + ML-DSA), AES-GCM frames, gossip, capabilities, link shaping, rate and memory limits. |
 | `src/p2p/ws.js` | WebSocket transport for links that hide inside HTTPS behind Apache2. Uses browser-ordered TLS with X25519MLKEM768. |
 | `src/network/txrelay.js` | Announce-then-fetch relay: each node downloads each transaction about once. |
 | `src/network/net-mesh.js` | Random contacts, chance tunnels, WireGuard relay, service receipts. |
 | `src/network/cover-traffic.js` | Decoy website visits (low to spam), with a per-site hourly cap. |
 | `src/network/traffic.js` | Signed per-minute traffic and cover reports behind the website's map and cover meter. |
-| `src/light/` | Light client (headers by commit, balances by Merkle proof; after an absence it goes to the newest block in one step when enough of the validators it trusts signed it) and `LightEngine` for customers. |
+| `src/light/` | Light client (headers by commit, balances by Merkle proof; after an absence it goes to the newest block in one step when enough of the validators it trusts signed it; past its trust window, two thirds of the unstaking wait, it needs a `height:hash` checkpoint) and `LightEngine` for customers. |
 | `src/vpn/` | The system-wide VPN: WireGuard keys, the client controller and helper, and the webhost server. `outside.js` keeps Umbra's own links, and the payments that show a wallet's address, out of the tunnel. |
 | `src/api/server.js`, `metrics.js` | Read-only public API for the website (each answer reused for a second within a block); local Prometheus metrics for operators. |
 | `scripts/` | `node.js`, `wallet.js`, key, genesis and release tools, state sync (`lib/state-sync.js`), the VPN helper and the test suites. |
-| `tools/` | `loadtest.js` (local or `--remote` network, real crypto), `loadtest-private.js` (the same for private payments), `fuzz.js`, `bench.js`, the QR check. |
+| `tools/` | `loadtest.js` (local or `--remote` network, real crypto), `loadtest-private.js` (the same for private payments), `fuzz.js`, `bench.js`, the QR check, and `upgrade-from-062.js` (a data folder left by 0.6.2 taken over by this release, a 0.6.2 node starting from this release's checkpoint, and validators of both releases on one network). |
 
 ## Data formats
 
@@ -140,6 +142,7 @@ Every transaction is executed **once per node per block**. It is checked against
 - A transaction has these fields and no others. A node takes nothing else from peers or wallets, and with `strict-blocks` on no block may hold a transaction with more.
 - `pubKey` and `sig` are base64. `pubKey` is only needed on an address's first transaction. ML-DSA-65: 1,952-byte keys and 3,309-byte signatures; ML-DSA-44: 1,312 and 2,420.
 - Types: `transfer`, `multi_transfer` (a batch payment: `data.outputs` = 2 to 500 `[address, amount]` pairs, with a fee of at least 0.001 UMB per 4 recipients), `stake`, `unstake`, `register_webhost`, `register_site`, `service_claim`, `evidence`, `unjail`.
+- Fees: at least 0.001 UMB, and with `fee-by-size` 0.001 UMB for every started 8 KB of block room the transaction takes (`txBytes`); every ordinary transaction is under 8 KB. Wallets sign with `signTxWithFee` (core/chain.js), which works the fee out. Private payments have their own fee (core/shielded.js).
 
 **Binary transaction** (`txcodec.js`), used between nodes and in storage:
 
@@ -190,6 +193,11 @@ Measured on a 2-core test machine with real ML-DSA. Each row includes the rows a
 | Wallets send binary transactions; received bytes kept as the encoding; signature checked from those bytes | 28% fewer bytes from wallets; no base64 round trips; nothing re-encoded |
 | Transaction IDs written in canonical key order directly | Half the cost per ID; same bytes (fuzz-tested) |
 | ML-DSA-44 wallets (optional) | 27% smaller transactions, 36% less verification work |
+| An account's public key in a leaf of its own (`key-leaves`), and state tree buckets that keep their levels (1.0.0) | State root of a full block in less than half the time (813 ms to 366 ms at 100,000 accounts); a light wallet's balance proof 1.3 KB instead of 5.2 KB |
+| Tree hashes as bytes, public keys on disk, and a changed account noted by its address (1.0.0) | Memory per account with a key 5 KB to 0.9 KB (a key read from disk in 3 µs, the latest 32,000 to 65,000 from memory in 0.2 µs); the rules for one transfer 2.5 µs to 1.3 µs; the root after a small block 1.7 ms to 0.6 ms |
+| The webhost pay ledger in leaves of its own, one receipt per customer and period (`pay-leaves`, 1.0.0) | A block no longer reads the whole ledger: 0.8 ms where it took 19 ms with 10,000 customers and 1.2 seconds once they had been connected for an hour; a claim's receipts 5.3 KB each as bytes instead of 10.6 KB |
+| Snapshots in two files (1.0.0) | 12 MB and 0.16 s per 100,000 accounts instead of 387 MB and 1.6 s, and no limit at 138,000 accounts |
+| A balance change walks the state's layers once; a checked vote is remembered by its signature; the validator list is kept from an index of validator-sized stakes (1.0.0) | A transfer's rules in 1.9 µs instead of 2.5; a commit of 100 validators read again in 0.03 ms instead of 3.6; no work per block for stakes that did not change |
 | Default blocks: 25,000 payments, 80 MB | Room for 5,000+ transactions a second |
 
 Results with one validator on the 2-core test machine, which also runs the load generator, on the default network:
@@ -229,8 +237,10 @@ A two-note proof takes a validator 0.08 s to check and a wallet 0.3 s to make (0
 | `stakingRewardPercent` | 60 | Block reward share for the proposer; the rest goes to the webhost pool |
 | `serviceEpoch`, `serviceGrace` | 900, 90 | Webhost pay period and receipt grace, in blocks |
 | `livenessWindow`, `minSignedPercent`, `downtimeSlashBps`, `jailBlocks` | 100, 50, 10, 600 | Downtime rules |
+| `unbondingBlocks` | 453,600 | Blocks that coins taken out of a stake wait before they return to the balance, with `unstake-wait` on: 21 days at one block every 4 seconds. Proof of a double signature is accepted for one block less; 10 to 10,000,000 |
 | `stateTree` | 2 | Incremental state tree (new networks) |
-| `features` | all (new networks) | Upgrades on from block 0: `pay-holders`, `shared-accounts`, `memos` |
+| `stateTreeBits` | 16 (20 in a genesis made by `make-genesis.js`) | The state tree has 2^n buckets: 65,536 or, for new networks, a million. More buckets keep new accounts and proofs of absence cheap with tens of millions of accounts, for 64 MB more memory. Fixed by the genesis for good. |
+| `features` | all (new networks) | Upgrades on from block 0: `pay-holders`, `shared-accounts`, `memos`, `strict-blocks`, `proposer-rotation`, `unstake-wait`, `key-leaves`, `pay-leaves`, `fee-by-size` (`shielded`, private payments, only when listed by name) |
 | `upgradeWindow`, `upgradeThreshold`, `upgradeDelay` | 1,000, 80, 21,600 | Upgrade signalling: window in blocks, percent of a window to lock in, blocks until activation |
 
 ## Where data lives
@@ -247,9 +257,9 @@ Everything is in the app's data folder, or in `--data` for a server:
 
 ```bash
 node scripts/selftest.js      # single process: ledger, storage, pruning, batches, layers, wallet
-node scripts/featuretest.js   # upgrades, shared accounts, notes, phrase, requests, QR, state sync, releases
+node scripts/featuretest.js   # upgrades, unstaking, the pay ledger, fees by size, snapshots, keys on disk, shared accounts, notes, phrase, requests, QR, state sync, releases
 node scripts/zktest.js        # private payments: the proof system from the field up (JavaScript and WebAssembly), chain rules, wallets, light wallets (a minute and a half)
-node tools/fuzz.js --seconds 60   # mutated input against every decoder and the transaction rules
+node tools/fuzz.js --seconds 60   # mutated input against every decoder and the transaction rules; the state tree, the unstaking lists and the pay ledger against plainer second implementations
 node scripts/nettest.js       # real nodes on localhost: consensus, sync, private payments, light wallet, CLI wallet, shaping, VPN, API
 node scripts/vpntest.js       # CLI wallet VPN through Apache2-style HTTPS webhosts
 node scripts/traffictest.js   # traffic and cover reports

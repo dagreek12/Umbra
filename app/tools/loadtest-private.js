@@ -105,7 +105,8 @@ process.on('exit', stop);
   };
   const ops = Array.from({ length: V }, (_, i) => key('v' + i));
   const me = key('wallet');
-  const params = { features: ['shared-accounts', 'memos', 'shielded'] };
+  // the rules and the state tree a new network has (make-genesis.js), with private payments on
+  const params = { features: [...require('../src/core/upgrades').standardFeatures(), 'shielded'], stateTreeBits: 20 };
   if (args['per-block']) params.maxShieldedPerBlock = PER_BLOCK;
   const genesis = Chain.buildGenesis({
     chainId: 'umbra-private-load',

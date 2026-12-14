@@ -11,14 +11,15 @@ This is the runbook for going from the devnet on your laptop to a public test ne
 | Block database | An append-only block log with an index, crash repair, and a state snapshot every 200 blocks, so a restart replays only the recent blocks. |
 | Light wallets | Customer apps keep only verified headers, a few hundred KB. Each header is checked against its validator signatures. Balances, stakes and webhosts are read with Merkle proofs against the state root. |
 | Downtime penalties | A validator that signs fewer than 50% of the blocks in a 100-block window loses 0.1% of its stake and is jailed for 600 blocks. It can then send an unjail transaction. All of these rules are adjustable in the genesis. |
-| Double-sign slashing | Signing two conflicting votes costs 5% of stake, and the validator is removed. |
+| Double-sign slashing | Signing two conflicting votes costs 5% of the stake behind them, and the validator is removed. Coins it took out of its stake at the height of the votes or later pay the same 5% (1.0.0, `unstake-wait`). |
+| Unstaking | Coins taken out of a stake return to the balance after 21 days: 453,600 blocks, set in the genesis (1.0.0, `unstake-wait`; 30 blocks on a network that hasn't switched it on). The wallet shows how much is waiting and when the first of it returns. |
 | System-wide VPN | **Linux and macOS:**<br>• When a chance tunnel opens, the computer's traffic goes through that webhost over WireGuard.<br>• Umbra's own links, and every payment that shows the wallet's address, stay outside the tunnel (0.6.2).<br>• WireGuard's pre-shared key comes from the tunnel's ML-KEM secret.<br>• An optional kill switch blocks the internet between tunnels.<br>• A small root helper, installed once with the admin password, does the switching.<br>• Webhost servers run the WireGuard and NAT side.<br><br>**Windows:** not yet. |
 | Public API and explorer | A read-only HTTP API on any node. The website shows live height, block time, stake, reserve, webhosts, latest blocks and validators. |
 | Reward split | Each block's 2 UMB is split, 60% to the validator who made it and 40% to a webhost pool. Every hour the pool is paid to webhosts by signed customer receipts. Each customer wallet holding 100+ UMB counts once, split across the webhosts it used. Webhost nodes submit receipts automatically. |
 | Founder vesting | Part of the founder allocation can be locked in the genesis, unlocking linearly over time. |
 | Launch tools | `keygen.js`, `make-genesis.js`, `verify-genesis.js`, the headless `node.js`, systemd units, a Dockerfile, a Caddyfile, and the VPN helper installers. |
 
-The tests are `npm test` (25 checks, then 16 feature checks) and `npm run test:network` (26 checks), plus `npm run test:vpn` (13 checks) and `npm run test:zk` (32 checks, private payments). The network test starts real nodes on localhost and covers:
+The tests are `npm test` (25 checks, then 22 feature checks) and `npm run test:network` (27 checks), plus `npm run test:vpn` (13 checks) and `npm run test:zk` (32 checks, private payments). The network test starts real nodes on localhost and covers:
 * consensus,
 * private payments between nodes, from a light wallet and from the command-line wallet, with nodes that lie to the light wallet, and a node that joins late and catches up on those blocks,
 * one validator down,
@@ -68,6 +69,8 @@ node scripts/verify-genesis.js genesis.json
 ```
 
 3. Send `genesis.json` to every operator. Each operator runs `verify-genesis.js genesis.json --expect <hash>`.
+
+`make-genesis.js` writes into the genesis what the network keeps for good: the block limits, every rule of this release that is not experimental (`features`), the 21 days that unstaked coins wait (`unbondingBlocks`), and a state tree of a million buckets (`stateTreeBits`: 20). `verify-genesis.js` prints them and warns about a genesis that lacks one.
 
 ## 4. Start the seeds
 
@@ -157,7 +160,7 @@ Measured with `tools/loadtest.js` on the default network settings, using real ML
 | CPU per transaction per validator | 1.32 ms | **0.22 ms** (ML-DSA-44), **0.29 ms** (ML-DSA-65) |
 | Bytes each validator receives per payment | 18,818 | 2,559 (ML-DSA-44), 3,464 (ML-DSA-65), **107** in a batch |
 
-Reproduce with `node tools/loadtest.js --validators 1 --senders 2500 --per 40 --rate 6200 --sig ml-dsa-44 --verbose` (or `--rate 5200` without `--sig`).
+Reproduce with `node tools/loadtest.js --validators 1 --senders 2500 --per 40 --rate 6200 --sig ml-dsa-44 --verbose` (or `--rate 5200` without `--sig`). Add `--features standard` for a test network with the rules and the state tree a new network has: 1.0.0 measured 5,948 and 4,774 tx/s that way on the same machine (0.21 and 0.27 ms of CPU per transaction), which is the same within what one run differs from the next.
 
 Per ML-DSA-65 transaction, a validator spends about 170 µs checking the signature, on OpenSSL's thread pool across its cores, and about 100 µs on its main thread. A 4-core validator therefore has room for 5,000+ tx/s with either signature set (not measured here). The rest is bandwidth and disk:
 
@@ -206,6 +209,83 @@ What makes it fast (details in [README.md](README.md#performance-design)):
 
 ### Network rules that changed
 
+Version 1.0.0 has four rule changes, for every network, and one setting that a new network's genesis fixes for good (the size of the state tree, after the four):
+
+- **`unstake-wait`: unstaked coins wait 21 days, and the penalty for signing twice reaches them.** Until now coins taken out of a stake were back in the balance after 30 blocks (two minutes), and the 5% penalty for signing two blocks was taken from whatever the validator still had staked when the proof reached a block. A validator could sign twice, unstake in the same block, and lose nothing. With `unstake-wait` on:
+  - Coins taken out of a stake are released after `unbondingBlocks` blocks. The default is 453,600, which is 21 days at one block every 4 seconds; `make-genesis.js` writes it into the genesis, and a network with another block time sets the number that makes 21 days.
+  - The penalty takes 5% of the stake and 5% of every amount that left the stake at the height of the two votes or later. Coins that left before the votes did not stand behind them and are not touched. No coin pays twice, however many proofs of one incident there are.
+  - Proof is accepted until the block before those coins would be released (one block less than the wait; it was 10,000 blocks). Proof that would find nothing to act on is refused, so a block takes no more than one per incident.
+  - One address can have 8 unstakes waiting at a time. Several in one block count as one.
+  - What an address has waiting is a leaf of its own in the state tree, and so is the record of each penalty. Before, each was one list for the whole network that every node read and hashed again for every block, and that anybody could make longer for a fee of 0.001 UMB an entry.
+  - New networks made with `make-genesis.js` have it from block 0, and `verify-genesis.js --mainnet` refuses a genesis without it. A running network switches by the usual signalling (below). Coins that were already waiting when it switches on keep their 30 blocks.
+  - The test network the app makes for itself has it too, so unstaking there also takes 21 days of running time. The app starts that test network afresh the first time 1.0.0 runs, as with every version that changes a rule; your wallet stays.
+- **`key-leaves`: an account's public key is a leaf of its own in the state tree.** An account's leaf carried its whole public key, 4 KB of text. Every payment changes two balances, so a full block read and hashed 50,000 of those leaves again: most of the work of its state root. And a light wallet was sent the key with every proof of a balance, every six seconds. With `key-leaves` on, the account's leaf says only that the key is known, and the key is a leaf of its own, written once. An address is the hash of its key, so nothing is lost.
+  - The state root of a full block takes less than half the time (measurements below), and a light wallet's proof of a balance is 1.3 KB instead of 5.2 KB.
+  - The block that switches it on makes the tree anew, once: about 15 seconds per million accounts on a small server. Every block after it is quicker.
+  - New networks have it from block 0; a running one switches by signalling. Light wallets need no update for it.
+
+- **`pay-leaves`: the webhost pay ledger in leaves of its own, and one receipt per customer.** The ledger of a pay period (which customers count, for which webhosts) was one leaf of the state tree, and it also kept the number of every receipt claimed in the period. Every node read and hashed all of it again for every block, because the pool in it grows with every block: 19 ms a block with 10,000 customers, 220 ms with 100,000. And a customer signs a receipt for every tunnel, one every 45 seconds while it is connected, and a webhost's node claimed every one: with 10,000 customers connected for an hour that is 800,000 receipt numbers in the leaf and **1.2 seconds of every node's time per block** (2.3 seconds in a block with a claim). A webhost that wanted to could do worse on purpose: one customer wallet of its own, a fresh receipt number each time, 7,500 receipts a block for a fee of 0.4 UMB. With `pay-leaves` on:
+  - A customer counts once for a webhost in a period. A receipt that would count it again is refused, whatever its number, so every receipt in a block is a customer more for some webhost, and no receipt numbers are kept.
+  - Each customer's entry is a leaf of its own, the customers of a period stand in a queue in the order they came (64 to a leaf), and the head counts of the period and of each webhost are small leaves. A block costs what changed in it: 0.8 ms where it was 19 to 1,200. A light wallet of a webhost is shown its two head counts by proof (it used to fetch the whole ledger once a minute).
+  - The pay-out reads the period's customers once, as before (12 ms per 10,000), and gives every webhost what the older rule gives it, to the last millionth: the tests run both rules side by side over three periods. What the period held is then cleared 512 customers a block.
+  - One customer can count for 64 webhosts in a period; a claim for a 65th is refused. (Without a limit, a wallet that opens a tunnel to every webhost on the network makes each of their claims rewrite a longer and longer list.)
+  - A receipt may leave out the customer's public key when the chain already has it (it has, for every customer that ever sent a payment): 4 KB of the receipt's 10. A webhost's node leaves it out by itself.
+  - A webhost's node keeps one receipt per customer and period and lets the others go as they arrive, on every network, with or without the rule.
+  - New networks have it from block 0, and `verify-genesis.js` warns about a genesis without it. A running network switches by signalling; the block that does it takes the older ledger over as it stands.
+- **`fee-by-size`: a transaction pays for the room it takes.** The least fee was 0.001 UMB whatever a transaction's size, and a block has room for 80 MB. A claim of 20 receipts takes 140 to 220 KB of that room, 40 to 60 times what a payment takes, for the same fee. With `fee-by-size` on, a transaction pays 0.001 UMB for every 8 KB (8,192 bytes) of a block's room it takes, counted as the block counts it:
+  - Every ordinary transaction is smaller than that and pays as before. The largest measured: a webhost's registration with its key, 7.9 KB; the first payment from an address, with its key and the longest note, 7.4 KB.
+  - A claim of 20 receipts pays 0.018 UMB (0.027 with the customers' keys in it). It still pays out far more than that.
+  - Filling a block's room now costs at least 10 UMB of fees, as filling it with payments always did (25 UMB).
+  - Private payments keep the fee they have (0.1 UMB for a payment that spends two notes), which already pays for checking their proof, and their own room in a block.
+  - Wallets work the fee out by themselves (`signTxWithFee` in core/chain.js) and pay it by size whether the rule is on yet or not, so a transaction made in the block where it switches on is good on both sides of it.
+  - New networks have it from block 0; a running one switches by signalling.
+
+Until one of the four activates on a network, nothing changes there: the same blocks are valid and the state roots are the same, so 0.6.2 and 1.0.0 nodes follow one another until then. A node that is updated keeps its data folder: 1.0.0 reads the snapshots, the blocks and the unclaimed receipts 0.6.2 left, and writes its own snapshots from then on. (`tools/upgrade-from-062.js` does exactly that with the code of both releases: a 0.6.2 node runs a small network and stops, 1.0.0 takes the folder over, claims the receipts, switches the four rules on by signalling, and then applies every block again from the genesis.) Going back to 0.6.2 works for as long as none of the four rules has switched on (the same tool tries it): 0.6.2 does not read the newer snapshots, so it applies the blocks again from the last snapshot of its own, or from the genesis on a node that keeps every block. Validators can update one at a time: the same tool runs a network of a 0.6.2 validator and a 1.0.0 validator, which make blocks together (each block needs both) and pass payments between them, while the rules stay off because only half the stake asks for them. And a new node of 0.6.2 can still start from a checkpoint that a node of 1.0.0 serves (as one text, the form 0.6.2 asks for), for as long as none of the four rules is in force and the text is not over 256 MB (about 60,000 accounts that have sent a payment): after that it could not follow the chain anyway.
+
+**The size of the state tree: `stateTreeBits`.** The tree splits the state into buckets, 65,536 of them unless the genesis says otherwise. A key that is new moves its neighbours in its bucket, so the bucket's tree is made anew, and proof that an address has no account means sending its whole bucket. Both grow with the accounts per bucket: 30 leaves at a million accounts, 300 at ten million, where a block of 25,000 payments to new addresses takes seconds to check (and anybody can send one), and a proof of absence carries a hundred and fifty public keys. `make-genesis.js` now writes `"stateTreeBits": 20`, a million buckets, which puts that point sixteen times further out. The price is 64 MB of memory for the fixed tree above the buckets once the network has a few hundred thousand accounts, and about a tenth more work per full block while it has fewer than that. Measured with a million accounts: a full block's root 670 ms with 65,536 buckets and 642 ms with a million; 25,000 payments to new accounts 919 ms and 706 ms; proof that an address is unused 21 leaves (four of them 4 KB public keys) and 2 leaves. The number is part of how every state root is worked out: a network keeps the one in its genesis, and a genesis that names none has 65,536. `verify-genesis.js` says which it is. Light wallets take the number from the genesis and never from a proof (a path one step longer than the tree is tall, begun at one of the two leaves of a bucket, hashes up to the same root).
+
+### The same work with less effort (1.0.0)
+
+A reading of all the code for work done more often than it needs doing, in three rounds: first what a node does again for every block, then what grows with the number of accounts, then what was still left over. None of this changes a rule; the four rule changes above came out of the same reading.
+
+| Where | Before | Now |
+|---|---|---|
+| State root after a full block (25,000 payments, 100,000 accounts, a 2-core machine) | 813 ms | 760 ms, and 366 ms with `key-leaves` on |
+| The same with a million accounts | 1,609 ms | 1,014 ms, and 723 ms with `key-leaves` on |
+| A bucket of the state tree when one leaf in it changes | every leaf of the bucket hashed again, and the bucket copied | the hashes above that leaf (the bucket keeps its levels) |
+| 64 proofs for a light wallet, a million accounts | 1.5 ms (each bucket's tree built for each proof) | 0.3 ms (read off) |
+| The rules for one transfer (signature already checked) | 2.5 µs | 1.3 µs: a balance change walks the state's layers once instead of three times, and a changed account is noted by its address (the text "a:" + address used to be made for every write, three times per payment: the largest single cost of applying one) |
+| A commit of 100 validators, read again (a block's checks read it 5 to 6 times) | 3.6 ms each time | 0.03 ms: a vote that checked out is remembered by its signature and what it signed |
+| The validator list | made again from every stake whenever any account's key was added (every block on a busy network): 68 ms a block with 200,000 small stakers, which cost anybody 200 UMB to create | kept from an index of validator-sized stakes, 0.02 ms; a block that changes none of them makes nothing again |
+| **A snapshot of the state** (every 200 blocks, for restarts and for new nodes) | one text of everything: 387 MB and 1.6 seconds of the node standing still per 100,000 accounts that ever sent a payment, nearly all of it their public keys, written out again every time. **Past about 138,000 such accounts (200,000 with ML-DSA-44 wallets) no snapshot at all**: a text cannot be longer than 512 MB. Reading one back, and sending one to a new node, failed at the same size. An account with a key costs whoever wants one 0.002 UMB | two files: the public keys in a log that each is added to once (as bytes), and the rest of the state in lines of a few KB. 12 MB and 0.16 seconds per 100,000 accounts; tested with 400,000. A new node fetches both files a part at a time, into files, and checks them before using them. Snapshots are taken less often when one takes more than a hundredth of the time between them |
+| **Memory per account** | 4.0 KB for its public key as hex text (2.7 KB for ML-DSA-44), 0.9 KB for its two leaves in the state tree, all of it in Node's heap, which Node limits: a million accounts were 5 GB | the key stays on disk, in the log a snapshot already writes it to (added as its block is written), and the node holds where it lies: one number. The tree keeps its hashes as bytes: 0.3 KB. **0.9 KB an account in all instead of 5 KB**; a million accounts 0.9 GB. The keys read most lately are kept in memory (at most 128 MB, enough for every sender of two full blocks): a key read from disk takes 3 µs, from memory 0.2 µs, and throughput is unchanged |
+| The state tree in memory | every hash a 64-character text of its own, every level of the tree above the buckets copied for each new tree (a megabyte of references per block): 86 MB per 100,000 accounts | hashes as bytes, 32 each, in blocks of four levels; a new tree copies the pages it writes to: 35 MB per 100,000 accounts (292 MB instead of 545 MB at a million), and the root after a small block (10 payments) in 0.6 ms instead of 1.7 ms. A full block's root takes about a tenth less |
+| A leaf that is not there, removed | its whole bucket made anew (the state asks for this five times a block, for the leaves that exist once for the whole network and mostly don't) | nothing |
+| **The webhost pay ledger** (rule `pay-leaves`, above) | read and hashed whole for every block: 19 ms a block with 10,000 customers, 220 ms with 100,000, 1.2 seconds with 10,000 customers connected for an hour | 0.8 ms a block, whatever the number of customers |
+| A webhost's receipts | every receipt kept, written to disk and claimed: one per customer every 45 seconds | one per customer and period |
+| A webhost's claim that is refused (a customer's coins left between sending and the block) | all its receipts (up to 20) were already let go when it was sent: lost | receipts are held until the chain counts the customer; a refused claim is tried again in halves, so the one bad receipt is found and the rest are claimed |
+| A claim's receipts on the wire and on disk (with `pay-leaves` on) | 10.6 KB each: key and signature as hex text in JSON | 5.3 KB as bytes, 3.4 KB when the chain has the customer's key (a block counts a claim against its room as before, so nodes agree whichever form they hold) |
+| A webhost's receipts on disk | the whole file written for every receipt: 5.4 GB of writes, and 9 seconds of the node standing still, for 1,000 receipts | one line appended per receipt: 10.7 MB and 20 ms for the same 1,000 |
+| A webhost's held receipts | every signature looked up again for every block (63 ms a block with 1,000 held) | checked once |
+| The webhost pay-out at the end of a period | customers counted once per webhost (webhosts × customers) | one pass over the customers |
+| A proposal re-sent by its proposer | whatever was there when a timer fired, a proposal made a moment before included; every node passed it on (with full blocks: 1.6 MB round the network again) | only what has been out for a whole interval: a height decided in time re-sends nothing |
+| Vote totals in consensus | counted from the votes after every message (validators squared per height) | kept as running totals |
+| A block being put together from its list of transactions while some are still arriving | the whole list looked through again for every batch that arrived | only what is missing |
+| The public API's answers | kept until 2,000 had gathered (a few hundred KB each) | dropped with every block |
+| The faucet's log | read and parsed for every request, a repeated one included | read once |
+| A light wallet's headers on disk | written after every block: a quarter of a megabyte every four seconds, about 6 GB a day | at most every half minute, and when the wallet stops |
+| What a light wallet asks nodes for | every validator's webhost record every six seconds (a gigabyte a day on a network of a hundred), the pay ledger of the whole network once a minute | records it has no answer for yet, then four per request in turn; the pay ledger only if it is a webhost |
+| The app's window | two overview requests when a block and the timer coincided; the background picture drawn 60 times a second; mesh updates sent to a hidden window | one request at a time; 30 frames a second; nothing sent to a window nobody can see |
+| The website | the traffic figures fetched twice per poll (map and meter), also from hidden tabs; the orbit drawn while scrolled out of view | fetched once, only while the page is visible; drawn only while on screen |
+
+What a node still needs more of as the network grows, and what would change it:
+
+- **The state other than the keys is held in memory**: about 0.9 KB per account that has ever sent a payment, 0.4 KB per account that has only received. A million sending accounts is 0.9 GB, ten million 9 GB. (The public keys, 2 KB each, stay on disk since 1.0.0.)
+- **Node's heap limit.** Nearly all of that is in Node's heap, whose own limit is usually 2 to 4 GB: beyond three to five million accounts a node must be started with a higher one (`node --max-old-space-size=8192 scripts/node.js ...`).
+- **A tree of 16 million buckets (`stateTreeBits` 24)** copies two megabytes of references for every block's tree, about a millisecond. A million buckets (20) is what `make-genesis.js` writes.
+- **The pay-out reads every customer of the period in one block** (12 ms per 10,000 customers, once an hour). It has to be one block: a customer counts only if it holds the minimum at that moment, so that the same coins cannot count in two wallets.
+- **A network without `fee-by-size` and `pay-leaves`** lets a large transaction pay what a payment pays, and lets a webhost fill blocks with receipts for 0.4 UMB each. Switch both on (new networks have them).
+
 Version 0.6.2 has two rule changes for every network and one for private payments:
 
 - **`proposer-rotation`: validators take turns proposing, in proportion to stake.** Until now the proposer of a block was drawn using the previous block's hash, and the proposer of that block chooses its timestamp and so its hash. By trying timestamps (about ten for a validator with 10% of the stake) it could draw itself again, block after block: in a test, a validator with 2% of the stake proposed 370 blocks in a row from its first turn on. It would have kept every proposer reward and fee, decided alone which transactions got in, and cast every vote on network upgrades, which are counted per block. Blocks stayed valid and final throughout, so no coins could be taken this way. With `proposer-rotation` on, the order of proposers follows from the validator set alone (the rotation Tendermint uses: every validator's priority grows by its stake each turn, the highest proposes and pays the total), and nothing in a block changes it. A validator with 10% of the stake proposes exactly one block in ten. What it costs: the order is known in advance; if the validator whose turn it is can't be reached, the round times out and the next in line proposes.
@@ -238,6 +318,26 @@ Version 0.4.0:
 - **Block capacity** is set in genesis: `params.maxBlockTxBytes` (1 to 128 MB), `params.maxTxsPerBlock` (100 to 50,000 payments) and, for private payments, `params.maxShieldedPerBlock` (4 to 256, default 32; see "Throughput").
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
+
+### Light wallets after an absence (1.0.0)
+
+A validator that has unstaked and waited out the 21 days risks nothing by signing a second chain. A light wallet that was away for longer than that would have believed it. From 1.0.0 a light wallet trusts the validators it knows for two thirds of the unstaking wait, counted from the newest block it checked: 14 days with the 21-day wait. Past that it takes no header and asks for a checkpoint, the height and hash of a recent block, from a source the user trusts:
+
+- **Where to get one:** any node prints `light wallets can start here with --checkpoint 184000:9f2c…` to its log; `--checkpoint-file <f>` keeps a JSON file current for a website (`{chainId, height, hash, checkpoint, time}`); another wallet on the same network shows its own.
+- **In the app:** a box at the top of the side panel says how long the wallet has been away and takes the text. **CLI wallet:** `--checkpoint 184000:9f2c…`; without it the wallet says what it needs and stops.
+- The wallet asks its nodes for that block and its validators, and uses it only if the block hashes to what the user gave, the validators hash to the header's list, and the block is within the window of now. A node that has no such block is not cut off: the user's text may be the wrong one, and the wallet says so.
+- **Full nodes:** a node catching up from the genesis checks every commit with the keys of the validators of the time, which may have left long ago. Start seeds and validators with `--trust height:hash` (a block from a node you run) or `--state-sync`. A node with `--trust` takes no other block at that height, and will not open a stored chain that has one.
+
+The window follows the wait set in the genesis. See MAINNET.md.
+
+### Bug review for 1.0.0
+
+- **Costly requests are rationed per peer.** Blocks, headers, proofs, checkpoints and private-payment records are answered at most 50 a second (100 at once) to one peer, and not while 16 MB is already queued to it; past that the peer is told the node is busy.
+- **Random choices come from the system's secure source.** Cover traffic, decoy timing, peer and relay choice, and the wallet's sampling used `Math.random()`, whose output can be predicted from a few values seen. All of it now uses `crypto.randomBytes`.
+- **Amounts are parsed strictly.** "1,5", "1e3", "0x10", negative numbers and more than 6 decimals are refused instead of read as something else.
+- **Files that must not be half-written aren't.** Keystores and node keys are written to a temporary file, flushed to disk and renamed; a new keystore never replaces an existing one; a damaged node key is replaced with a new identity and logged, instead of stopping the node.
+- **The app escapes everything from the network** that it shows (peer ports, block hashes, fees and the rest), and the website's traffic map does the same.
+- **A validator keeps at most 16 proposals for rounds ahead** of its own; proposals are sent again, so nothing is lost.
 
 ### Light wallets catch up in one step (0.6.2)
 
@@ -358,7 +458,7 @@ A payment can hide its sender, recipient and amount. Coins move into "notes"; sp
   ```bash
   node scripts/node.js --data /var/lib/umbra --genesis genesis.json --seeds seed1.example.org:7447 --state-sync 184000:9f2c…
   ```
-  The node fetches the state at that height and checks everything against the hash before using it: the state root, the validator sets, the commit and the supply. Then it follows the chain from there. Nodes keep the 3 newest checkpoints (every 1,000 blocks), so use a recent one.
+  The node fetches the state at that height and checks everything against the hash before using it: the state root, the validator sets, the commit and the supply. Then it follows the chain from there. Nodes keep the 3 newest checkpoints (every 1,000 blocks), so use a recent one. The state comes as two files, a part at a time (3 MB, about 20 MB a second from one peer), and is written to disk as it comes; it is checked where it lies and the two files become the node's first snapshot as they are, so its size is not limited by memory. A node takes at most 64 GB unless started with `--state-sync-max-gb <n>`. A node of a release before 1.0.0 asks for the state as one text: a 1.0.0 node makes one from the two files and sends it, as long as no rule that release does not know is in force and the text is not over 256 MB. A node of 1.0.0 can start from a 0.6.2 node only while the state is small (0.6.2 cannot make a text past 512 MB).
 - **`--prune-bodies <n>`** (n at least 10,000) keeps only the headers of older blocks. That is a few KB per block instead of up to 2 MB. Light wallets and the explorer's block list still work. A pruned node can't serve old blocks, so keep one or two `--archive` nodes for anyone syncing from genesis.
 
 ### Measuring on real machines

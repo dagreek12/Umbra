@@ -48,7 +48,10 @@ const fixed = (ip) => (hostname, options, cb) => {
 };
 
 /** Promise form: hostname or IPv4 -> IPv4. */
-const resolve4 = (host) => new Promise((resolve, reject) => lookup(host, {}, (e, a) => (e ? reject(e) : resolve(a))));
+const resolve4 = (host) =>
+  new Promise((resolve, reject) => {
+    lookup(host, {}, (e, a) => (e ? reject(e) : resolve(a)));
+  });
 
 /** Host part of "host:port", "wss://host/path" or a bare host. */
 function hostOf(addr) {

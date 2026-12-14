@@ -1589,14 +1589,14 @@ class Toy {
       /not switched on/,
     );
     // experimental: validators don't vote for it unless their operator says so
-    assert.equal(U.signalFor(off.ch.state.upgrades, new Set()), 0b10100111);
-    assert.equal(U.signalFor(off.ch.state.upgrades, new Set(), U.alsoSet('shielded')), 0b11100111);
+    assert.equal(U.signalFor(off.ch.state.upgrades, new Set()), 0b111110100111);
+    assert.equal(U.signalFor(off.ch.state.upgrades, new Set(), U.alsoSet('shielded')), 0b111111100111);
     assert.ok(!U.standardFeatures().includes('shielded') && U.FEATURES.shielded.experimental);
     // (bits 3 and 4 were this feature in 0.6.0 and 0.6.1, under other rules: no feature may use them again)
     assert.ok(!Object.values(U.FEATURES).some((f) => f.bit === 3 || f.bit === 4));
     assert.equal(new Set(Object.values(U.FEATURES).map((f) => f.bit)).size, Object.keys(U.FEATURES).length);
     off.ch.setSignal('none', 'shielded');
-    assert.equal(off.step().signal, 0b11100111);
+    assert.equal(off.step().signal, 0b111111100111);
     assert.throws(() => off.ch.setSignal('none', 'nonsense'), /unknown feature/);
 
     // public coins become a private note
@@ -2957,7 +2957,12 @@ class Toy {
       );
       const none = asked('getnotes', { id: 8, chunk: 5, from: 0 }); // a chunk the chain hasn't reached
       assert.equal(none.d.recs, '');
-      assert.ok(none.d.items[1].absent && verifyAbsence(root, none.d.items[1]), 'with proof that it is empty');
+      // (the size of the tree is the genesis's: a test network's has a million buckets)
+      assert.ok(
+        none.d.items[1].absent && verifyAbsence(root, none.d.items[1], e.chain.treeBits),
+        'with proof that it is empty',
+      );
+      assert.equal(e.chain.treeBits, 20);
       const page = asked('getnoteenc', { id: 9, from: 2, n: 3 });
       assert.ok(Buffer.from(page.d.enc, 'base64').equals(enc0.subarray(2 * ENC, 5 * ENC)));
       assert.equal(Buffer.from(asked('getnoteenc', { id: 1, from: 0, n: 100000 }).d.enc, 'base64').length, total * ENC);

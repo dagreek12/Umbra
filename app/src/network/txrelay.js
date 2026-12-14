@@ -163,7 +163,9 @@ class TxRelay {
   }
 
   _retry() {
+    if (!this.requested.size) return; // nothing asked for: an idle node sets no timer here
     const now = Date.now();
+    let asked = false;
     for (const [id, r] of this.requested) {
       if (now - r.at < RETRY_MS) continue;
       if (this.have(id)) {
@@ -176,8 +178,9 @@ class TxRelay {
       this._ask(id, next);
       this.requested.get(id).alt = r.alt.filter((p) => p !== next);
       this.stats.retried++;
+      asked = true;
     }
-    this._schedule();
+    if (asked) this._schedule(); // (only then is there something to send)
   }
 
   /** Messages from peers. Returns true when handled. */

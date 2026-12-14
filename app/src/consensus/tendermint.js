@@ -14,6 +14,7 @@
  * different votes for the same height/round/type is reported as evidence, which
  * the chain turns into slashing.
  */
+const { random } = require('../core/rand');
 const { EventEmitter } = require('events');
 const C = require('../core/crypto');
 const { canonical, signVote, verifyVote, verifySig, isQuorum, PARAMS } = require('../core/chain');
@@ -47,10 +48,22 @@ class Tendermint extends EventEmitter {
     this.running = true;
     this._newHeight(0);
     // Re-send our own messages for the current height so peers that connected late or
-    // dropped a message still converge (votes are idempotent on the receiving side).
-    this.resender = setInterval(() => {
-      for (const m of (this.mine || []).slice(-6)) this.send({ ...m, resend: Math.random() });
-    }, this.resendMs);
+    // dropped a message still converge (votes are idempotent on the receiving side). Only
+    // what has been out for a whole interval: a height that is decided in time re-sends
+    // nothing. (The timer used to re-send whatever was there when it fired, a proposal made
+    // a moment before included, and every node passes a re-sent message on: with full
+    // blocks that was the list of a block's 25,000 transactions, sent round the network again.)
+    this.resender = setInterval(
+      () => {
+        const now = Date.now();
+        for (const e of (this.mine || []).slice(-6)) {
+          if (now - e.last < this.resendMs) continue;
+          e.last = now;
+          this.send({ ...e.msg, resend: random() });
+        }
+      },
+      Math.max(50, Math.round(this.resendMs / 2)),
+    );
   }
   stop() {
     this.running = false;
@@ -96,6 +109,7 @@ class Tendermint extends EventEmitter {
     this.validRound = -1;
     this.proposals = new Map(); // round -> {block, validRound}
     this.votes = new Map(); // "round:type" -> Map(validator -> vote)
+    this.tally = new Map(); // "round:type" -> { any: stake that voted, by: Map(hash or 'nil' -> stake) }
     this.valid = new Map(); // block hash -> true/false
     this.fired = new Set(); // one-shot rule guards
     this.decided = false;
@@ -165,7 +179,7 @@ class Tendermint extends EventEmitter {
   }
 
   _broadcast(msg) {
-    this.mine.push(msg);
+    this.mine.push({ msg, last: Date.now() });
     this.send(msg);
     this.handle(msg);
   }
@@ -201,6 +215,11 @@ class Tendermint extends EventEmitter {
   _onProposal(m) {
     if (!Number.isInteger(m.round) || m.round < 0 || m.round > 10_000 || this.proposals.has(m.round)) return;
     if (m.proposer !== this._proposer(m.round)) return;
+    // A proposal holds a whole block (up to 80 MB). One validator is the proposer of many of
+    // the 10,000 rounds, and could fill this node's memory with blocks for rounds far ahead:
+    // past 16 held, only this round and the next are taken (the others are sent again when
+    // their round comes).
+    if (this.proposals.size >= 16 && m.round > this.round + 1) return;
     const pub = this.chain.validatorPub(m.proposer);
     if (!pub || !m.block || typeof m.sig !== 'string') return;
     if (
@@ -242,16 +261,20 @@ class Tendermint extends EventEmitter {
       return;
     }
     box.set(v.validator, vote);
+    // the running totals the rules ask for after every message (they used to be counted
+    // again from the votes each time: validators squared per height)
+    const w = this.vals.get(v.validator) || 0;
+    let t = this.tally.get(key);
+    if (!t) this.tally.set(key, (t = { any: 0, by: new Map() }));
+    t.any += w;
+    t.by.set(vote.hash || NIL, (t.by.get(vote.hash || NIL) || 0) + w);
   }
 
   /* ---------------------------------------------------------- tallies */
   _power(round, type, hash /* undefined = any */) {
-    const box = this.votes.get(`${round}:${type}`);
-    if (!box) return 0;
-    let p = 0;
-    for (const v of box.values())
-      if (hash === undefined || (v.hash || NIL) === (hash || NIL)) p += this.vals.get(v.validator) || 0;
-    return p;
+    const t = this.tally.get(`${round}:${type}`);
+    if (!t) return 0;
+    return hash === undefined ? t.any : t.by.get(hash || NIL) || 0;
   }
   _q(round, type, hash) {
     return isQuorum(this._power(round, type, hash), this.total);

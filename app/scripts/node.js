@@ -29,6 +29,15 @@
  *   --state-sync <h:hash>   first start only: begin from the checkpoint at height h (block hash `hash`) instead
  *                           of replaying from genesis. Get it from a node you trust: GET /api/checkpoint
  *                           (or that node's log). See "State sync" in LAUNCH.md
+ *   --state-sync-max-gb <n> with --state-sync: the largest state this node fetches, in GB (default 64)
+ *   --trust <height:hash>  a block this node must find at that height (from a source you trust,
+ *                          such as another operator's "light wallets can start here" line): a node
+ *                          catching up from the genesis then cannot be led onto a chain signed with
+ *                          the keys of validators who left long ago. (--state-sync does the same.)
+ *   --checkpoint-file <f>  write a recent block's checkpoint here every minute, as JSON
+ *                          ({chainId, height, hash, checkpoint, time}): for a website that light
+ *                          wallets get one from (they need one after more than two thirds of the
+ *                          unstaking wait away; src/light/client.js)
  *   --region <CC>           this server's country (ISO code, e.g. DE) for the website's traffic map; optional
  *   --api-host <ip>         address for the API (default 0.0.0.0; use 127.0.0.1 behind Caddy)
  *   --vpn-server <udpPort>  webhosts: offer the system-wide VPN (needs root + wireguard-tools)
@@ -56,6 +65,7 @@ if (!process.env.UV_THREADPOOL_SIZE) {
   const want = i > 0 && Number.isFinite(+process.argv[i + 1]) ? +process.argv[i + 1] : Math.max(2, cores - 1);
   process.env.UV_THREADPOOL_SIZE = String(Math.max(1, Math.min(64, want | 0)));
 }
+const fs = require('fs');
 const path = require('path');
 const { UmbraEngine } = require('../src/core/engine');
 const { args, passphrase, die } = require('./lib/cli');
@@ -77,7 +87,6 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   if (a['prune-bodies'] !== undefined && !(+a['prune-bodies'] >= 10_000))
     die('--prune-bodies needs at least 10000 blocks (so nodes catching up and the explorer still find recent blocks)');
   if (a['state-sync']) {
-    const fs = require('fs');
     const genesis = JSON.parse(fs.readFileSync(path.resolve(String(a.genesis)), 'utf8'));
     const { stateSync } = require('./lib/state-sync');
     const db = path.join(path.resolve(a.data), 'db', 'blocks');
@@ -91,6 +100,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
           genesis,
           seeds: seedList,
           checkpoint: String(a['state-sync']),
+          ...(Number(a['state-sync-max-gb']) > 0 ? { maxBytes: Number(a['state-sync-max-gb']) * 1024 ** 3 } : {}),
           log: (t) => console.log('state sync: ' + t),
         });
       } catch (e) {
@@ -113,6 +123,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
             .filter(Boolean)
         : [],
       faucet: a.faucet ? { amountUmb: +a.faucet } : undefined,
+      trust: typeof a.trust === 'string' ? a.trust : undefined,
       api: a['api-port'] ? { port: +a['api-port'], host: a['api-host'] || '0.0.0.0' } : undefined,
       vpnServer: a['vpn-server'] ? { enabled: true, port: +a['vpn-server'] } : undefined,
       ws: a['ws-path']
@@ -182,6 +193,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   };
   showUpgrades(true);
 
+  let lastLight = null;
   setInterval(() => {
     const x = engine.overview();
     console.log(
@@ -192,6 +204,31 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
     if (cp.checkpoint && cp.checkpoint !== lastCheckpoint)
       console.log(`${ts()}  checkpoint   new nodes can start here with --state-sync ${cp.checkpoint}`);
     lastCheckpoint = cp.checkpoint;
+    // for light wallets: a block a few behind the tip (final, and on every node by now)
+    const lh = engine.chain.height - 5;
+    const lb = lh > 0 && engine.chain.getHeader(lh);
+    if (lb) {
+      const light = `${lh}:${lb.hash}`;
+      if (x.height % 900 < 15 || !lastLight)
+        console.log(`${ts()}  checkpoint   light wallets can start here with --checkpoint ${light}`);
+      lastLight = light;
+      if (typeof a['checkpoint-file'] === 'string') {
+        const f = path.resolve(a['checkpoint-file']);
+        const body = JSON.stringify({
+          chainId: engine.chainId,
+          height: lh,
+          hash: lb.hash,
+          checkpoint: light,
+          time: lb.timestamp,
+        });
+        try {
+          fs.writeFileSync(f + '.tmp', body + '\n');
+          fs.renameSync(f + '.tmp', f);
+        } catch (e) {
+          console.log(`${ts()}  error        could not write ${f}: ${e.message}`);
+        }
+      }
+    }
   }, 60_000).unref();
 
   const shutdown = () => {
