@@ -118,7 +118,7 @@ The installers appear in `dist/`. Each platform has to be built on that platform
 
 Once that's done, each file is always at
 `https://github.com/OWNER/umbra-app/releases/latest/download/<file>`.
-The website README explains how to point the download buttons there.
+The README that comes with the website explains how to point the download buttons there.
 
 ### Code signing
 

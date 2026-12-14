@@ -123,7 +123,6 @@ What Umbra does not hide: that you run Umbra, your total traffic volume and timi
 | [`app/`](app) | All the code: chain, consensus, P2P network, storage, light client, VPN, the Electron app, the headless node, the CLI wallet, deploy files, tests and tools. [Code guide](app/README.md). |
 | [`editions/customer/`](editions/customer) | The few files that turn `app/` into the customer desktop app. |
 | [`editions/wallet-cli/`](editions/wallet-cli) | The few files that make the standalone command-line wallet. |
-| [`website/`](website) | The website: live traffic map, cover meter, explorer and setup guide. |
 | [`scripts/build.sh`](scripts/build.sh) | Assembles the three download packages and their zips. |
 
 ## Tests
@@ -146,7 +145,7 @@ For outside reviewers, [app/AUDIT.md](app/AUDIT.md) sets out the scope, threat m
 ## Build the downloads and release
 
 ```bash
-bash scripts/build.sh                      # website/downloads/: umbra-app.zip, umbra-wallet.zip, umbra-node.zip, SHA256SUMS.txt
+bash scripts/build.sh                      # dist/downloads/: umbra-app.zip, umbra-wallet.zip, umbra-node.zip, SHA256SUMS.txt
 git tag v0.1.0 && git push origin v0.1.0   # GitHub builds macOS, Windows and Linux installers
 ```
 

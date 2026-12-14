@@ -5,9 +5,10 @@
 #   dist/umbra-wallet  the command-line wallet
 #   dist/umbra-node    the node and webhost kit for servers (the full app, founder edition)
 #
-# and puts their zips, with checksums, in website/downloads/.
+# and puts their zips, with checksums, in dist/downloads/. (The website is kept outside
+# this repository; copy the folder's contents into its downloads/ folder to publish them.)
 #
-#   bash scripts/build.sh            build all three and the website downloads
+#   bash scripts/build.sh            build all three and their zips
 #   bash scripts/build.sh --no-zip   only assemble dist/ (used by the release workflow)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,9 +40,8 @@ chmod +x "$DIST"/umbra-{app,node}/scripts/*.js "$DIST"/umbra-{app,node}/deploy/*
 
 if [ "${1:-}" = "--no-zip" ]; then echo "Assembled dist/umbra-app, dist/umbra-wallet, dist/umbra-node"; exit 0; fi
 
-DL="$ROOT/website/downloads"
+DL="$DIST/downloads"
 mkdir -p "$DL"
-rm -f "$DL"/umbra-{app,wallet,node}.zip
 for p in umbra-app umbra-wallet umbra-node; do (cd "$DIST" && zip -qr -X "$DL/$p.zip" "$p"); done
-(cd "$DL" && sha256sum *.zip $(ls Umbra.dmg Umbra-Setup.exe Umbra.deb Umbra.AppImage 2>/dev/null) > SHA256SUMS.txt)
-echo "Built website/downloads:"; (cd "$DL" && ls -l *.zip SHA256SUMS.txt | awk '{print "  " $5 "\t" $9}')
+(cd "$DL" && sha256sum *.zip > SHA256SUMS.txt)
+echo "Built dist/downloads:"; (cd "$DL" && ls -l *.zip SHA256SUMS.txt | awk '{print "  " $5 "\t" $9}')

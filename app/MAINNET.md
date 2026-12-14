@@ -76,7 +76,7 @@ Use a new key for mainnet. Never reuse a testnet key.
 - [ ] Bump the version in `package.json` and push a tag. GitHub builds `Umbra.dmg`, `Umbra-Setup.exe`, `Umbra.deb` and `Umbra.AppImage`.
 - [ ] On the website:
   - set `API_URL` in `index.html` to `https://api.yourdomain.org`,
-  - point the download links at the release (see the website README),
+  - point the download links at the release (see the README that comes with the website),
   - update the FAQ answer "Is Umbra live?",
   - upload the site.
 - [ ] Run your founder wallet in the founder app on a separate online machine.

@@ -1,12 +1,9 @@
 # installed packages and build output
 node_modules/
 dist/
-website/downloads/*.zip
-website/downloads/SHA256SUMS.txt
-website/downloads/Umbra.dmg
-website/downloads/Umbra-Setup.exe
-website/downloads/Umbra.deb
-website/downloads/Umbra.AppImage
+
+# the website is kept outside this repository
+/website/
 
 # never commit keys, passphrases or chain data
 *.keystore.json

@@ -94,7 +94,8 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 
 ### Out of scope unless asked
 
-- The website (`website/`). It is static and reads only the public API.
+- The website. It is static, reads only the public API, and is kept outside this
+  repository.
 - Build scripts and the dependencies themselves (`@noble/*`, Electron, OpenSSL).
 
 ## Threat model
