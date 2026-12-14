@@ -52,6 +52,7 @@ const KNOWN_ANSWER_4 = '5efe8ec551484d77f3d48376bad3799dc30e61df4aff714753a85b45
 const KNOWN_ANSWER_8 = '92d9d621197bb8b8bf27808d552e5d1f3a0ca882a97b8b63c6bd7c2124dcf632';
 const KNOWN_ANSWER_0 = '17a53b57d580323a4e9e9ef5e559fc03e504c155678d618dd7a5e9bb577f0e82';
 const KNOWN_ANSWER_1 = '33d2a49bbdb8cbbea8cbb1f9c631b49786e3062286ed2776c469ecbe525a1601';
+const KNOWN_ANSWER_FORM2 = 'b432bf8edf96125341b3b343b216c08e1ac8c0f759fd5e2e6c019344cddf0c8e';
 let n = 0;
 const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
 // A wait inside the wallet doesn't keep a process open, so a test that waits on one for ever
@@ -66,6 +67,22 @@ process.on('exit', (code) => {
   }
 });
 const rnd = (k) => nodeCrypto.randomBytes(k);
+/** A challenge for a form of proof: 16 random bytes, the bits it must have zero cleared. */
+const challOf = (S) => {
+  const c = rnd(16);
+  for (let b = 128 - S.grind; b < 128; b++) c[b >> 3] &= ~(1 << (b & 7));
+  return c;
+};
+/** Every tree's opening for that challenge, and the corrections that make all trees use tree 0's mask. */
+const openAll = (S, c, chall) =>
+  Buffer.concat(
+    Array.from({ length: S.tau }, (_, t) => P._internals.open(c, t, P._internals.deltaOf(S, chall, t), S.ks[t])),
+  );
+const corrOf = (S, c, W) => {
+  const corr = new Int32Array((S.tau - 1) * W);
+  for (let t = 1; t < S.tau; t++) for (let w = 0; w < W; w++) corr[(t - 1) * W + w] = c.us[0][w] ^ c.us[t][w];
+  return corr;
+};
 const ms = () => Number(process.hrtime.bigint()) / 1e6;
 const el = () => G.fromBytes(rnd(16), 0);
 
@@ -234,16 +251,15 @@ class Toy {
   }
 
   /* 3. the tag correlation: what the verifier rebuilds is q = v + u * Delta */
-  {
+  for (const S of [P.SCHEMES[1], P.SCHEMES[2]]) {
     const I = P._internals;
     const W = 16; // 512-bit strings
     const iv = rnd(16);
-    const c = I.commit(iv, rnd(16), W);
-    const delta = rnd(16);
-    const proof = Buffer.concat(Array.from({ length: P.TAU }, (_, t) => I.open(c, t, delta[t])));
-    const corr = new Int32Array((P.TAU - 1) * W);
-    for (let t = 1; t < P.TAU; t++) for (let w = 0; w < W; w++) corr[(t - 1) * W + w] = c.us[0][w] ^ c.us[t][w];
-    const r = I.reconstruct(iv, delta, proof, 0, corr, W);
+    const c = I.commit(S, iv, rnd(16), W);
+    const delta = challOf(S);
+    const proof = openAll(S, c, delta);
+    const corr = corrOf(S, c, W);
+    const r = I.reconstruct(S, iv, delta, proof, 0, corr, W);
     assert.ok(r.hcom.equals(c.hcom), 'the rebuilt commitments hash to the same value');
     const v = I.rowsFromCols(c.cols, W, W * 32),
       q = I.rowsFromCols(r.cols, W, W * 32);
@@ -251,18 +267,21 @@ class Toy {
     for (let i = 0; i < W * 32; i++) {
       const want = Int32Array.from(v.subarray(4 * i, 4 * i + 4));
       if ((c.us[0][i >> 5] >>> (i & 31)) & 1) G.add(want, 0, D, 0);
-      assert.ok(G.eq(q, 4 * i, want, 0), `row ${i}`);
+      assert.ok(G.eq(q, 4 * i, want, 0), `form ${S.v}, row ${i}`);
     }
     // a wrong opening (one sibling seed changed) no longer matches the commitment
     proof[5] ^= 1;
-    assert.ok(!I.reconstruct(iv, delta, proof, 0, corr, W).hcom.equals(c.hcom));
+    assert.ok(!I.reconstruct(S, iv, delta, proof, 0, corr, W).hcom.equals(c.hcom));
+  }
+  {
+    const I = P._internals;
     // transpose
     const A = new Int32Array(32).map(() => nodeCrypto.randomInt(0, 2 ** 32) | 0),
       B = A.slice();
     I.transpose32(B);
     for (let i = 0; i < 32; i++) for (let j = 0; j < 32; j++) assert.equal((B[i] >>> j) & 1, (A[j] >>> i) & 1);
     ok(
-      'commitment trees: opening all but one leaf per tree gives the verifier exactly q = v + u * Delta for every bit, and a changed opening no longer matches',
+      'commitment trees (both forms: 16 trees of 256 leaves, or 17 of 256 and 128 with Delta 8 bits short): opening all but one leaf per tree gives the verifier exactly q = v + u * Delta for every bit, and a changed opening no longer matches',
     );
   }
 
@@ -275,47 +294,49 @@ class Toy {
     let trees = 0;
     if (kn) {
       // rows shorter than a SHAKE block, of a block and a half, and of several blocks
-      for (const W of [4, 16, 44, 64, 212]) {
-        const iv = rnd(16),
-          root = rnd(16);
-        const a = I.commit(iv, root, W);
-        kn.layout(W * 4);
-        const b = I.commitK(kn, iv, root, W);
-        assert.ok(same(a.cols, b.cols) && a.hcom.equals(b.hcom), `commit, ${W} words`);
-        for (let t = 0; t < P.TAU; t++)
-          assert.ok(
-            same(a.us[t], b.us[t]) && a.trees[t].equals(b.trees[t]) && a.coms[t].equals(b.coms[t]),
-            `tree ${t}`,
-          );
-        const corr = new Int32Array((P.TAU - 1) * W);
-        for (let t = 1; t < P.TAU; t++) for (let w = 0; w < W; w++) corr[(t - 1) * W + w] = a.us[0][w] ^ a.us[t][w];
-        // the hidden leaf first, last and anywhere
-        for (const delta of [
-          Buffer.alloc(16),
-          Buffer.alloc(16, 255),
-          rnd(16),
-          Buffer.from(Array.from({ length: 16 }, (_, t) => 1 << (t % 8))),
-        ]) {
-          const proof = Buffer.concat(Array.from({ length: P.TAU }, (_, t) => I.open(a, t, delta[t])));
-          const r1 = I.reconstruct(iv, delta, proof, 0, corr, W);
+      for (const S of [P.SCHEMES[1], P.SCHEMES[2]])
+        for (const W of [4, 16, 44, 64, 212]) {
+          const iv = rnd(16),
+            root = rnd(16);
+          const a = I.commit(S, iv, root, W);
           kn.layout(W * 4);
-          const r2 = I.reconstructK(kn, iv, delta, proof, 0, corr, W);
+          const b = I.commitK(S, kn, iv, root, W);
+          assert.ok(same(a.cols, b.cols) && a.hcom.equals(b.hcom), `commit, ${W} words`);
+          for (let t = 0; t < S.tau; t++)
+            assert.ok(
+              same(a.us[t], b.us[t]) && a.trees[t].equals(b.trees[t]) && a.coms[t].equals(b.coms[t]),
+              `tree ${t}`,
+            );
+          const corr = corrOf(S, a, W);
+          // the hidden leaf first, last and anywhere
+          const top = Buffer.alloc(16, 255);
+          for (let b = 128 - S.grind; b < 128; b++) top[b >> 3] &= ~(1 << (b & 7));
+          for (const delta of [
+            Buffer.alloc(16),
+            top,
+            challOf(S),
+            Buffer.from(Array.from({ length: 16 }, (_, t) => (t < 15 || !S.grind ? 1 << (t % 8) : 0))),
+          ]) {
+            const proof = openAll(S, a, delta);
+            const r1 = I.reconstruct(S, iv, delta, proof, 0, corr, W);
+            kn.layout(W * 4);
+            const r2 = I.reconstructK(S, kn, iv, delta, proof, 0, corr, W);
+            assert.ok(
+              same(r1.cols, r2.cols) && r1.hcom.equals(r2.hcom) && r1.hcom.equals(a.hcom),
+              `form ${S.v}: reconstruct, ${W} words`,
+            );
+            proof[5 + 16 * 3] ^= 1; // a wrong opening is a wrong opening on both paths
+            kn.layout(W * 4);
+            const bad = I.reconstructK(S, kn, iv, delta, proof, 0, corr, W);
+            assert.ok(bad.hcom.equals(I.reconstruct(S, iv, delta, proof, 0, corr, W).hcom) && !bad.hcom.equals(a.hcom));
+            trees += S.tau;
+          }
+          kn.wipe();
           assert.ok(
-            same(r1.cols, r2.cols) && r1.hcom.equals(r2.hcom) && r1.hcom.equals(a.hcom),
-            `reconstruct, ${W} words`,
+            kn.m.subarray(512, kn.end).every((x) => x === 0),
+            'nothing of a proof stays in the kernel memory',
           );
-          proof[5 + 16 * 3] ^= 1; // a wrong opening is a wrong opening on both paths
-          kn.layout(W * 4);
-          const bad = I.reconstructK(kn, iv, delta, proof, 0, corr, W);
-          assert.ok(bad.hcom.equals(I.reconstruct(iv, delta, proof, 0, corr, W).hcom) && !bad.hcom.equals(a.hcom));
-          trees += P.TAU;
         }
-        kn.wipe();
-        assert.ok(
-          kn.m.subarray(512, kn.end).every((x) => x === 0),
-          'nothing of a proof stays in the kernel memory',
-        );
-      }
     }
     // the field kernel: Keccak rounds on field elements, single multiplications, the ring lookup
     const fk = K.fieldKernel();
@@ -895,6 +916,126 @@ class Toy {
       );
     }
     ok(`known answer: fixed inputs and randomness give the recorded proof, byte for byte (kernel: ${K.kernelMode()})`);
+  }
+
+  /* the second form of proof (FAEST v3's layout, grinding and AES stream): the same checks */
+  {
+    const S2 = P.SCHEMES[2];
+    // its layout: 17 trees, one of 256 leaves and 16 of 128, 120 bits of Delta and 8 paid for in work
+    assert.deepEqual([S2.tau, S2.ks[0], S2.ks[1], S2.ks[16], S2.grind, S2.base[16] + S2.ks[16]], [17, 8, 7, 7, 8, 120]);
+    const toy = new Toy();
+    toy.proofForm = 2;
+    const pub = { head: rnd(2), tail: rnd(8) };
+    const msg = Buffer.from('message');
+    const w = toy.witness(pub, rnd(64));
+    const proof = P.prove(toy, pub, w, msg);
+    const sh = P.shape(toy);
+    assert.ok(proof.length === sh.size && proof.subarray(0, 4).toString() === 'UZK2' && P.verify(toy, pub, proof, msg));
+    assert.ok(!P.verify(toy, pub, proof, Buffer.from('messagf')) && !P.verify(new Toy(), pub, proof, msg));
+    // the challenge's last 8 bits are zero, and the counter that found it is in the proof
+    const c3 = proof.subarray(proof.length - 20, proof.length - 4);
+    assert.ok(c3[15] === 0 && !c3.equals(Buffer.alloc(16)));
+    // the same randomness gives the same proof, on both paths
+    const e = Buffer.alloc(32, 7);
+    const pk = P.prove(toy, pub, w, msg, { entropy: e });
+    assert.ok(pk.equals(P.prove(toy, pub, w, msg, { entropy: e, noKernel: true })));
+    // every part matters: a bit flipped in every 7th byte and at both ends of every field
+    const fields = [4, 16, (S2.tau - 1) * sh.W * 4, 32, sh.Lpad / 8, sh.d * 16, S2.openBytes, 16, 4];
+    const edges = new Set();
+    for (let o = 0, i = 0; i < fields.length; o += fields[i++]) edges.add(o).add(o + fields[i] - 1);
+    assert.equal(Math.max(...edges), proof.length - 1);
+    let flipped = 0;
+    for (let i = 0; i < proof.length; i++) {
+      if (!full && i % 7 && !edges.has(i)) continue;
+      const bad = Buffer.from(proof);
+      bad[i] ^= 1 << (i % 8);
+      assert.ok(!P.verify(toy, pub, bad, msg), `form 2: changed byte ${i} still verified`);
+      flipped++;
+    }
+    // another counter: the challenge no longer comes out of the transcript
+    const ctrBad = Buffer.from(proof);
+    ctrBad.writeUInt32LE(ctrBad.readUInt32LE(ctrBad.length - 4) + 1, ctrBad.length - 4);
+    assert.ok(!P.verify(toy, pub, ctrBad, msg));
+    // a cheating prover is refused rule by rule, as in the first form
+    const broken = (i) => {
+      const bad = Uint8Array.from(w);
+      bad[i] ^= 1;
+      return P.verify(toy, pub, P.prove(toy, pub, bad, msg, { unsafe: true }), msg);
+    };
+    assert.ok(!broken(70) && !broken(128) && !broken(3) && !broken(150) && !broken(30) && broken(131));
+
+    // a private payment in the second form: every shape proves and verifies, a forgery does not,
+    // and a proof of one form is no proof of the other
+    const shapes = quick ? [0, 1, 2] : [0, 1, 2, 4, 8];
+    for (const k of shapes) {
+      const st2 = new T.Transfer({ seg: 4, ringBits: 14, nIn: k, form: 2 }),
+        st1 = new T.Transfer({ seg: 4, ringBits: 14, nIn: k });
+      const notes = Array.from({ length: k }, (_, i) => note(rnd(32), 10 + i));
+      const rings = notes.map((x, i) => ringWith(x.cm, 3 + i));
+      const total = notes.reduce((t, x) => t + x.value, 0);
+      const anchor = k ? undefined : rnd(32);
+      const args = {
+        inputs: notes.map((x, i) => ({ ...x, index: 3 + i })),
+        outputs: [
+          { value: total + 7, owner: owner() },
+          { value: 0, owner: owner() },
+        ],
+        rings,
+        pin: 7,
+        anchor,
+        message,
+      };
+      const res = T.proveTransfer(st2, args);
+      assert.equal(res.proof.length, st2.proofBytes);
+      const check = { rings, nf: res.nf, cm: res.cm, pin: 7, pout: 0, anchor, message, proof: res.proof };
+      assert.ok(T.verifyTransfer(st2, check), `form 2, ${k} notes`);
+      assert.ok(!T.verifyTransfer(st1, check), `a form-2 proof is not a form-1 proof (${k} notes)`);
+      const res1 = T.proveTransfer(st1, args);
+      assert.ok(T.verifyTransfer(st1, { ...check, nf: res1.nf, cm: res1.cm, proof: res1.proof }));
+      assert.ok(!T.verifyTransfer(st2, { ...check, nf: res1.nf, cm: res1.cm, proof: res1.proof }));
+      // more out than in, made by a prover that skips its own check
+      const forged = T.proveTransfer(st2, {
+        ...args,
+        outputs: [
+          { value: total + 8, owner: owner() },
+          { value: 0, owner: owner() },
+        ],
+        unsafe: true,
+      });
+      assert.ok(
+        !T.verifyTransfer(st2, { ...check, nf: forged.nf, cm: forged.cm, proof: forged.proof }),
+        `form 2, ${k} notes: coins from nothing`,
+      );
+    }
+    // its format is pinned too
+    const stmt2 = new T.Transfer({ seg: 4, ringBits: 14, form: 2 });
+    const sk = Buffer.alloc(32, 1);
+    const fixed = { sk, value: 1000, rho: Buffer.alloc(32, 2), r: Buffer.alloc(32, 3) };
+    fixed.cm = T.commitmentOf(fixed.value, T.ownerOf(sk), fixed.rho, fixed.r);
+    const ring = T.ringOf(stmt2, [Buffer.alloc(32, 9), fixed.cm]);
+    const katArgs = {
+      inputs: [
+        { ...fixed, index: 1 },
+        { sk: Buffer.alloc(32, 4), rho: Buffer.alloc(32, 5), r: Buffer.alloc(32, 6), value: 0, enable: 0, index: 0 },
+      ],
+      outputs: [
+        { value: 900, owner: Buffer.alloc(32, 7), r: Buffer.alloc(32, 8) },
+        { value: 50, owner: Buffer.alloc(32, 10), r: Buffer.alloc(32, 11) },
+      ],
+      rings: [ring, ring],
+      pout: 50,
+      message: Buffer.from('known answer'),
+      entropy: Buffer.alloc(32, 12),
+    };
+    const kres = T.proveTransfer(stmt2, katArgs);
+    const stmt2Js = new T.Transfer({ seg: 4, ringBits: 14, form: 2, noKernel: true });
+    assert.ok(T.proveTransfer(stmt2Js, { ...katArgs, noKernel: true }).proof.equals(kres.proof));
+    const digest = K.sha3([kres.proof]).toString('hex');
+    if (process.env.UMBRA_ZK_KAT === 'print') console.log('    known-answer digest (second form):', digest);
+    else assert.equal(digest, KNOWN_ANSWER_FORM2, 'the second form of proof changed');
+    ok(
+      `the second form of proof (17 trees of 256 and 128 leaves, 8 bits of the challenge paid for by grinding, seeds stretched with AES-128-CTR): ${proof.length.toLocaleString('en-US')} bytes for the small statement, both paths give the same bytes; ${flipped} changed bytes and another grinding counter are refused; a cheating prover is refused rule by rule; private payments of ${shapes.join(', ')} notes prove and verify, a forgery does not, and neither form passes for the other; the recorded proof, byte for byte`,
+    );
   }
   const avg = (a) => (a.reduce((x, y) => x + y, 0) / a.length).toFixed(0);
   const shapes = [];
@@ -1499,7 +1640,20 @@ class Toy {
    */
   function pay(
     t,
-    { signer, ins = [], outs = [], amount = 0, out = 0, to, nIn = 2, fee = SH.minFee(nIn), rings, nonce, garbage },
+    {
+      signer,
+      ins = [],
+      outs = [],
+      amount = 0,
+      out = 0,
+      to,
+      nIn = 2,
+      fee = SH.minFee(nIn),
+      rings,
+      nonce,
+      garbage,
+      form = 1,
+    },
   ) {
     const { ch, g } = t;
     const st = ch.state;
@@ -1544,8 +1698,8 @@ class Toy {
     if (out) fields.to = to;
     const message = SH.bindingOf({ ...fields, from: sg.address }, g.chainId);
     data.proof = garbage
-      ? rnd(SH.PROOF_BYTES(nIn)).toString('base64')
-      : T.proveTransfer(SH.stmt(nIn), {
+      ? rnd(SH.PROOF_BYTES(nIn, form)).toString('base64')
+      : T.proveTransfer(SH.stmt(nIn, form), {
           inputs: plan.ins,
           outputs: plan.outs,
           rings: refs.map(([k, c]) => SH.ringOf(st, k, c)),
@@ -1589,14 +1743,14 @@ class Toy {
       /not switched on/,
     );
     // experimental: validators don't vote for it unless their operator says so
-    assert.equal(U.signalFor(off.ch.state.upgrades, new Set()), 0b111110100111);
-    assert.equal(U.signalFor(off.ch.state.upgrades, new Set(), U.alsoSet('shielded')), 0b111111100111);
+    assert.equal(U.signalFor(off.ch.state.upgrades, new Set()), 0b1111110100111);
+    assert.equal(U.signalFor(off.ch.state.upgrades, new Set(), U.alsoSet('shielded')), 0b1111111100111);
     assert.ok(!U.standardFeatures().includes('shielded') && U.FEATURES.shielded.experimental);
     // (bits 3 and 4 were this feature in 0.6.0 and 0.6.1, under other rules: no feature may use them again)
     assert.ok(!Object.values(U.FEATURES).some((f) => f.bit === 3 || f.bit === 4));
     assert.equal(new Set(Object.values(U.FEATURES).map((f) => f.bit)).size, Object.keys(U.FEATURES).length);
     off.ch.setSignal('none', 'shielded');
-    assert.equal(off.step().signal, 0b111111100111);
+    assert.equal(off.step().signal, 0b1111111100111);
     assert.throws(() => off.ch.setSignal('none', 'nonsense'), /unknown feature/);
 
     // public coins become a private note
@@ -1913,7 +2067,7 @@ class Toy {
     const p4 = pay(t, { nIn: 4, ins: three, outs: [{ w: bob, value: UMB(60) - SH.minFee(4) }] });
     assert.deepEqual([p4.tx.data.nf.length, p4.tx.data.rings.length, p4.tx.fee], [4, 4, UMB(0.175)]);
     assert.equal(Buffer.from(p4.tx.data.proof, 'base64').length, SH.PROOF_BYTES(4));
-    assert.deepEqual([txWeight(p4.tx), shieldedUnits(p4.tx)], [0, 14]);
+    assert.deepEqual([txWeight(p4.tx), shieldedUnits(p4.tx)], [0, 140]);
     // the same payment cannot pay the two-note fee
     refused(
       t,
@@ -1933,7 +2087,7 @@ class Toy {
     const five = [...made.slice(3), p4.made[0], changeNote];
     const sum = five.reduce((x, y) => x + y.value, 0);
     const p8 = pay(t, { nIn: 8, ins: five, out: sum - SH.minFee(8), to: f.address });
-    assert.deepEqual([p8.tx.data.nf.length, p8.tx.fee, shieldedUnits(p8.tx)], [8, UMB(0.325), 26]);
+    assert.deepEqual([p8.tx.data.nf.length, p8.tx.fee, shieldedUnits(p8.tx)], [8, UMB(0.325), 260]);
     assert.ok(JSON.stringify(p8.tx).length < 640 * 1024 + 4096, 'the largest payment fits the room a transaction has');
     const pub0 = t.ch.state.bal(f.address);
     const b8 = t.step([p8.tx]);
@@ -1945,7 +2099,7 @@ class Toy {
     supplyOk(t);
     changeNote = null; // spent
     ok(
-      `larger payments on the chain: three notes spent in a four-place payment (${Math.round(JSON.stringify(p4.tx).length / 1024)} KB, fee 0.175 UMB, 14 of a block's 256 units) and five in an eight-place one (${Math.round(JSON.stringify(p8.tx).length / 1024)} KB, fee 0.325 UMB, 26 units); every nullifier is recorded; the smaller fee is refused`,
+      `larger payments on the chain: three notes spent in a four-place payment (${Math.round(JSON.stringify(p4.tx).length / 1024)} KB, fee 0.175 UMB, 140 of a block's 2,560 units) and five in an eight-place one (${Math.round(JSON.stringify(p8.tx).length / 1024)} KB, fee 0.325 UMB, 260 units); every nullifier is recorded; the smaller fee is refused`,
     );
   }
   {
@@ -1971,13 +2125,13 @@ class Toy {
     const nulls0 = t.ch.state.nullifiers.size;
     const fee0 = SH.minFee(0),
       fee1 = SH.minFee(1);
-    assert.deepEqual([fee0, fee1, SH.unitsOf(0), SH.unitsOf(1), SH.MIN_UNITS], [UMB(0.025), UMB(0.0625), 2, 5, 2]);
+    assert.deepEqual([fee0, fee1, SH.unitsOf(0), SH.unitsOf(1), SH.MIN_UNITS], [UMB(0.025), UMB(0.0625), 20, 50, 16]);
     assert.deepEqual([...SH.SHAPES], [0, 1, 2, 4, 8]);
     assert.deepEqual([...SH.SPEND_SHAPES], [1, 2, 4, 8]);
     const dep = pay(t, { signer: f, nIn: 0, amount: UMB(80), outs: [{ w: alice, value: UMB(80) - fee0, memo: 'in' }] });
     assert.deepEqual([dep.tx.data.nf, dep.tx.data.rings, dep.tx.fee], [[], [], fee0]);
     assert.equal(Buffer.from(dep.tx.data.proof, 'base64').length, SH.PROOF_BYTES(0));
-    assert.deepEqual([shieldedUnits(dep.tx), SH.PROOF_BYTES(0), SH.PROOF_BYTES(1)], [2, 41524, 92468]);
+    assert.deepEqual([shieldedUnits(dep.tx), SH.PROOF_BYTES(0), SH.PROOF_BYTES(1)], [20, 41524, 92468]);
     // what the chain refuses of these shapes, before it looks at a proof
     const junk = (o) => pay(t, { outs: [{ w: alice, value: 0 }], garbage: true, ...o }).tx;
     refused(t, junk({ nIn: 0 }), /spends no note moves coins in from the public balance/);
@@ -2078,7 +2232,7 @@ class Toy {
     });
     assert.deepEqual(
       [one.tx.data.nf.length, one.tx.data.rings.length, one.tx.fee, shieldedUnits(one.tx)],
-      [1, 1, fee1, 5],
+      [1, 1, fee1, 50],
     );
     assert.equal(one.tx.data.nf[0], hex(T.nullifierOf(alice.sk, dep.made[0].rho)));
     assert.equal(Buffer.from(one.tx.data.proof, 'base64').length, SH.PROOF_BYTES(1));
@@ -2120,7 +2274,12 @@ class Toy {
         assert.ok(encodeTx(back).equals(wire));
         const hollow = SH.withoutProof(x);
         assert.ok(SH.proofRemoved(hollow) && txId(hollow) === x.id, 'the same ID without the proof');
-        assert.equal(SH.viewOf(hollow, (n) => n / DECIMALS).data.proofBytes, SH.PROOF_BYTES(x.data.nf.length));
+        assert.equal(
+          SH.viewOf(hollow, (n) => n / DECIMALS).data.proofBytes,
+          null,
+          "a removed proof's size went with it",
+        );
+        assert.equal(SH.viewOf(x, (n) => n / DECIMALS).data.proofBytes, SH.PROOF_BYTES(x.data.nf.length));
       }
       assert.deepEqual(
         [SH.viewOf(dep.tx, (n) => n / DECIMALS).data.places, SH.viewOf(one.tx, (n) => n / DECIMALS).data.places],
@@ -2164,7 +2323,40 @@ class Toy {
       assert.equal(unpackIdx(odd), null);
     }
     ok(
-      `smaller payments on the chain: coins moved in without spending a note (${Math.round(encodeSize(dep.tx) / 1024)} KB, fee 0.025 UMB, 2 of a block's 256 units, no nullifier, notes numbered from the sender and transaction number) and a payment that spends one note (${Math.round(encodeSize(one.tx) / 1024)} KB, fee 0.0625 UMB, 5 units); the notes they make are spent by every shape; a lower fee, another shape's proof, another sender or a second use of the same proof is refused`,
+      `smaller payments on the chain: coins moved in without spending a note (${Math.round(encodeSize(dep.tx) / 1024)} KB, fee 0.025 UMB, 20 of a block's 2,560 units, no nullifier, notes numbered from the sender and transaction number) and a payment that spends one note (${Math.round(encodeSize(one.tx) / 1024)} KB, fee 0.0625 UMB, 50 units); the notes they make are spent by every shape; a lower fee, another shape's proof, another sender or a second use of the same proof is refused`,
+    );
+  }
+  {
+    // "faster-proofs": a payment may carry a proof of the second form once the rule is on
+    const off = testChain();
+    const f2 = (tt) =>
+      pay(tt, { signer: tt.ks[0], amount: UMB(3), outs: [{ w: alice, value: UMB(3) - SH.MIN_FEE }], form: 2 });
+    const p2off = f2(off);
+    assert.equal(SH.formOf(p2off.tx), 2);
+    refused(off, p2off.tx, /second form/);
+    const on = testChain({ features: ['shielded', 'faster-proofs'], maxShieldedPerBlock: 4 });
+    const a = f2(on);
+    on.ch.submitTx(a.tx);
+    // the first form is still taken, and takes the room it always took
+    const b = pay(on, { signer: on.ks[0], amount: UMB(3), outs: [{ w: alice, value: UMB(3) - SH.MIN_FEE }] });
+    on.ch.submitTx(b.tx);
+    assert.deepEqual([shieldedUnits(a.tx), shieldedUnits(b.tx), on.ch.shieldedRoom], [48, 80, 320]);
+    assert.equal(on.step().txs.filter((x) => x.type === 'shielded').length, 2);
+    assert.equal(on.ch.state.zk.count, 4);
+    // a block holds 6 two-note payments of the second form where it holds 4 of the first
+    for (let i = 0; i < 7; i++)
+      on.ch.submitTx(
+        pay(on, { signer: on.ks[0], amount: UMB(2), outs: [{ w: alice, value: UMB(2) - SH.MIN_FEE }], form: 2 }).tx,
+      );
+    assert.equal(on.step().txs.filter((x) => x.type === 'shielded').length, 6);
+    assert.equal(on.step().txs.filter((x) => x.type === 'shielded').length, 1, 'the seventh waits a block');
+    // a payment whose proof was removed from an old block counts as the second form: a final block is never refused for it
+    assert.equal(
+      shieldedUnits({ type: 'shielded', data: { nf: ['00'.repeat(32), '11'.repeat(32)], ph: 'ab'.repeat(32) } }),
+      48,
+    );
+    ok(
+      'proofs of the second form ("faster-proofs"): refused before the rule is on; once it is, taken beside the first form, at 6 tenths of the room for a two-note payment, so a block holds 6 of them where it held 4; a removed proof counts as the second form',
     );
   }
   {
@@ -2176,9 +2368,14 @@ class Toy {
         shieldedUnits({ type: 'shielded' }),
         shieldedUnits({ type: 'transfer' }),
       ],
-      [0, 1, 8, 0],
+      [0, 1, 80, 0],
     );
-    assert.deepEqual([SH.unitsOf(2), SH.unitsOf(4), SH.unitsOf(8)], [8, 14, 26]);
+    // in tenths of a hash's checking work: 10 per hash with a first-form proof, 6 to 8 with a second-form one
+    assert.deepEqual([SH.unitsOf(2), SH.unitsOf(4), SH.unitsOf(8)], [80, 140, 260]);
+    assert.deepEqual(
+      [SH.unitsOf(0, 2), SH.unitsOf(1, 2), SH.unitsOf(2, 2), SH.unitsOf(4, 2), SH.unitsOf(8, 2)],
+      [16, 35, 48, 84, 156],
+    );
     assert.deepEqual([SH.minFee(2), SH.minFee(4), SH.minFee(8)], [UMB(0.1), UMB(0.175), UMB(0.325)]);
     // 32 two-note payments a block, or as many of the smallest as take the same room; a node
     // holds three blocks' worth of waiting ones, counted by that room
@@ -2190,9 +2387,9 @@ class Toy {
         t.ch.maxShieldedPendingUnits,
         t.ch.maxShieldedPending,
       ],
-      [32, 256, 128, 768, 384],
+      [32, 2560, 160, 7680, 480],
     );
-    assert.equal(t.ch.maxBlockTxs, t.ch.maxTxsPerBlock + 128);
+    assert.equal(t.ch.maxBlockTxs, t.ch.maxTxsPerBlock + 160);
     {
       // a ring is built from the longest version of it made so far: the same bytes as built from nothing
       const st = t.ch.state;
@@ -2216,7 +2413,10 @@ class Toy {
       );
     // a chain whose blocks hold four of the smallest, and 100 ordinary payments
     const small = testChain({ features: ['shielded'], maxShieldedPerBlock: 4, maxTxsPerBlock: 100 });
-    assert.deepEqual([small.ch.shieldedRoom, small.ch.maxShieldedTxs, small.ch.maxShieldedPendingUnits], [32, 16, 512]);
+    assert.deepEqual(
+      [small.ch.shieldedRoom, small.ch.maxShieldedTxs, small.ch.maxShieldedPendingUnits],
+      [320, 20, 5120],
+    );
     const other = newKeypair();
     small.step([
       signTx(
@@ -2261,7 +2461,11 @@ class Toy {
       [104, 4, 100],
       'a block full of ordinary payments still takes its four private ones, and the other way round',
     );
-    assert.equal(small.ch.maxBlockTxs, 116, 'room for 100 ordinary payments and 16 of the smallest private ones');
+    assert.equal(
+      small.ch.maxBlockTxs,
+      120,
+      'room for 100 ordinary payments and 20 of the smallest private ones (second-form proofs)',
+    );
     // a block with one private payment too many is refused before any proof is looked at
     const calls = { n: 0 };
     const realVerify = T.verifyTransfer;
@@ -2289,9 +2493,9 @@ class Toy {
       const tooManyPlain = { ...over, txs: [...plainOf(b1), ...plainOf(over)] };
       assert.throws(() => small.ch.validateProposal(tooManyPlain), /block has too many payments/);
       assert.throws(
-        () => small.ch.validateProposal({ ...over, txs: [...b1.txs, ...over.txs, ...b1.txs.slice(0, 12)] }),
+        () => small.ch.validateProposal({ ...over, txs: [...b1.txs, ...over.txs, ...b1.txs.slice(0, 21)] }),
         /bad tx list/,
-        'more transactions than both rooms together could hold (100 and 16 of the smallest)',
+        'more transactions than both rooms together could hold (100 and 20 of the smallest)',
       );
     } finally {
       T.verifyTransfer = realVerify;
@@ -2307,13 +2511,13 @@ class Toy {
         pay(small, { signer: small.ks[0], nIn: 0, amount: UMB(1), outs: [{ w: alice, value: UMB(1) - SH.minFee(0) }] })
           .tx,
       );
-    assert.equal(small.ch._pending().units, 34);
+    assert.equal(small.ch._pending().units, 340);
     assert.equal(small.step().txs.filter((x) => x.type === 'shielded').length, 16);
     assert.equal(small.step().txs.filter((x) => x.type === 'shielded').length, 1, 'the seventeenth waits a block');
     assert.equal(small.ch._pending().units, 0);
     // a node holds only so many waiting private payments, counted by the room they would take
     const pend = small.ch._pending();
-    pend.units = small.ch.maxShieldedPendingUnits - 7;
+    pend.units = small.ch.maxShieldedPendingUnits - SH.UNIT + 1;
     refused(
       small,
       pay(small, {
@@ -2326,7 +2530,7 @@ class Toy {
     );
     small.ch._rebuildPending();
     ok(
-      "block room: private payments have their own (32 two-note payments a block by default, set in genesis; 2, 5, 8, 14 or 26 units each, so 16 payments that spend no note fit where 4 two-note ones do): a block full of ordinary payments that pay more still takes its private ones, and a block full of private ones still takes every ordinary one; one too many of either is refused, the private kind before a proof is checked; a node holds three blocks' worth of waiting ones, by the room they take",
+      "block room: private payments have their own (32 two-note payments a block by default, set in genesis; 20, 50, 80, 140 or 260 units each with a first-form proof, so 16 payments that spend no note fit where 4 two-note ones do): a block full of ordinary payments that pay more still takes its private ones, and a block full of private ones still takes every ordinary one; one too many of either is refused, the private kind before a proof is checked; a node holds three blocks' worth of waiting ones, by the room they take",
     );
   }
   {
@@ -2588,7 +2792,11 @@ class Toy {
     const [oh, oi] = where(payments[0].id);
     const view = SH.viewOf(store.get(oh).txs[oi], (x) => x / DECIMALS);
     assert.ok(view.data.proofRemoved && view.data.places === payments[0].data.nf.length);
-    assert.equal(view.data.proofBytes, SH.PROOF_BYTES(payments[0].data.nf.length), 'its size is still known');
+    assert.equal(
+      view.data.proofBytes,
+      null,
+      'its size went with it (it depends on the form, which only the proof said)',
+    );
     assert.ok(!SH.viewOf(payments[0], (x) => x / DECIMALS).data.proofRemoved);
     store.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -2640,7 +2848,10 @@ class Toy {
     const micro = (x) => Math.round(x * 1e6);
     let v = e.shieldedOverview();
     assert.ok(v.on && v.available && v.experimental && v.address.startsWith('uz1'));
-    assert.deepEqual([v.balance, v.pool.notes, v.perBlock, v.ringSize, v.maxNotes], [0, 0, 32, 16384, 8]);
+    assert.deepEqual(
+      [v.balance, v.pool.notes, v.perBlock, v.ringSize, v.maxNotes, v.proofForm],
+      [0, 0, 53, 16384, 8, 2],
+    );
     assert.deepEqual(
       v.fees.map((f) => [f.notes, f.fee]),
       [
@@ -2662,8 +2873,8 @@ class Toy {
     assert.deepEqual(
       [...e.chain.mempool.values()].map((x) => [x.data.nf.length, x.fee, Buffer.from(x.data.proof, 'base64').length]),
       [
-        [0, UMB(0.025), SH.PROOF_BYTES(0)],
-        [0, UMB(0.025), SH.PROOF_BYTES(0)],
+        [0, UMB(0.025), SH.PROOF_BYTES(0, 2)],
+        [0, UMB(0.025), SH.PROOF_BYTES(0, 2)],
       ],
     );
     assert.deepEqual(
@@ -2708,7 +2919,7 @@ class Toy {
     assert.deepEqual([got[0].value, got[0].memo, got[1]], [UMB(120.5), 'thanks for lunch', null]);
     assert.deepEqual(
       [sent.data.nf.length, sent.fee, Buffer.from(sent.data.proof, 'base64').length],
-      [1, UMB(0.0625), SH.PROOF_BYTES(1)],
+      [1, UMB(0.0625), SH.PROOF_BYTES(1, 2)],
     );
     v = e.shieldedOverview();
     assert.deepEqual([v.balance, v.pending, v.notes.map((x) => x.value)], [419.4375, 0, [379.4375, 40]]);
@@ -2898,8 +3109,23 @@ class Toy {
       q.prove({ inputs: [0, 0], i: 9 }); // the wallet's own proof goes first
       assert.deepEqual([q.urgent.map((j) => j.args.i), q.queue.map((j) => j.args.i)], [[9, 3, 2], [1]]);
       assert.deepEqual([q.backlog, q.has('a'), q.has('nobody')], [4, true, false]);
-      // (as many arriving proofs may wait as three blocks hold two-note payments)
-      assert.deepEqual([q.maxWaiting, e.zkPool.maxWaiting], [96, 3 * e.chain.maxShieldedPerBlock]);
+      // (a node lets as much work wait as the private payments it holds: three blocks' room)
+      assert.deepEqual(
+        [q.maxWaiting, q.maxUnits, e.zkPool.maxWaiting, e.zkPool.maxUnits],
+        [96, 0, e.chain.maxShieldedPending, e.chain.maxShieldedPendingUnits],
+      );
+      {
+        // by work: a few large proofs fill what many small ones would
+        const w = new ZkPool({ threads: 1, waiting: 1000, waitingUnits: 300 });
+        w.started = true;
+        for (let i = 0; i < 3; i++) w.verify(job(i), { key: 'big' + i, units: 80 });
+        assert.equal(await w.verify(job(9), { key: 'big9', units: 80 }), null, 'a fourth large one is turned away');
+        assert.ok(w.has('big2') && !w.has('big9') && w.queueUnits === 240);
+        w.verify(job(8), { key: 'small', units: 16 });
+        w.verify(null, { key: 'big0', urgent: true }); // (moved ahead: no longer counted as waiting)
+        assert.equal(w.queueUnits, 176);
+        w.close();
+      }
       for (let i = q.queue.length; i < q.maxWaiting; i++) q.verify(job(100 + i), { key: 'k' + i });
       assert.equal(await q.verify(job(0), { key: 'late' }), null, 'arriving proofs are refused when too many wait');
       assert.equal(

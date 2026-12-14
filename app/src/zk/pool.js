@@ -27,13 +27,18 @@ class ZkPool {
   /**
    * threads: workers to use (default: half the cores, at least 1, at most 8); seg and
    * ringBits name the statement (core/shielded.js); waiting: how many arriving proofs may
-   * wait for a worker (a node sets it to the private payments it is willing to hold).
-   * @param {{ threads?: number, seg?: number, ringBits?: number, waiting?: number }} [o]
+   * wait for a worker; waitingUnits: how much work they may add up to, in the units each
+   * check names (a node sets it to the room of the private payments it is willing to hold:
+   * proofs differ in size and checking time by up to 12 times, so a count alone either turns
+   * small ones away or lets too many large ones wait).
+   * @param {{ threads?: number, seg?: number, ringBits?: number, waiting?: number, waitingUnits?: number }} [o]
    */
-  constructor({ threads, seg, ringBits, waiting } = {}) {
+  constructor({ threads, seg, ringBits, waiting, waitingUnits } = {}) {
     const cores = os.availableParallelism ? os.availableParallelism() : os.cpus().length;
     this.size = Math.max(1, Math.min(8, Math.floor(threads ?? cores / 2)));
     this.maxWaiting = Number.isInteger(waiting) && waiting > 0 ? waiting : MAX_WAITING;
+    this.maxUnits = Number.isInteger(waitingUnits) && waitingUnits > 0 ? waitingUnits : 0; // 0: no limit by work
+    this.queueUnits = 0; // the work of the arriving proofs in the queue
     this.seg = seg;
     this.ringBits = ringBits;
     this.workers = [];
@@ -88,11 +93,12 @@ class ZkPool {
    * Check a proof: resolves true or false, or null when there are no workers or they are
    * too busy. key: the payment's ID, so the same proof is never checked twice at once (for
    * a key that is already here, `args` is not looked at and may be left out). urgent: go
-   * ahead of arriving proofs, and never be refused for a full queue.
+   * ahead of arriving proofs, and never be refused for a full queue. units: the work of this
+   * check (see waitingUnits), 1 if not said.
    * @param {object | null} args
-   * @param {{ key?: string, urgent?: boolean }} [o]
+   * @param {{ key?: string, urgent?: boolean, units?: number }} [o]
    */
-  verify(args, { key, urgent = false } = {}) {
+  verify(args, { key, urgent = false, units = 1 } = {}) {
     const held = key === undefined ? undefined : this.byKey.get(key);
     if (held) {
       if (urgent && !held.job.urgent) {
@@ -100,14 +106,20 @@ class ZkPool {
         const i = this.queue.indexOf(held.job); // (not there if a worker has it already)
         if (i >= 0) {
           this.queue.splice(i, 1);
+          this.queueUnits -= held.job.units || 0;
           this.urgent.push(held.job);
         }
       }
       return held.promise;
     }
-    if (!args || (!urgent && this.queue.length >= this.maxWaiting)) return Promise.resolve(null);
+    const full = this.queue.length >= this.maxWaiting || (this.maxUnits > 0 && this.queueUnits + units > this.maxUnits);
+    if (!args || (!urgent && full)) return Promise.resolve(null);
     const run = this._run('verify', args, urgent);
     if (!run) return Promise.resolve(null);
+    if (!urgent) {
+      run.job.units = units;
+      this.queueUnits += units;
+    }
     const forget = () => {
       if (key !== undefined) this.byKey.delete(key);
     };
@@ -141,7 +153,8 @@ class ZkPool {
     // (a payment may spend no note at all: the lists' length says how many, also when it is 0)
     const list = args.nf || args.inputs;
     const nIn = Number.isInteger(args.nIn) ? args.nIn : list ? list.length : 2;
-    const job = { id: this.nextId++, op, seg: this.seg, ringBits: this.ringBits, nIn, args, urgent };
+    const form = args.form === 2 ? 2 : 1;
+    const job = { id: this.nextId++, op, seg: this.seg, ringBits: this.ringBits, nIn, form, args, urgent };
     const promise = new Promise((resolve, reject) => {
       this.waiting.set(job.id, { resolve, reject });
     });
@@ -158,8 +171,17 @@ class ZkPool {
       if (!this.urgent.length && !this.queue.length) return;
       if (this.jobs.get(w)) continue;
       const job = this.urgent.length ? this.urgent.shift() : this.queue.shift();
+      if (job.units && !job.urgent) this.queueUnits -= job.units;
       this.jobs.set(w, job);
-      w.postMessage({ id: job.id, op: job.op, seg: job.seg, ringBits: job.ringBits, nIn: job.nIn, args: job.args });
+      w.postMessage({
+        id: job.id,
+        op: job.op,
+        seg: job.seg,
+        ringBits: job.ringBits,
+        nIn: job.nIn,
+        form: job.form,
+        args: job.args,
+      });
       job.args = null; // the worker has its own copy now
     }
   }
@@ -203,6 +225,7 @@ class ZkPool {
       this.failed = true;
       for (const job of this.urgent.splice(0)) settle(job);
       for (const job of this.queue.splice(0)) settle(job);
+      this.queueUnits = 0;
     }
     this._pump();
     this._hold();
@@ -216,6 +239,7 @@ class ZkPool {
     this.byKey.clear();
     this.urgent = [];
     this.queue = [];
+    this.queueUnits = 0;
   }
 }
 

@@ -35,27 +35,81 @@ const nodeCrypto = require('crypto');
 const G = require('./gf128');
 const K = require('./keccak');
 
-const TAU = 16; // trees (repetitions)
-const NLEAF = 256; // leaves per tree: one challenge byte each
+const TAU = 16; // trees (repetitions) of the first form
+const NLEAF = 256; // leaves of the largest tree
 const SEED = 16; // seed bytes
 const COM = 32; // commitment bytes
-const MAGIC = Buffer.from('UZK1');
-const PDECOM = 8 * SEED + COM; // an opening: 8 sibling seeds and the hidden leaf's commitment
+const PDECOM = 8 * SEED + COM; // an opening of a tree of 256 leaves: 8 sibling seeds and the hidden leaf's commitment
 
-const tag = (s) => Buffer.from(`umbra-zk1/${s}\0`);
-const T_ROOT = tag('root'),
-  T_NODE = tag('node'),
-  T_LEAF = tag('leaf'),
-  T_PRG = tag('prg'),
-  T_TREE = tag('tree'),
-  T_HCOM = tag('hcom'),
-  T_MU = tag('mu'),
-  T_RND = tag('rnd'),
-  T_C1 = tag('chall1'),
-  T_HV = tag('hv'),
-  T_C2 = tag('chall2'),
-  T_C3 = tag('chall3'),
-  T_COEF = tag('coef');
+/*
+ * Two forms of proof. Both are VOLE-in-the-head with the QuickSilver check; they differ in
+ * how the 128 bits of the challenge Delta are spread over trees, and in how a seed is
+ * stretched:
+ *   - form 1 ("UZK1", from 0.6.0): FAEST-128f version 1. 16 trees of 256 leaves, one byte
+ *     of Delta each; seeds stretched with SHAKE128.
+ *   - form 2 ("UZK2", 1.1): FAEST-128f version 3 (2025). 17 trees, one of 256 leaves and
+ *     16 of 128, which give 120 bits of Delta; the last 8 bits must come out zero, which
+ *     the prover arranges by trying counters ("grinding": 256 hashes on average), so a
+ *     forger pays for those 8 bits in work. Seeds are stretched with AES-128 in counter
+ *     mode, FAEST's own generator, where a seed's string is 4 KB or longer (SHAKE128 below
+ *     that, see AES_MIN). A verifier stretches 2,287 seeds instead of 4,080, the longer
+ *     strings about three times as fast.
+ * Tree nodes, leaves, commitments and every challenge are SHAKE in both forms.
+ */
+function scheme(v, ks, grind, aes) {
+  const tag = (s) => Buffer.from(`umbra-zk${v}/${s}\0`);
+  const base = [];
+  let b = 0;
+  for (const k of ks) {
+    base.push(b);
+    b += k;
+  }
+  if (b + grind !== 128) throw new Error('internal: Delta has 128 bits');
+  return Object.freeze({
+    v,
+    magic: Buffer.from(`UZK${v}`),
+    ks: Object.freeze(ks.slice()),
+    base: Object.freeze(base),
+    tau: ks.length,
+    grind,
+    aes,
+    openBytes: ks.reduce((n, k) => n + k * SEED + COM, 0), // every tree's opening
+    T_ROOT: tag('root'),
+    T_NODE: tag('node'),
+    T_LEAF: tag('leaf'),
+    T_PRG: tag('prg'),
+    T_TREE: tag('tree'),
+    T_HCOM: tag('hcom'),
+    T_MU: tag('mu'),
+    T_RND: tag('rnd'),
+    T_C1: tag('chall1'),
+    T_HV: tag('hv'),
+    T_C2: tag('chall2'),
+    T_C3: tag('chall3'),
+    T_COEF: tag('coef'),
+  });
+}
+const SCHEMES = Object.freeze({
+  1: scheme(1, Array(16).fill(8), 0, false),
+  2: scheme(2, [8, ...Array(16).fill(7)], 8, true),
+});
+/** The form of proof a statement uses (stmt.proofForm, 1 unless it says 2). */
+const schemeOf = (stmt) => SCHEMES[stmt.proofForm === 2 ? 2 : 1];
+/** Where tree t's opening starts, from the start of all openings. */
+const openAt = (S, t) => {
+  let o = 0;
+  for (let i = 0; i < t; i++) o += S.ks[i] * SEED + COM;
+  return o;
+};
+/** Tree t's hidden leaf: bits base_t .. base_t + k_t - 1 of the challenge. */
+const deltaOf = (S, chall3, t) => {
+  let d = 0;
+  for (let b = 0; b < S.ks[t]; b++) {
+    const c = S.base[t] + b;
+    d |= ((chall3[c >> 3] >> (c & 7)) & 1) << b;
+  }
+  return d;
+};
 
 const bytesOf = (a) => Buffer.from(a.buffer, a.byteOffset, a.byteLength);
 /** n int32 words copied out of a buffer (into aligned memory). */
@@ -65,34 +119,58 @@ function wordsOf(buf, off, n) {
   return a;
 }
 
-/* ---------------- GGM trees: commit to 256 seeds, later open all but one ---------------- */
-function treeNodes(prefix, idx, root) {
-  const nodes = Buffer.alloc(2 * NLEAF * SEED); // heap order: node 1 is the root
+/* ---------------- GGM trees: commit to 2^k seeds, later open all but one ---------------- */
+function treeNodes(S, nleaf, prefix, idx, root) {
+  const nodes = Buffer.alloc(2 * nleaf * SEED); // heap order: node 1 is the root
   root.copy(nodes, SEED);
-  for (let i = 1; i < NLEAF; i++) {
+  for (let i = 1; i < nleaf; i++) {
     idx.writeUInt16LE(i);
-    K.xof(128, [T_NODE, prefix, idx, nodes.subarray(i * SEED, (i + 1) * SEED)], 2 * SEED).copy(nodes, 2 * i * SEED);
+    K.xof(128, [S.T_NODE, prefix, idx, nodes.subarray(i * SEED, (i + 1) * SEED)], 2 * SEED).copy(nodes, 2 * i * SEED);
   }
   return nodes;
 }
 /** Leaf j of a tree: its seed (16 bytes) and commitment (32 bytes) from its tree node. */
-function leafOf(prefix, idx, j, node) {
+function leafOf(S, prefix, idx, j, node) {
   idx.writeUInt16LE(j);
-  return K.xof(128, [T_LEAF, prefix, idx, node], SEED + COM);
+  return K.xof(128, [S.T_LEAF, prefix, idx, node], SEED + COM);
 }
-/** The long bit string of leaf j, from its seed. */
-function stretch(prefix, idx, j, sd, n) {
+const ZERO = Buffer.alloc(1 << 20);
+/*
+ * Form 2 stretches a seed with AES when its string is at least AES_MIN bytes, and with
+ * SHAKE128 below that. Setting up an AES key costs about as much as 3 KB of SHAKE output on
+ * the WebAssembly kernel; past that AES is three times as fast. The length follows from the
+ * statement alone, so prover and verifier always pick the same: in Umbra's private payments
+ * coins moved in (2.4 KB strings) use SHAKE, every payment that spends notes (5.6 KB and up)
+ * uses AES.
+ */
+const AES_MIN = 4096;
+const useAes = (S, nbytes) => S.aes && nbytes >= AES_MIN;
+/**
+ * Form 2's generator: AES-128 in counter mode keyed by the seed, from the block that is the
+ * proof's iv with the tree and leaf added to its third word (FAEST's tweak), the last word
+ * counting blocks. No string here reaches 2^32 blocks, so the count never runs into the tweak.
+ */
+function aesStretch(iv, t, j, sd, n) {
+  const ctr = Buffer.from(iv.subarray(0, 16));
+  ctr.writeUInt32LE((ctr.readUInt32LE(8) ^ ((t << 16) | j)) >>> 0, 8);
+  ctr.writeUInt32BE(0, 12);
+  if (n > ZERO.length) throw new Error('internal: leaf string too long');
+  return nodeCrypto.createCipheriv('aes-128-ctr', sd, ctr).update(ZERO.subarray(0, n));
+}
+/** The long bit string of leaf j of tree t, from its seed. */
+function stretch(S, iv, t, prefix, idx, j, sd, n) {
+  if (useAes(S, n)) return aesStretch(iv, t, j, sd, n);
   idx.writeUInt16LE(j);
-  return K.xof(128, [T_PRG, prefix, idx, sd], n);
+  return K.xof(128, [S.T_PRG, prefix, idx, sd], n);
 }
 
 /**
  * 256 rows of W words -> the XOR of all rows (left in row 0) and, for each bit b of the
  * row number, the XOR of the rows whose number has bit b set (added into cols).
  */
-function fold(buf, W, cols, colBase) {
-  let n = NLEAF;
-  for (let b = 0; b < 8; b++, n >>= 1) {
+function fold(buf, W, cols, colBase, k = 8) {
+  let n = 1 << k;
+  for (let b = 0; b < k; b++, n >>= 1) {
     const col = (colBase + b) * W;
     for (let j = 0; j < n; j += 2) {
       const e = j * W,
@@ -108,7 +186,7 @@ function fold(buf, W, cols, colBase) {
 }
 
 /** Prover: all trees. cols holds the 128 tag columns (W words each), us the mask of each tree. */
-function commit(iv, rootSeed, W) {
+function commit(S, iv, rootSeed, W) {
   const nbytes = W * 4;
   const cols = new Int32Array(128 * W);
   const buf = new Int32Array(NLEAF * W),
@@ -118,22 +196,24 @@ function commit(iv, rootSeed, W) {
     trees = [],
     coms = [],
     hs = [];
-  for (let t = 0; t < TAU; t++) {
+  for (let t = 0; t < S.tau; t++) {
+    const k = S.ks[t],
+      nleaf = 1 << k;
     const prefix = Buffer.concat([iv, Buffer.from([t])]);
-    const nodes = treeNodes(prefix, idx, K.xof(128, [T_ROOT, prefix, rootSeed], SEED));
-    const com = Buffer.alloc(NLEAF * COM);
-    for (let j = 0; j < NLEAF; j++) {
-      const lf = leafOf(prefix, idx, j, nodes.subarray((NLEAF + j) * SEED, (NLEAF + j + 1) * SEED));
+    const nodes = treeNodes(S, nleaf, prefix, idx, K.xof(128, [S.T_ROOT, prefix, rootSeed], SEED));
+    const com = Buffer.alloc(nleaf * COM);
+    for (let j = 0; j < nleaf; j++) {
+      const lf = leafOf(S, prefix, idx, j, nodes.subarray((nleaf + j) * SEED, (nleaf + j + 1) * SEED));
       lf.copy(com, j * COM, SEED);
-      bytes.set(stretch(prefix, idx, j, lf.subarray(0, SEED), nbytes), j * nbytes);
+      bytes.set(stretch(S, iv, t, prefix, idx, j, lf.subarray(0, SEED), nbytes), j * nbytes);
     }
-    hs.push(K.xof(256, [T_TREE, com], COM));
-    fold(buf, W, cols, t * 8);
+    hs.push(K.xof(256, [S.T_TREE, com], COM));
+    fold(buf, W, cols, S.base[t], k);
     us.push(buf.slice(0, W));
     trees.push(nodes);
     coms.push(com);
   }
-  return { cols, us, trees, coms, hcom: K.xof(256, [T_HCOM, ...hs], COM) };
+  return { cols, us, trees, coms, hcom: K.xof(256, [S.T_HCOM, ...hs], COM) };
 }
 
 /*
@@ -143,9 +223,9 @@ function commit(iv, rootSeed, W) {
  */
 const KN = require('./kernel');
 /** Expand tree nodes level by level: every known node of a level, two at a time. */
-function nodesK(kn, known) {
+function nodesK(kn, known, nleaf = NLEAF) {
   const todo = [];
-  for (let lo = 1; lo < NLEAF; lo <<= 1) {
+  for (let lo = 1; lo < nleaf; lo <<= 1) {
     todo.length = 0;
     for (let i = lo; i < 2 * lo; i++) if (!known || known[i]) todo.push(i);
     for (let k = 0; k < todo.length; k += 2) {
@@ -159,12 +239,12 @@ function nodesK(kn, known) {
   }
 }
 /** Leaves `js` of a tree: seed and commitment from each leaf's node, then each seed's long string into its row. */
-function leavesK(kn, prefix, js, rowOf, lanes) {
+function leavesK(S, kn, iv, t, prefix, js, rowOf, lanes, nleaf = NLEAF) {
   const m = kn.m,
     nbytes = kn.nbytes;
-  const node = (j) => KN.NODES + (NLEAF + j) * SEED,
+  const node = (j) => KN.NODES + (nleaf + j) * SEED,
     leaf = (j) => KN.LEAF + j * (SEED + COM);
-  kn.template(T_LEAF, prefix);
+  kn.template(S.T_LEAF, prefix);
   for (let k = 0; k < js.length; k += 2) {
     const a = js[k],
       b = js[k + 1];
@@ -172,7 +252,12 @@ function leavesK(kn, prefix, js, rowOf, lanes) {
     else kn.pair(a, node(a), leaf(a), b, node(b), leaf(b), 6);
   }
   for (const j of js) m.copyWithin(KN.COM + j * COM, leaf(j) + SEED, leaf(j) + SEED + COM);
-  kn.template(T_PRG, prefix);
+  if (useAes(S, nbytes)) {
+    for (const j of js)
+      m.set(aesStretch(iv, t, j, m.subarray(leaf(j), leaf(j) + SEED), nbytes), kn.BUF + rowOf(j) * nbytes);
+    return;
+  }
+  kn.template(S.T_PRG, prefix);
   for (let k = 0; k < js.length; k += 2) {
     const a = js[k],
       b = js[k + 1];
@@ -199,7 +284,17 @@ function kernelFor(W, opts) {
   }
 }
 
-function commitK(kn, iv, rootSeed, W) {
+/*
+ * The kernel's fold takes 256 rows. A tree of 128 leaves leaves rows 128 to 255 zero: its
+ * eighth column then comes out zero, and adding zero to the next tree's first column (or
+ * to column 120 after the last tree, which Delta's zero bits leave unused) changes nothing.
+ */
+function foldK(kn, nbytes, nleaf, colBase) {
+  if (nleaf < NLEAF) kn.m.fill(0, kn.BUF + nleaf * nbytes, kn.BUF + NLEAF * nbytes);
+  kn.fold(kn.BUF, nbytes, kn.COLS + colBase * nbytes);
+}
+
+function commitK(S, kn, iv, rootSeed, W) {
   const nbytes = W * 4;
   const m = kn.m;
   m.fill(0, kn.COLS, kn.COLS + 128 * nbytes);
@@ -207,23 +302,30 @@ function commitK(kn, iv, rootSeed, W) {
     trees = [],
     coms = [],
     hs = [];
-  for (let t = 0; t < TAU; t++) {
+  for (let t = 0; t < S.tau; t++) {
+    const nleaf = 1 << S.ks[t];
     const prefix = Buffer.concat([iv, Buffer.from([t])]);
-    m.set(K.xof(128, [T_ROOT, prefix, rootSeed], SEED), KN.NODES + SEED);
-    kn.template(T_NODE, prefix);
-    nodesK(kn, null);
-    leavesK(kn, prefix, ALL_LEAVES, (j) => j, nbytes >> 3);
-    const com = Buffer.from(m.subarray(KN.COM, KN.COM + NLEAF * COM)); // (a copy)
-    hs.push(K.xof(256, [T_TREE, com], COM));
-    kn.fold(kn.BUF, nbytes, kn.COLS + t * 8 * nbytes);
+    m.set(K.xof(128, [S.T_ROOT, prefix, rootSeed], SEED), KN.NODES + SEED);
+    kn.template(S.T_NODE, prefix);
+    nodesK(kn, null, nleaf);
+    leavesK(S, kn, iv, t, prefix, ALL_LEAVES.slice(0, nleaf), (j) => j, nbytes >> 3, nleaf);
+    const com = Buffer.from(m.subarray(KN.COM, KN.COM + nleaf * COM)); // (a copy)
+    hs.push(K.xof(256, [S.T_TREE, com], COM));
+    foldK(kn, nbytes, nleaf, S.base[t]);
     us.push(new Int32Array(m.buffer.slice(kn.BUF, kn.BUF + nbytes)));
-    trees.push(Buffer.from(m.subarray(KN.NODES, KN.NODES + 2 * NLEAF * SEED)));
+    trees.push(Buffer.from(m.subarray(KN.NODES, KN.NODES + 2 * nleaf * SEED)));
     coms.push(com);
   }
-  return { cols: new Int32Array(m.buffer, kn.COLS, 128 * W), us, trees, coms, hcom: K.xof(256, [T_HCOM, ...hs], COM) };
+  return {
+    cols: new Int32Array(m.buffer, kn.COLS, 128 * W),
+    us,
+    trees,
+    coms,
+    hcom: K.xof(256, [S.T_HCOM, ...hs], COM),
+  };
 }
 
-function reconstructK(kn, iv, deltas, proof, pdOff, corr, W) {
+function reconstructK(S, kn, iv, chall3, proof, pdOff, corr, W) {
   const nbytes = W * 4;
   const m = kn.m;
   m.fill(0, kn.COLS, kn.COLS + 128 * nbytes);
@@ -231,48 +333,51 @@ function reconstructK(kn, iv, deltas, proof, pdOff, corr, W) {
   const known = new Uint8Array(2 * NLEAF);
   const hs = [];
   const js = [];
-  for (let t = 0; t < TAU; t++) {
+  for (let t = 0; t < S.tau; t++) {
+    const k = S.ks[t],
+      nleaf = 1 << k;
     const prefix = Buffer.concat([iv, Buffer.from([t])]);
-    const delta = deltas[t],
-      pd = pdOff + t * PDECOM;
+    const delta = deltaOf(S, chall3, t),
+      pd = pdOff + openAt(S, t);
     known.fill(0);
-    for (let i = 0; i < 8; i++) {
-      const p = ((NLEAF + delta) >> i) ^ 1;
+    for (let i = 0; i < k; i++) {
+      const p = ((nleaf + delta) >> i) ^ 1;
       m.set(proof.subarray(pd + i * SEED, pd + (i + 1) * SEED), KN.NODES + p * SEED);
       known[p] = 1;
     }
-    kn.template(T_NODE, prefix);
-    nodesK(kn, known);
+    kn.template(S.T_NODE, prefix);
+    nodesK(kn, known, nleaf);
     js.length = 0;
-    for (let j = 0; j < NLEAF; j++) {
+    for (let j = 0; j < nleaf; j++) {
       if (j === delta) continue;
-      if (!known[NLEAF + j]) throw new Error('opening does not cover a leaf');
+      if (!known[nleaf + j]) throw new Error('opening does not cover a leaf');
       js.push(j);
     }
     m.fill(0, kn.BUF, kn.BUF + nbytes); // the hidden leaf lands on row 0: unknown, counted as zero
-    leavesK(kn, prefix, js, (j) => j ^ delta, nbytes >> 3);
-    m.set(proof.subarray(pd + 8 * SEED, pd + PDECOM), KN.COM + delta * COM);
-    hs.push(K.xof(256, [T_TREE, m.subarray(KN.COM, KN.COM + NLEAF * COM)], COM));
-    kn.fold(kn.BUF, nbytes, kn.COLS + t * 8 * nbytes);
+    leavesK(S, kn, iv, t, prefix, js, (j) => j ^ delta, nbytes >> 3, nleaf);
+    m.set(proof.subarray(pd + k * SEED, pd + k * SEED + COM), KN.COM + delta * COM);
+    hs.push(K.xof(256, [S.T_TREE, m.subarray(KN.COM, KN.COM + nleaf * COM)], COM));
+    foldK(kn, nbytes, nleaf, S.base[t]);
     if (t > 0)
-      for (let b = 0; b < 8; b++)
+      for (let b = 0; b < k; b++)
         if ((delta >> b) & 1) {
-          const col = (t * 8 + b) * W,
+          const col = (S.base[t] + b) * W,
             c = (t - 1) * W;
           for (let w = 0; w < W; w++) cols[col + w] ^= corr[c + w];
         }
   }
-  return { cols, hcom: K.xof(256, [T_HCOM, ...hs], COM) };
+  return { cols, hcom: K.xof(256, [S.T_HCOM, ...hs], COM) };
 }
 
 /** The opening of tree t for hidden leaf delta: the 8 sibling seeds on its path, and its commitment. */
-function open(c, t, delta) {
-  const out = Buffer.alloc(PDECOM);
-  for (let i = 0; i < 8; i++) {
-    const p = ((NLEAF + delta) >> i) ^ 1;
+function open(c, t, delta, k = 8) {
+  const nleaf = 1 << k;
+  const out = Buffer.alloc(k * SEED + COM);
+  for (let i = 0; i < k; i++) {
+    const p = ((nleaf + delta) >> i) ^ 1;
     c.trees[t].copy(out, i * SEED, p * SEED, (p + 1) * SEED);
   }
-  c.coms[t].copy(out, 8 * SEED, delta * COM, (delta + 1) * COM);
+  c.coms[t].copy(out, k * SEED, delta * COM, (delta + 1) * COM);
   return out;
 }
 
@@ -280,54 +385,59 @@ function open(c, t, delta) {
  * Verifier: rebuild every leaf but the hidden one from the openings; the columns that come
  * out are Q = V + u * Delta (after the corrections that make every tree use the same u).
  */
-function reconstruct(iv, deltas, proof, pdOff, corr, W) {
+function reconstruct(S, iv, chall3, proof, pdOff, corr, W) {
   const nbytes = W * 4;
   const cols = new Int32Array(128 * W);
   const buf = new Int32Array(NLEAF * W),
     bytes = bytesOf(buf);
   const idx = Buffer.alloc(2);
   const nodes = Buffer.alloc(2 * NLEAF * SEED),
-    known = new Uint8Array(2 * NLEAF),
-    com = Buffer.alloc(NLEAF * COM);
+    known = new Uint8Array(2 * NLEAF);
   const hs = [];
-  for (let t = 0; t < TAU; t++) {
+  for (let t = 0; t < S.tau; t++) {
+    const k = S.ks[t],
+      nleaf = 1 << k;
+    const com = Buffer.alloc(nleaf * COM);
     const prefix = Buffer.concat([iv, Buffer.from([t])]);
-    const delta = deltas[t],
-      pd = pdOff + t * PDECOM;
+    const delta = deltaOf(S, chall3, t),
+      pd = pdOff + openAt(S, t);
     known.fill(0);
-    for (let i = 0; i < 8; i++) {
-      const p = ((NLEAF + delta) >> i) ^ 1;
+    for (let i = 0; i < k; i++) {
+      const p = ((nleaf + delta) >> i) ^ 1;
       proof.copy(nodes, p * SEED, pd + i * SEED, pd + (i + 1) * SEED);
       known[p] = 1;
     }
-    for (let i = 1; i < NLEAF; i++)
+    for (let i = 1; i < nleaf; i++)
       if (known[i]) {
         idx.writeUInt16LE(i);
-        K.xof(128, [T_NODE, prefix, idx, nodes.subarray(i * SEED, (i + 1) * SEED)], 2 * SEED).copy(nodes, 2 * i * SEED);
+        K.xof(128, [S.T_NODE, prefix, idx, nodes.subarray(i * SEED, (i + 1) * SEED)], 2 * SEED).copy(
+          nodes,
+          2 * i * SEED,
+        );
         known[2 * i] = known[2 * i + 1] = 1;
       }
     buf.fill(0, 0, W); // the hidden leaf lands on row 0: unknown, counted as zero
-    for (let j = 0; j < NLEAF; j++) {
+    for (let j = 0; j < nleaf; j++) {
       if (j === delta) {
-        proof.copy(com, j * COM, pd + 8 * SEED, pd + PDECOM);
+        proof.copy(com, j * COM, pd + k * SEED, pd + k * SEED + COM);
         continue;
       }
-      if (!known[NLEAF + j]) throw new Error('opening does not cover a leaf');
-      const lf = leafOf(prefix, idx, j, nodes.subarray((NLEAF + j) * SEED, (NLEAF + j + 1) * SEED));
+      if (!known[nleaf + j]) throw new Error('opening does not cover a leaf');
+      const lf = leafOf(S, prefix, idx, j, nodes.subarray((nleaf + j) * SEED, (nleaf + j + 1) * SEED));
       lf.copy(com, j * COM, SEED);
-      bytes.set(stretch(prefix, idx, j, lf.subarray(0, SEED), nbytes), (j ^ delta) * nbytes);
+      bytes.set(stretch(S, iv, t, prefix, idx, j, lf.subarray(0, SEED), nbytes), (j ^ delta) * nbytes);
     }
-    hs.push(K.xof(256, [T_TREE, com], COM));
-    fold(buf, W, cols, t * 8);
+    hs.push(K.xof(256, [S.T_TREE, com], COM));
+    fold(buf, W, cols, S.base[t], k);
     if (t > 0)
-      for (let b = 0; b < 8; b++)
+      for (let b = 0; b < k; b++)
         if ((delta >> b) & 1) {
-          const col = (t * 8 + b) * W,
+          const col = (S.base[t] + b) * W,
             c = (t - 1) * W;
           for (let w = 0; w < W; w++) cols[col + w] ^= corr[c + w];
         }
   }
-  return { cols, hcom: K.xof(256, [T_HCOM, ...hs], COM) };
+  return { cols, hcom: K.xof(256, [S.T_HCOM, ...hs], COM) };
 }
 
 /* ---------------- the consistency check's universal hash ---------------- */
@@ -459,7 +569,7 @@ class Batch {
 }
 
 /** Field elements derived from a challenge, in order. */
-function coefStream(seed) {
+function coefStream(S, seed) {
   let ctr = 0,
     buf = null,
     pos = 0;
@@ -467,7 +577,7 @@ function coefStream(seed) {
   return () => {
     if (!buf || pos === buf.length) {
       c.writeUInt32LE(ctr++);
-      buf = K.xof(256, [T_COEF, seed, c], 1024);
+      buf = K.xof(256, [S.T_COEF, seed, c], 1024);
       pos = 0;
     }
     pos += 16;
@@ -482,8 +592,10 @@ function shape(stmt) {
   const Lpad = (stmt.L + 127) & ~127; // committed bits
   const rowsN = Lpad + (d - 1) * 128; // plus d-1 masking elements of 128 bits
   const W = (rowsN + 256) >> 5; // plus 256 bits that mask the consistency hash
-  const size = MAGIC.length + SEED + (TAU - 1) * W * 4 + 32 + Lpad / 8 + d * 16 + TAU * PDECOM + SEED;
-  return { d, Lpad, rowsN, W, size };
+  const S = schemeOf(stmt);
+  // magic, iv, corrections, hash of u, masked witness, the polynomial, openings, challenge (and the grinding counter)
+  const size = 4 + SEED + (S.tau - 1) * W * 4 + 32 + Lpad / 8 + d * 16 + S.openBytes + SEED + (S.grind ? 4 : 0);
+  return { d, Lpad, rowsN, W, size, S };
 }
 
 /** sum over t < 128 of X^t * (row base + t): 128 tagged bits as one tagged field element. */
@@ -502,10 +614,25 @@ function evalAll(stmt, N, prep, keys) {
   return b.done();
 }
 
-const muOf = (stmt, pub, msg) => {
+const muOf = (S, stmt, pub, msg) => {
   const len = Buffer.alloc(4);
   len.writeUInt32LE(msg.length);
-  return K.xof(256, [T_MU, stmt.id, Buffer.from([0]), stmt.digest(pub), len, msg], 64);
+  return K.xof(256, [S.T_MU, stmt.id, Buffer.from([0]), stmt.digest(pub), len, msg], 64);
+};
+/**
+ * The challenge that picks the hidden leaves. Form 2 asks for one whose last `grind` bits
+ * are zero: the prover counts until it finds one (and Delta is not zero), the verifier
+ * checks the counter it was given.
+ */
+const chall3Of = (S, chall2, SB, ctr) => {
+  if (!S.grind) return K.xof(256, [S.T_C3, chall2, SB], SEED);
+  const c = Buffer.alloc(4);
+  c.writeUInt32LE(ctr >>> 0);
+  return K.xof(256, [S.T_C3, chall2, SB, c], SEED);
+};
+const grindOk = (S, chall3) => {
+  for (let b = 128 - S.grind; b < 128; b++) if ((chall3[b >> 3] >> (b & 7)) & 1) return false;
+  return !G.isZero(G.fromBytes(chall3, 0), 0);
 };
 
 /**
@@ -525,34 +652,35 @@ function prove(stmt, pub, wbits, msg, opts = {}) {
   }
 }
 function proveInner(stmt, pub, wbits, msg, opts) {
-  const { d, Lpad, rowsN, W, size } = shape(stmt);
+  const { d, Lpad, rowsN, W, size, S } = shape(stmt);
+  const TAU = S.tau;
   const wW = new Int32Array(Lpad >> 5);
   for (let i = 0; i < stmt.L; i++) if (wbits[i]) wW[i >> 5] |= 1 << (i & 31);
-  const mu = muOf(stmt, pub, msg);
+  const mu = muOf(S, stmt, pub, msg);
   // fresh seeds for every proof; hashing in the statement and witness keeps two different
   // proofs apart even if the random source repeats
-  const rnd = K.xof(256, [T_RND, opts.entropy || nodeCrypto.randomBytes(32), mu, bytesOf(wW)], 2 * SEED);
+  const rnd = K.xof(256, [S.T_RND, opts.entropy || nodeCrypto.randomBytes(32), mu, bytesOf(wW)], 2 * SEED);
   const iv = rnd.subarray(0, SEED);
   const kn = kernelFor(W, opts);
-  const c = kn ? commitK(kn, iv, rnd.subarray(SEED), W) : commit(iv, rnd.subarray(SEED), W);
+  const c = kn ? commitK(S, kn, iv, rnd.subarray(SEED), W) : commit(S, iv, rnd.subarray(SEED), W);
   const u = c.us[0];
   const corr = new Int32Array((TAU - 1) * W); // every other tree's mask, as a difference from tree 0's
   for (let t = 1; t < TAU; t++) for (let w = 0; w < W; w++) corr[(t - 1) * W + w] = u[w] ^ c.us[t][w];
-  const chall1 = K.xof(256, [T_C1, mu, c.hcom, bytesOf(corr), iv], 32);
+  const chall1 = K.xof(256, [S.T_C1, mu, c.hcom, bytesOf(corr), iv], 32);
   const tr = G.makeTable(G.fromBytes(chall1, 0), 0),
     tr2 = G.makeTable(G.fromBytes(chall1, 16), 0);
   const ut = new Int32Array(8),
     vt = new Int32Array(128 * 8);
   uhash(tr, tr2, u, 0, W, ut, 0);
   for (let col = 0; col < 128; col++) uhash(tr, tr2, c.cols, col * W, W, vt, col * 8);
-  const hv = K.xof(256, [T_HV, bytesOf(vt)], 32);
+  const hv = K.xof(256, [S.T_HV, bytesOf(vt)], 32);
   const dW = new Int32Array(Lpad >> 5);
   for (let w = 0; w < dW.length; w++) dW[w] = wW[w] ^ u[w];
-  const chall2 = K.xof(256, [T_C2, chall1, bytesOf(ut), hv, bytesOf(dW)], 32);
+  const chall2 = K.xof(256, [S.T_C2, chall1, bytesOf(ut), hv, bytesOf(dW)], 32);
 
   const rows = rowsFromCols(c.cols, W, rowsN); // v_i
   if (kn) kn.wipe(); // the seeds and masks are in rows, us and trees now: nothing secret stays in the kernel's memory
-  const coef = coefStream(chall2);
+  const coef = coefStream(S, chall2);
   const keys = [coef(), coef(), coef(), coef()];
   const prep = stmt.prepare(pub, coef);
   const N = new Int32Array(Lpad * 4);
@@ -571,7 +699,7 @@ function proveInner(stmt, pub, wbits, msg, opts) {
   const beta = Int32Array.of(1, 0, 0, 0),
     t1 = new Int32Array(4),
     acc = new Int32Array(4);
-  const S = new Int32Array(d * 4);
+  const SP = new Int32Array(d * 4);
   for (let p = 0; p < d; p++) {
     if (p > 0) {
       for (let o = 0; o < Lpad * 4; o += 4) G.mulX(VX, o);
@@ -581,7 +709,7 @@ function proveInner(stmt, pub, wbits, msg, opts) {
     for (let i = 0; i < Lpad; i++) N[4 * i] ^= (wW[i >> 5] >>> (i & 31)) & 1;
     const R = evalAll(stmt, N, prep, keys);
     G.inv(beta, 0, t1, 0);
-    G.mul(R, 0, t1, 0, S, 4 * p);
+    G.mul(R, 0, t1, 0, SP, 4 * p);
     acc.fill(0); // M(beta) = sum_k beta^k (u*_k + v*_k beta)
     for (let k = d - 2; k >= 0; k--) {
       G.mul(acc, 0, beta, 0, acc, 0);
@@ -589,12 +717,19 @@ function proveInner(stmt, pub, wbits, msg, opts) {
       G.add(acc, 0, t1, 0);
       G.add(acc, 0, ustar, 4 * k);
     }
-    G.add(S, 4 * p, acc, 0);
+    G.add(SP, 4 * p, acc, 0);
   }
-  const chall3 = K.xof(256, [T_C3, chall2, bytesOf(S)], SEED);
-  const parts = [MAGIC, iv, bytesOf(corr), bytesOf(ut), bytesOf(dW), bytesOf(S)];
-  for (let t = 0; t < TAU; t++) parts.push(open(c, t, chall3[t]));
+  let ctr = 0,
+    chall3 = chall3Of(S, chall2, bytesOf(SP), 0);
+  if (S.grind) while (!grindOk(S, chall3)) chall3 = chall3Of(S, chall2, bytesOf(SP), ++ctr);
+  const parts = [S.magic, iv, bytesOf(corr), bytesOf(ut), bytesOf(dW), bytesOf(SP)];
+  for (let t = 0; t < TAU; t++) parts.push(open(c, t, deltaOf(S, chall3, t), S.ks[t]));
   parts.push(chall3);
+  if (S.grind) {
+    const cb = Buffer.alloc(4);
+    cb.writeUInt32LE(ctr);
+    parts.push(cb);
+  }
   const proof = Buffer.concat(parts);
   if (proof.length !== size) throw new Error('internal: proof size');
   return proof;
@@ -631,8 +766,9 @@ function lagrangeAt(S, d, x) {
 }
 
 function verifyInner(stmt, pub, proof, msg, opts = {}) {
-  const { d, Lpad, rowsN, W, size } = shape(stmt);
-  if (!Buffer.isBuffer(proof) || proof.length !== size || !proof.subarray(0, 4).equals(MAGIC)) return false;
+  const { d, Lpad, rowsN, W, size, S } = shape(stmt);
+  const TAU = S.tau;
+  if (!Buffer.isBuffer(proof) || proof.length !== size || !proof.subarray(0, 4).equals(S.magic)) return false;
   let o = 4;
   const iv = proof.subarray(o, (o += SEED));
   const corrB = proof.subarray(o, (o += (TAU - 1) * W * 4));
@@ -640,16 +776,20 @@ function verifyInner(stmt, pub, proof, msg, opts = {}) {
   const dB = proof.subarray(o, (o += Lpad / 8));
   const SB = proof.subarray(o, (o += d * 16));
   const pdOff = o;
-  o += TAU * PDECOM;
-  const chall3 = proof.subarray(o, o + SEED);
+  o += S.openBytes;
+  const chall3 = proof.subarray(o, (o += SEED));
+  const ctr = S.grind ? proof.readUInt32LE(o) : 0;
   const Delta = G.fromBytes(chall3, 0);
   if (G.isZero(Delta, 0)) return false;
+  if (S.grind && !grindOk(S, chall3)) return false; // (checked again below, by hashing)
   const corr = wordsOf(corrB, 0, (TAU - 1) * W);
-  const mu = muOf(stmt, pub, msg);
+  const mu = muOf(S, stmt, pub, msg);
   const kn = kernelFor(W, opts);
-  const r = kn ? reconstructK(kn, iv, chall3, proof, pdOff, corr, W) : reconstruct(iv, chall3, proof, pdOff, corr, W);
+  const r = kn
+    ? reconstructK(S, kn, iv, chall3, proof, pdOff, corr, W)
+    : reconstruct(S, iv, chall3, proof, pdOff, corr, W);
   // the same hashes the prover made, from what the verifier can compute
-  const chall1 = K.xof(256, [T_C1, mu, r.hcom, corrB, iv], 32);
+  const chall1 = K.xof(256, [S.T_C1, mu, r.hcom, corrB, iv], 32);
   const tr = G.makeTable(G.fromBytes(chall1, 0), 0),
     tr2 = G.makeTable(G.fromBytes(chall1, 16), 0);
   const ut = wordsOf(utB, 0, 8),
@@ -658,9 +798,9 @@ function verifyInner(stmt, pub, proof, msg, opts = {}) {
     uhash(tr, tr2, r.cols, col * W, W, vt, col * 8); // hash(Q col) = hash(V col) + Delta_col * hash(u)
     if ((Delta[col >> 5] >>> (col & 31)) & 1) for (let w = 0; w < 8; w++) vt[col * 8 + w] ^= ut[w];
   }
-  const hv = K.xof(256, [T_HV, bytesOf(vt)], 32);
-  const chall2 = K.xof(256, [T_C2, chall1, utB, hv, dB], 32);
-  if (!K.xof(256, [T_C3, chall2, SB], SEED).equals(chall3)) return false;
+  const hv = K.xof(256, [S.T_HV, bytesOf(vt)], 32);
+  const chall2 = K.xof(256, [S.T_C2, chall1, utB, hv, dB], 32);
+  if (!chall3Of(S, chall2, SB, ctr).equals(chall3)) return false;
 
   const rows = rowsFromCols(r.cols, W, rowsN); // q_i = v_i + u_i Delta
   const dW = wordsOf(dB, 0, Lpad >> 5);
@@ -670,7 +810,7 @@ function verifyInner(stmt, pub, proof, msg, opts = {}) {
   const te = G.makeTable(eps, 0);
   const N = new Int32Array(Lpad * 4); // q_i / Delta = w_i + v_i * eps
   for (let i = 0; i < Lpad * 4; i += 4) G.mulTab(te, rows, i, N, i);
-  const coef = coefStream(chall2);
+  const coef = coefStream(S, chall2);
   const keys = [coef(), coef(), coef(), coef()];
   const prep = stmt.prepare(pub, coef);
   const R = evalAll(stmt, N, prep, keys);
@@ -703,5 +843,18 @@ module.exports = {
   Batch,
   TAU,
   NLEAF,
-  _internals: { commit, reconstruct, commitK, reconstructK, rowsFromCols, transpose32, uhash, open, PDECOM },
+  SCHEMES,
+  _internals: {
+    commit,
+    reconstruct,
+    commitK,
+    reconstructK,
+    rowsFromCols,
+    transpose32,
+    uhash,
+    open,
+    PDECOM,
+    deltaOf,
+    openAt,
+  },
 };

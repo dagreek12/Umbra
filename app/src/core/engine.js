@@ -64,8 +64,9 @@ const SNAPSHOT_EVERY = 200;
 // rules changed: payments of three sizes, and the records light wallets read; 6: a private
 // payment's ID covers its proof by hash, and proposers take turns by stake; 7: unstaked coins
 // wait (now 21 days), and an account's public key is a leaf of its own; 8: the webhost pay ledger
-// in leaves of its own, and a state tree of a million buckets, as a new network has)
-const DEVNET_VERSION = 8;
+// in leaves of its own, and a state tree of a million buckets, as a new network has; 9: proofs
+// of private payments in the second form, "faster-proofs")
+const DEVNET_VERSION = 9;
 // --cover levels: decoy visits (core/cover-traffic), contacts per mesh tick, chaff gap on disguised links
 const COVER_LEVELS = {
   off: { boost: 1, chaffMs: 400 },
@@ -369,17 +370,19 @@ class UmbraEngine extends EventEmitter {
         dv = JSON.parse(fs.readFileSync(this.devnetFile, 'utf8'));
         this._log(
           'chain',
-          was === 3
-            ? 'Devnet reset: this version adds private payments, which a test network has from its first block, so a fresh devnet was created around your wallet'
-            : was === 4
-              ? 'Devnet reset: the rules for private payments changed in this version (a payment can spend up to eight notes, and light wallets can use them), so a fresh devnet was created around your wallet'
-              : was === 7
-                ? 'Devnet reset: in this version the webhost pay ledger is kept in leaves of its own (a customer counts once for a webhost in a pay period), and a new network has a state tree of a million buckets. A test network has both from its first block, so a fresh devnet was created around your wallet'
-                : was === 6
-                  ? "Devnet reset: in this version unstaked coins wait 21 days (and the penalty for signing two blocks reaches them), the state tree keeps an account's public key in a leaf of its own, the webhost pay ledger is kept in leaves of its own, and a large payment pays the minimum fee once for every 8 KB it takes up. A test network has all of these from its first block, so a fresh devnet was created around your wallet"
-                  : was === 5
-                    ? 'Devnet reset: in this version validators take turns proposing blocks by stake, and old proofs of private payments can be removed from storage. A test network has both from its first block, so a fresh devnet was created around your wallet'
-                    : 'Devnet reset: this version uses a new block format, so a fresh devnet was created around your wallet',
+          was === 8
+            ? 'Devnet reset: in this version private payments carry a proof that checks in about 60% of the time ("faster-proofs"), so a block holds more of them. A test network has it from its first block, so a fresh devnet was created around your wallet'
+            : was === 3
+              ? 'Devnet reset: this version adds private payments, which a test network has from its first block, so a fresh devnet was created around your wallet'
+              : was === 4
+                ? 'Devnet reset: the rules for private payments changed in this version (a payment can spend up to eight notes, and light wallets can use them), so a fresh devnet was created around your wallet'
+                : was === 7
+                  ? 'Devnet reset: in this version the webhost pay ledger is kept in leaves of its own (a customer counts once for a webhost in a pay period), and a new network has a state tree of a million buckets. A test network has both from its first block, so a fresh devnet was created around your wallet'
+                  : was === 6
+                    ? "Devnet reset: in this version unstaked coins wait 21 days (and the penalty for signing two blocks reaches them), the state tree keeps an account's public key in a leaf of its own, the webhost pay ledger is kept in leaves of its own, and a large payment pays the minimum fee once for every 8 KB it takes up. A test network has all of these from its first block, so a fresh devnet was created around your wallet"
+                    : was === 5
+                      ? 'Devnet reset: in this version validators take turns proposing blocks by stake, and old proofs of private payments can be removed from storage. A test network has both from its first block, so a fresh devnet was created around your wallet'
+                      : 'Devnet reset: this version uses a new block format, so a fresh devnet was created around your wallet',
         );
       }
       this.devnetRecord = dv;
@@ -423,9 +426,11 @@ class UmbraEngine extends EventEmitter {
       seg: SH.SEG,
       ringBits: SH.RING_BITS,
       threads: n.zkThreads ?? this.opts.zkThreads,
-      // arriving proofs that may wait for a worker: three blocks' worth of two-note payments, at
-      // least 64 (smaller ones are checked in a quarter of the time, so they wait no longer)
-      waiting: Math.max(64, 3 * this.chain.maxShieldedPerBlock),
+      // arriving proofs that may wait for a worker: as much work as the private payments this
+      // node is willing to hold (three blocks' room, by the room each takes), and at most as
+      // many as that many of the smallest
+      waiting: Math.max(64, this.chain.maxShieldedPending),
+      waitingUnits: this.chain.maxShieldedPendingUnits,
     });
     const noSignal = n.noSignal ?? this.opts.noSignal;
     const signal = n.signal ?? this.opts.signal; // experimental upgrades this validator does vote for
@@ -1164,7 +1169,7 @@ class UmbraEngine extends EventEmitter {
     };
     if (pool.has(tx.id)) return pool.verify(null, { key: tx.id, urgent }).then(record);
     const job = SH.proofJob(this.chain.state, tx, tx.id, this.chainId);
-    return job ? pool.verify(job, { key: tx.id, urgent }).then(record) : null;
+    return job ? pool.verify(job, { key: tx.id, urgent, units: shieldedUnits(tx) }).then(record) : null;
   }
 
   /**

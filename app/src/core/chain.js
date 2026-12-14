@@ -916,13 +916,11 @@ const txWeight = (tx) =>
       : 1;
 /**
  * What a transaction takes of a block's room for private payments: nothing unless it is
- * one, then 2, 5, 8, 14 or 26 by the notes it can spend (a malformed one counts as a
- * two-note payment; the chain refuses it for its own reason).
+ * one, then by the notes it can spend and the form of its proof (core/shielded.js unitsOf;
+ * a malformed one counts as a two-note payment of the first form; the chain refuses it for
+ * its own reason).
  */
-const shieldedUnits = (tx) =>
-  tx && tx.type === 'shielded'
-    ? SH.unitsOf(tx.data && Array.isArray(tx.data.nf) && SH.SHAPES.includes(tx.data.nf.length) ? tx.data.nf.length : 2)
-    : 0;
+const shieldedUnits = (tx) => SH.unitsOfTx(tx);
 
 /**
  * Sign a transaction with the least fee it needs, or with unsigned.fee if that is more.

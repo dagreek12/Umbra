@@ -8,8 +8,8 @@ This walks you from a working testnet to the live Umbra main network (`umbra-1`)
 
 ## 1. Freeze the release
 
-- [ ] Fix everything the audit found, then tag a release commit, for example `v1.0.0`. **(you)**
-- [ ] Run `npm test` (25 checks, then 24 feature checks), `npm run test:network` (27 checks), `npm run test:vpn` (13) and `npm run test:zk` (32) on the tagged commit. Use a machine where `npm install` succeeded, so the real ML-DSA and ML-KEM are in use.
+- [ ] Fix everything the audit found, then tag a release commit, for example `v1.1.0`. **(you)**
+- [ ] Run `npm test` (25 checks, then 25 feature checks), `npm run test:network` (29 checks), `npm run test:vpn` (13) and `npm run test:zk` (34) on the tagged commit. Use a machine where `npm install` succeeded, so the real ML-DSA and ML-KEM are in use.
 - [ ] Get code-signing certificates so installers open without warnings. **(you)**
   - macOS: an Apple Developer ID, which costs $99 a year.
   - Windows: an OV or EV code-signing certificate.

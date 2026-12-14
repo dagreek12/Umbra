@@ -70,7 +70,10 @@ const { proofBytesOf } = require('./txcodec');
 const { DECIMALS } = require('./params');
 const Z = require('../zk/transfer');
 
+const U = require('./upgrades');
+
 const SEG = 4; // Keccak rounds between committed states
+const FAST = 'faster-proofs'; // the rule that allows proofs of the second form (zk/proof.js)
 const RING_BITS = 14;
 const RING = 1 << RING_BITS;
 const STEP = RING >> 1;
@@ -91,15 +94,23 @@ const SPEND_SHAPES = Object.freeze(SHAPES.filter((n) => n > 0)); // the shapes t
  * add them. A network of validators with a single core should start with a lower number.
  */
 const MIN_FEE = DECIMALS / 10; // 0.1 UMB: a proof takes about 500 times a signature's work to check
-const PER_BLOCK = 32; // of the two-note payments: 8 a second at 4 s blocks (12 of the one-note ones, 32 of coins moved in)
+const PER_BLOCK = 32; // of the two-note payments with first-form proofs: 8 a second at 4 s blocks (12 of the one-note ones, 32 of coins moved in)
 const NOTE_PAGE = 256; // payments whose encrypted notes a node sends a light wallet per reply (650 KB)
 const hashesOf = (nIn) => 3 * nIn + 2;
-const UNIT = hashesOf(2);
-/** The least fee for a payment that can spend nIn notes: 0.025, 0.0625, 0.1, 0.175 or 0.325 UMB. */
-const minFee = (nIn) => (MIN_FEE * hashesOf(nIn)) / UNIT;
-/** What it takes of a block's room for private payments: 2, 5, 8, 14 or 26 (a two-note payment is one UNIT). */
-const unitsOf = (nIn) => hashesOf(nIn);
-const MIN_UNITS = Math.min(...SHAPES.map(unitsOf)); // of the smallest kind: coins moved in
+/*
+ * The room is counted in tenths of a hash's checking work with a first-form proof: 10 per
+ * hash. A second-form proof takes what it was measured to take of that (tools/zk-bench.js,
+ * median checks, rounded up): 8 tenths with no note spent, 7 with one, 6 with two, four or
+ * eight. A payment whose proof was removed from an old block counts as the second form: such
+ * a block is final already, and the count must never refuse a block that was valid.
+ */
+const COST2 = Object.freeze({ 0: 8, 1: 7, 2: 6, 4: 6, 8: 6 });
+/** What it takes of a block's room for private payments: 20, 50, 80, 140 or 260 with a first-form proof, 16, 35, 48, 84 or 156 with the second. */
+const unitsOf = (nIn, form = 1) => hashesOf(nIn) * (form === 2 ? COST2[nIn] || 10 : 10);
+const UNIT = unitsOf(2); // a two-note payment with a first-form proof
+/** The least fee for a payment that can spend nIn notes: 0.025, 0.0625, 0.1, 0.175 or 0.325 UMB (either form). */
+const minFee = (nIn) => (MIN_FEE * hashesOf(nIn)) / hashesOf(2);
+const MIN_UNITS = unitsOf(0, 2); // of the smallest kind: coins moved in, second form
 const KEM_ROOM = 1088; // an ML-KEM-768 ciphertext
 const NOTE_BODY = 160; // value, blinding, a short message
 const ENC_BYTES = 2 + KEM_ROOM + 12 + 16 + NOTE_BODY;
@@ -111,13 +122,30 @@ const ADDR_RE = /^umb1[0-9a-f]{40}$/;
 const DATA_KEYS = new Set(['cm', 'enc', 'nf', 'out', 'proof', 'ph', 'rings']);
 
 const _stmts = new Map();
-/** The statement a proof is for: one per number of notes a payment can spend. */
-function stmt(nIn = 2) {
+/** The statement a proof is for: one per number of notes a payment can spend and form of proof. */
+function stmt(nIn = 2, form = 1) {
   if (!SHAPES.includes(nIn)) throw new Error('a private payment spends 0, 1, 2, 4 or 8 notes');
-  if (!_stmts.has(nIn)) _stmts.set(nIn, new Z.Transfer({ seg: SEG, ringBits: RING_BITS, nIn }));
-  return _stmts.get(nIn);
+  if (form !== 1 && form !== 2) throw new Error('a proof has form 1 or 2');
+  const k = nIn + ':' + form;
+  if (!_stmts.has(k)) _stmts.set(k, new Z.Transfer({ seg: SEG, ringBits: RING_BITS, nIn, form }));
+  return _stmts.get(k);
 }
-const PROOF_BYTES = (nIn = 2) => stmt(nIn).proofBytes;
+const PROOF_BYTES = (nIn = 2, form = 1) => stmt(nIn, form).proofBytes;
+/** The form of proof a network takes at this height: 2 once "faster-proofs" is on. */
+const formAt = (upgrades, height) => (U.isOn(upgrades, FAST, height) ? 2 : 1);
+/** The form a payment's proof says it has (its first bytes): 1 or 2; 2 for a removed proof (see COST2), 1 when it has neither. */
+function formOf(tx) {
+  const d = tx && tx.data;
+  const p = d && d.proof;
+  if (typeof p !== 'string') return d && typeof d.ph === 'string' && p === undefined ? 2 : 1;
+  return Buffer.from(p.slice(0, 8), 'base64').subarray(0, 4).toString('latin1') === 'UZK2' ? 2 : 1;
+}
+/** A transaction's share of a block's room (0 unless it is a private payment). A malformed one counts as a two-note payment of the first form. */
+const unitsOfTx = (tx) => {
+  if (!tx || tx.type !== 'shielded') return 0;
+  const n = tx.data && Array.isArray(tx.data.nf) && SHAPES.includes(tx.data.nf.length) ? tx.data.nf.length : 2;
+  return unitsOf(n, formOf(tx));
+};
 /** Room a private payment needs in tx.data beyond the usual limit (the largest proof in base64, and the rest). */
 const DATA_ROOM = 640 * 1024;
 
@@ -230,15 +258,19 @@ function checkShape(tx, id) {
       `fee too low for a private payment${nIn === 2 ? '' : nIn === 0 ? ' that spends no note' : nIn === 1 ? ' that spends one note' : ` that spends up to ${nIn} notes`} (at least ${minFee(nIn) / DECIMALS} UMB)`,
     );
   if (!amountOk((d.out || 0) + tx.fee)) throw new Error('bad public amount out');
-  let proof = null;
+  let proof = null,
+    form = 0;
   if (d.proof !== undefined) {
     if (d.ph !== undefined) throw new Error("a private payment carries its proof or a removed proof's hash, not both");
     const p = typeof d.proof === 'string' ? proofOf(tx) : null;
-    if (!p || p.bytes.length !== PROOF_BYTES(nIn))
-      throw new Error(`a private payment with ${nIn} nullifiers carries a proof of ${PROOF_BYTES(nIn)} bytes`);
+    form = p && p.bytes.subarray(0, 4).toString('latin1') === 'UZK2' ? 2 : 1;
+    if (!p || p.bytes.length !== PROOF_BYTES(nIn, form))
+      throw new Error(
+        `a private payment with ${nIn} nullifiers carries a proof of ${PROOF_BYTES(nIn, 1)} bytes (or ${PROOF_BYTES(nIn, 2)} in the second form)`,
+      );
     proof = p.bytes;
   } else if (typeof d.ph !== 'string' || !HEX64.test(d.ph)) throw new Error('a private payment needs its proof');
-  const rec = { id, proof, nIn };
+  const rec = { id, proof, nIn, form };
   SHAPE.set(tx, rec);
   return rec;
 }
@@ -408,6 +440,9 @@ const chunkNext = (acc, r) => Buffer.from(C.hash(Buffer.concat([acc, recordBytes
  */
 function applyShielded(state, tx, id, height, chainId, unlocked, allowPruned = false) {
   const { proof, pool } = precheck(state, tx, id, unlocked, allowPruned);
+  const form = proof ? checkShape(tx, id).form : 0;
+  if (form === 2 && formAt(state.upgrades, height) !== 2)
+    throw new Error('this network does not take proofs of the second form yet ("faster-proofs" is not on)');
   const d = tx.data;
   const z = state.zk;
   const amt = tx.amount || 0;
@@ -421,7 +456,7 @@ function applyShielded(state, tx, id, height, chainId, unlocked, allowPruned = f
       markProof(state, id, true); // still in use: a payment that waits long isn't checked a second time
     else {
       const pub = publicOf(state, tx, chainId);
-      const ok = Z.verifyTransfer(stmt(d.nf.length), { ...pub, proof });
+      const ok = Z.verifyTransfer(stmt(d.nf.length, form), { ...pub, proof });
       markProof(state, id, ok);
       if (!ok) throw new Error('invalid proof');
     }
@@ -469,13 +504,9 @@ function viewOf(t, fmt) {
       private: true,
       publicIn: t.amount ? fmt(t.amount) : 0,
       publicOut: d.out ? fmt(d.out) : 0,
-      // (a proof's size follows from the notes the payment can spend, also once it is gone)
-      proofBytes:
-        typeof d.proof === 'string'
-          ? Buffer.byteLength(d.proof, 'base64')
-          : proofRemoved(t) && Array.isArray(d.nf) && SHAPES.includes(d.nf.length)
-            ? PROOF_BYTES(d.nf.length)
-            : 0,
+      // (once a proof is gone its size is not known: it depends on its form, which only the proof said)
+      proofBytes: typeof d.proof === 'string' ? Buffer.byteLength(d.proof, 'base64') : null,
+      proofForm: typeof d.proof === 'string' ? formOf(t) : null,
       proofRemoved: proofRemoved(t), // an old block, or a wallet's copy: only the proof's hash is held
       places: Array.isArray(d.nf) ? d.nf.length : 0, // notes it could spend: 0, 1, 2, 4 or 8
     },
@@ -493,13 +524,13 @@ function sealNotes(state) {
  */
 function proofJob(state, tx, id, chainId) {
   try {
-    const { proof, nIn } = checkShape(tx, id);
+    const { proof, nIn, form } = checkShape(tx, id);
     if (!proof || proofKnown(state, id) !== null) return null;
     // The bytes may lie inside the network frame the payment arrived in, and what is sent to
     // a worker is copied with everything its memory block holds: copy the proof out first
     // when that block is much more than the proof.
     const own = proof.buffer.byteLength > proof.length + 65536 ? Buffer.from(proof) : proof;
-    return { ...publicOf(state, tx, chainId), proof: own, nIn };
+    return { ...publicOf(state, tx, chainId), proof: own, nIn, form };
   } catch (_) {
     return null;
   }
@@ -541,6 +572,11 @@ module.exports = {
   chunkNext,
   minFee,
   unitsOf,
+  unitsOfTx,
+  formOf,
+  formAt,
+  COST2,
+  FAST,
   UNIT,
   MIN_UNITS,
   PER_BLOCK,

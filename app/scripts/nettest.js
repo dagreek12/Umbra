@@ -75,6 +75,7 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
         'unstake-wait',
         'key-leaves',
         'pay-leaves',
+        'faster-proofs',
       ],
       unbondingBlocks: UNSTAKE_WAIT, // (21 days' worth on a real network)
       stateTreeBits: 20, // a million buckets in the state tree, as a network made with make-genesis.js has
@@ -520,7 +521,7 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
   // 0.6.0 wallet features in a light wallet: everything it shows is verified by proof
   {
     await waitFor(
-      () => cust.upgrades().features.filter((f) => f.state === 'active').length === 8,
+      () => cust.upgrades().features.filter((f) => f.state === 'active').length === 9,
       30000,
       'upgrade status by proof',
     );
@@ -624,7 +625,7 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
         [between.from, between.to, between.amount, between.data.publicIn, between.data.publicOut],
         [null, null, 0, 0, 0],
       );
-      assert.equal(between.data.proofBytes, SH.PROOF_BYTES(2));
+      assert.equal(between.data.proofBytes, null); // (its size went with the proof)
       // (a wallet is sent blocks without the proofs: it checks each payment against the block's
       // transaction root, which covers a proof by its hash)
       assert.ok(between.data.proofRemoved && moved.data.proofRemoved);

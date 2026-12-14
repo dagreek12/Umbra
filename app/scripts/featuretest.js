@@ -102,7 +102,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     // before lock-in: every validator signals, nothing changes in the state tree
     for (let h = 1; h <= 9; h++) {
       const res = step();
-      assert.equal(ch.tip.signal, 0b111110100111, 'a validator signals the features it knows');
+      assert.equal(ch.tip.signal, 0b1111110100111, 'a validator signals the features it knows');
       assert.equal(res.state.leafValue('x:upgrades'), undefined);
     }
     assert.throws(() => ch.submitTx(peek(ks[0], shared)), /not switched on/);
@@ -115,6 +115,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
         'locked-in',
         'locked-in',
         'signaling',
+        'locked-in',
         'locked-in',
         'locked-in',
         'locked-in',
@@ -160,6 +161,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
       'key-leaves': 15,
       'pay-leaves': 15,
       'fee-by-size': 15,
+      'faster-proofs': 15,
       'unstake-wait': 15,
     });
     // the rotation starts with the block that switches it on: block 16 is the first whose
@@ -230,13 +232,14 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
         'signaling',
         'signaling',
         'signaling',
+        'signaling',
       ],
     );
     // a genesis can switch features on from the start; unknown names are refused
     const t4 = testChain({ params: { features: ['shared-accounts', 'memos'] } });
     assert.ok(t4.ch.featureOn('shared-accounts') && t4.ch.featureOn('memos') && !t4.ch.featureOn('pay-holders'));
     assert.equal(t4.ch.tip.height, 0);
-    assert.equal(U.signalFor(t4.ch.state.upgrades, new Set()), 0b111110100001, 'only what is not on yet is signalled');
+    assert.equal(U.signalFor(t4.ch.state.upgrades, new Set()), 0b1111110100001, 'only what is not on yet is signalled');
     assert.throws(() => testChain({ params: { features: ['teleport'] } }), /doesn't know: update Umbra/);
     assert.throws(() => testChain({ params: { upgradeThreshold: 60 } }), /67-100/);
     ok(
