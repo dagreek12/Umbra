@@ -122,7 +122,9 @@ class Peer extends EventEmitter {
     this.timer = setTimeout(() => this.close('handshake timeout'), HANDSHAKE_MS);
     if (socket.setNoDelay) socket.setNoDelay(true);
     socket.on('data', (d) => this._data(d));
-    socket.on('error', () => this.close('socket error'));
+    // (with the system's reason: ECONNRESET is the other side or a firewall cutting the link,
+    // ETIMEDOUT or EHOSTUNREACH a host that cannot be reached, ECONNREFUSED nothing listening)
+    socket.on('error', (e) => this.close(`socket error${e && e.code ? ': ' + e.code : ''}`));
     socket.on('close', () => this.close('closed'));
     // a link this node opened says hello once it is connected, when it is known where to
     if (initiator) socket.once('connect', () => this._begin());
