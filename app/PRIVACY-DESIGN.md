@@ -2,8 +2,10 @@
 
 Status: **implemented, experimental, not audited.** Written December 2026 for Umbra 0.6.0;
 the block rules for private payments (section 2.7) and the speeds (section 3) are those of
-0.6.1, and how a payment is identified, sent and stored (section 2.7) is that of 0.6.2. The
-proof system itself has not changed since 0.6.0.
+0.6.1, and how a payment is identified, sent and stored (section 2.7) is that of 0.6.2.
+Umbra 1.1.0 adds a second form of the proof (section 2.9), which checks in 47% to 80% of the
+time by size, behind the network rule `faster-proofs`; proofs of the first form are
+unchanged and stay valid.
 The feature is called `shielded`. It is on in the local test network (devnet), off in a new
 network unless its genesis lists it, and validators vote for it only when their operator
 starts them with `--signal shielded`.
@@ -373,6 +375,67 @@ checks its newest chunk against the chain when it starts, and rebuilds whatever 
 missing or damaged from its blocks. Its own wallet reads the same store. A node that no
 longer has old blocks says so, and the wallet asks another.
 
+### 2.9 The second form of proof ("umbra-zk2", 1.1.0)
+
+The first form follows FAEST version 1. FAEST has moved on: its version 3 specification
+(2025) changes two things that bear directly on what dominates checking here, which is
+rebuilding the hash trees and stretching every opened seed into its long string (61% of a
+two-place check, 4,080 seeds stretched to 8.8 KB each). The second form adopts both,
+unchanged:
+
+- **Trees of two sizes, and 8 bits paid for in work ("grinding").** 17 trees: one of 256
+  leaves and 16 of 128. They give 8 + 16 x 7 = 120 bits of Delta; the last 8 bits of the
+  challenge must come out zero, so the prover hashes the transcript with a counter until
+  they do (256 tries on average, well under a millisecond) and sends the counter. The
+  verifier rebuilds 2,287 leaves instead of 4,080. These are FAEST-128f's version-3
+  parameters (tau = 17, k = 8 and 7, w_grind = 8).
+- **AES-128 in counter mode as the stream generator**, FAEST's own: the seed is the key; the
+  counter block is the proof's 16-byte random value with the tree and leaf number added to
+  its third word (FAEST's tweak), its last word counting blocks big-endian from zero. No
+  string reaches 2^32 blocks, so the count never runs into the tweak. Setting up a key costs
+  about as much as 3 KB of SHAKE on the WebAssembly kernel, and past that AES (with the
+  processor's AES instructions) is three times as fast. So a seed's string is stretched
+  with AES when it is at least 4 KB long and with SHAKE128 as before when it is shorter. The
+  length follows from the statement alone (prover and verifier always agree): coins moved
+  in (2.4 KB strings) use SHAKE, every payment that spends notes (5.6 KB and up) uses AES.
+
+Everything else is the first form: the statement, the field, the universal hash, the
+QuickSilver check, the openings (now 7 or 8 sibling seeds), tree nodes and leaves in SHAKE128,
+challenges in SHAKE256. The tags are `"umbra-zk2/" + name + 0x00` and the statement id
+begins `umbra-zk2/transfer/`, so no transcript of one form is a transcript of the other.
+
+    chall3  = SHAKE256(chall3-tag || chall2 || masked check polynomial || counter (4 bytes LE))
+              -> Delta, whose bits 120..127 must be zero (and Delta itself not zero)
+
+Layout: `UZK2`, the random value, 16 corrections, the hash of the mask, the masked witness,
+the check polynomial, one opening of 160 bytes and 16 of 144, the challenge, and the 4-byte
+counter. One more tree than the first form means one more correction: proofs are 5.6% to
+6.2% larger.
+
+| Places for notes to spend | 0 | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|---|
+| Proof, second form | 43,864 bytes | 97,992 bytes | 151,848 bytes | 259,832 bytes | 475,800 bytes |
+| Checking it, against the first form (median, one thread) | 76% | 66% | 57% | 53% | 47% |
+
+**Soundness is where the first form had it.** Delta is now uniform over a set of 2^120
+values instead of 2^128. The final check passes a cheating prover for at most 16 of them,
+2^-116 per attempt; but every attempt now costs 2^8 hashes of grinding, so a forgery still
+takes about 2^124 hash evaluations, the figure of section 4. Guessing all of Delta to cheat
+on the trees costs 2^120 x 2^8 = 2^128. Zero knowledge is unchanged: the tags are uniform
+over the same 2^120 values Delta is drawn from, so `q_i = v_i + w_i * Delta` still says
+nothing about `w_i`, and the masks of the check polynomial still cover the whole field.
+
+**On the chain.** Proofs of the second form are taken once the rule `faster-proofs` is on
+(bit 12; on from the first block in a genesis made with 1.1.0, and switched on in a running
+network by the usual vote). Proofs of the first form stay valid for good. A payment's share
+of a block's room follows the measured cost of its form (`unitsOf` in `core/shielded.js`):
+the room is counted in tenths of a first-form hash's checking work, 10 a hash for the first
+form and 8, 7, 6, 6 and 6 for the second form's five sizes. So a block's room, unchanged,
+holds 53 two-place payments of the second form where it held 32 of the first. A payment
+whose proof was removed from an old block counts as the second form, so that the count can
+never refuse a block that was valid. Wallets make the form the next block takes. The
+known-answer proof of the second form (two places) has SHA3-256 `b432bf8e...0c8e`.
+
 ## 3. What was measured
 
 On the 2-core cloud machine this was built on (Intel Xeon, 2.3 GHz), one thread:
@@ -443,7 +506,14 @@ keeps up as well (it is two thirds busy), with less to spare. A network whose va
 are stronger can start with a higher number; one whose validators have a single core
 should start lower.
 
-A full block of private payments is 4.8 MB (two-place ones; 5.0 MB of one-place ones, 6.1
+With second-form proofs (section 2.9) the same room holds more, and a full block is larger:
+on the same machine, one validator took 13.0 two-place payments a second (53 a block), 18.1
+one-place ones, 38.8 of coins moved in and 4.0 eight-place ones, against 7.9, 12.7, 20.2 and
+2.2 with first-form proofs in the same session; a full block of two-place ones is 8.0 MB.
+A validator spent 0.078 s of CPU on a two-place payment in all, 0.048 s on a one-place one,
+0.026 s on coins moved in and 0.20 s on an eight-place one.
+
+A full block of private payments with first-form proofs is 4.8 MB (two-place ones; 5.0 MB of one-place ones, 6.1
 MB of coins moved in), against 80 MB for a full block of ordinary ones: 1.2 to 1.5 MB a
 second on every link while it lasts. In a node's store that is 103 GB a day
 for the hour or two that blocks keep their proofs, and 3 GB a day after that.
@@ -465,6 +535,9 @@ saves about 5 ms of checking and nothing in size.
 
 1. SHAKE128 and SHAKE256 behave like random functions (hash trees, stream generator,
    Fiat-Shamir challenges), and SHA3-256 is collision resistant (commitments, nullifiers).
+   Proofs of the second form (section 2.9) also rest on AES-128 being a pseudorandom
+   function for the strings of payments that spend notes: the assumption FAEST makes, and
+   the one that defines NIST's category 1.
 2. ML-KEM-768 and AES-256-GCM, for the encrypted notes only. Breaking these would reveal
    amounts and recipients to the attacker; it would not let anyone spend or create coins.
 
@@ -515,9 +588,11 @@ does not repeat a mask.
     of the totals (section 2.3, rule 3) and the anchor that numbers the notes of a payment
     without nullifiers (section 2.1), which leans on the chain accepting an account's
     transaction number once;
-  - the choices that differ from FAEST: SHAKE128 in place of AES for trees and streams; a
-    universal hash made of two GF(2^128) polynomial evaluations; evaluating the check
-    polynomial at 16 points rather than expanding its coefficients;
+  - the choices that differ from FAEST: SHAKE128 in place of AES for trees and streams (in
+    the second form: for trees, and for streams shorter than 4 KB); a universal hash made
+    of two GF(2^128) polynomial evaluations; evaluating the check polynomial at 16 points
+    rather than expanding its coefficients; in the second form, a degree-16 check with
+    Delta in a set of 2^120 (FAEST's own check has degree 2);
   - the implementation itself, and the chain rules around it (`src/core/shielded.js`);
   - the records for light wallets and what a light wallet does with them (section 2.8,
     `src/light/shielded.js`).

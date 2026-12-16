@@ -5,7 +5,7 @@
  *
  *   node tools/loadtest-private.js [--payments 96] [--places 0|1|2|4|8] [--validators 1]
  *                                  [--block-ms 4000] [--per-block <n>] [--zk-threads <n>]
- *                                  [--public <batches>] [--verbose] [--keep] [--profile]
+ *                                  [--public <batches>] [--form 1|2] [--verbose] [--keep] [--profile]
  *
  *   --payments    private payments to release (default: three blocks' worth)
  *   --places      notes each payment can spend: 2 (default), 1, 4 or 8; 0 for payments that
@@ -14,6 +14,8 @@
  *   --zk-threads  proof worker threads per validator (default: the node's own, half its cores)
  *   --public      also release this many batch payments of 500 recipients each, to see that
  *                 private payments take no room from ordinary ones
+ *   --form        the form of proof (zk/proof.js): 2 (default, the network has "faster-proofs"
+ *                 on) or 1 (a network without that rule)
  *   --keep        leave the test network's folder (logs, chain) in the temporary directory
  *   --profile     write CPU profiles of the first validator into that folder (use with --keep)
  *
@@ -57,7 +59,9 @@ const PLACES = args.places === undefined || args.places === true ? 2 : +args.pla
 if (!SH.SHAPES.includes(PLACES)) throw new Error('--places is 0, 1, 2, 4 or 8');
 const BLOCK_MS = +args['block-ms'] || 4000;
 const PER_BLOCK = args['per-block'] ? +args['per-block'] : SH.PER_BLOCK;
-const FITS = Math.floor((SH.UNIT * PER_BLOCK) / SH.unitsOf(PLACES)); // payments of this size a block holds
+const FORM = args.form === undefined || args.form === true ? 2 : +args.form;
+if (FORM !== 1 && FORM !== 2) throw new Error('--form is 1 or 2');
+const FITS = Math.floor((SH.UNIT * PER_BLOCK) / SH.unitsOf(PLACES, FORM)); // payments of this size a block holds
 const N = +args.payments || 3 * FITS;
 const BATCHES = +args.public || 0;
 const ROOT = path.resolve(__dirname, '..');
@@ -106,7 +110,12 @@ process.on('exit', stop);
   const ops = Array.from({ length: V }, (_, i) => key('v' + i));
   const me = key('wallet');
   // the rules and the state tree a new network has (make-genesis.js), with private payments on
-  const params = { features: [...require('../src/core/upgrades').standardFeatures(), 'shielded'], stateTreeBits: 20 };
+  const params = {
+    features: [...require('../src/core/upgrades').standardFeatures(), 'shielded'].filter(
+      (f) => FORM === 2 || f !== SH.FAST,
+    ),
+    stateTreeBits: 20,
+  };
   if (args['per-block']) params.maxShieldedPerBlock = PER_BLOCK;
   const genesis = Chain.buildGenesis({
     chainId: 'umbra-private-load',
@@ -294,7 +303,7 @@ process.on('exit', stop);
   const release = () => {
     // as many as nodes will hold (three blocks' worth, less a little); the rest follow as blocks take them
     let room = ch.maxShieldedPendingUnits - 8 * SH.UNIT - ch._pending().units;
-    while (waiting.length && (room -= SH.unitsOf(PLACES)) >= 0) {
+    while (waiting.length && (room -= SH.unitsOf(PLACES, FORM)) >= 0) {
       const tx = waiting.shift();
       SH.markProof(ch.state, tx.id, true); // made here: this node needn't check its own proof again
       try {

@@ -172,7 +172,8 @@ function checkReport(r, { chainId, state, now = Date.now() }) {
   // a staked validator or webhost, whose key the chain already knows
   const walletKey = state.pubkeys.get(r.wallet);
   if (!walletKey) return false;
-  if (state.stake(r.wallet) < PARAMS.MIN_VALIDATOR_STAKE && !state.webhosts.has(r.wallet)) return false;
+  if (state.stake(r.wallet) < (state.minStake ?? PARAMS.MIN_VALIDATOR_STAKE) && !state.webhosts.has(r.wallet))
+    return false;
   try {
     const dsaPub = unb64(r.dsaPub);
     if (C.addressFromPub(dsaPub) !== r.node) return false;

@@ -31,6 +31,7 @@
  *
  * What an engine supplies:
  *   _shxOn()              private payments are active on this network
+ *   _shxForm()            the form of proof the network takes now (1 or 2, zk/proof.js)
  *   _shxChainKey()        the genesis hash (records are kept per chain)
  *   _shxView()            { notes: notes that can be spent now, pool: micro-UMB in the pool or null,
  *                           height, perBlock }
@@ -339,16 +340,19 @@ const methods = {
   shieldedOverview() {
     const on = !!this.running && this._shxOn();
     const view = on ? this._shxView() : { notes: 0, pool: null, height: 0, perBlock: 0 };
+    const form = on && this._shxForm ? this._shxForm() : 1;
     const base = {
       on,
       experimental: true,
       available: !!this._sh,
       fee: SH.MIN_FEE / DECIMALS,
-      fees: SH.SHAPES.map((n) => ({ notes: n, fee: SH.minFee(n) / DECIMALS, proofBytes: SH.PROOF_BYTES(n) })),
+      fees: SH.SHAPES.map((n) => ({ notes: n, fee: SH.minFee(n) / DECIMALS, proofBytes: SH.PROOF_BYTES(n, form) })),
       maxNotes: MAX_IN,
       ringSize: SH.RING,
-      proofBytes: SH.PROOF_BYTES(),
-      perBlock: view.perBlock,
+      proofBytes: SH.PROOF_BYTES(2, form),
+      proofForm: form,
+      // two-note payments a block holds, in the form wallets make now
+      perBlock: Math.floor((view.perBlock * SH.UNIT) / SH.unitsOf(2, form)),
       pool: { notes: view.notes, coins: view.pool === null ? null : view.pool / DECIMALS },
       messageMax: MEMO_MAX,
       light: !!this.light,
@@ -599,12 +603,13 @@ const methods = {
       if (publicIn) fields.amount = publicIn;
       if (publicOut) fields.to = to;
       const message = SH.bindingOf({ ...fields, from: sender.signer.address }, this.chainId);
-      const args = { inputs: plan.ins, outputs: plan.outs, rings, pin: publicIn, pout: publicOut + fee, message };
+      const form = this._shxForm ? this._shxForm() : 1;
+      const args = { inputs: plan.ins, outputs: plan.outs, rings, pin: publicIn, pout: publicOut + fee, message, form };
       if (anchor) args.anchor = anchor;
       const t0 = Date.now();
       let proof = this.zkPool ? await this.zkPool.prove(args) : null;
       if (!this.running) throw new Error('wallet locked');
-      if (!proof) proof = Z.proveTransfer(SH.stmt(nIn), args).proof; // no worker threads: prove here
+      if (!proof) proof = Z.proveTransfer(SH.stmt(nIn, form), args).proof; // no worker threads: prove here
       const proveMs = Date.now() - t0;
       data.proof = proof.toString('base64');
       const tx = signTx(fields, sender.signer, this.chainId, { withPubKey: sender.withPubKey });

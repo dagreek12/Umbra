@@ -20,7 +20,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
 
 export DEBIAN_FRONTEND=noninteractive
-command -v apache2 >/dev/null || { apt-get update -q; apt-get install -y -q apache2; }
+# (the package lists are refreshed before either install: Apache may already be there, certbot not)
+if ! command -v apache2 >/dev/null || ! command -v certbot >/dev/null; then apt-get update -q; fi
+command -v apache2 >/dev/null || apt-get install -y -q apache2
 command -v certbot >/dev/null || apt-get install -y -q certbot python3-certbot-apache
 a2enmod -q proxy proxy_http proxy_wstunnel rewrite headers ssl setenvif >/dev/null
 
@@ -46,10 +48,15 @@ a2dissite -q 000-default >/dev/null 2>&1 || true
 apache2ctl configtest
 systemctl reload apache2
 
-# TLS certificate; certbot copies the site (with the hidden entrance) into the HTTPS config
-certbot --apache --non-interactive --agree-tos -m "$EMAIL" -d "$DOMAIN" --redirect
-
+# open 80 and 443 first: Let's Encrypt checks the domain over port 80
 command -v ufw >/dev/null && { ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; } || true
+
+# TLS certificate; certbot copies the site (with the hidden entrance) into the HTTPS config
+if ! certbot --apache --non-interactive --agree-tos -m "$EMAIL" -d "$DOMAIN" --redirect; then
+  echo "certbot could not get a certificate for $DOMAIN. Check that its DNS A record points at this server"
+  echo "and that ports 80 and 443 are open in your provider's firewall too, then run this script again."
+  exit 1
+fi
 # Post-quantum TLS: X25519MLKEM768 is the key exchange current browsers offer first. With
 # Apache's OpenSSL 3.5 or newer the outer HTTPS layer then uses it as well (Umbra links are
 # already post-quantum inside). Older OpenSSL: Apache keeps the classic exchange.

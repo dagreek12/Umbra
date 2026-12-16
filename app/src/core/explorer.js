@@ -61,7 +61,8 @@ class Views {
       })(),
       params: {
         blockReward: fmt(PARAMS.BLOCK_REWARD),
-        minStake: fmt(PARAMS.MIN_VALIDATOR_STAKE),
+        minStake: fmt(this.chain.minValidatorStake),
+        maxValidators: this.chain.maxValidators || null,
         unbondingBlocks: this.chain.unstakeWait(),
         minFee: fmt(PARAMS.MIN_FEE),
         ...this.chain.params,

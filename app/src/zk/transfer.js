@@ -99,8 +99,11 @@ class Transfer {
    * ring size. nIn: notes a payment can spend (0 to 8). The network's parameters are seg 4,
    * ringBits 14, and nIn 0, 1, 2, 4 or 8. noKernel: evaluate the rules in JavaScript even where
    * the WebAssembly field kernel is available (the results are the same; the tests compare).
+   * form: the form of proof (zk/proof.js), 1 or 2; the rules proved are the same.
    */
-  constructor({ seg = 4, ringBits = 14, nIn = 2, noKernel = false } = {}) {
+  constructor({ seg = 4, ringBits = 14, nIn = 2, noKernel = false, form = 1 } = {}) {
+    if (form !== 1 && form !== 2) throw new Error('form must be 1 or 2');
+    this.proofForm = form;
     if (24 % seg !== 0 || seg < 1 || seg > 8) throw new Error('seg must divide 24 and be at most 8');
     if (!Number.isInteger(ringBits) || ringBits < 1 || ringBits > 20) throw new Error('ringBits must be 1-20');
     if (!Number.isInteger(nIn) || nIn < 0 || nIn > 8) throw new Error('nIn must be 0-8');
@@ -181,7 +184,7 @@ class Transfer {
     this.car = { s, u, t: alloc(VALUE_BITS), v: alloc(VALUE_BITS + 1) };
     this.L = n;
     // the two-note statement keeps the name it had before other shapes existed
-    this.id = Buffer.from(`umbra-zk1/transfer/seg=${seg}/ring=${ringBits}${nIn === 2 ? '' : `/in=${nIn}`}`);
+    this.id = Buffer.from(`umbra-zk${form}/transfer/seg=${seg}/ring=${ringBits}${nIn === 2 ? '' : `/in=${nIn}`}`);
     // scratch: in the WebAssembly field kernel's memory where there is one (zk/field-wasm.js)
     this._fk = noKernel ? null : K.fieldKernel();
     this._A = this._fk ? null : new Int32Array(6400);

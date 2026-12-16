@@ -61,7 +61,17 @@ function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
   let cacheHeight = -1;
   setInterval(() => hits.clear(), 60_000).unref();
   const server = http.createServer((req, res) => {
-    const ip = req.socket.remoteAddress;
+    // Behind a proxy on this machine (Apache, Caddy) every request comes from 127.0.0.1, so
+    // the limit below would be one for all visitors together: take the visitor's address
+    // from the proxy's X-Forwarded-For, which only a local proxy is believed to have set
+    // (the last address in it is the one that proxy saw).
+    let ip = req.socket.remoteAddress || '';
+    const fwd = req.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && /^(127\.|::1$|::ffff:127\.)/.test(ip)) {
+      const last = fwd.split(',').pop().trim();
+      if (last && last.length <= 64) ip = last;
+    }
+    if (hits.size > 100_000 && !hits.has(ip)) hits.clear(); // (a flood from many addresses: start counting again)
     hits.set(ip, (hits.get(ip) || 0) + 1);
     const sendText = (code, text) => {
       res.writeHead(code, {
@@ -110,6 +120,22 @@ function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
       cache.set(key, { at: now, code, body: text });
     }
     sendText(code, text);
+  });
+  // A port already taken (another program, or a second node on this machine) must not stop
+  // the node: say so, and run without the API.
+  server.on('error', (e) => {
+    const why =
+      e && e.code === 'EADDRINUSE'
+        ? `port ${port} is already in use (another program, or another node, has it): pick another --api-port`
+        : e && e.code === 'EACCES'
+          ? `port ${port} needs root: use a port above 1023 and put Apache or Caddy in front`
+          : (e && (e.code || e.message)) || 'unknown error';
+    if (engine && typeof engine._log === 'function')
+      engine._log('error', `The public API could not start on ${host}:${port}: ${why}`);
+  });
+  server.on('listening', () => {
+    if (engine && typeof engine._log === 'function')
+      engine._log('network', `Public API on http://${host}:${port}/api/status`);
   });
   server.listen(port, host);
   return server;

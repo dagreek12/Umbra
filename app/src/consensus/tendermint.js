@@ -17,7 +17,7 @@
 const { random } = require('../core/rand');
 const { EventEmitter } = require('events');
 const C = require('../core/crypto');
-const { canonical, signVote, verifyVote, verifySig, isQuorum, PARAMS } = require('../core/chain');
+const { canonical, signVote, verifyVote, verifySig, isQuorum } = require('../core/chain');
 
 const NIL = 'nil';
 
@@ -419,4 +419,4 @@ class Tendermint extends EventEmitter {
   }
 }
 
-module.exports = { Tendermint, proposalBytes, MIN_STAKE: PARAMS.MIN_VALIDATOR_STAKE };
+module.exports = { Tendermint, proposalBytes };

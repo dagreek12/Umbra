@@ -102,7 +102,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     // before lock-in: every validator signals, nothing changes in the state tree
     for (let h = 1; h <= 9; h++) {
       const res = step();
-      assert.equal(ch.tip.signal, 0b111110100111, 'a validator signals the features it knows');
+      assert.equal(ch.tip.signal, 0b1111110100111, 'a validator signals the features it knows');
       assert.equal(res.state.leafValue('x:upgrades'), undefined);
     }
     assert.throws(() => ch.submitTx(peek(ks[0], shared)), /not switched on/);
@@ -115,6 +115,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
         'locked-in',
         'locked-in',
         'signaling',
+        'locked-in',
         'locked-in',
         'locked-in',
         'locked-in',
@@ -160,6 +161,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
       'key-leaves': 15,
       'pay-leaves': 15,
       'fee-by-size': 15,
+      'faster-proofs': 15,
       'unstake-wait': 15,
     });
     // the rotation starts with the block that switches it on: block 16 is the first whose
@@ -230,13 +232,14 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
         'signaling',
         'signaling',
         'signaling',
+        'signaling',
       ],
     );
     // a genesis can switch features on from the start; unknown names are refused
     const t4 = testChain({ params: { features: ['shared-accounts', 'memos'] } });
     assert.ok(t4.ch.featureOn('shared-accounts') && t4.ch.featureOn('memos') && !t4.ch.featureOn('pay-holders'));
     assert.equal(t4.ch.tip.height, 0);
-    assert.equal(U.signalFor(t4.ch.state.upgrades, new Set()), 0b111110100001, 'only what is not on yet is signalled');
+    assert.equal(U.signalFor(t4.ch.state.upgrades, new Set()), 0b1111110100001, 'only what is not on yet is signalled');
     assert.throws(() => testChain({ params: { features: ['teleport'] } }), /doesn't know: update Umbra/);
     assert.throws(() => testChain({ params: { upgradeThreshold: 60 } }), /67-100/);
     ok(
@@ -950,6 +953,114 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     }
     ok(
       'nothing extra: a transaction with a field of its own (same ID and signature, 60 times the size) is taken by no node as a new payment; with "strict-blocks" on, no block may hold one, a header is limited in size and the previous commit in it lists valid precommits only (under the old rules all of that is still valid); either way a node keeps and passes on a block\'s own commit and its transactions in their plain form',
+    );
+  }
+
+  /* ---------------- the public API: a taken port, and visitors behind a proxy ---------------- */
+  {
+    const http = require('http');
+    const { startApi } = require('../src/api/server');
+    const logs = [];
+    const engine = { chain: null, _log: (k, t) => logs.push(`${k}: ${t}`) };
+    const port = 18555 + Math.floor(Math.random() * 1000);
+    const get = (headers) =>
+      new Promise((done) => {
+        http
+          .get({ host: '127.0.0.1', port, path: '/api/none', headers }, (r) => {
+            r.resume();
+            r.on('end', () => done(r.statusCode));
+          })
+          .on('error', (e) => done(e.code));
+      });
+    const a = startApi(engine, { port, host: '127.0.0.1' });
+    await new Promise((r) => {
+      a.once('listening', r);
+    });
+    // a second API on the same port: an error in the log, and the node goes on
+    const b = startApi(engine, { port, host: '127.0.0.1' });
+    await new Promise((r) => {
+      b.once('error', () => setImmediate(r));
+    });
+    assert.ok(logs.some((t) => /could not start .*already in use/.test(t)));
+    // behind a local proxy each visitor has the limit to itself
+    let last;
+    for (let i = 0; i < 241; i++) last = await get({ 'x-forwarded-for': '203.0.113.5' });
+    assert.equal(last, 429, 'one visitor past 240 a minute');
+    assert.equal(await get({ 'x-forwarded-for': '198.51.100.7' }), 404, 'another visitor is still answered');
+    a.close();
+    b.close();
+    ok(
+      'the public API: a port already taken is reported in the log and the node goes on without it; behind a proxy on the same machine, each visitor has its own limit of 240 requests a minute',
+    );
+  }
+
+  /* ---------------- who is a validator: the network's stake, and how many ---------------- */
+  {
+    // a genesis that names neither keeps what every network had: 100,000 UMB, no limit
+    const old = testChain();
+    assert.deepEqual([old.ch.minValidatorStake, old.ch.maxValidators], [UMB(100_000), 0]);
+    // one made with 1.2.0's make-genesis: 2,000 UMB, and the largest stakes up to a limit
+    const stakes = [UMB(12_000_000), UMB(10_000_000), UMB(8_000_000), UMB(6_000_000), UMB(2_000_000), UMB(2_000_000)];
+    const t = testChain({ count: 6, stakes, params: { minValidatorStake: UMB(2000), maxValidators: 4 } });
+    const st = t.ch.state;
+    const top = t.ks
+      .slice(0, 4)
+      .map((k) => k.address)
+      .sort();
+    assert.deepEqual(
+      st.validators().map(([a]) => a),
+      top,
+      'the four largest stakes sign',
+    );
+    assert.ok(top.includes(t.ch.expectedProposer(0)));
+    // below the stake: not a validator, at it: one (with no limit)
+    const { State } = require('../src/core/state');
+    const s = new State();
+    s.setValidatorRules(UMB(2000), 0);
+    const addr = Array.from({ length: 6 }, (_, i) => `u${i}${'0'.repeat(37)}`);
+    for (const a of addr) s.pubkeys.set(a, '00'.repeat(32));
+    s.setStake(addr[0], UMB(1999.999999));
+    s.setStake(addr[1], UMB(2000));
+    s.setStake(addr[2], UMB(5000));
+    assert.deepEqual(
+      s.validators().map(([a]) => a),
+      [addr[1], addr[2]],
+    );
+    // a limit of 2 with three at the stake: the two largest; equal stakes go to the lower address
+    s.setStake(addr[3], UMB(5000));
+    s.setValidatorRules(UMB(2000), 2);
+    assert.deepEqual(
+      s.validators().map(([a]) => a),
+      [addr[2], addr[3]],
+    );
+    s.setStake(addr[4], UMB(5000));
+    assert.deepEqual(
+      s.validators().map(([a]) => a),
+      [addr[2], addr[3]],
+      'equal stakes: the lower addresses',
+    );
+    s.setStake(addr[5], UMB(9000));
+    assert.deepEqual(
+      s.validators().map(([a]) => a),
+      [addr[2], addr[5]],
+    );
+    // a copy keeps the rules, and so does a state read back (as state sync reads it)
+    const c = s.clone();
+    assert.deepEqual(c.validators(), s.validators());
+    const back = State.fromJSON(JSON.parse(JSON.stringify(s.toJSON())), false);
+    assert.notEqual(back.valHash(), s.valHash(), 'read back without the rules: another list');
+    back.setValidatorRules(UMB(2000), 2);
+    assert.equal(back.valHash(), s.valHash());
+    // out-of-range settings are refused
+    for (const bad of [
+      { minValidatorStake: 0 },
+      { minValidatorStake: UMB(0.5) },
+      { maxValidators: 3 },
+      { maxValidators: 1001 },
+    ])
+      assert.throws(() => testChain({ params: bad }), /minValidatorStake|maxValidators/);
+    ok(
+      'who is a validator: a network made with 1.2.0 says 2,000 UMB and the 100 largest stakes (here 4); one that names neither keeps 100,000 UMB and no limit; equal stakes at the limit go to the lower address; copies and states read back keep the rules',
     );
   }
 

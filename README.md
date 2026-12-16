@@ -36,7 +36,7 @@ The wallet has:
 - **private notes** on payments that only the recipient can read;
 - **an address book;**
 - **shared accounts**, which pay out only when, say, 2 of 3 members approve;
-- **private payments** (experimental): sender, recipient and amount hidden behind a zero-knowledge proof built from SHA-3 alone, so nothing in it is broken by a quantum computer. They work in the app, in a light wallet and from the command line, at 8 to 32 a second beside the ordinary payments, by how many notes a payment spends (a block has separate room for them). It is new and unaudited, and off unless a network switches it on. [The design, the measurements and the limits](app/PRIVACY-DESIGN.md).
+- **private payments** (experimental): sender, recipient and amount hidden behind a zero-knowledge proof built from symmetric cryptography alone (SHA-3, and AES for the longer strings since 1.1.0), so nothing in it is broken by a quantum computer. They work in the app, in a light wallet and from the command line, at 13 a second for a payment that spends two notes and up to 39 a second for coins moved in, beside the ordinary payments (a block has separate room for them; 1.1.0's proofs check in about 60% of the time, so the same room holds more). It is new and unaudited, and off unless a network switches it on. [The design, the measurements and the limits](app/PRIVACY-DESIGN.md).
 
 New network rules switch on by validator vote, a day after 80% of stake is ready, so nobody has to update at one agreed moment.
 
@@ -130,12 +130,13 @@ What Umbra does not hide: that you run Umbra, your total traffic volume and timi
 ```bash
 cd app
 node scripts/selftest.js      # 25 checks: chain, storage, pruning, batch payments, state layers, wallet, both signature sets
-node scripts/featuretest.js   # 25 checks: how long a light wallet trusts what it knows, upgrades, unstaked coins waiting 21 days and the penalty that still reaches them, an account's key in a leaf of its own, the webhost pay ledger in leaves of its own (both rules side by side), fees by size, a webhost's receipts, snapshots in two files, public keys kept on disk, a claim's two encodings, whose turn it is to propose, nothing extra in blocks, a light wallet catching up in one step, shared accounts, webhost pay, notes, recovery phrase, requests, QR, absence proofs, state sync, releases
-node scripts/zktest.js        # 32 checks: the zero-knowledge proof system from the field up (JavaScript and WebAssembly), every size of private payment with its forgeries, private payments on the chain, in the wallet and in a light wallet
+node scripts/featuretest.js   # 27 checks: the public API behind a proxy, who is a validator, how long a light wallet trusts what it knows, upgrades, unstaked coins waiting 21 days and the penalty that still reaches them, an account's key in a leaf of its own, the webhost pay ledger in leaves of its own (both rules side by side), fees by size, a webhost's receipts, snapshots in two files, public keys kept on disk, a claim's two encodings, whose turn it is to propose, nothing extra in blocks, a light wallet catching up in one step, shared accounts, webhost pay, notes, recovery phrase, requests, QR, absence proofs, state sync, releases
+node scripts/zktest.js        # 34 checks: the zero-knowledge proof system from the field up (JavaScript and WebAssembly) in both forms, every size of private payment with its forgeries, private payments on the chain, in the wallet and in a light wallet
 node scripts/nettest.js       # 29 checks: a light wallet and a full node that need a checkpoint, 4 validators taking turns, sync, a light wallet that stakes and unstakes, a broken copy of a payment sent ahead of it, private payments (full nodes, a light wallet, the command-line wallet, a node that catches up, another that catches up from a node without old proofs), receive addresses and shared accounts, link shaping, VPN relay, slashing, API
 node scripts/vpntest.js       # 13 checks: CLI wallet VPN through Apache2-style HTTPS webhosts, root helper, webhost firewall, and that Umbra's own links and public payments stay outside the tunnel
 node scripts/traffictest.js   # traffic and cover reports behind the website
 node tools/fuzz.js --seconds 60   # mutated input against every decoder, the transaction rules and the wallet parsers; the state tree (every size a genesis may set), the unstaking lists and the webhost pay ledger against plainer second implementations
+node tools/zk-bench.js            # how long a proof takes to make and check, both forms, every size
 node tools/upgrade-from-062.js    # with the 0.6.2 code beside it (the first lines of the file say how): a 0.6.2 node's data folder taken over and given back, a 0.6.2 node starting from this release's checkpoint, a network of one validator of each release
 ```
 

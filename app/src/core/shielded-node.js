@@ -197,6 +197,10 @@ const methods = {
   _shxOn() {
     return !!this.chain && this.chain.featureOn('shielded');
   },
+  /** The form of proof to make: what the next block takes. */
+  _shxForm() {
+    return this.chain ? SH.formAt(this.chain.state.upgrades, this.chain.height + 1) : 1;
+  },
   _shxChainKey() {
     return this.chain.genesis.hash;
   },

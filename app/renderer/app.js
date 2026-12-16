@@ -401,7 +401,7 @@ function renderWallet() {
   const wait = `Unstaked UMB returns after ${unstakeWaitText(o.params)}.`;
   $('#stake-hint').textContent = o.founder.isValidator
     ? `You're a validator with ${(100 * (o.validators.find((v) => v.you) || { share: 0 }).share).toFixed(1)}% of stake. ${wait}`
-    : `Stake at least ${nf0.format(o.params.minValidatorStake)} UMB to become a validator and earn ${o.service ? +((o.params.blockReward * o.service.stakingPercent) / 100).toFixed(3) : o.params.blockReward} UMB per block you propose, plus fees. ${wait}`;
+    : `Stake at least ${nf0.format(o.params.minValidatorStake)} UMB${o.params.maxValidators ? ` (and be among the ${nf0.format(o.params.maxValidators)} largest stakes)` : ''} to become a validator and earn ${o.service ? +((o.params.blockReward * o.service.stakingPercent) / 100).toFixed(3) : o.params.blockReward} UMB per block you propose, plus fees. ${wait}`;
   renderEarn(o);
   $('#wh-btn').textContent = o.founder.isWebhost ? 'Update endpoint' : 'Register webhost';
   const jail = o.founder.jailedUntil;
@@ -700,7 +700,7 @@ async function showBlock(h) {
             ? `${nf.format(t.data.publicOut)} UMB made public to ${esc(short(t.to, 14))}`
             : 'between private notes: sender, recipient and amount are hidden'
       }</span>
-      <span>fee ${t.fee} · proof of ${nf0.format(t.data.proofBytes)} bytes${t.data.proofRemoved ? ', checked by the validators and not kept here' : ''}${t.data.places > 1 ? ` · could spend up to ${t.data.places} notes` : t.data.places === 1 ? ' · could spend one note' : ' · spends no note'}</span></div>`
+      <span>fee ${t.fee} · ${t.data.proofRemoved || t.data.proofBytes == null ? 'proof checked by the validators and not kept here' : `proof of ${nf0.format(t.data.proofBytes)} bytes`}${t.data.places > 1 ? ` · could spend up to ${t.data.places} notes` : t.data.places === 1 ? ' · could spend one note' : ' · spends no note'}</span></div>`
             : `<div class="tx"><b>${esc(t.type.replace('_', ' '))}</b>
       <span class="muted">from ${esc(short(t.from, 14))}${t.to ? ' to ' + esc(short(t.to, 14)) : ''}</span>
       <span>${t.amount ? nf.format(t.amount) + ' UMB · ' : ''}fee ${esc(t.fee)} · nonce ${esc(t.nonce)}${t.data && t.data.url ? ' · ' + esc(t.data.url) : ''}${t.data && t.data.endpoint ? ' · ' + esc(t.data.endpoint) : ''}</span></div>`,

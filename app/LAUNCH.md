@@ -174,7 +174,7 @@ Those are full-load figures. A quieter network uses proportionally less.
 
 ### Private payments
 
-Private payments are experimental and off unless the network switches them on (PRIVACY-DESIGN.md). Where they are on, every block has room for them apart from its 25,000 ordinary payments: 32 payments that can spend two notes by default, 8 a second. The room is counted by the work of checking a proof, so other sizes take more or less of it: a payment that can spend 4 or 8 notes takes 1.75 or 3.25 times as much; from 0.6.2, a payment that one note covers takes five eighths (51 a block, 12 a second) and coins moved in from a public balance a quarter (128 a block, 32 a second). The number is the genesis parameter `maxShieldedPerBlock` (4 to 256).
+Private payments are experimental and off unless the network switches them on (PRIVACY-DESIGN.md). Where they are on, every block has room for them apart from its 25,000 ordinary payments: 32 payments that can spend two notes by default, 8 a second; with the second form of proof (1.1.0, rule `faster-proofs`, below) the same room holds 53 of them, 13 a second. The room is counted by the work of checking a proof, so other sizes take more or less of it: a payment that can spend 4 or 8 notes takes 1.75 or 3.25 times as much; from 0.6.2, a payment that one note covers takes five eighths (51 a block, 12 a second) and coins moved in from a public balance a quarter (128 a block, 32 a second). The number is the genesis parameter `maxShieldedPerBlock` (4 to 256).
 
 Measured with `tools/loadtest-private.js` on a 2-core machine (Intel Xeon 2.3 GHz), validators in their own processes, payments made ahead of time and released at once:
 
@@ -193,7 +193,7 @@ Measured with `tools/loadtest-private.js` on a 2-core machine (Intel Xeon 2.3 GH
 
 Reproduce with `node tools/loadtest-private.js` (add `--per-block 64`, `--zk-threads 2`, `--public 150`, `--places 0`, `1`, `4` or `8`, or `--validators 4`).
 
-What a validator needs: proofs are checked on worker threads, half the cores by default (`--zk-threads`, 1 to 8), and one thread checks about 11 two-note payments a second (18 one-note ones, 38 of coins moved in: the same work either way, since the room is counted by it). The default room keeps one thread two thirds busy when every block is full; with 4 cores (two threads) a full block's proofs take 1.3 of the block's 4 seconds, and a node that is catching up checks proofs three times as fast as the chain can add them. To give a new network another number, allow about half of what its validators' proof threads can check in a block: threads x 11 x 4 x 0.5. A full block of private payments is 4.8 MB. If every block were full, a node would hold about 10 GB of recent blocks and grow by 3 GB a day behind them, because proofs are removed from old blocks along with signatures (see "Signatures and proofs removed from old blocks"); an archive node keeps everything, 103 GB a day at that load. `--metrics-port` shows the private payments and proofs that are waiting and the proofs checked.
+What a validator needs: proofs are checked on worker threads, half the cores by default (`--zk-threads`, 1 to 8), and one thread checks about 11 two-note payments a second (18 one-note ones, 38 of coins moved in: the same work either way, since the room is counted by it). The default room keeps one thread two thirds busy when every block is full; with 4 cores (two threads) a full block's proofs take 1.3 of the block's 4 seconds, and a node that is catching up checks proofs three times as fast as the chain can add them. To give a new network another number, allow about half of what its validators' proof threads can check in a block: threads x 11 x 4 x 0.5. A full block of private payments is 4.8 MB, and 8.0 MB with second-form proofs (53 of them). If every block were full of first-form ones, a node would hold about 10 GB of recent blocks and grow by 3 GB a day behind them (about 17 GB and 5 GB with the second form), because proofs are removed from old blocks along with signatures (see "Signatures and proofs removed from old blocks"); an archive node keeps everything, 103 GB a day at that load. `--metrics-port` shows the private payments and proofs that are waiting and the proofs checked.
 
 What makes it fast (details in [README.md](README.md#performance-design)):
 - **Native post-quantum crypto on Node.js 24.** Signatures are checked on OpenSSL's own thread pool, with no copies between threads, a backlog that keeps every thread busy, answers in submission order, and refusal of new work when overloaded. **Run servers on Node.js 24.** `--verify-threads` sets how many checks run at once (default: cores minus one, at least two).
@@ -318,6 +318,52 @@ Version 0.4.0:
 - **Block capacity** is set in genesis: `params.maxBlockTxBytes` (1 to 128 MB), `params.maxTxsPerBlock` (100 to 50,000 payments) and, for private payments, `params.maxShieldedPerBlock` (4 to 256, default 32; see "Throughput").
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
+
+### Validators from 2,000 UMB (1.2.0)
+
+- **A genesis made with 1.2.0 sets the validator stake at 2,000 UMB**, down from 100,000, and **the 100 largest stakes sign blocks.** Both are genesis settings (`minValidatorStakeUmb` and `maxValidators` in the ceremony's `params`); a network made before 1.2.0 names neither and keeps 100,000 UMB with no limit, so running networks don't split.
+- **Why a limit.** At 100,000 UMB the supply allowed at most 10,000 validators; at 2,000 it allows 500,000. Every validator votes twice a round and adds a 3.3 KB signature to every commit, so one holder could slow the network by splitting coins into hundreds of validators. With the limit, staking more than the 100th largest stake is what it takes to sign blocks; equal stakes go to the lower address.
+- **Webhosts still stake 100,000 UMB.** A light wallet used to find webhosts among the validators; with a limit a webhost may not be one, so nodes now also name the registered webhosts, and the wallet checks each against the state root as before.
+- `verify-genesis --mainnet` refuses a validator stake under 100,000 UMB with no limit, and a genesis that makes the founder a validator.
+
+Also in 1.2.0, from a review of the code:
+- `make-genesis` says which key file is missing and how to make it, refuses a keystore where a `public.json` belongs, and writes the unstaking wait in days.
+- `scripts/node.js` says when a path starts with "/" by mistake, when it has no `--seeds` (a node never looks for others itself), and every minute while it has no peers.
+- The Apache webhost script refreshes the package lists before installing certbot, opens ports 80 and 443 before asking Let's Encrypt for a certificate, and says what to check when that fails.
+- The testnet starter finds stored chains in the current folder layout, and folders whose names have spaces.
+- **The public API:** a node whose API port was taken used to stop altogether; now it logs "The public API could not start …" and runs without it. Behind Apache or Caddy every visitor seemed to come from 127.0.0.1 and shared one limit of 240 requests a minute, so a few open pages were refused; each visitor now has its own limit. And `deploy/apache/setup-apache-api.sh` serves the API over HTTPS on a server that runs Apache, where the Caddy example could not work.
+- A dropped connection now says why ("socket error: ECONNRESET", "ETIMEDOUT" …).
+
+### Faster private payments (1.1.0)
+
+Checking a private payment's proof is the work that limits how many fit a block, and 61% of that work was rebuilding the proof's hash trees and stretching each of their 4,080 seeds into an 8.8 KB string. FAEST, the signature scheme Umbra's proof follows, has since changed exactly that part (its version 3 specification, 2025). 1.1.0 adds those changes as a second form of the proof:
+
+- **17 trees, one of 256 leaves and 16 of 128, and 8 bits of the challenge paid for in work** by the prover (256 hashes on average). A checker stretches 2,287 seeds instead of 4,080. Soundness stays where it was: a forgery still takes about 2^124 hash evaluations.
+- **AES-128 in counter mode** stretches seeds whose strings are 4 KB or longer (every payment that spends notes), as in FAEST: three times as fast as SHAKE on processors with AES instructions. Shorter strings stay on SHAKE, which is faster there.
+- **Proofs are 6% larger** (one more tree); the rules proved, the fees and everything else about a payment are the same.
+
+Checking a proof, by notes the payment can spend (one thread, median, `node tools/zk-bench.js`):
+
+| Notes | 0 | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|---|
+| First form | 30 ms | 65 ms | 105 ms | 197 ms | 357 ms |
+| Second form | 24 ms (76%) | 42 ms (66%) | 60 ms (57%) | 105 ms (53%) | 169 ms (47%) |
+| Proof, second form | 43,864 bytes | 97,992 | 151,848 | 259,832 | 475,800 |
+
+A payment's share of a block's room follows that cost, so the same room holds more. On a test network of one validator on this 2-core machine (`node tools/loadtest-private.js --places <n> --form 1|2`):
+
+| | First form | Second form |
+|---|---|---|
+| Two notes | 7.9 a second | **13.0** |
+| One note | 12.7 | **18.1** |
+| Coins moved in | 20.2 | **38.8** |
+| Up to eight notes | 2.2 | **4.0** |
+
+How it reaches a network:
+- **Rule `faster-proofs` (bit 12).** On from the first block in a genesis made with 1.1.0. A running network switches it on by the usual vote: a day after validators with 80% of the stake run 1.1.0. Until then wallets make first-form proofs and nodes refuse the second form.
+- **First-form proofs stay valid for good**, at the room they always took, so payments made by older wallets still go in.
+- **The test network the app makes for itself** is started afresh the first time 1.1.0 runs, with the rule on (your wallet stays).
+- Also in this release: a validator now lets proofs wait for its checking threads by the work they add up to (three blocks' room), not by their number. Counted by number, a burst of small payments filled the queue and some were dropped: 85 of 480 in a test, now none.
 
 ### Light wallets after an absence (1.0.0)
 

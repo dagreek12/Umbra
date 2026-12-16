@@ -70,6 +70,7 @@ function verifySnapshot(genesis, cp, block, prev, snapshot, keyLog = null) {
     gp.stateTreeBits === undefined ? 16 : gp.stateTreeBits,
     keyLog,
   );
+  state.setValidatorRules(gp.minValidatorStake ?? PARAMS.MIN_VALIDATOR_STAKE, gp.maxValidators ?? 0); // (who the validators are follows from them)
   if (state.height !== cp.height || state.lastHash !== cp.hash) throw new Error('snapshot is for another block');
   if (state.root() !== block.stateRoot) throw new Error("the snapshot's state root doesn't match the block");
   if (state.valHash() !== block.valHash) throw new Error("the snapshot's validators don't match the block");

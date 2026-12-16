@@ -8,8 +8,8 @@ This walks you from a working testnet to the live Umbra main network (`umbra-1`)
 
 ## 1. Freeze the release
 
-- [ ] Fix everything the audit found, then tag a release commit, for example `v1.0.0`. **(you)**
-- [ ] Run `npm test` (25 checks, then 24 feature checks), `npm run test:network` (27 checks), `npm run test:vpn` (13) and `npm run test:zk` (32) on the tagged commit. Use a machine where `npm install` succeeded, so the real ML-DSA and ML-KEM are in use.
+- [ ] Fix everything the audit found, then tag a release commit, for example `v1.1.0`. **(you)**
+- [ ] Run `npm test` (25 checks, then 27 feature checks), `npm run test:network` (29 checks), `npm run test:vpn` (13) and `npm run test:zk` (34) on the tagged commit. Use a machine where `npm install` succeeded, so the real ML-DSA and ML-KEM are in use.
 - [ ] Get code-signing certificates so installers open without warnings. **(you)**
   - macOS: an Apple Developer ID, which costs $99 a year.
   - Windows: an OV or EV code-signing certificate.
@@ -29,7 +29,7 @@ Use a new key for mainnet. Never reuse a testnet key.
 - [ ] At least **7 independent operators**, meaning different people or companies, on different hosting providers.
   - No single operator may hold a third of the stake. Equal stakes are the simplest arrangement.
   - `verify-genesis --mainnet` enforces this, and refuses a genesis in which validators don't take turns by stake (`proposer-rotation`: make the genesis with this release's `make-genesis.js`).
-- [ ] Each operator runs `keygen.js` on their own machine and sends you their `public.json`. Never accept or hold anyone else's keystore.
+- [ ] Each operator runs `keygen.js` on their own machine and sends you their `public.json`. Never accept or hold anyone else's keystore. Until every `public.json` listed in the ceremony is in place, `make-genesis` stops at the first missing one and says which.
 - [ ] Agree which 2–3 validators also run the seed and webhost servers. They need a public DNS name, TCP 7447 and UDP 51820 open.
 
 ## 4. Build the genesis
@@ -43,7 +43,10 @@ Use a new key for mainnet. Never reuse a testnet key.
     * hourly payouts,
     * customer wallets must hold 100 UMB for their receipts to count.
 
+    * 2,000 UMB staked makes a validator (`minValidatorStakeUmb`), and the 100 largest stakes sign blocks (`maxValidators`, 4 to 1,000). The limit keeps someone with a few million UMB from splitting it into hundreds of validators, each voting every round and adding a 3.3 KB signature to every block.
+
     These **can't be changed after launch** without a coordinated upgrade, so decide them now. A higher minimum balance makes fake customers more expensive to create, but excludes small users. **(you)**
+  - [ ] Don't list the founder as a validator: a validator's key lives on a running server, and the founder key stays offline. `verify-genesis --mainnet` refuses it.
   - [ ] `founderLock`: the template locks **60M of your 100M**, vesting linearly over 7,884,000 blocks, which is about one year at 4-second blocks. Locked coins can be staked but not transferred until they vest. Change or remove it as you decide; it's visible to everyone in the genesis. **(you)**
 - [ ] Build it:
 

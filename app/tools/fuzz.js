@@ -192,7 +192,16 @@ function timed(target, fn, input, limit = SLOW_MS) {
     sites: [],
     // (unstaked coins wait long enough to still be waiting when the samples below are tried)
     params: {
-      features: ['shared-accounts', 'memos', 'pay-holders', 'shielded', 'unstake-wait', 'key-leaves', 'pay-leaves'],
+      features: [
+        'shared-accounts',
+        'memos',
+        'pay-holders',
+        'shielded',
+        'unstake-wait',
+        'key-leaves',
+        'pay-leaves',
+        'faster-proofs',
+      ],
       unbondingBlocks: 5000,
     },
   });
@@ -314,7 +323,7 @@ function timed(target, fn, input, limit = SLOW_MS) {
     const sk = Buffer.from(k.spend);
     return { sk, owner: Z.ownerOf(sk), kem: k.kem };
   })();
-  const private_ = ({ signer, note, value, amount = 0, nIn = 2 }) => {
+  const private_ = ({ signer, note, value, amount = 0, nIn = 2, form = 1 }) => {
     const st = ch.state;
     const ref = SH.ringsFor(note ? note.i : Math.max(0, st.zk.sealed - 1), st.zk.sealed)[0] || [0, 0];
     const fee = SH.minFee(nIn);
@@ -341,7 +350,7 @@ function timed(target, fn, input, limit = SLOW_MS) {
     const fields = { type: 'shielded', fee, nonce: txNonce, timestamp: (ts += 1), data };
     if (amount) fields.amount = amount;
     const ring = SH.ringOf(st, ref[0], ref[1]);
-    data.proof = Z.proveTransfer(SH.stmt(nIn), {
+    data.proof = Z.proveTransfer(SH.stmt(nIn, form), {
       inputs: plan.ins,
       outputs: plan.outs,
       rings: Array.from({ length: nIn }, () => ring),
@@ -361,10 +370,17 @@ function timed(target, fn, input, limit = SLOW_MS) {
   const spend = private_({ note: dep.note, value: dep.note.value - SH.MIN_FEE });
   // its note spent by a payment with one place
   const spend1 = private_({ note: dep0.note, value: dep0.note.value - SH.minFee(1), nIn: 1 });
-  const dep2 = private_({ signer: ks[0], value: 7 * DECIMALS, amount: 7 * DECIMALS + SH.MIN_FEE });
+  // (proofs of both forms: this chain has "faster-proofs" on)
+  const dep2 = private_({ signer: ks[0], value: 7 * DECIMALS, amount: 7 * DECIMALS + SH.MIN_FEE, form: 2 });
   // one with four places (a longer proof, a higher fee), and a fresh one with none
   const dep4 = private_({ signer: ks[0], value: 9 * DECIMALS, amount: 9 * DECIMALS + SH.minFee(4), nIn: 4 });
-  const dep0b = private_({ signer: ks[0], value: 3 * DECIMALS, amount: 3 * DECIMALS + SH.minFee(0), nIn: 0 });
+  const dep0b = private_({
+    signer: ks[0],
+    value: 3 * DECIMALS,
+    amount: 3 * DECIMALS + SH.minFee(0),
+    nIn: 0,
+    form: 2,
+  });
   const privateSamples = [dep, spend, dep2, dep4, dep0, spend1, dep0b];
   const privateEncoded = privateSamples.map((p) => encodeTx(p.tx)).filter(Boolean);
   const sampleNote = SW.sealNote(zkKeys.kem.publicKey, bytes(32), { value: 5, r: bytes(32), memo: 'fuzz' });

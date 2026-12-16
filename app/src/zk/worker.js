@@ -9,9 +9,9 @@ const { parentPort } = require('worker_threads');
 const Z = require('./transfer');
 
 const stmts = new Map();
-const stmtOf = (seg, ringBits, nIn) => {
-  const k = seg + ':' + ringBits + ':' + nIn;
-  if (!stmts.has(k)) stmts.set(k, new Z.Transfer({ seg, ringBits, nIn }));
+const stmtOf = (seg, ringBits, nIn, form) => {
+  const k = seg + ':' + ringBits + ':' + nIn + ':' + form;
+  if (!stmts.has(k)) stmts.set(k, new Z.Transfer({ seg, ringBits, nIn, form }));
   return stmts.get(k);
 };
 // what arrives from another thread is a plain Uint8Array: the code here expects Buffers
@@ -34,7 +34,7 @@ const deep = (o, seen = new Map()) => {
 
 parentPort.on('message', (m) => {
   try {
-    const stmt = stmtOf(m.seg, m.ringBits, m.nIn ?? 2);
+    const stmt = stmtOf(m.seg, m.ringBits, m.nIn ?? 2, m.form === 2 ? 2 : 1);
     const a = deep(m.args);
     if (m.op === 'verify') parentPort.postMessage({ id: m.id, ok: Z.verifyTransfer(stmt, a) });
     else if (m.op === 'prove') {

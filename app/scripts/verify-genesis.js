@@ -90,6 +90,20 @@ const { args, die } = require('./lib/cli');
     warn.push(
       'private payments (shielded) are on from the first block: they are experimental and have not been audited',
     );
+  if (on.includes('shielded') && !on.includes('faster-proofs'))
+    warn.push(
+      'private payments are on without faster-proofs: their proofs take 1.3 to 2 times as long to check, so a block holds fewer. Make the genesis again with this release',
+    );
+  const minStake = (g.params || {}).minValidatorStake ?? PARAMS.MIN_VALIDATOR_STAKE;
+  const maxVals = (g.params || {}).maxValidators || 0;
+  if (!maxVals && minStake < PARAMS.MIN_VALIDATOR_STAKE)
+    (a.mainnet ? problems : warn).push(
+      `the validator stake is ${umb(minStake)} UMB with no limit on how many validators sign: one holder could split coins into hundreds of validators, each voting every round and signing every block. Set maxValidators (make-genesis.js writes 100)`,
+    );
+  if (g.bootstrap.some((b) => b.address === g.founder))
+    (a.mainnet ? problems : warn).push(
+      "the founder is also a validator: a validator's key must be on a running server, and the founder key should stay offline. List other keys as validators",
+    );
   const P = { ...DEFAULT_LIVENESS, ...(g.params || {}) };
   // the penalty for signing two blocks only bites if the coins are still there when proof of
   // it reaches a block: without "unstake-wait" they are back after 30 blocks (two minutes)
@@ -109,7 +123,9 @@ const { args, die } = require('./lib/cli');
     `founder       ${g.founder}  ${umb(s.bal(g.founder))} UMB${g.founderLock ? `  (${umb(g.founderLock.amount)} vesting over ${g.founderLock.endHeight.toLocaleString('en-US')} blocks)` : ''}`,
   );
   console.log(`reserve       ${umb(s.bal(RESERVE_ADDRESS))} UMB`);
-  console.log(`validators    ${vals.length}, ${umb(total)} UMB staked`);
+  console.log(
+    `validators    ${vals.length}, ${umb(total)} UMB staked; ${umb(minStake)} UMB makes a validator, ${maxVals ? `the ${maxVals} largest stakes sign blocks` : 'no limit on how many'}`,
+  );
   for (const [addr, st] of vals)
     console.log(
       `  ${addr}  ${umb(st).padStart(12)} UMB  ${((100 * st) / total).toFixed(1).padStart(5)}%${s.webhosts.has(addr) ? '  webhost ' + s.webhosts.get(addr).endpoint : ''}`,
@@ -122,7 +138,7 @@ const { args, die } = require('./lib/cli');
   );
   console.log(
     on.includes('unstake-wait')
-      ? `unstaking     coins wait ${P.unbondingBlocks.toLocaleString('en-US')} blocks (${hoursOf(P.unbondingBlocks, 4000)} hours at one block every 4 seconds); signing two blocks costs ${PARAMS.SLASH_PERCENT}% of the stake behind it, coins that are waiting included`
+      ? `unstaking     coins wait ${P.unbondingBlocks.toLocaleString('en-US')} blocks (${aboutHours(hoursOf(P.unbondingBlocks, 4000))} at one block every 4 seconds); signing two blocks costs ${PARAMS.SLASH_PERCENT}% of the stake behind it, coins that are waiting included`
       : `unstaking     coins wait ${PARAMS.UNBONDING_BLOCKS} blocks; ${P.unbondingBlocks.toLocaleString('en-US')} once the validators switch "unstake-wait" on`,
   );
   console.log(

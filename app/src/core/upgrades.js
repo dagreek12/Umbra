@@ -95,6 +95,12 @@ const FEATURES = Object.freeze({
     about:
       "A transaction pays the least fee, 0.001 UMB, for every 8 KB of a block's room it takes (counted as a block counts it). Every ordinary payment is smaller than that and pays as before; a webhost's claim of many receipts pays for the room it takes. Before, a transaction of 200 KB paid what a payment of 3 KB pays. Private payments keep the fee they have, which already pays for the work of checking their proof.",
   }),
+  'faster-proofs': Object.freeze({
+    bit: 12,
+    title: 'Private payment proofs that check faster',
+    about:
+      "A private payment may carry its proof in a second form, FAEST's current layout (17 trees, one of 256 leaves and 16 of 128, with 8 bits paid for in work by the prover) and FAEST's AES-based stream for stretching the longer seed strings: checking it takes 47% to 76% of the time of the first form, by size, so a block's room holds more (53 two-note payments where it held 32). The rules proved are the same; payments in the first form stay valid and take the room they took before.",
+  }),
   'unstake-wait': Object.freeze({
     bit: 8,
     title: 'Unstaked coins wait 21 days',

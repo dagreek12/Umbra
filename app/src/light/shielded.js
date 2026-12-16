@@ -521,6 +521,10 @@ const methods = {
   _shxOn() {
     return !!(this.upgradesLeaf && this.upgradesLeaf.shielded !== undefined);
   },
+  /** The form of proof to make: the second once the network has shown, by proof, that "faster-proofs" is on. */
+  _shxForm() {
+    return this.upgradesLeaf && this.upgradesLeaf[SH.FAST] !== undefined ? 2 : 1;
+  },
   _shxChainKey() {
     return this.genesis.hash;
   },

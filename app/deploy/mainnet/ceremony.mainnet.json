@@ -36,6 +36,8 @@
     "stakingRewardPercent": 60,
     "serviceEpoch": 900,
     "serviceGrace": 90,
-    "receiptMinBalanceUmb": 100
+    "receiptMinBalanceUmb": 100,
+    "minValidatorStakeUmb": 2000,
+    "maxValidators": 100
   }
 }
