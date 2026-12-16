@@ -956,6 +956,44 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     );
   }
 
+  /* ---------------- the public API: a taken port, and visitors behind a proxy ---------------- */
+  {
+    const http = require('http');
+    const { startApi } = require('../src/api/server');
+    const logs = [];
+    const engine = { chain: null, _log: (k, t) => logs.push(`${k}: ${t}`) };
+    const port = 18555 + Math.floor(Math.random() * 1000);
+    const get = (headers) =>
+      new Promise((done) => {
+        http
+          .get({ host: '127.0.0.1', port, path: '/api/none', headers }, (r) => {
+            r.resume();
+            r.on('end', () => done(r.statusCode));
+          })
+          .on('error', (e) => done(e.code));
+      });
+    const a = startApi(engine, { port, host: '127.0.0.1' });
+    await new Promise((r) => {
+      a.once('listening', r);
+    });
+    // a second API on the same port: an error in the log, and the node goes on
+    const b = startApi(engine, { port, host: '127.0.0.1' });
+    await new Promise((r) => {
+      b.once('error', () => setImmediate(r));
+    });
+    assert.ok(logs.some((t) => /could not start .*already in use/.test(t)));
+    // behind a local proxy each visitor has the limit to itself
+    let last;
+    for (let i = 0; i < 241; i++) last = await get({ 'x-forwarded-for': '203.0.113.5' });
+    assert.equal(last, 429, 'one visitor past 240 a minute');
+    assert.equal(await get({ 'x-forwarded-for': '198.51.100.7' }), 404, 'another visitor is still answered');
+    a.close();
+    b.close();
+    ok(
+      'the public API: a port already taken is reported in the log and the node goes on without it; behind a proxy on the same machine, each visitor has its own limit of 240 requests a minute',
+    );
+  }
+
   /* ---------------- who is a validator: the network's stake, and how many ---------------- */
   {
     // a genesis that names neither keeps what every network had: 100,000 UMB, no limit

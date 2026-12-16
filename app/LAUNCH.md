@@ -331,6 +331,8 @@ Also in 1.2.0, from a review of the code:
 - `scripts/node.js` says when a path starts with "/" by mistake, when it has no `--seeds` (a node never looks for others itself), and every minute while it has no peers.
 - The Apache webhost script refreshes the package lists before installing certbot, opens ports 80 and 443 before asking Let's Encrypt for a certificate, and says what to check when that fails.
 - The testnet starter finds stored chains in the current folder layout, and folders whose names have spaces.
+- **The public API:** a node whose API port was taken used to stop altogether; now it logs "The public API could not start …" and runs without it. Behind Apache or Caddy every visitor seemed to come from 127.0.0.1 and shared one limit of 240 requests a minute, so a few open pages were refused; each visitor now has its own limit. And `deploy/apache/setup-apache-api.sh` serves the API over HTTPS on a server that runs Apache, where the Caddy example could not work.
+- A dropped connection now says why ("socket error: ECONNRESET", "ETIMEDOUT" …).
 
 ### Faster private payments (1.1.0)
 
