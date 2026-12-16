@@ -785,7 +785,12 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
           'the same chain, state root included',
         );
         const got = count(newcomer, at);
-        assert.equal(got.removed, had.removed, 'it keeps those blocks as it was given them');
+        // it keeps those blocks as it was given them: at least the ones removed before it came,
+        // at most what the pruning node has removed by now (it goes on pruning as blocks come)
+        assert.ok(
+          got.removed >= had.removed && got.removed <= count(pruner, at).removed,
+          `it keeps those blocks as it was given them (${got.removed} removed; ${had.removed} before it came)`,
+        );
         assert.equal(newcomer.zkPool.checked, got.kept, 'and checked every proof that was still there, no more');
         assert.deepEqual(newcomer.chain.state.zk, {
           ...nodes[0].chain.state.zk,
