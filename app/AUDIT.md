@@ -299,6 +299,12 @@ Umbra where a specialist's time is best spent, and it is switched off by default
     height:hash` takes no other block at that height and refuses to open a stored chain
     that has one.
 
+22. The validators of a state are the addresses with at least the genesis's
+    `minValidatorStake` staked (100,000 UMB where it names none), a known key and no jail
+    term; where the genesis sets `maxValidators`, only that many with the largest stakes
+    (equal stakes: the lower address). A state read back from JSON or a snapshot applies the
+    same rules before its validator hash is compared (`setValidatorRules`).
+
 ## Where the risk is concentrated
 
 - **`applyTx` (chain.js).** All money movement. Content-only checks are cached per

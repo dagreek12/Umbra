@@ -319,6 +319,19 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Validators from 2,000 UMB (1.2.0)
+
+- **A genesis made with 1.2.0 sets the validator stake at 2,000 UMB**, down from 100,000, and **the 100 largest stakes sign blocks.** Both are genesis settings (`minValidatorStakeUmb` and `maxValidators` in the ceremony's `params`); a network made before 1.2.0 names neither and keeps 100,000 UMB with no limit, so running networks don't split.
+- **Why a limit.** At 100,000 UMB the supply allowed at most 10,000 validators; at 2,000 it allows 500,000. Every validator votes twice a round and adds a 3.3 KB signature to every commit, so one holder could slow the network by splitting coins into hundreds of validators. With the limit, staking more than the 100th largest stake is what it takes to sign blocks; equal stakes go to the lower address.
+- **Webhosts still stake 100,000 UMB.** A light wallet used to find webhosts among the validators; with a limit a webhost may not be one, so nodes now also name the registered webhosts, and the wallet checks each against the state root as before.
+- `verify-genesis --mainnet` refuses a validator stake under 100,000 UMB with no limit, and a genesis that makes the founder a validator.
+
+Also in 1.2.0, from a review of the code:
+- `make-genesis` says which key file is missing and how to make it, refuses a keystore where a `public.json` belongs, and writes the unstaking wait in days.
+- `scripts/node.js` says when a path starts with "/" by mistake, when it has no `--seeds` (a node never looks for others itself), and every minute while it has no peers.
+- The Apache webhost script refreshes the package lists before installing certbot, opens ports 80 and 443 before asking Let's Encrypt for a certificate, and says what to check when that fails.
+- The testnet starter finds stored chains in the current folder layout, and folders whose names have spaces.
+
 ### Faster private payments (1.1.0)
 
 Checking a private payment's proof is the work that limits how many fit a block, and 61% of that work was rebuilding the proof's hash trees and stretching each of their 4,080 seeds into an 8.8 KB string. FAEST, the signature scheme Umbra's proof follows, has since changed exactly that part (its version 3 specification, 2025). 1.1.0 adds those changes as a second form of the proof:

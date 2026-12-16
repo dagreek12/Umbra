@@ -401,7 +401,7 @@ function renderWallet() {
   const wait = `Unstaked UMB returns after ${unstakeWaitText(o.params)}.`;
   $('#stake-hint').textContent = o.founder.isValidator
     ? `You're a validator with ${(100 * (o.validators.find((v) => v.you) || { share: 0 }).share).toFixed(1)}% of stake. ${wait}`
-    : `Stake at least ${nf0.format(o.params.minValidatorStake)} UMB to become a validator and earn ${o.service ? +((o.params.blockReward * o.service.stakingPercent) / 100).toFixed(3) : o.params.blockReward} UMB per block you propose, plus fees. ${wait}`;
+    : `Stake at least ${nf0.format(o.params.minValidatorStake)} UMB${o.params.maxValidators ? ` (and be among the ${nf0.format(o.params.maxValidators)} largest stakes)` : ''} to become a validator and earn ${o.service ? +((o.params.blockReward * o.service.stakingPercent) / 100).toFixed(3) : o.params.blockReward} UMB per block you propose, plus fees. ${wait}`;
   renderEarn(o);
   $('#wh-btn').textContent = o.founder.isWebhost ? 'Update endpoint' : 'Register webhost';
   const jail = o.founder.jailedUntil;

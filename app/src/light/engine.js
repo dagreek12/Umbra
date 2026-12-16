@@ -70,6 +70,7 @@ class LightEngine extends EventEmitter {
     this.upgradesLeaf = undefined; // active network features, verified by proof (x:upgrades)
     this._otherAt = 0; // rotation through the extra addresses, a few per proof request
     this.whKnown = new Set(); // "w:<validator>" keys a proof has answered (a webhost or not)
+    this.whHints = []; // webhost addresses a node named (checked by proof like the rest)
     this._whAt = 0; // rotation through the validators' webhost records once all are known
     this.savedBytes = 0; // size of the headers file as last written
     this._treeV2 = ((this.genesis.params || {}).stateTree ?? 1) === 2; // absence can be proven on this tree
@@ -393,12 +394,14 @@ class LightEngine extends EventEmitter {
     this._otherAt = extra.length ? (this._otherAt + 24) % extra.length : 0;
     for (const p of this.p2p.peers.values())
       if (p.wallet && !keys.includes('w:' + p.wallet)) keys.push('w:' + p.wallet);
-    // Every webhost keeps 100,000 UMB staked, so it is in the validator set: check them all,
-    // so the wallet knows every webhost (and its HTTPS entrance), not just connected ones.
+    // Every webhost keeps 100,000 UMB staked, so it is in the validator set unless the genesis
+    // limits how many validators sign; nodes also name the registered webhosts (whHints).
+    // Check them all, so the wallet knows every webhost (and its HTTPS entrance), not just
+    // connected ones. A name a node made up costs one key of a proof: the proof says no.
     // Those it has no answer for yet as fast as a request allows; after that four per request,
     // in turn: a webhost's record seldom changes, and each answer is a few KB (they used to be
     // asked for 60 at a time every six seconds, a gigabyte a day on a network of a hundred).
-    const all = this.lc.trusted.valList.map(([a]) => 'w:' + a);
+    const all = [...new Set([...this.lc.trusted.valList.map(([a]) => 'w:' + a), ...this.whHints.map((a) => 'w:' + a)])];
     const fresh = all.filter((k) => !this.whKnown.has(k));
     let more;
     if (fresh.length) more = sample(fresh, 64);
@@ -688,6 +691,8 @@ class LightEngine extends EventEmitter {
     } else if (t === 'sites') {
       if (Array.isArray(d.sites))
         this.sites = d.sites.filter((u) => typeof u === 'string' && /^https?:\/\//.test(u)).slice(0, 5000);
+      if (Array.isArray(d.hosts))
+        this.whHints = d.hosts.filter((a) => typeof a === 'string' && /^umb1[0-9a-f]{40}$/.test(a)).slice(0, 2000);
     } else if (t === 'block') {
       const w = this.waiters.get(d.id);
       if (w) {
@@ -968,7 +973,8 @@ class LightEngine extends EventEmitter {
         vpnServer: null,
       },
       params: {
-        minValidatorStake: fmt(PARAMS.MIN_VALIDATOR_STAKE),
+        minValidatorStake: fmt((this.genesis.params || {}).minValidatorStake ?? PARAMS.MIN_VALIDATOR_STAKE),
+        maxValidators: (this.genesis.params || {}).maxValidators || null,
         minWebhostStake: fmt(PARAMS.MIN_WEBHOST_STAKE),
         blockReward: fmt(PARAMS.BLOCK_REWARD),
         minFee: fmt(PARAMS.MIN_FEE),

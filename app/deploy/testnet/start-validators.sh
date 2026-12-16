@@ -37,7 +37,7 @@ mkdir -p "$LOGS"
 find_app() {
   if [ -n "${UMBRA_APP:-}" ]; then echo "$UMBRA_APP"; return; fi
   find "$HOME" -maxdepth 6 -path '*/node_modules' -prune -o -path '*/scripts/node.js' -print 2>/dev/null \
-    | grep -v -e backup -e wallet-cli -e customer-app | xargs -r ls -t 2>/dev/null | head -1 | sed 's#/scripts/node.js$##'
+    | grep -v -e backup -e wallet-cli -e customer-app | xargs -r -d '\n' ls -td 2>/dev/null | head -1 | sed 's#/scripts/node.js$##'
 }
 
 stop_all() {
@@ -114,7 +114,13 @@ else {
   gfile = gs[0].f;
 }
 const g = read(gfile);
-const blocksIn = (dir) => { try { return fs.statSync(path.join(dir, "db", "blocks.log")).size; } catch (_) { return -1; } };
+// bytes of blocks a data folder holds: db/blocks/*.log (or db/blocks.log, the oldest layout)
+const blocksIn = (dir) => {
+  let n = -1;
+  try { n = fs.statSync(path.join(dir, "db", "blocks.log")).size; } catch (_) {}
+  try { for (const f of fs.readdirSync(path.join(dir, "db", "blocks"))) if (f.endsWith(".log")) n = Math.max(n, 0) + fs.statSync(path.join(dir, "db", "blocks", f)).size; } catch (_) {}
+  return n;
+};
 const kss = files.filter((f) => f.endsWith("founder.keystore.json")).map((f) => ({ dir: path.dirname(f), k: read(f) })).filter((x) => x.k && x.k.address);
 const passFiles = fs.readdirSync(home).filter((n) => /^\.(v\d+pass|valpass)$/.test(n)).map((n) => path.join(home, n));
 (async () => {

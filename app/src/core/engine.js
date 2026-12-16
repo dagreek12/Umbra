@@ -724,9 +724,7 @@ class UmbraEngine extends EventEmitter {
       : null;
     this.trafficTimer = setInterval(() => {
       const s = this.chain.state;
-      const staked =
-        this.wallet &&
-        (s.stake(this.wallet.address) >= PARAMS.MIN_VALIDATOR_STAKE || s.webhosts.has(this.wallet.address));
+      const staked = this.wallet && (s.stake(this.wallet.address) >= s.minStake || s.webhosts.has(this.wallet.address));
       if (reporter && staked) {
         const r = reporter.report();
         this.traffic.add(r);
@@ -1818,7 +1816,14 @@ class UmbraEngine extends EventEmitter {
     } else if (t === 'getsnapshot') {
       this._serveSnapshot(p, d);
     } else if (t === 'getsites') {
-      p.send('sites', { id: d.id, sites: this._siteList().slice(0, 5000) });
+      // (and the addresses of the registered webhosts: a light wallet finds them among the
+      // validators, but where the genesis limits how many validators sign, a webhost may not
+      // be one. The wallet checks each address it is given against the state root.)
+      p.send('sites', {
+        id: d.id,
+        sites: this._siteList().slice(0, 5000),
+        hosts: [...this.chain.state.webhosts.keys()].slice(0, 2000),
+      });
     } else if (t === 'getblock') {
       // block details for a wallet: transactions without their signatures, and private
       // payments with the hash of their proof in its place (the wallet checks them against the
@@ -2267,7 +2272,8 @@ class UmbraEngine extends EventEmitter {
             }
           : null,
       params: {
-        minValidatorStake: fmt(PARAMS.MIN_VALIDATOR_STAKE),
+        minValidatorStake: fmt(this.chain.minValidatorStake),
+        maxValidators: this.chain.maxValidators || null,
         minWebhostStake: fmt(PARAMS.MIN_WEBHOST_STAKE),
         blockReward: fmt(PARAMS.BLOCK_REWARD),
         minFee: fmt(PARAMS.MIN_FEE),

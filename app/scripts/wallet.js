@@ -22,7 +22,7 @@
  *   send <address> <amount>        send UMB
  *   send-many <file>               pay 2-500 recipients in one transaction (one signature):
  *                                  a file of "address,amount" lines (or "address amount")
- *   stake <amount>                 stake UMB (100,000+ makes you a validator)
+ *   stake <amount>                 stake UMB (the network's validator stake makes you a validator: 2,000 UMB on a network made with 1.2.0)
  *   unstake <amount>               start unstaking: the coins return to the balance after 21 days
  *                                  (453,600 blocks; two minutes on a network without that rule yet)
  *   unjail                         rejoin as a validator after a downtime jail

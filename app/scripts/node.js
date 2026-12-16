@@ -76,6 +76,21 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   const a = args();
   if (!a.data || !a.genesis)
     die('usage: node scripts/node.js --data <dir> --genesis <genesis.json> [--port 7447] [--seeds host:port,...]');
+  // a path that starts with "/" means the top of the disk: say so when the same path from
+  // here exists (the usual slip), instead of a bare "no such file"
+  const where = (p, what) => {
+    const abs = path.resolve(String(p));
+    if (fs.existsSync(abs)) return abs;
+    const near = String(p).startsWith('/') ? path.resolve('.' + String(p)) : null;
+    if (near && fs.existsSync(near))
+      die(
+        `${what} ${p} does not exist. A path that starts with "/" means the top of the disk; did you mean ${path.relative('.', near)} (without the "/")?`,
+      );
+    return abs;
+  };
+  const genesisFile = where(a.genesis, 'genesis file');
+  if (!fs.existsSync(genesisFile)) die(`genesis file ${genesisFile} does not exist`);
+  where(a.data, 'data folder');
   if (a.region !== undefined && !/^[A-Za-z]{2}$/.test(String(a.region)))
     die('--region needs a two-letter country code, like DE or US');
   const seedList = a.seeds
@@ -87,7 +102,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   if (a['prune-bodies'] !== undefined && !(+a['prune-bodies'] >= 10_000))
     die('--prune-bodies needs at least 10000 blocks (so nodes catching up and the explorer still find recent blocks)');
   if (a['state-sync']) {
-    const genesis = JSON.parse(fs.readFileSync(path.resolve(String(a.genesis)), 'utf8'));
+    const genesis = JSON.parse(fs.readFileSync(genesisFile, 'utf8'));
     const { stateSync } = require('./lib/state-sync');
     const db = path.join(path.resolve(a.data), 'db', 'blocks');
     if (fs.existsSync(db) && fs.readdirSync(db).some((f) => f.endsWith('.log')))
@@ -111,7 +126,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   const engine = new UmbraEngine(path.resolve(a.data), {
     mode: 'network',
     network: {
-      genesis: path.resolve(a.genesis),
+      genesis: genesisFile,
       port: a.port ? +a.port : 7447,
       host: a.host ? String(a.host) : undefined,
       blockMs: a['block-ms'] ? Math.max(250, +a['block-ms']) : undefined,
@@ -170,6 +185,13 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
     `wallet ${o.founder.address} | balance ${o.founder.balance} UMB | staked ${o.founder.staked} UMB${o.founder.isValidator ? ' | VALIDATOR' : ''}${o.founder.isWebhost ? ' | WEBHOST' : ''}`,
   );
   console.log(`genesis ${engine.genesis.hash}`);
+  // a node never looks for others by itself: it dials its seeds, and others dial it
+  if (!seedList.length)
+    console.log(
+      a['no-listen']
+        ? 'no --seeds and --no-listen: this node can reach no one. Give it --seeds host:port of another node'
+        : `no --seeds: this node only waits for others to connect to it on port ${a.port ? +a.port : 7447}. Give the other nodes --seeds <this server>:${a.port ? +a.port : 7447}, or give this one --seeds of a node already running`,
+    );
   // network upgrades: what this release knows, and where each one stands
   let lastUpgrades = '';
   let lastCheckpoint = null;
@@ -199,6 +221,10 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
     console.log(
       `${ts()}  status       height #${x.height} | peers ${x.network.peers.length} | round ${x.network.consensus.round} ${x.network.consensus.step} | mempool ${x.mempool} | db ${(x.storage.bytes / 1048576).toFixed(1)} MB${x.founder.jailedUntil ? ' | JAILED until #' + x.founder.jailedUntil : ''}${x.network.vpnServer ? ' | vpn clients ' + x.network.vpnServer.clients : ''}`,
     );
+    if (!x.network.peers.length)
+      console.log(
+        `${ts()}  network      no peers yet: ${seedList.length ? `check that ${seedList.join(', ')} ${seedList.length > 1 ? 'are' : 'is'} running and reachable (firewall: TCP ${a.port ? +a.port : 7447})` : 'this node has no --seeds and no one has connected to it'}`,
+      );
     showUpgrades(false);
     const cp = engine.checkpoint();
     if (cp.checkpoint && cp.checkpoint !== lastCheckpoint)

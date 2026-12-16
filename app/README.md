@@ -242,6 +242,8 @@ A two-note proof takes a validator 0.08 s to check and a wallet 0.3 s to make (0
 |---|---|---|
 | `maxBlockTxBytes` | 80 MB | Transaction bytes per block (binary size); 1 to 128 MB |
 | `maxTxsPerBlock` | 25,000 | Payments per block (a batch counts once per recipient); 100 to 50,000 |
+| `minValidatorStake` | 2,000 UMB (100,000 UMB where a genesis names none) | The stake that makes a validator, in micro-UMB (`minValidatorStakeUmb` in a ceremony file). Who signs blocks follows from it, so it is fixed at genesis |
+| `maxValidators` | 100 (no limit where a genesis names none) | How many validators sign blocks at most: those with the largest stakes (equal stakes: the lower address); 4 to 1,000 |
 | `maxShieldedPerBlock` | 32 | Room for private payments per block, in two-note payments with first-form proofs (a larger one takes 1.75 or 3.25 times as much, a second-form proof 0.6 to 0.8 times as much: 53 two-note payments of the second form fit), apart from the room for ordinary payments; 4 to 256. Only matters where private payments are switched on |
 | `stakingRewardPercent` | 60 | Block reward share for the proposer; the rest goes to the webhost pool |
 | `serviceEpoch`, `serviceGrace` | 900, 90 | Webhost pay period and receipt grace, in blocks |

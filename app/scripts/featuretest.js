@@ -956,6 +956,76 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     );
   }
 
+  /* ---------------- who is a validator: the network's stake, and how many ---------------- */
+  {
+    // a genesis that names neither keeps what every network had: 100,000 UMB, no limit
+    const old = testChain();
+    assert.deepEqual([old.ch.minValidatorStake, old.ch.maxValidators], [UMB(100_000), 0]);
+    // one made with 1.2.0's make-genesis: 2,000 UMB, and the largest stakes up to a limit
+    const stakes = [UMB(12_000_000), UMB(10_000_000), UMB(8_000_000), UMB(6_000_000), UMB(2_000_000), UMB(2_000_000)];
+    const t = testChain({ count: 6, stakes, params: { minValidatorStake: UMB(2000), maxValidators: 4 } });
+    const st = t.ch.state;
+    const top = t.ks
+      .slice(0, 4)
+      .map((k) => k.address)
+      .sort();
+    assert.deepEqual(
+      st.validators().map(([a]) => a),
+      top,
+      'the four largest stakes sign',
+    );
+    assert.ok(top.includes(t.ch.expectedProposer(0)));
+    // below the stake: not a validator, at it: one (with no limit)
+    const { State } = require('../src/core/state');
+    const s = new State();
+    s.setValidatorRules(UMB(2000), 0);
+    const addr = Array.from({ length: 6 }, (_, i) => `u${i}${'0'.repeat(37)}`);
+    for (const a of addr) s.pubkeys.set(a, '00'.repeat(32));
+    s.setStake(addr[0], UMB(1999.999999));
+    s.setStake(addr[1], UMB(2000));
+    s.setStake(addr[2], UMB(5000));
+    assert.deepEqual(
+      s.validators().map(([a]) => a),
+      [addr[1], addr[2]],
+    );
+    // a limit of 2 with three at the stake: the two largest; equal stakes go to the lower address
+    s.setStake(addr[3], UMB(5000));
+    s.setValidatorRules(UMB(2000), 2);
+    assert.deepEqual(
+      s.validators().map(([a]) => a),
+      [addr[2], addr[3]],
+    );
+    s.setStake(addr[4], UMB(5000));
+    assert.deepEqual(
+      s.validators().map(([a]) => a),
+      [addr[2], addr[3]],
+      'equal stakes: the lower addresses',
+    );
+    s.setStake(addr[5], UMB(9000));
+    assert.deepEqual(
+      s.validators().map(([a]) => a),
+      [addr[2], addr[5]],
+    );
+    // a copy keeps the rules, and so does a state read back (as state sync reads it)
+    const c = s.clone();
+    assert.deepEqual(c.validators(), s.validators());
+    const back = State.fromJSON(JSON.parse(JSON.stringify(s.toJSON())), false);
+    assert.notEqual(back.valHash(), s.valHash(), 'read back without the rules: another list');
+    back.setValidatorRules(UMB(2000), 2);
+    assert.equal(back.valHash(), s.valHash());
+    // out-of-range settings are refused
+    for (const bad of [
+      { minValidatorStake: 0 },
+      { minValidatorStake: UMB(0.5) },
+      { maxValidators: 3 },
+      { maxValidators: 1001 },
+    ])
+      assert.throws(() => testChain({ params: bad }), /minValidatorStake|maxValidators/);
+    ok(
+      'who is a validator: a network made with 1.2.0 says 2,000 UMB and the 100 largest stakes (here 4); one that names neither keeps 100,000 UMB and no limit; equal stakes at the limit go to the lower address; copies and states read back keep the rules',
+    );
+  }
+
   /* ---------------- how long a light wallet's trust lasts ---------------- */
   {
     const { LightClient, trustWindowMs, parseCheckpoint } = require('../src/light/client');

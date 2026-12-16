@@ -79,6 +79,11 @@ class State {
     this._bigOwn = true; // false while shared with the state this one was copied from
     this._bigAt = 0; // the write count of `stakes` this index is in step with
     this._bigVer = 0; // counts the index's own changes
+    // the stake that makes a validator: the network's genesis.params.minValidatorStake, or
+    // 100,000 UMB for a network that names none; and how many sign blocks at most, those
+    // with the largest stakes (genesis.params.maxValidators; 0: no limit). See setValidatorRules.
+    this.minStake = PARAMS.MIN_VALIDATOR_STAKE;
+    this.maxVals = 0;
     this.unbonding = []; // {address, amount, release}: unstaked before the "unstake-wait" rule (one leaf for all)
     this.waiting = 0; // micro-UMB in `unbonds` (kept exactly, for the supply check; not a leaf)
     this.slashed = new Set(); // "validator:height:round:type" already punished
@@ -174,6 +179,8 @@ class State {
     s.lastHash = this.lastHash;
     s.treeV2 = this.treeV2;
     s.treeBits = this.treeBits;
+    s.minStake = this.minStake;
+    s.maxVals = this.maxVals;
     s._t = this._t; // trees are never changed in place, so sharing is safe
     s._tKeyLeaves = this._tKeyLeaves;
     s._dirty = new Set(this._dirty);
@@ -286,12 +293,26 @@ class State {
    * from the addresses with a validator's stake alone (`_big`), not by reading every stake
    * there is: anybody can stake a millionth of a coin from as many addresses as they like.
    */
+  /**
+   * Set the network's validator rules, from its genesis: the stake that makes a validator,
+   * and how many of them sign blocks at most (0: all). The validator list is worked out again.
+   */
+  setValidatorRules(minStake, maxVals = 0) {
+    if (!Number.isInteger(minStake) || minStake <= 0)
+      throw new Error('a validator stake must be a positive whole number');
+    if (!Number.isInteger(maxVals) || maxVals < 0) throw new Error('the number of validators must be a whole number');
+    if (minStake === this.minStake && maxVals === this.maxVals) return;
+    this.minStake = minStake;
+    this.maxVals = maxVals;
+    this._bigAt = -1; // (validators() reads every stake again)
+    this._vals = null;
+  }
   setStake(a, v) {
     const inStep = this._bigAt === this.stakes.version;
     this.stakes.set(a, v);
     if (!inStep) return; // the map was written directly at some point: validators() reads it all once
     this._bigAt = this.stakes.version;
-    const big = v >= PARAMS.MIN_VALIDATOR_STAKE;
+    const big = v >= this.minStake;
     if (!big && !this._big.has(a)) return;
     if (!this._bigOwn) {
       this._big = new Map(this._big); // shared with the state this one was copied from until now
@@ -500,7 +521,7 @@ class State {
       // stakes were written without setStake (a test, a tool, a saved state just read): read them all, once
       this._big = new Map();
       this._bigOwn = true;
-      for (const [a, st] of this.stakes) if (st >= PARAMS.MIN_VALIDATOR_STAKE) this._big.set(a, st);
+      for (const [a, st] of this.stakes) if (st >= this.minStake) this._big.set(a, st);
       this._bigAt = this.stakes.version;
       this._bigVer++;
     }
@@ -514,12 +535,17 @@ class State {
         return c.list;
       }
     }
-    const list = [];
+    let list = [];
     const noKey = [];
     for (const [a, st] of this._big) {
       if (!this.pubkeys.has(a)) noKey.push(a);
       else if (!this.jailed.has(a)) list.push([a, st]);
     }
+    // A network with a limit takes the largest stakes (equal stakes: the lower address).
+    // Without one, a low validator stake would let one holder split coins into hundreds of
+    // validators, each voting every round and signing every block.
+    if (this.maxVals && list.length > this.maxVals)
+      list = list.sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1)).slice(0, this.maxVals);
     list.sort(([a], [b]) => (a < b ? -1 : 1));
     this._vals = this._valsFor(list, noKey);
     return list;

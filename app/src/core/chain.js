@@ -1134,6 +1134,24 @@ class Chain {
     // size follows it: about 18 KB a unit): three blocks' worth, at least 64 two-note payments'.
     this.maxShieldedPendingUnits = Math.max(64 * SH.UNIT, 3 * this.shieldedRoom);
     this.maxShieldedPending = Math.floor(this.maxShieldedPendingUnits / SH.MIN_UNITS); // (as a count, at most)
+    // The stake that makes a validator is the genesis's to say: who signs blocks follows from
+    // it, so a network keeps it for good. A genesis that names none has 100,000 UMB (every
+    // network made before 1.2.0); make-genesis writes 2,000 UMB from 1.2.0 on.
+    this.minValidatorStake = P.minValidatorStake ?? PARAMS.MIN_VALIDATOR_STAKE;
+    if (
+      !Number.isInteger(this.minValidatorStake) ||
+      this.minValidatorStake < DECIMALS ||
+      this.minValidatorStake > PARAMS.BOOTSTRAP_TOTAL
+    )
+      throw new Error('minValidatorStake must be a whole number of micro-UMB from 1 UMB to 40,000,000 UMB');
+    // ...and how many validators sign blocks at most: those with the largest stakes (none
+    // named: no limit, as on every network made before 1.2.0; make-genesis writes 100)
+    this.maxValidators = P.maxValidators ?? 0;
+    if (
+      P.maxValidators !== undefined &&
+      !(Number.isInteger(P.maxValidators) && P.maxValidators >= 4 && P.maxValidators <= 1000)
+    )
+      throw new Error('maxValidators must be a whole number from 4 to 1,000');
     const treeV2 = P.stateTree === 2;
     const treeBits = P.stateTreeBits === undefined ? 16 : P.stateTreeBits;
     this.treeBits = treeBits;
@@ -1144,6 +1162,7 @@ class Chain {
     this.state = new State();
     this.state.treeV2 = treeV2;
     this.state.treeBits = treeBits;
+    this.state.setValidatorRules(this.minValidatorStake, this.maxValidators);
     this._applyGenesis(genesis);
     if (store.count() === 0) store.append(genesis);
     else if (store.get(0).hash !== genesis.hash) throw new Error('stored chain belongs to a different genesis');
@@ -1152,6 +1171,7 @@ class Chain {
     const keyLog = typeof store.keyStore === 'function' ? store.keyStore() : null;
     if (snapshot) {
       this.state = State.fromJSON(snapshot.state, treeV2, treeBits, keyLog);
+      this.state.setValidatorRules(this.minValidatorStake, this.maxValidators);
       this.prevVals = snapshot.prevVals ? valSetFromList(snapshot.prevVals) : null;
       const b = store.get(this.state.height);
       if (!b || b.hash !== this.state.lastHash) throw new Error('snapshot does not match stored blocks');
