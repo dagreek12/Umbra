@@ -61,7 +61,14 @@ jobs:
       - name: Build and publish installers
         working-directory: dist/umbra-app
         # (a tag build publishes to that tag's release; a run started by hand builds only)
-        run: npx electron-builder --publish ${{ github.ref_type == 'tag' && 'always' || 'never' }}
+        shell: bash
+        # (a signing setting that is empty because no certificate is stored is removed: the Mac
+        # packager would read an empty CSC_LINK as a file path and stop)
+        run: |
+          [ -n "$CSC_LINK" ] || unset CSC_LINK CSC_KEY_PASSWORD
+          [ -n "$WIN_CSC_LINK" ] || unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD
+          [ -n "$APPLE_ID" ] || unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+          npx electron-builder --publish ${{ github.ref_type == 'tag' && 'always' || 'never' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
