@@ -60,7 +60,15 @@ jobs:
           else echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"; echo "signing: no certificate for $RUNNER_OS, building unsigned"; fi
       - name: Build and publish installers
         working-directory: dist/umbra-app
-        run: npx electron-builder --publish always
+        # (a tag build publishes to that tag's release; a run started by hand builds only)
+        shell: bash
+        # (a signing setting that is empty because no certificate is stored is removed: the Mac
+        # packager would read an empty CSC_LINK as a file path and stop)
+        run: |
+          [ -n "$CSC_LINK" ] || unset CSC_LINK CSC_KEY_PASSWORD
+          [ -n "$WIN_CSC_LINK" ] || unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD
+          [ -n "$APPLE_ID" ] || unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+          npx electron-builder --publish ${{ github.ref_type == 'tag' && 'always' || 'never' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -82,6 +90,17 @@ jobs:
             echo "$h  $f  $s" >> ../sums-${{ runner.os }}.txt
           done
           cat ../sums-${{ runner.os }}.txt
+      # (also kept with the run itself, so a run started by hand, without a tag, can be downloaded
+      # from its page under "Artifacts")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ runner.os }}
+          path: |
+            dist/umbra-app/dist/*.dmg
+            dist/umbra-app/dist/*.exe
+            dist/umbra-app/dist/*.AppImage
+            dist/umbra-app/dist/*.deb
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: sums-${{ runner.os }}

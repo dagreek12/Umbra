@@ -26,6 +26,8 @@ copy_app "$ROOT/app" "$DIST/umbra-node"
 # desktop app: the same code plus the customer edition's files
 copy_app "$ROOT/app" "$DIST/umbra-app"
 cp "$ROOT/editions/customer/edition.json" "$ROOT/editions/customer/package.json" "$ROOT/editions/customer/README.md" "$DIST/umbra-app/"
+# the network it joins out of the box (mainnet umbra-5): its genesis and a light-wallet network.json
+for f in genesis.json network.json; do [ -f "$ROOT/editions/customer/$f" ] && cp "$ROOT/editions/customer/$f" "$DIST/umbra-app/"; done
 
 # command-line wallet: the shared code it needs, plus its own files
 W="$DIST/umbra-wallet"
@@ -35,6 +37,7 @@ cp "$ROOT/app/scripts/wallet.js" "$ROOT/app/scripts/vpn-helper.js" "$W/scripts/"
 cp -a "$ROOT/app/scripts/lib/." "$W/scripts/lib/"
 cp -a "$ROOT/app/deploy/vpn" "$W/deploy/vpn"
 cp "$ROOT/editions/wallet-cli/"{README.md,package.json,network.example.json,umbra-wallet} "$W/"
+for f in genesis.json network.json; do [ -f "$ROOT/editions/wallet-cli/$f" ] && cp "$ROOT/editions/wallet-cli/$f" "$W/"; done
 chmod +x "$W/umbra-wallet" "$W/scripts/"*.js "$W/deploy/vpn/"*.sh
 chmod +x "$DIST"/umbra-{app,node}/scripts/*.js "$DIST"/umbra-{app,node}/deploy/*/*.sh 2>/dev/null || true
 
