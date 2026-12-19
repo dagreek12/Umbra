@@ -976,7 +976,11 @@ class LightEngine extends EventEmitter {
         minValidatorStake: fmt((this.genesis.params || {}).minValidatorStake ?? PARAMS.MIN_VALIDATOR_STAKE),
         maxValidators: (this.genesis.params || {}).maxValidators || null,
         minWebhostStake: fmt(
-          this._wtFeature('webhost-stake-10k') ? PARAMS.MIN_WEBHOST_STAKE_LOW : PARAMS.MIN_WEBHOST_STAKE,
+          this._wtFeature('webhost-stake-2k')
+            ? PARAMS.MIN_WEBHOST_STAKE_2K
+            : this._wtFeature('webhost-stake-10k')
+              ? PARAMS.MIN_WEBHOST_STAKE_LOW
+              : PARAMS.MIN_WEBHOST_STAKE,
         ),
         blockReward: fmt(PARAMS.BLOCK_REWARD),
         minFee: fmt(PARAMS.MIN_FEE),

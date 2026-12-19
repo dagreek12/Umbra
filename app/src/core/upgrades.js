@@ -95,6 +95,12 @@ const FEATURES = Object.freeze({
     about:
       "A transaction pays the least fee, 0.001 UMB, for every 8 KB of a block's room it takes (counted as a block counts it). Every ordinary payment is smaller than that and pays as before; a webhost's claim of many receipts pays for the room it takes. Before, a transaction of 200 KB paid what a payment of 3 KB pays. Private payments keep the fee they have, which already pays for the work of checking their proof.",
   }),
+  'webhost-stake-2k': Object.freeze({
+    bit: 14,
+    title: 'Webhosts from 2,000 UMB staked',
+    about:
+      'A webhost needs 2,000 UMB staked to register and to stay registered, the same as a validator, instead of 10,000 or 100,000. Webhosts already registered stay so.',
+  }),
   'webhost-stake-10k': Object.freeze({
     bit: 13,
     title: 'Webhosts from 10,000 UMB staked',

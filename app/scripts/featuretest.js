@@ -102,7 +102,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     // before lock-in: every validator signals, nothing changes in the state tree
     for (let h = 1; h <= 9; h++) {
       const res = step();
-      assert.equal(ch.tip.signal, 0b11111110100111, 'a validator signals the features it knows');
+      assert.equal(ch.tip.signal, 0b111111110100111, 'a validator signals the features it knows');
       assert.equal(res.state.leafValue('x:upgrades'), undefined);
     }
     assert.throws(() => ch.submitTx(peek(ks[0], shared)), /not switched on/);
@@ -115,6 +115,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
         'locked-in',
         'locked-in',
         'signaling',
+        'locked-in',
         'locked-in',
         'locked-in',
         'locked-in',
@@ -164,6 +165,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
       'fee-by-size': 15,
       'faster-proofs': 15,
       'webhost-stake-10k': 15,
+      'webhost-stake-2k': 15,
       'unstake-wait': 15,
     });
     // the rotation starts with the block that switches it on: block 16 is the first whose
@@ -236,6 +238,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
         'signaling',
         'signaling',
         'signaling',
+        'signaling',
       ],
     );
     // a genesis can switch features on from the start; unknown names are refused
@@ -244,7 +247,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     assert.equal(t4.ch.tip.height, 0);
     assert.equal(
       U.signalFor(t4.ch.state.upgrades, new Set()),
-      0b11111110100001,
+      0b111111110100001,
       'only what is not on yet is signalled',
     );
     assert.throws(() => testChain({ params: { features: ['teleport'] } }), /doesn't know: update Umbra/);
@@ -989,6 +992,41 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     assert.ok(S.standardFeatures().includes('webhost-stake-10k'), 'a new genesis has it from its first block');
     ok(
       'webhosts from 10,000 UMB ("webhost-stake-10k"): refused below 100,000 UMB without the rule; with it 10,000 UMB registers a webhost, and an unstake below that takes it off; new networks have it from the first block',
+    );
+  }
+
+  /* ---------------- "webhost-stake-2k": webhosts from 2,000 UMB ---------------- */
+  {
+    const stakes = [UMB(19_993_000), UMB(5_000), UMB(2_000), UMB(20_000_000)];
+    const host = (n) => ({
+      type: 'register_webhost',
+      data: { endpoint: `h${n}.example.org:7447`, kemPub: 'ab'.repeat(1184) },
+    });
+    const fund = (c) =>
+      c.step([
+        c.tx(c.ks[0], { type: 'transfer', to: c.ks[1].address, amount: UMB(10) }),
+        c.tx(c.ks[0], { type: 'transfer', to: c.ks[2].address, amount: UMB(10) }),
+      ]);
+    // with only the 10,000 rule on, 5,000 UMB is still too little
+    const ten = testChain({ stakes, params: { features: ['webhost-stake-10k'] } });
+    fund(ten);
+    assert.throws(() => ten.ch.submitTx(ten.peek(ten.ks[1], host(1))), /requires 10,000 UMB staked/);
+    // with the 2,000 rule on too, 2,000 UMB registers, and falling below it unregisters
+    const on = testChain({ stakes, params: { features: ['webhost-stake-10k', 'webhost-stake-2k'] } });
+    fund(on);
+    on.step([on.tx(on.ks[2], host(2)), on.tx(on.ks[1], host(1))]);
+    assert.ok(on.ch.state.webhosts.has(on.ks[2].address) && on.ch.state.webhosts.has(on.ks[1].address));
+    on.step([on.tx(on.ks[2], { type: 'unstake', amount: UMB(1) })]);
+    assert.ok(!on.ch.state.webhosts.has(on.ks[2].address), 'below 2,000 UMB: no longer a webhost');
+    assert.ok(on.ch.state.webhosts.has(on.ks[1].address));
+    // the 2,000 rule on its own counts too (a network may switch it on first)
+    const alone = testChain({ stakes, params: { features: ['webhost-stake-2k'] } });
+    fund(alone);
+    alone.step([alone.tx(alone.ks[2], host(2))]);
+    assert.ok(alone.ch.state.webhosts.has(alone.ks[2].address));
+    assert.ok(require('../src/core/upgrades').standardFeatures().includes('webhost-stake-2k'));
+    ok(
+      'webhosts from 2,000 UMB ("webhost-stake-2k"): with only the 10,000 rule, 5,000 UMB is refused; with the 2,000 rule, 2,000 UMB registers a webhost, alone or with the other, and an unstake below that takes it off; new networks have it from the first block',
     );
   }
 
