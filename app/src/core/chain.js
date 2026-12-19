@@ -152,9 +152,14 @@ const TX_KEY_OK = new Set([...TX_KEYS, 'sig', 'id', 'hash']);
  * block may hold one.
  */
 const TX_FIELDS = new Set([...TX_KEYS, 'sig', 'id']);
-/** The stake a webhost needs at this height: 10,000 UMB once "webhost-stake-10k" is on, 100,000 before. */
+/** The stake a webhost needs at this height: 2,000 UMB once "webhost-stake-2k" is on, 10,000 once
+ * "webhost-stake-10k" is, 100,000 before. */
 const webhostStakeAt = (state, height) =>
-  U.isOn(state.upgrades, 'webhost-stake-10k', height) ? PARAMS.MIN_WEBHOST_STAKE_LOW : PARAMS.MIN_WEBHOST_STAKE;
+  U.isOn(state.upgrades, 'webhost-stake-2k', height)
+    ? PARAMS.MIN_WEBHOST_STAKE_2K
+    : U.isOn(state.upgrades, 'webhost-stake-10k', height)
+      ? PARAMS.MIN_WEBHOST_STAKE_LOW
+      : PARAMS.MIN_WEBHOST_STAKE;
 
 const txFieldsOk = (tx) => {
   for (const k in tx) if (!TX_FIELDS.has(k)) return false;

@@ -16,6 +16,7 @@ const PARAMS = Object.freeze({
   MIN_VALIDATOR_STAKE: UMB(100_000),
   MIN_WEBHOST_STAKE: UMB(100_000),
   MIN_WEBHOST_STAKE_LOW: UMB(10_000), // once "webhost-stake-10k" is on (core/upgrades.js)
+  MIN_WEBHOST_STAKE_2K: UMB(2_000), // once "webhost-stake-2k" is on
   UNBONDING_BLOCKS: 30, // before the "unstake-wait" rule: see unbondingBlocks below
   MAX_UNSTAKES_WAITING: 8, // unstakes of one address that can wait at the same time (unstake-wait)
   MAX_HOSTS_PER_CUSTOMER: 64, // webhosts one customer can count for in one pay period (pay-leaves)

@@ -121,7 +121,7 @@ The script installs Apache2 and a free Let's Encrypt certificate, writes the sit
 
 Replace `/var/www/<domain>/index.html` with real content: a site that has nothing on it looks less like a real site.
 
-3. Register the webhost from the node's wallet folder so wallets can use it as a VPN (it needs 100,000 UMB staked, or 10,000 UMB once the `webhost-stake-10k` rule is on; `status` shows which):
+3. Register the webhost from the node's wallet folder so wallets can use it as a VPN (it needs 100,000 UMB staked; 10,000 UMB once the `webhost-stake-10k` rule is on, 2,000 UMB once `webhost-stake-2k` is; `status` shows which):
    `./umbra-wallet register-webhost wss://host1.example.com/assets/3f9c... --vpn-port 51820 --data <node data folder>`
    The address becomes public on the chain, so wallets find it, but so can a prober. To keep the secret path private, register `host1.example.com:443` instead and share the `wss://` address only through `network.json` or `vpn on --via`.
 
@@ -318,6 +318,11 @@ Version 0.4.0:
 - **Block capacity** is set in genesis: `params.maxBlockTxBytes` (1 to 128 MB), `params.maxTxsPerBlock` (100 to 50,000 payments) and, for private payments, `params.maxShieldedPerBlock` (4 to 256, default 32; see "Throughput").
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
+
+### Webhosts from 2,000 UMB (1.4.0)
+
+- **Another network rule, `webhost-stake-2k` (bit 14), lowers the webhost stake to 2,000 UMB**, the same as a validator's. It is voted in the same way as `webhost-stake-10k`; validators running 1.4.0 signal both, and the lower limit counts as soon as `webhost-stake-2k` is on, whether or not the 10,000 rule is.
+- It is a new rule rather than a change to bit 13, because validators running 1.3.0 already signal bit 13 meaning 10,000: two meanings for one bit would split the chain when it switched on.
 
 ### Webhosts from 10,000 UMB (1.3.0)
 
