@@ -1743,14 +1743,14 @@ class Toy {
       /not switched on/,
     );
     // experimental: validators don't vote for it unless their operator says so
-    assert.equal(U.signalFor(off.ch.state.upgrades, new Set()), 0b1111110100111);
-    assert.equal(U.signalFor(off.ch.state.upgrades, new Set(), U.alsoSet('shielded')), 0b1111111100111);
+    assert.equal(U.signalFor(off.ch.state.upgrades, new Set()), 0b11111110100111);
+    assert.equal(U.signalFor(off.ch.state.upgrades, new Set(), U.alsoSet('shielded')), 0b11111111100111);
     assert.ok(!U.standardFeatures().includes('shielded') && U.FEATURES.shielded.experimental);
     // (bits 3 and 4 were this feature in 0.6.0 and 0.6.1, under other rules: no feature may use them again)
     assert.ok(!Object.values(U.FEATURES).some((f) => f.bit === 3 || f.bit === 4));
     assert.equal(new Set(Object.values(U.FEATURES).map((f) => f.bit)).size, Object.keys(U.FEATURES).length);
     off.ch.setSignal('none', 'shielded');
-    assert.equal(off.step().signal, 0b1111111100111);
+    assert.equal(off.step().signal, 0b11111111100111);
     assert.throws(() => off.ch.setSignal('none', 'nonsense'), /unknown feature/);
 
     // public coins become a private note

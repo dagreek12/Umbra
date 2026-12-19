@@ -2,6 +2,13 @@
   "mode": "network",
   "light": true,
   "genesis": "genesis.json",
-  "seeds": ["seed1.umbraproject.net:7447", "seed2.umbraproject.net:7447", "seed3.umbraproject.net:7447"],
+  "seeds": [
+    "seed1.umbraproject.net:7447",
+    "seed2.umbraproject.net:7447",
+    "seed3.umbraproject.net:7447",
+    "seed4.umbraproject.net:7447",
+    "seed5.umbraproject.net:7447",
+    "seed6.umbraproject.net:7447"
+  ],
   "listen": false
 }
