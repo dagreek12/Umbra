@@ -37,6 +37,7 @@ const {
   TX_VERSION,
   verifySig,
   valHashOf,
+  webhostStakeAt,
 } = require('./chain');
 const { createVerifier } = require('./verify-pool');
 const { TxRelay } = require('../network/txrelay');
@@ -2274,7 +2275,7 @@ class UmbraEngine extends EventEmitter {
       params: {
         minValidatorStake: fmt(this.chain.minValidatorStake),
         maxValidators: this.chain.maxValidators || null,
-        minWebhostStake: fmt(PARAMS.MIN_WEBHOST_STAKE),
+        minWebhostStake: fmt(webhostStakeAt(this.chain.state, this.chain.height + 1)),
         blockReward: fmt(PARAMS.BLOCK_REWARD),
         minFee: fmt(PARAMS.MIN_FEE),
         // blocks unstaked coins wait, and about how many hours that is here

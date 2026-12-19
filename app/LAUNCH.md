@@ -121,7 +121,7 @@ The script installs Apache2 and a free Let's Encrypt certificate, writes the sit
 
 Replace `/var/www/<domain>/index.html` with real content: a site that has nothing on it looks less like a real site.
 
-3. Register the webhost from the node's wallet folder so wallets can use it as a VPN (it needs 100,000 UMB staked):
+3. Register the webhost from the node's wallet folder so wallets can use it as a VPN (it needs 100,000 UMB staked, or 10,000 UMB once the `webhost-stake-10k` rule is on; `status` shows which):
    `./umbra-wallet register-webhost wss://host1.example.com/assets/3f9c... --vpn-port 51820 --data <node data folder>`
    The address becomes public on the chain, so wallets find it, but so can a prober. To keep the secret path private, register `host1.example.com:443` instead and share the `wss://` address only through `network.json` or `vpn on --via`.
 
@@ -318,6 +318,12 @@ Version 0.4.0:
 - **Block capacity** is set in genesis: `params.maxBlockTxBytes` (1 to 128 MB), `params.maxTxsPerBlock` (100 to 50,000 payments) and, for private payments, `params.maxShieldedPerBlock` (4 to 256, default 32; see "Throughput").
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
+
+### Webhosts from 10,000 UMB (1.3.0)
+
+- **A new network rule, `webhost-stake-10k` (bit 13), lowers the webhost stake from 100,000 UMB to 10,000 UMB.** On a running network such as `umbra-5` it is voted in like every rule: once validators running 1.3.0 make up 80% of a 1,000-block window, it switches on about a day later. A genesis made with 1.3.0 has it from block 1.
+- It counts both when a webhost registers and when it unstakes: a webhost whose stake falls below the limit stops being a webhost. Webhosts already registered stay registered.
+- The app's Webhost card and `minWebhostStake` in `/api/status` show the limit the network uses now.
 
 ### Validators from 2,000 UMB (1.2.0)
 

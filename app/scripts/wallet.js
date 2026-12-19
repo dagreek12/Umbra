@@ -27,7 +27,7 @@
  *                                  (453,600 blocks; two minutes on a network without that rule yet)
  *   unjail                         rejoin as a validator after a downtime jail
  *   register-webhost <address> [--vpn-port <n>]
- *                                  offer tunnels as a webhost (needs 100,000 staked). <address> is
+ *                                  offer tunnels as a webhost (needs 100,000 staked, or 10,000 once "webhost-stake-10k" is on). <address> is
  *                                  host:port, or the wss://domain/secret entrance printed by
  *                                  setup-apache-webhost.sh for a webhost behind Apache2.
  *                                  --vpn-port: the node's --vpn-server port, to offer VPN tunnels

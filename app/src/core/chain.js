@@ -152,6 +152,10 @@ const TX_KEY_OK = new Set([...TX_KEYS, 'sig', 'id', 'hash']);
  * block may hold one.
  */
 const TX_FIELDS = new Set([...TX_KEYS, 'sig', 'id']);
+/** The stake a webhost needs at this height: 10,000 UMB once "webhost-stake-10k" is on, 100,000 before. */
+const webhostStakeAt = (state, height) =>
+  U.isOn(state.upgrades, 'webhost-stake-10k', height) ? PARAMS.MIN_WEBHOST_STAKE_LOW : PARAMS.MIN_WEBHOST_STAKE;
+
 const txFieldsOk = (tx) => {
   for (const k in tx) if (!TX_FIELDS.has(k)) return false;
   return true;
@@ -733,11 +737,14 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
       if (wait === null)
         state.unbonding.push({ address: tx.from, amount: amt, release: height + PARAMS.UNBONDING_BLOCKS });
       else state.unbond(tx.from, amt, height + wait, height);
-      if (state.stake(tx.from) < PARAMS.MIN_WEBHOST_STAKE) state.webhosts.delete(tx.from);
+      if (state.stake(tx.from) < webhostStakeAt(state, height)) state.webhosts.delete(tx.from);
       break;
     }
     case 'register_webhost': {
-      if (state.stake(tx.from) < PARAMS.MIN_WEBHOST_STAKE) throw new Error('webhost requires 100,000 UMB staked');
+      if (state.stake(tx.from) < webhostStakeAt(state, height))
+        throw new Error(
+          `webhost requires ${(webhostStakeAt(state, height) / DECIMALS).toLocaleString('en-US')} UMB staked`,
+        );
       const d = tx.data || {};
       if (typeof d.endpoint !== 'string' || d.endpoint.length > 100) throw new Error('bad endpoint');
       if (typeof d.kemPub !== 'string' || !HEX_RE.test(d.kemPub)) throw new Error('bad KEM key');
@@ -1838,6 +1845,7 @@ class Chain {
 }
 
 module.exports = {
+  webhostStakeAt,
   Chain,
   State,
   MemoryStore,

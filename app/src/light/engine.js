@@ -394,7 +394,7 @@ class LightEngine extends EventEmitter {
     this._otherAt = extra.length ? (this._otherAt + 24) % extra.length : 0;
     for (const p of this.p2p.peers.values())
       if (p.wallet && !keys.includes('w:' + p.wallet)) keys.push('w:' + p.wallet);
-    // Every webhost keeps 100,000 UMB staked, so it is in the validator set unless the genesis
+    // Every webhost keeps 10,000 or 100,000 UMB staked, so it is in the validator set unless the genesis
     // limits how many validators sign; nodes also name the registered webhosts (whHints).
     // Check them all, so the wallet knows every webhost (and its HTTPS entrance), not just
     // connected ones. A name a node made up costs one key of a proof: the proof says no.
@@ -975,7 +975,9 @@ class LightEngine extends EventEmitter {
       params: {
         minValidatorStake: fmt((this.genesis.params || {}).minValidatorStake ?? PARAMS.MIN_VALIDATOR_STAKE),
         maxValidators: (this.genesis.params || {}).maxValidators || null,
-        minWebhostStake: fmt(PARAMS.MIN_WEBHOST_STAKE),
+        minWebhostStake: fmt(
+          this._wtFeature('webhost-stake-10k') ? PARAMS.MIN_WEBHOST_STAKE_LOW : PARAMS.MIN_WEBHOST_STAKE,
+        ),
         blockReward: fmt(PARAMS.BLOCK_REWARD),
         minFee: fmt(PARAMS.MIN_FEE),
         unbonding: this._unstakeWait(),
