@@ -319,6 +319,12 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Less traffic between nodes, smaller API answers (1.4.1)
+
+- **Finished blocks are no longer passed around again and again.** Every validator announces each block it commits, each with its own set of signatures, so the copies never matched and each validator received about 13 of them, with an ID for every transaction in each. That was about a fifth of a validator's traffic at full load. Now a node doesn't pass on a block it already has, and doesn't send one to the validators that signed it. In a 4-validator load test, what each validator received per transfer fell from about 4,700 to about 4,000 bytes.
+- **The public API gzips its answers** for browsers and other clients that accept it, compressing each answer once per block rather than once per visitor.
+- Nothing about blocks or rules changed: 1.4.1 nodes work with older ones, and a network gains more as more nodes run it.
+
 ### Webhosts from 2,000 UMB (1.4.0)
 
 - **Another network rule, `webhost-stake-2k` (bit 14), lowers the webhost stake to 2,000 UMB**, the same as a validator's. It is voted in the same way as `webhost-stake-10k`; validators running 1.4.0 signal both, and the lower limit counts as soon as `webhost-stake-2k` is on, whether or not the 10,000 rule is.

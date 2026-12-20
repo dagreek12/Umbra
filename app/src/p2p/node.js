@@ -515,7 +515,7 @@ class P2PNode extends EventEmitter {
     // What light wallets get of each gossip kind: null = nothing, a function = a slimmer
     // copy (e.g. block headers without their transaction lists). Set by the engine.
     this.lightViews = new Map();
-    this.relayFilter = null; // (kind, body) -> false to not pass a message on (set by the engine)
+    this.relayFilter = null; // (kind, body) -> false to not pass a message on, or (peer) -> bool to pass it to some peers only (set by the engine)
     this.relayEnabled = relay;
     this.chaffMs = chaffMs; // mean gap between chaff frames on disguised links (lower = more cover)
     this.inflight = 0; // bytes of large frames half-received from all peers
@@ -686,13 +686,16 @@ class P2PNode extends EventEmitter {
     if (msg.t === 'gossip') {
       const d = msg.d && typeof msg.d === 'object' ? msg.d : {};
       if (this._seen(gidOf(pt || Buffer.from(JSON.stringify(msg))))) return;
-      if (this.relayEnabled && (!this.relayFilter || this.relayFilter(d.kind, d.body) !== false)) {
+      const rf = this.relayFilter ? this.relayFilter(d.kind, d.body) : true;
+      if (this.relayEnabled && rf !== false) {
         // the same bytes go on to the other peers: serialized once, deduplicated the same way everywhere
+        const flood = this.noFlood.has(d.kind) ? floodsTo : null;
+        const some = typeof rf === 'function' ? rf : null;
         this._relayPlain(
           pt || Buffer.from(JSON.stringify({ t: 'gossip', d })),
           d,
           p,
-          this.noFlood.has(d.kind) ? floodsTo : null,
+          flood && some ? (x) => flood(x) && some(x) : flood || some,
         );
       }
       return this.emit('gossip', d.kind, d.body, p);
