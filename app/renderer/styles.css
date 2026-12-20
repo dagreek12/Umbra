@@ -328,3 +328,8 @@ textarea:focus { border-color: var(--penumbra); outline: none; }
 .phrase { counter-reset: w; columns: 4 8.5em; column-gap: 18px; padding: 16px 18px; margin: 8px 0; background: var(--night-2); border-radius: 12px; list-style: none; }
 .phrase li { counter-increment: w; font: 15px/2 var(--code); break-inside: avoid; }
 .phrase li::before { content: counter(w) "."; display: inline-block; width: 2.2em; color: var(--muted); font-size: 12px; }
+
+/* Security > Wallet file: wallets used on this computer before */
+.walletfile-list { list-style: none; padding: 0; margin: 4px 0 8px; }
+.walletfile-list li { display: flex; align-items: center; gap: 12px; padding: 6px 0; }
+.walletfile-list code { overflow-wrap: anywhere; }

@@ -319,6 +319,11 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Choosing a wallet file in the app (1.4.2)
+
+- **Security > Wallet file** (and "Use a wallet file…" on the first screen) opens a file chooser for a keystore (`founder.keystore.json`). Umbra checks the file first: a `public.json`, a file that isn't a keystore, or a key whose address doesn't match is refused and nothing changes.
+- The wallet in use is kept, with its receive addresses, contacts and private notes, in `wallets/<address>/` in the app's folder, and listed under "Wallets used here before" to switch back to. The chosen file is copied in (readable by you only; the original stays where it was), and Umbra restarts to ask for that wallet's passphrase. Nothing is deleted.
+
 ### Less traffic between nodes, smaller API answers (1.4.1)
 
 - **Finished blocks are no longer passed around again and again.** Every validator announces each block it commits, each with its own set of signatures, so the copies never matched and each validator received about 13 of them, with an ID for every transaction in each. That was about a fifth of a validator's traffic at full load. Now a node doesn't pass on a block it already has, and doesn't send one to the validators that signed it. In a 4-validator load test, what each validator received per transfer fell from about 4,700 to about 4,000 bytes.
@@ -537,11 +542,11 @@ A payment can hide its sender, recipient and amount. Coins move into "notes"; sp
 
 ### Signed installers and releases
 
-- **Code signing:** add these repository secrets and the release workflow signs:
-  - macOS: `CSC_LINK` (Developer ID Application certificate, base64 .p12), `CSC_KEY_PASSWORD`, and `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` for notarization;
-  - Windows: `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD`.
-
-  Without them it builds unsigned installers, as before. The certificates come from Apple's Developer Program and a Windows code-signing certificate authority.
+- **Code signing:** store these as repository secrets (GitHub: Settings > Secrets and variables > Actions > New repository secret) and the installer workflow signs. Without them it builds unsigned installers, as before.
+  - **macOS** (Apple Developer Program, 99 USD a year): `CSC_LINK` (your Developer ID Application certificate exported as a .p12, then base64: `base64 -i cert.p12 | pbcopy`), `CSC_KEY_PASSWORD` (the .p12's password), and for notarization `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` (made at account.apple.com > Sign-In and Security > App-Specific Passwords), `APPLE_TEAM_ID`. With these the .dmg is signed and notarized, or the build fails; it is never half-signed.
+  - **Windows, Azure Artifact Signing** (Microsoft's cloud signing, from 9.99 USD a month): `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` (an App registration with the "Artifact Signing Certificate Profile Signer" role on your certificate profile; the secret's value, not its ID), `AZURE_SIGN_ENDPOINT` (e.g. `https://eus.codesigning.azure.net/`), `AZURE_SIGN_ACCOUNT` (the signing account's name), `AZURE_SIGN_PROFILE` (the certificate profile's name), `AZURE_SIGN_PUBLISHER` (the certificate's subject exactly, e.g. `CN=Your Name, O=Your Name, L=City, S=State, C=US`).
+  - **Windows, an older exportable certificate:** `WIN_CSC_LINK` (base64 .pfx) and `WIN_CSC_KEY_PASSWORD`. Certificates sold since June 2023 keep their key in hardware or a cloud service and can't be exported, so new ones go the Azure way, or through the certificate company's own cloud signing.
+  - Linux packages aren't code-signed the same way; the signed `release-manifest.json` (below) covers them.
 - **Release key:**
   1. Make it once, on an offline computer: `node scripts/release.js key --out ~/umbra-release-key`.
   2. Put the printed public key in `src/core/release-keys.js` and release a build with it.

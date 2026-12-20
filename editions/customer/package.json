@@ -1,7 +1,7 @@
 {
   "name": "umbra-client",
   "productName": "Umbra",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Umbra privacy network: wallet, cover node and chance VPN tunnels, secured with post-quantum cryptography.",
   "main": "main.js",
   "homepage": "https://umbra.example",
@@ -64,7 +64,9 @@
           ]
         }
       ],
-      "artifactName": "Umbra.${ext}"
+      "artifactName": "Umbra.${ext}",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false
     },
     "win": {
       "target": [

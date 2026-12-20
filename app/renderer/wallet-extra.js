@@ -515,6 +515,48 @@ $('#update-verify').addEventListener('click', async () => {
   }
 });
 
+/* ---------- wallet file (Security) ---------- */
+async function switchTo(how, args) {
+  const msg = $('#walletfile-msg');
+  try {
+    const r = await api(how, args);
+    if (r.cancelled) return;
+    say(
+      msg,
+      `Switching to wallet ${short(r.address, 14)}${r.restoredFiles ? ', with its addresses, contacts and notes' : ''}. Umbra is restarting and will ask for its passphrase…`,
+      'ok',
+    );
+  } catch (e) {
+    say(msg, sentence(e.message), 'err');
+  }
+}
+async function renderWalletFile() {
+  let w;
+  try {
+    w = await api('walletShelf');
+  } catch (_) {
+    return;
+  }
+  $('#walletfile-current').textContent = w.current ? `In use: wallet ${w.current}` : 'No wallet in use.';
+  const list = $('#walletfile-list');
+  list.replaceChildren(
+    ...w.wallets.map((a) =>
+      el('li', {}, [
+        el('code', { text: short(a, 18), title: a }),
+        ' ',
+        el('button', {
+          cls: 'btn btn-quiet',
+          type: 'button',
+          text: 'Use this wallet',
+          onclick: () => switchTo('switchWallet', { address: a }),
+        }),
+      ]),
+    ),
+  );
+  $('#walletfile-others').hidden = !w.wallets.length;
+}
+$('#walletfile-choose').addEventListener('click', () => switchTo('chooseWalletFile'));
+
 /* ---------- private payments ---------- */
 let privateBusy = false;
 async function renderPrivate() {
@@ -694,7 +736,7 @@ async function refreshExtras(force) {
   try {
     if (S.view === 'wallet' || force)
       await Promise.all([renderReceive(), renderShared(), renderContacts(), privateBusy ? null : renderPrivate()]);
-    if (S.view === 'security' || force) await renderUpgrades();
+    if (S.view === 'security' || force) await Promise.all([renderUpgrades(), renderWalletFile()]);
   } finally {
     extraBusy = false;
   }

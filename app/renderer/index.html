@@ -33,6 +33,7 @@
         <p class="form-error" id="gate-error" role="alert"></p>
         <button type="submit" class="btn btn-gold" id="gate-btn">Unlock</button>
         <button type="button" class="btn-link" id="restore-toggle" hidden>Restore a wallet from its recovery phrase</button>
+        <button type="button" class="btn-link" id="gate-file">Use a wallet file…</button>
       </form>
       <p class="gate-note" id="gate-note"></p>
     </div>
@@ -400,6 +401,17 @@
             </form>
             <ol class="phrase" id="phrase-words" hidden></ol>
             <p class="form-msg" role="status" id="phrase-msg"></p>
+          </section>
+          <section class="sec-block" aria-labelledby="walletfile-title">
+            <h3 id="walletfile-title">Wallet file</h3>
+            <p id="walletfile-current"></p>
+            <p>To use another wallet on this computer, choose its keystore file (founder.keystore.json, never public.json). Umbra copies it in, keeps the wallet you have now with its addresses, contacts and notes so you can switch back, and restarts to ask for the chosen wallet's passphrase.</p>
+            <div class="btn-row"><button class="btn btn-quiet" type="button" id="walletfile-choose">Choose a wallet file…</button></div>
+            <div id="walletfile-others" hidden>
+              <p>Wallets used here before:</p>
+              <ul class="walletfile-list" id="walletfile-list"></ul>
+            </div>
+            <p class="form-msg" role="status" id="walletfile-msg"></p>
           </section>
           <section class="sec-block" aria-labelledby="upgrades-title">
             <h3 id="upgrades-title">Network upgrades</h3>

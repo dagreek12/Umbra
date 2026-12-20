@@ -12,6 +12,7 @@ const path = require('path');
 const fs = require('fs');
 const { UmbraEngine } = require('./src/core/engine');
 const { LightEngine } = require('./src/light/engine');
+const walletSwitch = require('./src/core/wallet-switch');
 
 // edition.json decides which app this is: "founder" (owner wallet with the 100M
 // allocation) or "customer" (personal wallet on a preview network).
@@ -94,6 +95,10 @@ const METHODS = [
   'upgrades',
   'checkForUpdate',
   'verifyDownload',
+  // another wallet file (Security > Wallet file, and the first screen)
+  'walletShelf',
+  'chooseWalletFile',
+  'switchWallet',
   // private payments (experimental; core/shielded-wallet.js)
   'shieldedOverview',
   'shield',
@@ -220,9 +225,66 @@ app.whenReady().then(async () => {
     if (initError) return { ok: false, error: initError };
     try {
       // (these are the calls of the first screen: there is no unlocked wallet yet)
-      if (!['status', 'setup', 'restore', 'restoreChoices', 'unlock'].includes(method) && !engine.running)
+      if (
+        ![
+          'status',
+          'setup',
+          'restore',
+          'restoreChoices',
+          'unlock',
+          'walletShelf',
+          'chooseWalletFile',
+          'switchWallet',
+        ].includes(method) &&
+        !engine.running
+      )
         throw new Error('wallet locked');
       if (method === 'vpnInstallHelper') return { ok: true, data: await installVpnHelper() };
+      if (method === 'walletShelf') {
+        // the wallet in use and the others used here before (by address only: no paths go to the page)
+        const dir = engine.keystore.dir;
+        const cur = engine.keystore.exists() ? engine.keystore.publicInfo().address : null;
+        const others = walletSwitch.shelved(dir).filter((w) => w.address !== cur);
+        return { ok: true, data: { current: cur, folder: dir, wallets: others.map((w) => w.address) } };
+      }
+      if (method === 'chooseWalletFile' || method === 'switchWallet') {
+        const dir = engine.keystore.dir;
+        let file;
+        if (method === 'chooseWalletFile') {
+          // the person picks the file here; the page never supplies a path
+          const pick = await dialog.showOpenDialog(win, {
+            title: 'Choose a wallet file (founder.keystore.json)',
+            properties: ['openFile', 'showHiddenFiles'],
+            filters: [
+              { name: 'Umbra wallet', extensions: ['json'] },
+              { name: 'All files', extensions: ['*'] },
+            ],
+          });
+          if (pick.canceled || !pick.filePaths.length) return { ok: true, data: { cancelled: true } };
+          file = pick.filePaths[0];
+        } else {
+          const want = String((args || {}).address || '');
+          const w = walletSwitch.shelved(dir).find((x) => x.address === want);
+          if (!w) throw new Error('that wallet is not kept on this computer');
+          file = w.file;
+        }
+        // checked before anything stops or moves: a file that isn't a wallet changes nothing
+        const chosen = walletSwitch.readKeystore(file);
+        if (engine.keystore.exists() && engine.keystore.publicInfo().address === chosen.address)
+          throw new Error('Umbra is already using that wallet');
+        engine.stop();
+        let result;
+        try {
+          result = walletSwitch.switchWallet(dir, file);
+        } finally {
+          // start again either way: with the chosen wallet, or (if a move failed) as it was
+          setTimeout(() => {
+            app.relaunch();
+            app.exit(0);
+          }, 400);
+        }
+        return { ok: true, data: { ...result, restarting: true } };
+      }
       if (method === 'verifyDownload') {
         // the person picks the file here; the page never supplies a path
         const pick = await dialog.showOpenDialog(win, {

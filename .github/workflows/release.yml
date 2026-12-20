@@ -48,14 +48,20 @@ jobs:
       # unsigned, as before. See "Signed installers" in LAUNCH.md.
       #   macOS:   CSC_LINK (base64 .p12 Developer ID Application), CSC_KEY_PASSWORD,
       #            APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID (notarization)
-      #   Windows: WIN_CSC_LINK (base64 .pfx), WIN_CSC_KEY_PASSWORD
+      #   Windows, with Azure Artifact Signing (Microsoft's cloud signing; certificates sold
+      #   since 2023 can't be exported as a .pfx): AZURE_TENANT_ID, AZURE_CLIENT_ID,
+      #            AZURE_CLIENT_SECRET, AZURE_SIGN_ENDPOINT, AZURE_SIGN_ACCOUNT,
+      #            AZURE_SIGN_PROFILE, AZURE_SIGN_PUBLISHER (the certificate's CN=...)
+      #   Windows, with an older exportable certificate: WIN_CSC_LINK (base64 .pfx), WIN_CSC_KEY_PASSWORD
       - name: Use code-signing certificates if they are configured
         shell: bash
         env:
           HAS_MAC: ${{ secrets.CSC_LINK != '' }}
           HAS_WIN: ${{ secrets.WIN_CSC_LINK != '' }}
+          HAS_AZURE: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_SIGN_ENDPOINT != '' }}
         run: |
           if [ "$RUNNER_OS" = "macOS" ] && [ "$HAS_MAC" = "true" ]; then echo "CSC_IDENTITY_AUTO_DISCOVERY=true" >> "$GITHUB_ENV"; echo "signing: macOS certificate found";
+          elif [ "$RUNNER_OS" = "Windows" ] && [ "$HAS_AZURE" = "true" ]; then echo "UMBRA_AZURE_SIGN=1" >> "$GITHUB_ENV"; echo "signing: Windows, Azure Artifact Signing";
           elif [ "$RUNNER_OS" = "Windows" ] && [ "$HAS_WIN" = "true" ]; then echo "CSC_IDENTITY_AUTO_DISCOVERY=true" >> "$GITHUB_ENV"; echo "signing: Windows certificate found";
           else echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"; echo "signing: no certificate for $RUNNER_OS, building unsigned"; fi
       - name: Build and publish installers
@@ -68,7 +74,22 @@ jobs:
           [ -n "$CSC_LINK" ] || unset CSC_LINK CSC_KEY_PASSWORD
           [ -n "$WIN_CSC_LINK" ] || unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD
           [ -n "$APPLE_ID" ] || unset APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
-          npx electron-builder --publish ${{ github.ref_type == 'tag' && 'always' || 'never' }}
+          args=(--publish ${{ github.ref_type == 'tag' && 'always' || 'never' }})
+          if [ "$UMBRA_AZURE_SIGN" = "1" ]; then
+            # every Windows file is signed in Azure, and an unsigned one fails the build
+            args+=(-c.win.azureSignOptions.endpoint="$AZURE_SIGN_ENDPOINT"
+                   -c.win.azureSignOptions.codeSigningAccountName="$AZURE_SIGN_ACCOUNT"
+                   -c.win.azureSignOptions.certificateProfileName="$AZURE_SIGN_PROFILE"
+                   -c.win.azureSignOptions.publisherName="$AZURE_SIGN_PUBLISHER"
+                   -c.forceCodeSigning=true)
+          else
+            unset AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET
+          fi
+          if [ "$RUNNER_OS" = "macOS" ] && [ -n "$CSC_LINK" ]; then
+            # a Mac build with a certificate is signed and notarized, or fails: never half-done
+            args+=(-c.forceCodeSigning=true)
+          fi
+          npx electron-builder "${args[@]}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -78,6 +99,13 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGN_ENDPOINT: ${{ secrets.AZURE_SIGN_ENDPOINT }}
+          AZURE_SIGN_ACCOUNT: ${{ secrets.AZURE_SIGN_ACCOUNT }}
+          AZURE_SIGN_PROFILE: ${{ secrets.AZURE_SIGN_PROFILE }}
+          AZURE_SIGN_PUBLISHER: ${{ secrets.AZURE_SIGN_PUBLISHER }}
       - name: List this platform's installers with their SHA-256
         shell: bash
         working-directory: dist/umbra-app/dist

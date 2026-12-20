@@ -53,7 +53,7 @@ async function boot() {
     $('#pass2').required = true;
     $('#gate-btn').textContent = 'Create wallet and connect';
     $('#gate-note').textContent =
-      `This creates a new wallet and connects to the ${st.chainId} network. To use a key you made with keygen instead, close Umbra and put its founder.keystore.json in ${st.dataDir}. Your passphrase can't be recovered if you lose it.`;
+      `This creates a new wallet and connects to the ${st.chainId} network. To use a key you made with keygen instead, choose "Use a wallet file". Your passphrase can't be recovered if you lose it.`;
   } else if (st.phase === 'setup' && customer) {
     $('#gate-lede').textContent = 'Create your wallet';
     $('#pass-label').textContent = 'Choose a passphrase (10+ characters)';
@@ -79,6 +79,18 @@ async function boot() {
 }
 
 S.restoring = false;
+// another wallet's keystore file: Umbra checks it, keeps the wallet it has now, and restarts
+$('#gate-file').addEventListener('click', async () => {
+  const err = $('#gate-error');
+  err.textContent = '';
+  try {
+    const r = await api('chooseWalletFile');
+    if (r.cancelled) return;
+    $('#gate-note').textContent = `Switching to wallet ${short(r.address, 14)}. Umbra is restarting…`;
+  } catch (e) {
+    err.textContent = e.message.charAt(0).toUpperCase() + e.message.slice(1) + '.';
+  }
+});
 $('#restore-toggle').addEventListener('click', () => {
   S.restoring = !S.restoring;
   $('#phrase-wrap').hidden = !S.restoring;
