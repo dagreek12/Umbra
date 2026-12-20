@@ -542,11 +542,11 @@ A payment can hide its sender, recipient and amount. Coins move into "notes"; sp
 
 ### Signed installers and releases
 
-- **Code signing:** add these repository secrets and the release workflow signs:
-  - macOS: `CSC_LINK` (Developer ID Application certificate, base64 .p12), `CSC_KEY_PASSWORD`, and `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` for notarization;
-  - Windows: `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD`.
-
-  Without them it builds unsigned installers, as before. The certificates come from Apple's Developer Program and a Windows code-signing certificate authority.
+- **Code signing:** store these as repository secrets (GitHub: Settings > Secrets and variables > Actions > New repository secret) and the installer workflow signs. Without them it builds unsigned installers, as before.
+  - **macOS** (Apple Developer Program, 99 USD a year): `CSC_LINK` (your Developer ID Application certificate exported as a .p12, then base64: `base64 -i cert.p12 | pbcopy`), `CSC_KEY_PASSWORD` (the .p12's password), and for notarization `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` (made at account.apple.com > Sign-In and Security > App-Specific Passwords), `APPLE_TEAM_ID`. With these the .dmg is signed and notarized, or the build fails; it is never half-signed.
+  - **Windows, Azure Artifact Signing** (Microsoft's cloud signing, from 9.99 USD a month): `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` (an App registration with the "Artifact Signing Certificate Profile Signer" role on your certificate profile; the secret's value, not its ID), `AZURE_SIGN_ENDPOINT` (e.g. `https://eus.codesigning.azure.net/`), `AZURE_SIGN_ACCOUNT` (the signing account's name), `AZURE_SIGN_PROFILE` (the certificate profile's name), `AZURE_SIGN_PUBLISHER` (the certificate's subject exactly, e.g. `CN=Your Name, O=Your Name, L=City, S=State, C=US`).
+  - **Windows, an older exportable certificate:** `WIN_CSC_LINK` (base64 .pfx) and `WIN_CSC_KEY_PASSWORD`. Certificates sold since June 2023 keep their key in hardware or a cloud service and can't be exported, so new ones go the Azure way, or through the certificate company's own cloud signing.
+  - Linux packages aren't code-signed the same way; the signed `release-manifest.json` (below) covers them.
 - **Release key:**
   1. Make it once, on an offline computer: `node scripts/release.js key --out ~/umbra-release-key`.
   2. Put the printed public key in `src/core/release-keys.js` and release a build with it.

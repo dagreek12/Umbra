@@ -64,7 +64,9 @@
           ]
         }
       ],
-      "artifactName": "Umbra.${ext}"
+      "artifactName": "Umbra.${ext}",
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false
     },
     "win": {
       "target": [
