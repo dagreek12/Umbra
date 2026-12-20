@@ -319,6 +319,11 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Distant validators no longer counted as down (1.4.3)
+
+- **A validator far from the large ones was counted as missing every block while signing every one.** A block's commit was cut the moment 2/3 of the stake had signed, and precommits that came in after that were dropped. With the bootstrap validators close together holding most of the stake, a small validator a few hundred milliseconds away was never in the next block's `lastCommit`, which is what downtime is counted from, so it was jailed (and lost 0.10% of its stake) at the end of every 100-block window.
+- Now a node keeps the precommits for its newest block that arrive after the commit is cut (each one checked), and the next block's `lastCommit` lists them. It matters on the validators that propose: **update the bootstrap validators first**. No vote is needed; 1.4.3 nodes work with older ones.
+
 ### Choosing a wallet file in the app (1.4.2)
 
 - **Security > Wallet file** (and "Use a wallet file…" on the first screen) opens a file chooser for a keystore (`founder.keystore.json`). Umbra checks the file first: a `public.json`, a file that isn't a keystore, or a key whose address doesn't match is refused and nothing changes.

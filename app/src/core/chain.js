@@ -1267,6 +1267,21 @@ class Chain {
   get height() {
     return this.state.height;
   }
+  /**
+   * A precommit for the newest block that came in after its commit was cut (the moment
+   * 2/3 of the stake had signed). Kept with the block so the next block's lastCommit, which
+   * this node builds if it proposes next, lists it: a validator far from the others signs
+   * every block, but its precommit always arrives after the near ones have made 2/3, and
+   * downtime is counted from lastCommit. The caller has checked the signature; it is
+   * checked again (with every other) when the next block is built, by cleanCommit.
+   */
+  addTipPrecommit(height, hash, round, v, s) {
+    const t = this._tip;
+    if (!t || t.height !== height || t.hash !== hash || !t.commit || t.commit.round !== round) return false;
+    if (!Array.isArray(t.commit.sigs) || t.commit.sigs.some((e) => e && e.v === v)) return false;
+    t.commit = { round: t.commit.round, sigs: [...t.commit.sigs, { v, s }] };
+    return true;
+  }
   get tip() {
     return this._tip;
   }
