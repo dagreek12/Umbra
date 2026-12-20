@@ -206,7 +206,10 @@ class Tendermint extends EventEmitter {
       if (msg.height > this.h) this.emit('behind', msg.height);
       return;
     }
-    if (msg.height < this.h) return;
+    if (msg.height < this.h) {
+      if (msg.height === this.h - 1 && msg.kind === 'vote') this._latePrecommit(msg);
+      return;
+    }
     if (msg.kind === 'proposal') this._onProposal(msg);
     else if (msg.kind === 'vote') this._onVote(msg);
     this._check();
@@ -268,6 +271,31 @@ class Tendermint extends EventEmitter {
     if (!t) this.tally.set(key, (t = { any: 0, by: new Map() }));
     t.any += w;
     t.by.set(vote.hash || NIL, (t.by.get(vote.hash || NIL) || 0) + w);
+  }
+
+  /**
+   * A precommit for the block this node has just decided, arriving after the decision. The
+   * commit is cut as soon as 2/3 of the stake has signed, so without this a validator a
+   * few hundred milliseconds away from the large ones is never in it, and is counted as
+   * down (and in time jailed) while signing every block. Its precommit is added to the
+   * stored commit, which the next block's lastCommit is made from.
+   */
+  _latePrecommit(v) {
+    const L = this.last;
+    if (!L || v.height !== L.height || v.type !== 'precommit' || v.round !== L.round || v.hash !== L.hash) return;
+    if (typeof v.validator !== 'string' || typeof v.sig !== 'string') return;
+    if (!L.vals.has(v.validator) || L.have.has(v.validator)) return;
+    const vote = {
+      type: 'precommit',
+      height: L.height,
+      round: L.round,
+      hash: L.hash,
+      validator: v.validator,
+      sig: v.sig,
+    };
+    if (!verifyVote(this.chain.validatorPub(v.validator), this.chain.chainId, vote)) return;
+    L.have.add(v.validator);
+    this.chain.addTipPrecommit(L.height, L.hash, L.round, v.validator, v.sig);
   }
 
   /* ---------------------------------------------------------- tallies */
@@ -408,6 +436,8 @@ class Tendermint extends EventEmitter {
     this.decided = true;
     const box = this.votes.get(`${round}:precommit`);
     const sigs = [...box.values()].filter((v) => v.hash === block.hash).map((v) => ({ v: v.validator, s: v.sig }));
+    // what late precommits for this block are checked against (_latePrecommit)
+    this.last = { height: this.h, round, hash: block.hash, vals: this.vals, have: new Set(sigs.map((e) => e.v)) };
     const committed = { ...block, commit: { round, sigs } };
     try {
       const res = this.chain.addBlock(committed);
