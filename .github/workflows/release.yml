@@ -2,12 +2,21 @@
 # attaches them to a GitHub Release (Umbra.dmg, Umbra-Setup.exe, Umbra.deb, Umbra.AppImage:
 # the names the website looks for in downloads/). Trigger it by pushing a version tag:
 #   git tag v0.1.0 && git push origin v0.1.0
+# or start it by hand (Actions > Release installers > Run workflow) with a version in
+# "release_tag": the run then creates that release on the commit it built and attaches the
+# installers and SHA256SUMS. Without a version, a hand-started run only keeps the
+# installers with the run (under "Artifacts").
 name: Release installers
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Publish as this release (e.g. v1.4.2); leave empty to only build"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -157,3 +166,38 @@ jobs:
         with:
           name: SHA256SUMS
           path: SHA256SUMS
+
+  # A hand-started run with a release_tag: the release is made on the exact commit built,
+  # with every installer and the sums attached. An existing release of that name is left as
+  # it is apart from its files, which are replaced.
+  publish:
+    needs: [build, sums]
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Create the release and attach the installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          case "$TAG" in v[0-9]*) ;; *) echo "release_tag must look like v1.2.3"; exit 1;; esac
+          ls -l out
+          files=()
+          for f in out/*.dmg out/*.exe out/*.deb out/*.AppImage out/SHA256SUMS; do [ -f "$f" ] && files+=("$f"); done
+          [ "${#files[@]}" -ge 5 ] || { echo "expected installers for all three systems and SHA256SUMS"; exit 1; }
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            {
+              echo "Umbra ${TAG#v}: installers for macOS (Umbra.dmg), Windows 11 (Umbra-Setup.exe) and Ubuntu (Umbra.deb, Umbra.AppImage)."
+              echo
+              echo "Each includes the mainnet umbra-5 genesis and network settings. Check a download against SHA256SUMS before installing."
+              echo
+              echo "These builds are not yet signed with Apple or Microsoft certificates: macOS asks you to confirm in System Settings > Privacy & Security, Windows shows SmartScreen (More info > Run anyway)."
+            } > notes.md
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Umbra ${TAG#v}" --notes-file notes.md
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
