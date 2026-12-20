@@ -319,6 +319,11 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Choosing a wallet file in the app (1.4.2)
+
+- **Security > Wallet file** (and "Use a wallet file…" on the first screen) opens a file chooser for a keystore (`founder.keystore.json`). Umbra checks the file first: a `public.json`, a file that isn't a keystore, or a key whose address doesn't match is refused and nothing changes.
+- The wallet in use is kept, with its receive addresses, contacts and private notes, in `wallets/<address>/` in the app's folder, and listed under "Wallets used here before" to switch back to. The chosen file is copied in (readable by you only; the original stays where it was), and Umbra restarts to ask for that wallet's passphrase. Nothing is deleted.
+
 ### Less traffic between nodes, smaller API answers (1.4.1)
 
 - **Finished blocks are no longer passed around again and again.** Every validator announces each block it commits, each with its own set of signatures, so the copies never matched and each validator received about 13 of them, with an ID for every transaction in each. That was about a fifth of a validator's traffic at full load. Now a node doesn't pass on a block it already has, and doesn't send one to the validators that signed it. In a 4-validator load test, what each validator received per transfer fell from about 4,700 to about 4,000 bytes.

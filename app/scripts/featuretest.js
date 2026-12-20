@@ -1030,6 +1030,79 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     );
   }
 
+  /* ---------------- switching to another wallet file (app: Security > Wallet file) ---------------- */
+  {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const { Keystore } = require('../src/core/wallet');
+    const WS = require('../src/core/wallet-switch');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-ws-'));
+    const app = path.join(root, 'app');
+    const keys = path.join(root, 'keys');
+    fs.mkdirSync(app);
+    fs.mkdirSync(keys);
+    new Keystore(app).create('first passphrase'); // the wallet in use, with its own files
+    const first = JSON.parse(fs.readFileSync(path.join(app, WS.KEYSTORE))).address;
+    fs.writeFileSync(path.join(app, 'wallet-meta.json'), '{"contacts":["first"]}');
+    fs.writeFileSync(path.join(app, 'notes.json'), '{"notes":1}');
+    fs.writeFileSync(path.join(app, 'light-headers.json'), '{"network":true}'); // the network's, not the wallet's
+    new Keystore(keys).create('second passphrase'); // a key made elsewhere
+    const chosen = path.join(keys, WS.KEYSTORE);
+    const second = JSON.parse(fs.readFileSync(chosen)).address;
+    const before = fs.readFileSync(chosen);
+    // not wallets: refused, and nothing moves
+    fs.writeFileSync(path.join(keys, 'public.json'), JSON.stringify({ address: second, publicKey: 'ab' }));
+    assert.throws(() => WS.switchWallet(app, path.join(keys, 'public.json')), /not an Umbra wallet keystore/);
+    fs.writeFileSync(path.join(keys, 'junk.json'), 'not json');
+    assert.throws(() => WS.switchWallet(app, path.join(keys, 'junk.json')), /not JSON/);
+    const forged = JSON.parse(before);
+    forged.address = first;
+    fs.writeFileSync(path.join(keys, 'forged.json'), JSON.stringify(forged));
+    assert.throws(() => WS.switchWallet(app, path.join(keys, 'forged.json')), /doesn't match its key/);
+    assert.throws(() => WS.switchWallet(app, path.join(app, WS.KEYSTORE)), /already using/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(app, WS.KEYSTORE))).address, first);
+    // the switch: the chosen key is in use, the old wallet is kept whole, the network's files stay
+    const r = WS.switchWallet(app, chosen);
+    assert.deepEqual([r.address, r.previous, r.restoredFiles], [second, first, false]);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(app, WS.KEYSTORE))).address, second);
+    assert.ok(!fs.existsSync(path.join(app, 'wallet-meta.json')) && !fs.existsSync(path.join(app, 'notes.json')));
+    assert.ok(fs.existsSync(path.join(app, 'light-headers.json')));
+    assert.equal(
+      fs.readFileSync(path.join(app, 'wallets', first, 'wallet-meta.json'), 'utf8'),
+      '{"contacts":["first"]}',
+    );
+    assert.deepEqual(fs.readFileSync(chosen), before, 'the chosen file is copied, not moved or changed');
+    if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(app, WS.KEYSTORE)).mode & 0o777, 0o600);
+    assert.deepEqual(
+      WS.shelved(app).map((w) => w.address),
+      [first],
+    );
+    assert.equal(new Keystore(app).unlock('second passphrase').address, second);
+    // and back: the first wallet comes back with its addresses, contacts and notes
+    fs.writeFileSync(path.join(app, 'wallet-meta.json'), '{"contacts":["second"]}');
+    const back = WS.switchWallet(app, WS.shelved(app)[0].file);
+    assert.deepEqual([back.address, back.previous, back.restoredFiles], [first, second, true]);
+    assert.equal(fs.readFileSync(path.join(app, 'wallet-meta.json'), 'utf8'), '{"contacts":["first"]}');
+    assert.equal(fs.readFileSync(path.join(app, 'notes.json'), 'utf8'), '{"notes":1}');
+    assert.equal(
+      fs.readFileSync(path.join(app, 'wallets', second, 'wallet-meta.json'), 'utf8'),
+      '{"contacts":["second"]}',
+    );
+    assert.equal(new Keystore(app).unlock('first passphrase').address, first);
+    // (the shelf still keeps the first wallet's old keystore copy; the app lists only the others)
+    assert.deepEqual(
+      WS.shelved(app)
+        .map((w) => w.address)
+        .filter((x) => x !== first),
+      [second],
+    );
+    fs.rmSync(root, { recursive: true, force: true });
+    ok(
+      'another wallet file: a keystore is checked first (public.json, junk and a key under the wrong address are refused, the wallet in use is untouched); the switch keeps the old wallet with its addresses, contacts and notes, copies the chosen file in (private to this user, the original unchanged), and switching back brings everything back',
+    );
+  }
+
   /* ---------------- the public API: a taken port, and visitors behind a proxy ---------------- */
   {
     const http = require('http');
