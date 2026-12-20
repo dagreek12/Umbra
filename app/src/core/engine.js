@@ -520,15 +520,17 @@ class UmbraEngine extends EventEmitter {
     this.p2p.lightViews.set('block', headerView);
     // a block with transactions but no list of them is a light wallet's copy: useless to
     // full nodes, so it isn't passed on (older light wallets still relay what they get)
-    this.p2p.relayFilter = (kind, body) =>
-      !(
-        kind === 'block' &&
-        body &&
-        typeof body === 'object' &&
-        body.txCount > 0 &&
-        !Array.isArray(body.txIds) &&
-        !Array.isArray(body.txs)
-      );
+    this.p2p.relayFilter = (kind, body) => {
+      if (kind !== 'block' || !body || typeof body !== 'object') return true;
+      if (body.txCount > 0 && !Array.isArray(body.txIds) && !Array.isArray(body.txs)) return false;
+      // A committed block this node has already: it passed its own copy on when it took the
+      // block (or the first copy that reached it), so the later copies stop here. Every
+      // validator announces each block with its own set of precommits, so the copies don't
+      // match byte for byte and used to cross the network over and over (an ID per
+      // transaction each time: a fifth of a validator's traffic at full load).
+      if (Number.isInteger(body.height) && body.height <= this.chain.height) return false;
+      return this._notSigners(body);
+    };
     this.p2p.on('blockpart', (peer, buf) => this._onBlockPart(peer, buf));
     this.relay = new TxRelay({
       p2p: this.p2p,
@@ -959,7 +961,8 @@ class UmbraEngine extends EventEmitter {
       }
     }
     this.mesh.syncWebhosts();
-    if (this.mode === 'network' && via === 'consensus') this.p2p.gossip('block', this._compactBlock(block));
+    if (this.mode === 'network' && via === 'consensus')
+      this.p2p.gossip('block', this._compactBlock(block), this._notSigners(block));
     this._offerAgain(block.height);
     const mine = block.proposer === this.wallet.address;
     if (block.txs.length || mine)
@@ -1294,6 +1297,18 @@ class UmbraEngine extends EventEmitter {
       return false;
     }
     return true;
+  }
+  /**
+   * Who still needs a committed block: not the validators that signed its commit (their
+   * nodes prove their address when they connect, and a validator precommits only a block it
+   * holds). Light wallets get their header copy whatever address they have.
+   */
+  _notSigners(block) {
+    const sigs = block && block.commit && Array.isArray(block.commit.sigs) ? block.commit.sigs : null;
+    if (!sigs || !sigs.length) return null;
+    const signed = new Set();
+    for (const e of sigs) if (e && typeof e.v === 'string') signed.add(e.v);
+    return (p) => !p.wallet || !signed.has(p.wallet) || !!(p.caps && p.caps.has('light'));
   }
   _compactBlock(block) {
     if (!block.txs || !block.txs.length) return block;

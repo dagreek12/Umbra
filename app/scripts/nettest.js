@@ -1059,8 +1059,28 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
       b2.signers.length >= 3 &&
       status.service.webhostPercent === 40,
   );
+  // a client that takes gzip gets the same answer compressed (browsers do; this test's own
+  // requests above don't ask, and get plain JSON)
+  const gz = await new Promise((res, rej) => {
+    require('http')
+      .get(
+        { host: '127.0.0.1', port: BASE + 50, path: '/api/status', headers: { 'Accept-Encoding': 'gzip, br' } },
+        (r) => {
+          const parts = [];
+          r.on('data', (c) => parts.push(c));
+          r.on('end', () =>
+            res({ enc: r.headers['content-encoding'], vary: r.headers.vary, body: Buffer.concat(parts) }),
+          );
+        },
+      )
+      .on('error', rej);
+  });
+  assert.equal(gz.enc, 'gzip');
+  assert.equal(gz.vary, 'Accept-Encoding');
+  const unzipped = JSON.parse(require('zlib').gunzipSync(gz.body).toString());
+  assert.equal(unzipped.height >= status.height && unzipped.validators, status.validators);
   ok(
-    `public API: height #${status.height}, ${status.validators} validators, avg block ${status.avgBlockMs} ms, latest blocks and signers served read-only`,
+    `public API: height #${status.height}, ${status.validators} validators, avg block ${status.avgBlockMs} ms, latest blocks and signers served read-only; gzipped for clients that take it (status ${gz.body.length} bytes)`,
   );
 
   // 9. double-signing gets slashed

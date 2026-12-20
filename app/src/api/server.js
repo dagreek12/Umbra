@@ -16,6 +16,7 @@
  * because a website served over https can't read an http API.
  */
 const http = require('http');
+const zlib = require('zlib');
 
 const LIMIT_PER_MIN = 240;
 // Answers are reused for up to a second, and only while the chain height is the same, so a
@@ -23,6 +24,9 @@ const LIMIT_PER_MIN = 240;
 // one per viewer: the validator's time goes to transactions.
 const CACHE_MS = 1000;
 const CACHE_MAX = 2000;
+// Answers this long or longer go gzipped to clients that take it (JSON shrinks 5 to 10
+// times): compressed once per cached answer, not once per visitor.
+const GZIP_MIN = 1024;
 
 /** [status code, body] for one GET request. */
 function route(engine, url) {
@@ -73,13 +77,27 @@ function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
     }
     if (hits.size > 100_000 && !hits.has(ip)) hits.clear(); // (a flood from many addresses: start counting again)
     hits.set(ip, (hits.get(ip) || 0) + 1);
-    const sendText = (code, text) => {
-      res.writeHead(code, {
+    const takesGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
+    // entry: a cached answer, which keeps its gzipped copy once one is made
+    const sendText = (code, text, entry = null) => {
+      const head = {
         'Content-Type': 'application/json',
         'Access-Control-Allow-Origin': '*',
         'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff',
-      });
+        Vary: 'Accept-Encoding',
+      };
+      if (takesGzip && text.length >= GZIP_MIN) {
+        let gz = entry && entry.gz;
+        if (!gz) {
+          gz = zlib.gzipSync(text, { level: 6 });
+          if (entry) entry.gz = gz;
+        }
+        head['Content-Encoding'] = 'gzip';
+        res.writeHead(code, head);
+        return res.end(gz);
+      }
+      res.writeHead(code, head);
       res.end(text);
     };
     const send = (code, body) => sendText(code, JSON.stringify(body));
@@ -105,7 +123,7 @@ function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
       cacheHeight = height;
     }
     const c = cache.get(key);
-    if (c && now - c.at < CACHE_MS) return sendText(c.code, c.body);
+    if (c && now - c.at < CACHE_MS) return sendText(c.code, c.body, c);
     let code;
     let text;
     try {
@@ -115,11 +133,13 @@ function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
     } catch (e) {
       return send(500, { error: 'internal error' });
     }
+    let entry = null;
     if (key.length <= 256) {
       if (cache.size >= CACHE_MAX) cache.clear();
-      cache.set(key, { at: now, code, body: text });
+      entry = { at: now, code, body: text, gz: null };
+      cache.set(key, entry);
     }
-    sendText(code, text);
+    sendText(code, text, entry);
   });
   // A port already taken (another program, or a second node on this machine) must not stop
   // the node: say so, and run without the API.
