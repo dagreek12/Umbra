@@ -13,6 +13,7 @@
  *
  *   node tools/upgrade-from-062.js old   /tmp/umbra-062/app /tmp/back
  *   node tools/upgrade-from-062.js quiet . /tmp/back                        # this release, signalling for nothing
+ *   node tools/blocks-to-format1.js /tmp/back/v0                           # blocks back in the older record format (1.4.6+)
  *   node tools/upgrade-from-062.js back  /tmp/umbra-062/app /tmp/back       # 0.6.2 opens the folder again
  *   node tools/upgrade-from-062.js forth . /tmp/back                        # and this release once more
  *

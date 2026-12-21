@@ -319,6 +319,13 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Blocks take about a third of the disk (1.4.6)
+
+- **Block records in format 2** (`src/storage/blockcodec.js`): the validators' signatures are stored as bytes instead of hex text, and each block's `lastCommit` stores only what the previous block's commit doesn't already hold. With six validators an empty block went from about 91 KB to about 28 KB on disk: at one block every 4 seconds, about 0.6 GB a day instead of 2 GB. Blocks read back exactly as before; peers are still sent the older form, which every version reads.
+- **Older blocks:** stop the node and run `node tools/compact-blocks.js <data folder>` once to rewrite the blocks stored before 1.4.6 the same way (about two thirds smaller). Safe to stop half way.
+- **Going back to a release before 1.4.6:** stop the node and run `node tools/blocks-to-format1.js <data folder>` first; older releases read only the older form. (The upgrade test does exactly this before it opens the folder with 0.6.2.)
+- Separately, the system journal: the node logs cover traffic every few seconds. `journalctl --disk-usage` shows what it takes; `SystemMaxUse=500M` in `/etc/systemd/journald.conf` caps it.
+
 ### Countries on the map from addresses (1.4.5)
 
 - **`--geoip <file>`** gives a node an offline IP-to-country database: DB-IP's free "IP to Country Lite" (https://db-ip.com/db/download/ip-to-country-lite, the `.csv.gz` as downloaded; CC BY 4.0, a new one each month). The node serving the API then places on the map every node that set no `--region`, by the address of its link to that node, and fills in the countries of its own peers' links. Nothing is looked up online, and only two-letter country codes are published, never an address.

@@ -50,7 +50,21 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { blockRecord, decodeBlock, decodeHeader, headerLength, txSlot, decodeTx } = require('./blockcodec');
+const {
+  blockRecord,
+  decodeBlock,
+  decodeHeader,
+  headerLength,
+  txSlot,
+  decodeTx,
+  toFormat1,
+  toFormat2,
+  FORMAT2,
+} = require('./blockcodec');
+
+/** A commit's signatures by validator (blockcodec.js format 2: what lastCommit is stored against). */
+const commitMap = (c) =>
+  new Map(c && Array.isArray(c.sigs) ? c.sigs.filter((e) => e && typeof e.s === 'string').map((e) => [e.v, e.s]) : []);
 const { forgetEncoded } = require('../core/txcodec');
 const { withoutProof } = require('../core/shielded');
 const {
@@ -505,15 +519,37 @@ class BlockStore {
       return c.b;
     }
     const raw = this._read(this._segFor(h), h % this.segmentSize);
-    const b = decodeBlock(raw, { txId: txIdOf });
+    const b = decodeBlock(raw, { txId: txIdOf, prevCommit: this._prev(h) });
     this._remember(h, b, raw.length);
     return b;
   }
 
-  /** The stored record, as it is on disk (sent as is to peers catching up). */
+  /**
+   * The previous block's commit, read only if a record asks for it (blockcodec.js format
+   * 2: a lastCommit signature stored once, in that commit). Never across a segment's start.
+   */
+  _prev(h) {
+    let m = null;
+    return { get: (v) => (m || (m = h % this.segmentSize === 0 ? new Map() : this._commitOf(h - 1))).get(v) };
+  }
+
+  /** Block h's commit as it is stored (its own commit never refers back). */
+  _commitOf(h) {
+    if (this._written && this._written.h === h) return this._written.map;
+    const c = this.cache.get(h);
+    if (c && !c.late) return commitMap(c.b.commit);
+    const raw = this._read(this._segFor(h), h % this.segmentSize);
+    return commitMap(decodeHeader(raw, null, false).commit);
+  }
+
+  /**
+   * The stored record, sent to peers catching up: format 1 (or JSON), which every version
+   * reads, and which never needs another block (blockcodec.js toFormat1).
+   */
   getRaw(h) {
     if (!this._hasBody(h)) return null;
-    return this._read(this._segFor(h), h % this.segmentSize);
+    const raw = this._read(this._segFor(h), h % this.segmentSize);
+    return raw[0] === FORMAT2 ? toFormat1(raw, this._prev(h)) : raw;
   }
 
   /**
@@ -528,8 +564,8 @@ class BlockStore {
     const off = this._offset(s, h % this.segmentSize);
     const len = this._len(s, off);
     if (!Number.isFinite(len) || len < 9) return null;
-    const pre = Buffer.alloc(9);
-    fs.readSync(s.logFd, pre, 0, 9, off + 4);
+    const pre = Buffer.alloc(Math.min(13, len));
+    fs.readSync(s.logFd, pre, 0, pre.length, off + 4);
     if (headerLength(pre) < 0) {
       const b = this.get(h);
       return (b && b.txs[i]) || null;
@@ -574,16 +610,16 @@ class BlockStore {
       const s = this._segFor(h);
       const off = this._offset(s, h % this.segmentSize);
       const len = this._len(s, off);
-      const pre = Buffer.alloc(Math.min(9, len));
+      const pre = Buffer.alloc(Math.min(13, len));
       fs.readSync(s.logFd, pre, 0, pre.length, off + 4);
-      const H = pre.length === 9 ? headerLength(pre) : -1;
+      const H = pre.length >= 9 ? headerLength(pre) : -1; // bytes up to the transactions
       if (H < 0)
-        hd = decodeHeader(this._read(s, h % this.segmentSize)); // JSON record: whole thing
+        hd = decodeHeader(this._read(s, h % this.segmentSize), this._prev(h)); // JSON record: whole thing
       else {
-        if (9 + H > len) throw new Error('block record out of bounds');
-        const buf = Buffer.allocUnsafe(9 + H);
-        fs.readSync(s.logFd, buf, 0, 9 + H, off + 4);
-        hd = decodeHeader(buf);
+        if (H > len) throw new Error('block record out of bounds');
+        const buf = Buffer.allocUnsafe(H);
+        fs.readSync(s.logFd, buf, 0, H, off + 4);
+        hd = decodeHeader(buf, this._prev(h));
       }
     }
     this.hcache.set(h, hd);
@@ -614,7 +650,16 @@ class BlockStore {
     if (k >= this.nSegs) this.nSegs = k + 1;
     const s = this._seg(k, true);
     if (s.offs === null) throw new Error('segment is not writable');
-    const payload = blockRecord(block);
+    // format 2 (blockcodec.js): signatures as bytes, and lastCommit's stored once, in the
+    // previous block's commit when it is the same (not across a segment's start)
+    const h = block.height;
+    let prevCommit = null;
+    if (h % this.segmentSize !== 0 && h > 0) {
+      if (!this._written || this._written.h !== h - 1) this._written = { h: h - 1, map: this._commitOf(h - 1) };
+      prevCommit = this._written.map;
+    }
+    const payload = blockRecord(block, { format: FORMAT2, prevCommit });
+    this._written = { h, map: commitMap(block.commit) }; // as written: later additions to the tip's commit aren't on disk
     forgetEncoded(block.txs); // written: the transactions' remembered encodings aren't needed any more
     const len = Buffer.allocUnsafe(4);
     len.writeUInt32BE(payload.length, 0);
@@ -633,6 +678,7 @@ class BlockStore {
     s.pins++;
     this.pending.push({ s, i: s.n - 1, off });
     this._remember(block.height, block, payload.length);
+    this.cache.get(block.height).late = true; // its commit may grow in memory (consensus/tendermint.js)
     if (this.syncWrites) this.flushSync();
     else this._flushSoon();
   }
@@ -760,7 +806,8 @@ class BlockStore {
       read += raw.length;
       j.before += raw.length + 4;
       // (the record's own bytes stand behind each transaction, so a proof is hashed where it lies)
-      const b = decodeBlock(raw, { remember: 'view' });
+      const h = j.k * this.segmentSize + j.i;
+      const b = decodeBlock(raw, { remember: 'view', prevCommit: this._prev(h) });
       if (Array.isArray(b.txs))
         b.txs = b.txs.map((t) => {
           if (!t || typeof t !== 'object') return t;
@@ -769,7 +816,8 @@ class BlockStore {
           const { sig: _sig, ...rest } = t;
           return rest;
         });
-      const rec = blockRecord(b);
+      const rec = blockRecord(b, { format: FORMAT2, prevCommit: j.i === 0 ? null : j.prevCommit });
+      j.prevCommit = commitMap(b.commit);
       lb.writeUInt32BE(rec.length, 0);
       fs.writeSync(j.logFd, lb);
       fs.writeSync(j.logFd, rec);
@@ -875,6 +923,75 @@ class BlockStore {
     this.stats.bodiesPrunedSegments = (this.stats.bodiesPrunedSegments || 0) + 1;
     this.stats.bytesFreed += Math.max(0, before - size);
     return true;
+  }
+
+  /**
+   * Every block record rewritten in one format (blockcodec.js), with the node stopped:
+   *   1: for going back to a release before 1.4.6, which reads only that
+   *      (tools/blocks-to-format1.js);
+   *   2: blocks stored before 1.4.6 made as small as new ones (tools/compact-blocks.js).
+   * Each segment is rewritten beside itself and swapped in, so a stop half way leaves a
+   * folder this release still reads. Returns { segments, records, before, after } (bytes).
+   */
+  rewriteFormat(format) {
+    if (this.closed) throw new Error('block database is closed');
+    if (format !== 1 && format !== 2) throw new Error('format 1 or 2');
+    this.flushSync();
+    const r = { segments: 0, records: 0, before: 0, after: 0 };
+    const lb = Buffer.allocUnsafe(4);
+    const ib = Buffer.allocUnsafe(8);
+    for (let k = this.first; k < this.nSegs; k++) {
+      const s = this._seg(k);
+      if (!s || s.headerOnly) continue; // header-only segments are JSON
+      const recs = [];
+      let todo = false;
+      for (let i = 0; i < s.n; i++) {
+        const raw = this._read(s, i);
+        if ((format === 1) === (raw[0] === FORMAT2) && raw[0] !== 0x7b) todo = true;
+        recs.push(raw);
+      }
+      if (!todo) continue;
+      const base = this._base(k, s.pruned);
+      const logFd = fs.openSync(base + '.log.tmp', 'w');
+      const idxFd = fs.openSync(base + '.idx.tmp', 'w');
+      let size = 0;
+      let prevWritten = null; // the commit before, as the new segment holds it
+      for (let i = 0; i < recs.length; i++) {
+        const h = k * this.segmentSize + i;
+        const raw = recs[i];
+        let rec = raw;
+        if (format === 1 && raw[0] === FORMAT2) rec = toFormat1(raw, this._prev(h));
+        else if (format === 2 && raw[0] !== 0x7b) rec = toFormat2(raw, this._prev(h), i === 0 ? null : prevWritten);
+        if (format === 2) prevWritten = commitMap(decodeHeader(raw, this._prev(h), true).commit);
+        if (rec !== raw) r.records++;
+        r.before += 4 + raw.length;
+        r.after += 4 + rec.length;
+        lb.writeUInt32BE(rec.length, 0);
+        fs.writeSync(logFd, lb);
+        fs.writeSync(logFd, rec);
+        ib.writeBigUInt64BE(BigInt(size), 0);
+        fs.writeSync(idxFd, ib);
+        size += 4 + rec.length;
+      }
+      fs.fsyncSync(logFd);
+      fs.fsyncSync(idxFd);
+      fs.closeSync(logFd);
+      fs.closeSync(idxFd);
+      this._closeSeg(k, true);
+      fs.renameSync(base + '.log.tmp', base + '.log');
+      fs.renameSync(base + '.idx.tmp', base + '.idx');
+      r.segments++;
+    }
+    this.cache.clear();
+    this.cacheBytes = 0;
+    this.hcache.clear();
+    this._written = null;
+    return r;
+  }
+
+  /** (tools/blocks-to-format1.js) */
+  toFormat1() {
+    return this.rewriteFormat(1);
   }
 
   /* ---------- snapshots ---------- *

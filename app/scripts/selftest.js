@@ -169,6 +169,69 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
   assert.throws(() => Chain.fromBlocks(t2));
   ok('tampered transaction or swapped block signature is detected');
 
+  // block records, format 2 (storage/blockcodec.js): signatures as bytes, lastCommit stored
+  // once; every block reads back exactly, and peers get format 1
+  {
+    const { decodeBlock, FORMAT, FORMAT2 } = require('../src/storage/blockcodec');
+    const fdir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-fmt2-'));
+    const plain = (b) => JSON.stringify(b, (k, v) => (k === 'id' ? undefined : v));
+    const half = Math.floor(all.length / 2);
+    let st = new BlockStore(fdir, { segmentSize: 20, keepSignatures: 1_000_000, syncWrites: true });
+    for (const b of all.slice(0, half)) st.append(JSON.parse(JSON.stringify(b)));
+    st.close();
+    // reopened: the rest is appended after a restart (its first lastCommit read back from disk)
+    st = new BlockStore(fdir, { segmentSize: 20, keepSignatures: 1_000_000, syncWrites: true });
+    for (const b of all.slice(half)) st.append(JSON.parse(JSON.stringify(b)));
+    st.close();
+    st = new BlockStore(fdir, { segmentSize: 20, keepSignatures: 1_000_000 });
+    let refs = 0;
+    let txChecked = 0;
+    for (let h = 1; h < all.length; h++) {
+      assert.equal(plain(st.get(h)), plain(all[h]), `block ${h} reads back the same`);
+      const { _txn, ...hd } = st.getHeader(h);
+      const { txs, ...want } = all[h];
+      assert.equal(plain(hd), plain(want), `header ${h}`);
+      assert.equal(_txn, txs.length);
+      for (let i = 0; i < txs.length; i++, txChecked++) assert.equal(plain(st.getTx(h, i)), plain(txs[i]));
+      const raw = st.getRaw(h);
+      assert.ok(raw[0] === FORMAT || raw[0] === 0x7b, 'peers get format 1');
+      assert.equal(plain(decodeBlock(raw)), plain(all[h]), `block ${h} as sent to peers`);
+      const ondisk = st._read(st._segFor(h), h % 20);
+      if (ondisk[0] === FORMAT2 && ondisk.includes('"s":-1')) refs++;
+    }
+    assert.ok(refs > all.length / 2, `lastCommit stored once in most blocks (${refs})`);
+    assert.ok(txChecked > 0, 'test needs transactions');
+    // the same blocks in format 1 take far more room
+    const one = all.slice(1).reduce((t, b) => t + require('../src/storage/blockcodec').blockRecord(b).length, 0);
+    let two = 0;
+    for (let h = 1; h < all.length; h++) two += st._read(st._segFor(h), h % 20).length;
+    // (two thirds smaller with post-quantum signatures; about a third with the small test ones)
+    assert.ok(two < one * 0.8, `format 2 is smaller (${two} vs ${one} bytes)`);
+    // and back to format 1, for going back to a release before 1.4.6
+    const conv = st.toFormat1();
+    assert.ok(conv.records > 0 && conv.segments > 0);
+    for (let h = 1; h < all.length; h++) {
+      const r = st._read(st._segFor(h), h % 20);
+      assert.ok(r[0] === FORMAT || r[0] === 0x7b, `block ${h} in format 1 after the rewrite`);
+      assert.equal(plain(st.get(h)), plain(all[h]));
+    }
+    // and an older folder (format 1, as above) compacted to format 2: the same blocks, smaller
+    const comp = st.rewriteFormat(2);
+    assert.ok(comp.after < comp.before * 0.8 && comp.records > 0, `compacted ${comp.before} -> ${comp.after}`);
+    for (let h = 1; h < all.length; h++) {
+      assert.equal(st._read(st._segFor(h), h % 20)[0], FORMAT2, `block ${h} in format 2 after compacting`);
+      assert.equal(plain(st.get(h)), plain(all[h]));
+      assert.equal(plain(decodeBlock(st.getRaw(h))), plain(all[h]));
+    }
+    st.close();
+    const again = new BlockStore(fdir, { segmentSize: 20, keepSignatures: 1_000_000 });
+    for (let h = 1; h < all.length; h++) assert.equal(plain(again.get(h)), plain(all[h]), `block ${h} after reopening`);
+    again.close();
+    ok(
+      `block records in format 2: ${all.length - 1} blocks, headers and ${txChecked} transactions read back exactly, across a restart; peers get format 1, and the folder converts back for older releases and forward again (compacting); ${Math.round((100 * (one - two)) / one)}% smaller`,
+    );
+  }
+
   // signature pruning: old blocks lose their transaction signatures, the chain stays verifiable
   {
     const pdir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-prune-'));
