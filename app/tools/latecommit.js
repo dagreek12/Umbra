@@ -12,7 +12,7 @@ const { Chain, MemoryStore, DECIMALS } = require('../src/core/chain');
 const { newKeypair } = require('../src/core/wallet');
 const { Tendermint } = require('../src/consensus/tendermint');
 
-async function run(blocks = 12, delay = 300) {
+async function run(blocks = 12, delay = 300, { commitDelayMs = 700 } = {}) {
   await C.init();
   const UMB = (n) => Math.round(n * DECIMALS);
   const ks = Array.from({ length: 5 }, () => newKeypair());
@@ -34,7 +34,7 @@ async function run(blocks = 12, delay = 300) {
       signer: k,
       send: (m) => deliver(k.address, m),
       timeouts: { propose: 1500, prevote: 800, precommit: 800, delta: 300 },
-      commitDelayMs: 700,
+      commitDelayMs,
       resendMs: 1000,
     });
     t.on('behind', () => {});
