@@ -319,6 +319,11 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Countries on the map from addresses (1.4.5)
+
+- **`--geoip <file>`** gives a node an offline IP-to-country database: DB-IP's free "IP to Country Lite" (https://db-ip.com/db/download/ip-to-country-lite, the `.csv.gz` as downloaded; CC BY 4.0, a new one each month). The node serving the API then places on the map every node that set no `--region`, by the address of its link to that node, and fills in the countries of its own peers' links. Nothing is looked up online, and only two-letter country codes are published, never an address.
+- `deploy/apache/setup-apache-api.sh` no longer adds its own `Access-Control-Allow-Origin`: the node sends one, and two made browsers refuse every answer (the website's explorer stayed "Offline").
+
 ### Network recovery for umbra-5 (1.4.4): every validator must update
 
 - **umbra-5 stopped after block 59587.** Downtime jailing had taken 4 of the 7 bootstrap validators out of the validator set at once (they were signing, but their precommits arrived after the commit was cut: the 1.4.3 fix), and the validators left couldn't make 2/3 between them. No block, so no unjail transaction could get in either.
