@@ -8,6 +8,7 @@
  *   client -> host : tun-open  {sid, salt, ct, life, wgPub?}  ct = ML-KEM-768 encapsulation
  *                                                               to the webhost's ON-CHAIN key
  *   host   -> client: tun-ok   {sid, wg?}                     wg = {pub, port, ip, dns}
+ *   host   -> client: tun-busy {sid}                          at its daily bandwidth limit (1.4.6)
  *   both ways      : tun-frame / tun-back                      AES-256-GCM 1,024-byte frames
  *
  * With the system-wide VPN on, the client also sends a WireGuard public key; the
@@ -270,6 +271,12 @@ class NetMesh extends EventEmitter {
     if (!d || typeof d !== 'object') return;
     if (t === 'tun-open') {
       if (!this._isWebhost(this.wallet.address) || !this.wallet.kemSecretKey) return;
+      if (this.refuseTunnels) {
+        // over the day's bandwidth limit (network/bandwidth.js): said at once, so the client
+        // tries another webhost instead of waiting (older clients ignore it and time out)
+        if (typeof d.sid === 'string' && /^[0-9a-f]{32}$/.test(d.sid)) peer.send('tun-busy', { sid: d.sid });
+        return;
+      }
       if (
         this.hosting.size > 256 ||
         typeof d.sid !== 'string' ||
@@ -314,6 +321,10 @@ class NetMesh extends EventEmitter {
           'a tunnel',
         ),
       });
+    } else if (t === 'tun-busy') {
+      const tun = this.tunnel;
+      if (!tun || tun.sid !== d.sid || tun.peerId !== peer.id || tun.ok) return;
+      this.tunnel = null; // that webhost is at its bandwidth limit today: the next meeting tries another
     } else if (t === 'tun-ok') {
       const tun = this.tunnel;
       if (!tun || tun.sid !== d.sid || tun.peerId !== peer.id || tun.ok) return;

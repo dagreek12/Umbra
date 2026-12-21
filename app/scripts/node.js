@@ -39,6 +39,8 @@
  *                          wallets get one from (they need one after more than two thirds of the
  *                          unstaking wait away; src/light/client.js)
  *   --region <CC>           this server's country (ISO code, e.g. DE) for the website's traffic map; optional
+ *   --daily-limit <GB>      a webhost's bandwidth per UTC day: from 85% its cover traffic stops, at
+ *                           100% it takes no new customer tunnels; blocks and votes always go on
  *   --geoip <file>          an IP-to-country database (DB-IP's free country CSV, .csv or .csv.gz): places
  *                           nodes and peers that set no --region on the map, by their address; offline
  *   --api-host <ip>         address for the API (default 0.0.0.0; use 127.0.0.1 behind Caddy)
@@ -93,6 +95,8 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   const genesisFile = where(a.genesis, 'genesis file');
   if (!fs.existsSync(genesisFile)) die(`genesis file ${genesisFile} does not exist`);
   where(a.data, 'data folder');
+  if (a['daily-limit'] !== undefined && !(+a['daily-limit'] > 0))
+    die('--daily-limit needs a number of gigabytes per day, like 50');
   if (a.region !== undefined && !/^[A-Za-z]{2}$/.test(String(a.region)))
     die('--region needs a two-letter country code, like DE or US');
   const seedList = a.seeds
@@ -155,6 +159,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
         a['verify-threads'] !== undefined ? Math.max(0, Math.min(64, +a['verify-threads'] | 0)) : undefined,
       region: a.region ? String(a.region).toUpperCase() : undefined,
       geoip: a.geoip ? String(a.geoip) : undefined,
+      dailyLimitGb: a['daily-limit'] !== undefined ? +a['daily-limit'] : undefined,
       keepSignatures: a['keep-signatures'] !== undefined ? Math.max(1000, +a['keep-signatures'] | 0) : undefined,
       cover: a.cover !== undefined ? coverLevel(a.cover) : undefined,
       archive: !!a.archive,
@@ -222,7 +227,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   setInterval(() => {
     const x = engine.overview();
     console.log(
-      `${ts()}  status       height #${x.height} | peers ${x.network.peers.length} | round ${x.network.consensus.round} ${x.network.consensus.step} | mempool ${x.mempool} | db ${(x.storage.bytes / 1048576).toFixed(1)} MB${x.founder.jailedUntil ? ' | JAILED until #' + x.founder.jailedUntil : ''}${x.network.vpnServer ? ' | vpn clients ' + x.network.vpnServer.clients : ''}`,
+      `${ts()}  status       height #${x.height} | peers ${x.network.peers.length} | round ${x.network.consensus.round} ${x.network.consensus.step} | mempool ${x.mempool} | db ${(x.storage.bytes / 1048576).toFixed(1)} MB${x.founder.jailedUntil ? ' | JAILED until #' + x.founder.jailedUntil : ''}${x.network.vpnServer ? ' | vpn clients ' + x.network.vpnServer.clients : ''}${x.network.bandwidth ? ` | bandwidth ${x.network.bandwidth.usedGB}/${x.network.bandwidth.limitGB} GB today` : ''}`,
     );
     if (!x.network.peers.length)
       console.log(

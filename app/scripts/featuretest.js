@@ -1186,6 +1186,34 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     );
   }
 
+  /* ---------------- daily bandwidth limit (network/bandwidth.js) ---------------- */
+  {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const { DailyBudget } = require('../src/network/bandwidth');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-bw-'));
+    const file = path.join(dir, 'bandwidth.json');
+    const t0 = Date.parse('2026-12-21T10:00:00Z');
+    const b = new DailyBudget(1000, file, t0);
+    assert.equal(b.level, 'ok');
+    assert.deepEqual(b.add(800, t0), { level: 'ok', changed: false });
+    assert.deepEqual(b.add(60, t0), { level: 'soft', changed: true }); // 86%: cover off
+    assert.deepEqual(b.add(200, t0), { level: 'over', changed: true }); // 106%: no new tunnels
+    b.save();
+    // a restart the same day keeps the count; the next UTC day starts again
+    const again = new DailyBudget(1000, file, t0 + 3_600_000);
+    assert.equal(again.used, 1060);
+    assert.equal(again.level, 'over');
+    assert.deepEqual(again.add(5, Date.parse('2026-12-22T00:00:01Z')), { level: 'ok', changed: true });
+    assert.equal(again.used, 5);
+    assert.equal(new DailyBudget(1000, file, Date.parse('2026-12-23T08:00:00Z')).used, 0); // an old file
+    fs.rmSync(dir, { recursive: true, force: true });
+    ok(
+      'daily bandwidth limit: cover off from 85%, no new tunnels at 100%, kept across a restart, a new UTC day starts again',
+    );
+  }
+
   /* ---------------- the public API: a taken port, and visitors behind a proxy ---------------- */
   {
     const http = require('http');

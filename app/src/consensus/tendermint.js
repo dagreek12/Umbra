@@ -25,6 +25,9 @@ function proposalBytes(chainId, height, round, validRound, hash) {
   return C.hash(canonical({ c: chainId, h: height, r: round, vr: validRound, x: hash, t: 'proposal' }));
 }
 
+/** The longest wait between re-sends of one of this validator's own messages (they double up to this). */
+const MAX_RESEND_GAP = 30_000;
+
 class Tendermint extends EventEmitter {
   /**
    * chain   : Chain instance (the source of truth for validator set and block validity)
@@ -57,8 +60,14 @@ class Tendermint extends EventEmitter {
       () => {
         const now = Date.now();
         for (const e of (this.mine || []).slice(-6)) {
-          if (now - e.last < this.resendMs) continue;
+          // each re-send waits twice as long as the one before (up to MAX_RESEND_GAP): when
+          // the network can't decide (a stall) the same votes used to go round every 2 s, a
+          // signature of 3.3 KB each, passed on by every node: gigabytes a day for nothing.
+          // A new round or height sends new messages, which start again at resendMs.
+          const gap = e.gap || this.resendMs;
+          if (now - e.last < gap) continue;
           e.last = now;
+          e.gap = Math.min(gap * 2, Math.max(MAX_RESEND_GAP, this.resendMs));
           this.send({ ...e.msg, resend: random() });
         }
       },

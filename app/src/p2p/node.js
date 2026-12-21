@@ -158,6 +158,7 @@ class Peer extends EventEmitter {
     let n = 0;
     for (const b of parts) n += b.length;
     this.bytesOut += n + 4;
+    this.node.netOut += n + 4; // (all links together: network/bandwidth.js)
     const len = Buffer.allocUnsafe(4);
     len.writeUInt32BE(n, 0);
     if (n >= 64 * 1024 && typeof this.socket.cork === 'function') {
@@ -176,6 +177,7 @@ class Peer extends EventEmitter {
    */
   _data(d) {
     this.bytesIn += d.length;
+    this.node.netIn += d.length;
     if (this.closed) return;
     this.chunks.push(d);
     this.have += d.length;
@@ -380,7 +382,9 @@ class Peer extends EventEmitter {
     const mean = this.node.chaffMs;
     const gap = Math.min(mean * 5, -Math.log(1 - random()) * mean); // exponential: no rhythm to spot
     this.chaffTimer = setTimeout(() => {
-      if (Date.now() - this.lastReal >= mean) this._sendChaff(CHAFF_SIZES[(random() * CHAFF_SIZES.length) | 0]);
+      // (quiet: over 85% of the day's bandwidth limit, network/bandwidth.js)
+      if (!this.node.quiet && Date.now() - this.lastReal >= mean)
+        this._sendChaff(CHAFF_SIZES[(random() * CHAFF_SIZES.length) | 0]);
       this._chaffLater();
     }, gap);
     this.chaffTimer.unref?.();
@@ -518,6 +522,9 @@ class P2PNode extends EventEmitter {
     this.relayFilter = null; // (kind, body) -> false to not pass a message on, or (peer) -> bool to pass it to some peers only (set by the engine)
     this.relayEnabled = relay;
     this.chaffMs = chaffMs; // mean gap between chaff frames on disguised links (lower = more cover)
+    this.netIn = 0; // bytes on all links since the start (network/bandwidth.js)
+    this.netOut = 0;
+    this.quiet = false; // no chaff for now (near the day's bandwidth limit)
     this.inflight = 0; // bytes of large frames half-received from all peers
     this.caps = caps.filter((x) => CAPS.includes(x));
     this.closedIn = 0;
