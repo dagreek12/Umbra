@@ -1116,6 +1116,18 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     );
   }
 
+  /* ---------------- network recovery: a chain stopped by jailing goes on ---------------- */
+  {
+    const sim = require('../tools/recoverysim');
+    const r = await sim.run();
+    assert.ok(r.resumedTo > r.stoppedAt && r.lightAt === r.resumedTo);
+    assert.equal(await sim.jailLimit(false), 3);
+    assert.equal(await sim.jailLimit(true), 0);
+    ok(
+      `network recovery: 4 of 7 validators jailed and one more offline stops the chain at #${r.stoppedAt}; with the recovery point for that block the next is made with them back (jails cleared), the chain goes on to #${r.resumedTo}, a light wallet follows it and refuses a recovery block from keys it never knew; afterwards one window's jailing can't take a third of the stake at once (3 jailed before, 0 after)`,
+    );
+  }
+
   /* ---------------- the public API: a taken port, and visitors behind a proxy ---------------- */
   {
     const http = require('http');

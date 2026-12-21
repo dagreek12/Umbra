@@ -31,6 +31,7 @@
  * older than the window needs one too: the validators of block 0 may be long gone.
  */
 const C = require('../core/crypto');
+const Rec = require('../core/recovery'); // network recovery points
 const {
   Chain,
   DEFAULT_PARAMS,
@@ -215,7 +216,7 @@ class LightClient {
     const pub = C.fromHex(h.proposerPub);
     if (C.addressFromPub(pub) !== h.proposer || !C.provider().dsa.verify(pub, C.fromHex(hash), C.fromHex(item.sig)))
       throw new Error('bad proposer signature');
-    const vs = this._known().set;
+    const vs = Rec.pointAt(this.chainId, t.height, t.hash) ? this._recoverySet(h, item) : this._known().set;
     if (!vs.stakes.has(h.proposer)) throw new Error('proposer is not a validator');
     checkCommit(vs, this.chainId, h.height, hash, item.commit);
     let next = t.valList;
@@ -224,6 +225,25 @@ class LightClient {
       next = item.vals;
     } else if (this._knownHash() !== h.valHash) throw new Error('validator set changed but was not provided');
     this._trust(h, hash, next, item.commit);
+  }
+
+  /**
+   * The block after a recovery point (core/recovery.js) is signed by validators this
+   * wallet's trusted set may not have (the ones whose jail it ends). It is checked against
+   * the set it declares (item.vals, bound by its valHash), but a signature counts only from
+   * a key this wallet already knew for that address: from its trusted set, or the network's
+   * genesis validators. More than 2/3 of the declared stake must sign that way, so a made-up
+   * set of new keys gets nowhere.
+   */
+  _recoverySet(h, item) {
+    if (!validList(item.vals) || valHashOf(item.vals) !== h.valHash)
+      throw new Error('the recovery block must come with its validator set');
+    const known = new Map();
+    for (const b of this.genesis.bootstrap || []) if (b && b.address && b.pubKey) known.set(b.address, b.pubKey);
+    for (const [a, , pub] of this.trusted.valList) known.set(a, pub);
+    const set = valSetFromList(item.vals);
+    for (const [a, pub] of [...set.pubkeys]) if (known.get(a) !== pub) set.pubkeys.delete(a);
+    return set;
   }
 
   /** Make a checked header the trusted one. */

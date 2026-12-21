@@ -174,6 +174,8 @@ class State {
     s.upgrades = U.copy(this.upgrades);
     s.zk = this.zk;
     s.rot = this.rot;
+    s.recover = this.recover;
+    s._recRot = this._recRot;
     s._zkc = this._zkc;
     s.height = this.height;
     s.lastHash = this.lastHash;
@@ -526,7 +528,15 @@ class State {
       this._bigVer++;
     }
     const c = this._vals;
-    if (c && c.big === this._big && c.bv === this._bigVer && c.j === this.jailed && c.jv === this.jailed.version) {
+    const rec = !!this.recover; // at a recovery point (core/recovery.js): nobody is jailed for the next block
+    if (
+      c &&
+      c.big === this._big &&
+      c.bv === this._bigVer &&
+      c.j === this.jailed &&
+      c.jv === this.jailed.version &&
+      c.r === rec
+    ) {
       if (c.p === this.pubkeys && c.pv === this.pubkeys.version) return c.list;
       // Public keys were added since (every new account's first transaction adds one): the
       // list changes only if one belongs to an address that has the stake and had no key.
@@ -539,7 +549,7 @@ class State {
     const noKey = [];
     for (const [a, st] of this._big) {
       if (!this.pubkeys.has(a)) noKey.push(a);
-      else if (!this.jailed.has(a)) list.push([a, st]);
+      else if (rec || !this.jailed.has(a)) list.push([a, st]);
     }
     // A network with a limit takes the largest stakes (equal stakes: the lower address).
     // Without one, a low validator stake would let one holder split coins into hundreds of
@@ -557,6 +567,7 @@ class State {
       bv: this._bigVer,
       j: this.jailed,
       jv: this.jailed.version,
+      r: !!this.recover,
       p: this.pubkeys,
       pv: this.pubkeys.version,
       list,
