@@ -254,9 +254,10 @@ function toFormat2(buf, readPrev, writePrev) {
  */
 /**
  * @param {Buffer} buf
- * @param {{txId?: (tx: object) => string, maxTxs?: number, remember?: boolean | 'view'}} [opts]
+ * @param {{txId?: (tx: object) => string, maxTxs?: number, remember?: boolean | 'view', prevCommit?: {get: (v: string) => (string | undefined)} | null}} [opts]
  *   remember: keep each transaction's bytes as its encoding (core/txcodec.js); 'view' keeps
- *   `buf` itself alive for as long as the transactions live
+ *   `buf` itself alive for as long as the transactions live; prevCommit: the previous block's
+ *   commit (format 2 records whose lastCommit refers to it)
  */
 function decodeBlock(buf, { txId, maxTxs = 200_000, remember = false, prevCommit = null } = {}) {
   if (!buf || !buf.length) throw new Error('empty block record');
