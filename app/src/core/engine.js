@@ -42,6 +42,7 @@ const {
 const { createVerifier } = require('./verify-pool');
 const { TxRelay } = require('../network/txrelay');
 const { Reporter, checkReport, TrafficBook, REPORT_EVERY_MS } = require('../network/traffic');
+const { GeoIP } = require('../network/geoip');
 const { hostOf } = require('../p2p/dns-cache');
 const { Keystore, newKeypair, serializePlain, deserializePlain, loadNodeKey, writeDurably } = require('./wallet');
 const { BlockStore } = require('../storage/blockstore');
@@ -512,6 +513,16 @@ class UmbraEngine extends EventEmitter {
       getHeight: () => this.chain.height,
     });
     this.traffic = new TrafficBook();
+    // countries for the map from addresses, offline (network/geoip.js): only when a database is given
+    this.geoip = null;
+    if (n.geoip) {
+      try {
+        this.geoip = GeoIP.load(n.geoip);
+        this._log('network', `Country database loaded: ${this.geoip.size.toLocaleString('en-US')} address ranges`);
+      } catch (e) {
+        this._log('network', `Could not read the country database ${n.geoip}: ${e.message}`);
+      }
+    }
     // transactions spread by announce-then-fetch, not floods (older peers still get floods)
     this.p2p.noFlood.add('tx');
     // light wallets follow headers only: no consensus votes, traffic reports or faucet
@@ -729,6 +740,9 @@ class UmbraEngine extends EventEmitter {
       const s = this.chain.state;
       const staked = this.wallet && (s.stake(this.wallet.address) >= s.minStake || s.webhosts.has(this.wallet.address));
       if (reporter && staked) {
+        if (this.geoip)
+          for (const p of this.p2p.peers.values())
+            if (p.country === undefined) p.country = this.geoip.lookup(p.remoteHost);
         const r = reporter.report();
         this.traffic.add(r);
         this.p2p.gossip('netstat', r);
@@ -738,7 +752,14 @@ class UmbraEngine extends EventEmitter {
   }
 
   publicTraffic() {
-    return this.traffic ? this.traffic.snapshot() : null;
+    if (!this.traffic) return null;
+    if (!this.geoip) return this.traffic.snapshot();
+    // nodes that set no --region: placed by the address of this node's link to them
+    for (const p of this.p2p.peers.values()) if (p.country === undefined) p.country = this.geoip.lookup(p.remoteHost);
+    return this.traffic.snapshot(Date.now(), (node) => {
+      const p = this.p2p.peers.get(node);
+      return p ? p.country || null : null;
+    });
   }
 
   stop() {

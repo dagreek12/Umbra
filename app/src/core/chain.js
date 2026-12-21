@@ -28,6 +28,7 @@ const M = require('./merkle');
 const { encodeTx, sigBytesOf, roomBytes, compactClaims } = require('./txcodec');
 const U = require('./upgrades');
 const R = require('./rotation');
+const Rec = require('./recovery'); // network recovery points
 const SH = require('./shielded');
 const { snapshot, unchanged } = require('./snap');
 const { applyShared } = require('./shared');
@@ -1018,7 +1019,14 @@ class SenderHeap {
 }
 
 /* ------------------------------------------------------------------ PoS */
+/** The proposer turns after a recovery point: started over, over the validators with nobody jailed. */
+function recoveryRot(state) {
+  if (!state._recRot) state._recRot = R.advance(null, state.validators());
+  return state._recRot;
+}
 function selectProposer(state, prevHash, height, round = 0) {
+  // at a recovery point (core/recovery.js): the turns start over, over the whole set
+  if (state.recover && state.rot) return R.proposerAt(recoveryRot(state), round);
   // "proposer-rotation" on: turns by stake, from the state alone (core/rotation.js)
   if (state.rot) return R.proposerAt(state.rot, round);
   // Before it: a draw seeded with the previous block's hash. The proposer of that block
@@ -1197,6 +1205,15 @@ class Chain {
     if (treeV2) this.state.root(); // build the tree once; later blocks only update it
     this._tip = store.get(this.state.height);
     this._codec();
+    this._markRecovery();
+  }
+
+  /** At a recovery point (core/recovery.js) the state says so: it changes who signs the next block. Not part of the state root. */
+  _markRecovery() {
+    if (Rec.pointAt(this.chainId, this.state.height, this.state.lastHash)) {
+      this.state.recover = true;
+      this.state._recRot = null;
+    }
   }
 
   static buildGenesis({ chainId, timestamp, founder, founderPubKey, bootstrap, sites, params, founderLock }) {
@@ -1340,6 +1357,17 @@ class Chain {
   _beginBlock(block, base) {
     const s = base.clone();
     const h = block.height;
+    if (s.recover) {
+      // the block after a recovery point (core/recovery.js): every jail and this window's
+      // missed-block counts are cleared, and the proposer turns start over the whole set
+      // (as they picked this block's proposer)
+      const rot = s.rot ? recoveryRot(s) : null;
+      s.jailed.clear();
+      s.missed.clear();
+      if (rot) s.rot = rot;
+      s.recover = false;
+      s._recRot = null;
+    }
     if (U.activateDue(s.upgrades, h)) s._dirty.add('x:upgrades'); // locked-in features whose time has come
     s.unbonding = s.unbonding.filter((u) => {
       if (u.release <= h) {
@@ -1407,7 +1435,19 @@ class Chain {
     const jailedNow = [];
     if (h % P.livenessWindow === 0) {
       const maxMissed = Math.floor((P.livenessWindow * (100 - P.minSignedPercent)) / 100);
+      // After a recovery (core/recovery.js): one window's jailing never takes a third of the
+      // signing stake out at once. That many validators missing together is a network
+      // problem, not theirs, and jailing them all stops the chain: the rest can't make 2/3.
+      let jailable = null;
+      if (Rec.recoveredBefore(this.chainId, h)) {
+        const vs = s.valSet();
+        let out = 0;
+        for (const [a, m] of s.missed)
+          if (m > maxMissed && vs.stakes.has(a) && !s.jailed.has(a)) out += vs.stakes.get(a);
+        if (out * 3 >= vs.total) jailable = new Set();
+      }
       for (const [a, m] of s.missed) {
+        if (jailable && !jailable.has(a)) continue;
         if (m > maxMissed && s.stake(a) > 0 && !s.jailed.has(a)) {
           const penalty = Math.floor((s.stake(a) * P.downtimeSlashBps) / 10_000);
           s.setStake(a, s.stake(a) - penalty);
@@ -1655,7 +1695,10 @@ class Chain {
         for (const k of Object.keys(t)) if (TX_FIELDS.has(k)) plain[k] = t[k];
         return plain;
       });
-    if (res.state.valHash() !== this.state.valHash()) {
+    // (against the previous block's own record: at a recovery point the state's view of the
+    // set already has the jailed validators back, but light wallets know the set as it was)
+    const prevValHash = this._tip && this._tip.valHash ? this._tip.valHash : this.state.valHash();
+    if (res.state.valHash() !== prevValHash) {
       const keys = res.state.valSet().pubkeys;
       block.vals = res.state.validators().map(([a, st]) => [a, st, keys.get(a)]);
     } else delete block.vals;
@@ -1664,6 +1707,7 @@ class Chain {
     res.state.commitFork();
     this.state = res.state;
     this._tip = block;
+    this._markRecovery();
     this._validated = null;
     for (const tx of block.txs) this.mempool.delete(tx.id);
     this._rebuildPending();

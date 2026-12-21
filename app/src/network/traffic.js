@@ -97,7 +97,7 @@ class Reporter {
       down += d.i;
       tunnel += d.ti + d.to;
       chaff += d.co;
-      const cc = p.region || '??';
+      const cc = p.region || p.country || '??'; // declared, or from its address (network/geoip.js)
       links[cc] = (links[cc] || 0) + d.o;
       seen.set(p.id, { i: p.bytesIn, o: p.bytesOut, ti: p.tunnelIn, to: p.tunnelOut, co: p.coverOut || 0, sock: p });
     }
@@ -226,14 +226,20 @@ class TrafficBook {
     if (this.history.length > HISTORY_POINTS) this.history.splice(0, this.history.length - HISTORY_POINTS);
   }
 
-  /** What the website's map shows. Bytes are per second, averaged over each node's last minute. */
-  snapshot(now = Date.now()) {
+  /**
+   * What the website's map shows. Bytes are per second, averaged over each node's last minute.
+   * placeOf(node): a country for a node whose report has none (from its address, when this
+   * node knows it: network/geoip.js); only the code is used, never the address.
+   */
+  snapshot(now = Date.now(), placeOf = null) {
     const rs = this._fresh(now);
     const regions = new Map();
     const links = new Map();
     let unplaced = 0;
     let tunnels = 0;
-    for (const r of rs) {
+    for (const r0 of rs) {
+      const guess = !r0.region && placeOf ? placeOf(r0.node) : null;
+      const r = guess && REGION_RE.test(guess) ? { ...r0, region: guess } : r0;
       tunnels += r.tunnels;
       if (!r.region) {
         unplaced++;

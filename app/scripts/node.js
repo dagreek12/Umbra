@@ -39,6 +39,8 @@
  *                          wallets get one from (they need one after more than two thirds of the
  *                          unstaking wait away; src/light/client.js)
  *   --region <CC>           this server's country (ISO code, e.g. DE) for the website's traffic map; optional
+ *   --geoip <file>          an IP-to-country database (DB-IP's free country CSV, .csv or .csv.gz): places
+ *                           nodes and peers that set no --region on the map, by their address; offline
  *   --api-host <ip>         address for the API (default 0.0.0.0; use 127.0.0.1 behind Caddy)
  *   --vpn-server <udpPort>  webhosts: offer the system-wide VPN (needs root + wireguard-tools)
  *   --ws-listen <ip:port>   also accept disguised links over WebSocket (put Apache2 in front; default 127.0.0.1:7443)
@@ -152,6 +154,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
       verifyThreads:
         a['verify-threads'] !== undefined ? Math.max(0, Math.min(64, +a['verify-threads'] | 0)) : undefined,
       region: a.region ? String(a.region).toUpperCase() : undefined,
+      geoip: a.geoip ? String(a.geoip) : undefined,
       keepSignatures: a['keep-signatures'] !== undefined ? Math.max(1000, +a['keep-signatures'] | 0) : undefined,
       cover: a.cover !== undefined ? coverLevel(a.cover) : undefined,
       archive: !!a.archive,

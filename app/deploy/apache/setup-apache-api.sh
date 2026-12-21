@@ -38,7 +38,8 @@ cat > "/etc/apache2/sites-available/umbra-api-$DOMAIN.conf" <<CONF
     # only the API's paths; anything else is not passed to the node
     ProxyPass        /api/ http://127.0.0.1:$PORT/api/
     ProxyPassReverse /api/ http://127.0.0.1:$PORT/api/
-    Header always set Access-Control-Allow-Origin "*"
+    # (the node itself sends Access-Control-Allow-Origin: a second copy from Apache makes
+    # browsers refuse every answer, so none is added here)
 </VirtualHost>
 CONF
 a2ensite "umbra-api-$DOMAIN" >/dev/null

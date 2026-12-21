@@ -319,6 +319,18 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Countries on the map from addresses (1.4.5)
+
+- **`--geoip <file>`** gives a node an offline IP-to-country database: DB-IP's free "IP to Country Lite" (https://db-ip.com/db/download/ip-to-country-lite, the `.csv.gz` as downloaded; CC BY 4.0, a new one each month). The node serving the API then places on the map every node that set no `--region`, by the address of its link to that node, and fills in the countries of its own peers' links. Nothing is looked up online, and only two-letter country codes are published, never an address.
+- `deploy/apache/setup-apache-api.sh` no longer adds its own `Access-Control-Allow-Origin`: the node sends one, and two made browsers refuse every answer (the website's explorer stayed "Offline").
+
+### Network recovery for umbra-5 (1.4.4): every validator must update
+
+- **umbra-5 stopped after block 59587.** Downtime jailing had taken 4 of the 7 bootstrap validators out of the validator set at once (they were signing, but their precommits arrived after the commit was cut: the 1.4.3 fix), and the validators left couldn't make 2/3 between them. No block, so no unjail transaction could get in either.
+- **1.4.4 makes block 59588 with everyone back.** For that one block of that one chain (`src/core/recovery.js`), the validators are counted with nobody jailed and the proposer turns start over the whole set; the block itself clears every jail. Penalties already taken stay taken; no balance or past block changes.
+- **From then on, one window's jailing can't take a third of the signing stake out at once.** That many missing together is a network problem, and jailing them all is what stopped the chain.
+- **Every validator must run 1.4.4** (with its own key) before block 59588 can be made: more than 2/3 of the stake of all validators, jailed ones included. Wallets and other nodes need it to follow past 59587; light wallets accept that block only from validator keys they already know (from the genesis or their trusted set).
+
 ### Distant validators no longer counted as down (1.4.3)
 
 - **A validator far from the large ones was counted as missing every block while signing every one.** A block's commit was cut the moment 2/3 of the stake had signed, and precommits that came in after that were dropped. With the bootstrap validators close together holding most of the stake, a small validator a few hundred milliseconds away was never in the next block's `lastCommit`, which is what downtime is counted from, so it was jailed (and lost 0.10% of its stake) at the end of every 100-block window.

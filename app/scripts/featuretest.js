@@ -1116,6 +1116,74 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     );
   }
 
+  /* ---------------- network recovery: a chain stopped by jailing goes on ---------------- */
+  {
+    const sim = require('../tools/recoverysim');
+    const r = await sim.run();
+    assert.ok(r.resumedTo > r.stoppedAt && r.lightAt === r.resumedTo);
+    assert.equal(await sim.jailLimit(false), 3);
+    assert.equal(await sim.jailLimit(true), 0);
+    ok(
+      `network recovery: 4 of 7 validators jailed and one more offline stops the chain at #${r.stoppedAt}; with the recovery point for that block the next is made with them back (jails cleared), the chain goes on to #${r.resumedTo}, a light wallet follows it and refuses a recovery block from keys it never knew; afterwards one window's jailing can't take a third of the stake at once (3 jailed before, 0 after)`,
+    );
+  }
+
+  /* ---------------- countries for the map from addresses (network/geoip.js) ---------------- */
+  {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const zlib = require('zlib');
+    const { GeoIP } = require('../src/network/geoip');
+    const { TrafficBook } = require('../src/network/traffic');
+    const csv = [
+      '1.0.0.0,1.0.0.255,AU',
+      '"45.77.0.0","45.77.255.255","US"',
+      '209.250.224.0,209.250.255.255,NL',
+      '10.0.0.0,10.255.255.255,ZZ',
+      '2001:19f0::,2001:19f0:ffff:ffff:ffff:ffff:ffff:ffff,US',
+      '2a05:f480::,2a05:f480:ffff:ffff:ffff:ffff:ffff:ffff,DE',
+    ].join('\n');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-geo-'));
+    fs.writeFileSync(path.join(dir, 'c.csv.gz'), zlib.gzipSync(csv));
+    for (const g of [new GeoIP(csv), GeoIP.load(path.join(dir, 'c.csv.gz'))]) {
+      assert.equal(g.lookup('45.77.231.63'), 'US');
+      assert.equal(g.lookup('209.250.248.212'), 'NL');
+      assert.equal(g.lookup('::ffff:1.0.0.7'), 'AU');
+      assert.equal(g.lookup('2a05:f480:1c00::1'), 'DE');
+      assert.equal(g.lookup('[2001:19f0:5:1::9]'), 'US');
+      assert.equal(g.lookup('10.1.2.3'), null); // unknown (ZZ): not placed
+      assert.equal(g.lookup('127.0.0.1'), null);
+      assert.equal(g.lookup('not an address'), null);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+    const book = new TrafficBook();
+    const base = {
+      v: 2,
+      chainId: 'x',
+      wallet: 'umb1' + '0'.repeat(40),
+      t: Date.now(),
+      window: 60,
+      up: 6000,
+      down: 6000,
+      tunnel: 0,
+      tunnels: 0,
+      peers: 1,
+      links: {},
+    };
+    book.add({ ...base, node: 'nodeA', region: 'DE' });
+    book.add({ ...base, node: 'nodeB', region: null });
+    const plain = book.snapshot();
+    assert.equal(plain.totals.unplaced, 1);
+    const placed = book.snapshot(Date.now(), (n) => (n === 'nodeB' ? 'US' : null));
+    assert.equal(placed.totals.unplaced, 0);
+    assert.deepEqual(placed.regions.map((g) => g.cc).sort(), ['DE', 'US']);
+    assert.ok(!JSON.stringify(placed).includes('45.77'), 'no address in what the map gets');
+    ok(
+      'countries from addresses: IPv4, IPv6 and mapped addresses looked up from a DB-IP style file (plain or gzipped), unknown and private ones left out; a node with no --region is placed on the map by its address, and only the country code is published',
+    );
+  }
+
   /* ---------------- the public API: a taken port, and visitors behind a proxy ---------------- */
   {
     const http = require('http');
