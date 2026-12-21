@@ -1,6 +1,6 @@
 {
   "name": "umbra-wallet",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "description": "Umbra command-line light wallet: balance, send, stake, faucet and the system-wide VPN, no display needed.",
   "license": "UNLICENSED",
   "private": true,

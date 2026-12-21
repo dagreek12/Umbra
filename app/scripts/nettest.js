@@ -89,6 +89,7 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
     return cmd === 'ip' ? 'default via 192.0.2.1 dev eth0 proto dhcp' : '';
   };
   async function startNode(i, extra = {}) {
+    if (i === 3) extra = { dailyLimitGb: 5e-7, cover: 'low', ...extra }; // 500 bytes a day: over at once
     if (i === 1 || i === 2) extra = { vpnServer: { enabled: true, port: 51820 + i }, ...extra };
     if (i === 1)
       extra = {
@@ -127,6 +128,32 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
   assert.ok(h5.every((x) => x === h5[0]));
   assert.ok([1, 2, 3, 4, 5].every((h) => nodes[0].chain.getBlock(h).commit.sigs.length >= 3));
   ok('BFT consensus: all nodes committed identical blocks, each with >2/3-stake precommit certificates');
+
+  // 1b. a node over its daily bandwidth limit (network/bandwidth.js) stops its cover traffic
+  // and refuses new tunnels, but goes on voting: blocks keep its signature
+  {
+    const lim = nodes[3];
+    await waitFor(() => lim.budget && lim.budget.level === 'over', 30000, 'node 3 over its daily limit');
+    assert.ok(lim.p2p.quiet && lim.mesh.refuseTunnels && !lim.cover.enabled, 'cover off, no new tunnels');
+    const from = lim.chain.height;
+    await waitFor(() => lim.chain.height >= from + 3, 40000, 'blocks after the limit');
+    const signed = [from + 1, from + 2, from + 3].filter((h) =>
+      nodes[0].chain.getBlock(h).commit.sigs.some((x) => x.v === lim.wallet.address),
+    ).length;
+    assert.ok(signed >= 1, 'the node over its limit still signs blocks');
+    assert.ok(fs.existsSync(path.join(lim.dir, 'bandwidth.json')) || lim.budget.used > 0);
+    assert.match(String(lim.overview().network.bandwidth.level), /over/);
+    // a webhost over its limit answers a tunnel request with "busy" at once
+    const host = nodes[1];
+    const sent = [];
+    host.mesh.refuseTunnels = true;
+    await host.mesh._direct('tun-open', { sid: 'ab'.repeat(16) }, { id: 'x', send: (t, d) => sent.push([t, d]) });
+    host.mesh.refuseTunnels = false;
+    assert.deepEqual(sent, [['tun-busy', { sid: 'ab'.repeat(16) }]]);
+    ok(
+      `daily bandwidth limit: a node over its limit turns cover traffic and chaff off and refuses new tunnels (answering "busy"), and still signs blocks (${signed} of the next 3)`,
+    );
+  }
 
   // 2. a transaction gossiped from one node lands everywhere
   const friend = 'umb1' + 'ab'.repeat(20);

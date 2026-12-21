@@ -43,6 +43,7 @@ const { createVerifier } = require('./verify-pool');
 const { TxRelay } = require('../network/txrelay');
 const { Reporter, checkReport, TrafficBook, REPORT_EVERY_MS } = require('../network/traffic');
 const { GeoIP } = require('../network/geoip');
+const { DailyBudget } = require('../network/bandwidth');
 const { hostOf } = require('../p2p/dns-cache');
 const { Keystore, newKeypair, serializePlain, deserializePlain, loadNodeKey, writeDurably } = require('./wallet');
 const { BlockStore } = require('../storage/blockstore');
@@ -696,6 +697,7 @@ class UmbraEngine extends EventEmitter {
           for (const p of this.p2p.peers.values()) p.send('status', { height: this.chain.height });
         }, 8000);
         this._startTrafficReports(n);
+        this._startBandwidthLimit(n);
         if (this.vpnServer) {
           try {
             await this.vpnServer.start();
@@ -751,6 +753,61 @@ class UmbraEngine extends EventEmitter {
     }, every);
   }
 
+  /**
+   * --daily-limit <GB> (network/bandwidth.js): what this node sends and receives each UTC
+   * day, held to the limit by switching off its optional traffic (decoys, chaff) from 85%,
+   * and refusing new customer tunnels at 100%. Blocks and votes are never held back.
+   */
+  _startBandwidthLimit(n) {
+    const gb = +n.dailyLimitGb;
+    if (!(gb > 0)) return;
+    this.budget = new DailyBudget(gb * 1e9, path.join(this.dir, 'bandwidth.json'));
+    const total = () => this.p2p.netIn + this.p2p.netOut + (this.cover ? this.cover.stats.bytes : 0);
+    let last = total();
+    let saved = Date.now();
+    this.bwCoverWas = null; // the cover level to go back to tomorrow
+    const apply = (level) => {
+      const quiet = level !== 'ok';
+      if (quiet && this.cover && this.cover.enabled && !this.bwCoverWas) {
+        this.bwCoverWas = this.coverLevel;
+        this.cover.setEnabled(false);
+        this._applyCoverLevel('off');
+      } else if (!quiet && this.bwCoverWas) {
+        const was = this.bwCoverWas;
+        this.bwCoverWas = null;
+        this.cover.setEnabled(true, was);
+        this._applyCoverLevel(was);
+      }
+      this.p2p.quiet = quiet;
+      if (this.mesh) this.mesh.refuseTunnels = level === 'over';
+    };
+    const st0 = this.budget.status();
+    this._log('network', `Daily bandwidth limit ${st0.limitGB} GB (UTC day ${st0.day}: ${st0.usedGB} GB used so far)`);
+    apply(this.budget.level);
+    this.bwTimer = setInterval(() => {
+      const now = total();
+      const { level, changed } = this.budget.add(now - last);
+      last = now;
+      if (changed) {
+        apply(level);
+        const s = this.budget.status();
+        this._log(
+          'network',
+          level === 'over'
+            ? `Daily bandwidth limit reached (${s.usedGB} of ${s.limitGB} GB): no new customer tunnels until midnight UTC; blocks and votes go on`
+            : level === 'soft'
+              ? `Daily bandwidth at ${s.usedGB} of ${s.limitGB} GB: cover traffic off until midnight UTC`
+              : `New UTC day: bandwidth limit reset (${s.limitGB} GB); cover traffic and tunnels back on`,
+        );
+      }
+      if (Date.now() - saved >= 60_000) {
+        this.budget.save();
+        saved = Date.now();
+      }
+    }, 10_000);
+    this.bwTimer.unref?.();
+  }
+
   publicTraffic() {
     if (!this.traffic) return null;
     if (!this.geoip) return this.traffic.snapshot();
@@ -766,6 +823,8 @@ class UmbraEngine extends EventEmitter {
     clearTimeout(this._exTimer);
     clearInterval(this.pruneTimer);
     clearInterval(this.trafficTimer);
+    clearInterval(this.bwTimer);
+    if (this.budget) this.budget.save();
     if (this.relay) this.relay.stop();
     if (this.verifyPool) {
       this.verifyPool.close();
@@ -2306,6 +2365,7 @@ class UmbraEngine extends EventEmitter {
               genesisHash: this.genesis.hash,
               vpn: this.vpn ? this.vpn.info() : null,
               vpnServer: this.vpnServer ? this.vpnServer.info() : null,
+              bandwidth: this.budget ? this.budget.status() : null,
             }
           : null,
       params: {
