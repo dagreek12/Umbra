@@ -1,0 +1,232 @@
+# Umbra wallet RPC
+
+For exchanges, payment processors and anyone who credits customers' deposits by machine.
+The wallet RPC runs inside a full Umbra node and speaks Bitcoin-style JSON-RPC, so most
+exchange code that talks to `bitcoind` needs only the differences listed below.
+
+## In short
+
+- **One process.** `node scripts/node.js … --plain --wallet-rpc 8657`. The node checks every
+  block itself; the RPC reads each block for payments to and from your addresses.
+- **One deposit address per customer** (`getnewaddress`), derived from the wallet's 24-word
+  recovery phrase, so a restore brings every one of them back.
+- **Final at one confirmation.** Umbra blocks are final when they appear (BFT, more than two
+  thirds of the stake signs each one); there are no reorganisations. You can still wait for
+  more confirmations if your policy asks for it.
+- **Accounts, not coins.** Deposits arrive on their own addresses and are moved ("swept") to the
+  wallet's main account automatically, for one 0.001 UMB fee each. Withdrawals are paid from
+  the main account. Sweeps are `internal` and never show as deposits.
+- **Safe retries.** Give each withdrawal a `request_id`. The same `request_id` always returns the
+  same transaction; it is never paid twice, also across a crash or restart.
+- **Plain node.** `--plain` turns off everything that isn't blocks and transactions: no cover
+  traffic, no chance tunnels to webhosts, no chaff, no VPN, and the node doesn't tell its peers
+  which wallet runs it.
+
+## Setting it up
+
+You need Node.js 24 (Node 22 works, with slower signatures) and the node package
+(`umbra-node.zip` from the website, or `app/` from the repository, then `npm install --omit=dev`).
+
+Put the mainnet `genesis.json` in the node's folder: `mainnet/genesis.json` in the repository,
+or from umbraproject.net. Check it: `sha256sum genesis.json` must print
+`dc24c30a93a5230c690c1b738af8ec3a8d19a5ccffabf24abcd1b33d18a15a90`.
+
+```bash
+# 1. the exchange's wallet (asks for a passphrase), and its 24-word recovery phrase
+node scripts/keygen.js --out /var/lib/umbra-exchange
+cp deploy/mainnet/network.mainnet.json network.json     # (it reads genesis.json from its own folder)
+node scripts/wallet.js phrase --data /var/lib/umbra-exchange --network network.json
+#    write the words down offline; anyone with them has the wallet
+
+# 2. the RPC password, 16+ characters, readable by the service only
+openssl rand -base64 32 > /etc/umbra/rpc-password && chmod 600 /etc/umbra/rpc-password
+
+# 3. run the node with the wallet RPC
+node scripts/node.js --data /var/lib/umbra-exchange --genesis genesis.json \
+  --seeds seed1.umbraproject.net:7447,seed2.umbraproject.net:7447,seed3.umbraproject.net:7447 \
+  --no-listen --plain \
+  --wallet-rpc 8657 --rpc-password-file /etc/umbra/rpc-password \
+  --passphrase-file /etc/umbra/wallet-passphrase
+```
+
+The log shows `wallet-rpc   listening on http://127.0.0.1:8657/`. Check it:
+
+```bash
+curl -s -u umbra:$(cat /etc/umbra/rpc-password) \
+  -d '{"jsonrpc":"1.0","id":1,"method":"getblockchaininfo","params":[]}' http://127.0.0.1:8657/
+```
+
+A first start reads the chain from block 0 (with `--state-sync` from the checkpoint instead).
+Until it has every block, `getblockchaininfo` shows `"initialblockdownload": true` and sending
+answers error -28.
+
+### Options
+
+| Option | |
+|---|---|
+| `--wallet-rpc <port>` | serve the RPC on this port |
+| `--rpc-password-file <f>` | the password (or `UMBRA_RPC_PASSWORD`); 16+ characters, required |
+| `--rpc-user <name>` | user name for Basic auth (default `umbra`) |
+| `--rpc-host <ip>` | default `127.0.0.1`. Any other address also needs `--rpc-allow-remote` |
+| `--plain` | blocks and transactions only (recommended for every exchange node) |
+| `--watch-only <file>` | no keys: follow the addresses in the file (one per line) |
+| `--sweep-min <UMB>` | sweep deposits of at least this much (default 0.01) |
+| `--no-sweep` | leave deposits where they land |
+| `--prune-bodies <n>` | works, but the RPC then can't rescan blocks older than `n` |
+
+## Security
+
+- **The RPC listens on 127.0.0.1 only** unless you pass `--rpc-host` and `--rpc-allow-remote`.
+  It speaks plain HTTP: reach it from other machines through SSH, WireGuard or a TLS proxy,
+  never over the open internet.
+- **Basic auth**, compared in constant time. Five wrong passwords from one address within a
+  minute lock that address out for a minute.
+- **Keys** stay in the encrypted keystore in `--data`. The node needs its passphrase to sign
+  (`--passphrase-file`, owner-only). Nothing in the RPC exports a key or the recovery phrase.
+- **Watch-only.** Keep the deposit server apart from the keys: make addresses on the signing
+  node (`getnewaddress`), list them (`listaddresses`), and run a second node with
+  `--watch-only addresses.txt`. It lists the same deposits and cannot send.
+- **Files** in `<data>/walletd/` are owner-only (0600 in a 0700 folder). They don't hold keys,
+  but they link your addresses to each other: keep them private, as you would the database.
+- **`--plain`** keeps the node's wallet address to itself. Without it, an Umbra node proves to
+  each peer which wallet runs it, which would tie your hot wallet to the server's IP address.
+
+## Backups
+
+- The **24-word recovery phrase** (and which signature type, normally ML-DSA-65) restores the
+  main account and every deposit address. Write it down offline.
+- The **keystore file** (`founder.keystore.json`) plus its passphrase does the same.
+- `<data>/walletd/` holds labels, the deposit history and the `request_id` log. Losing it loses
+  nothing on the chain: after a restore, call `getnewaddress` as many times as you had
+  addresses (they come back in the same order), then `rescanblockchain 0`. Back it up anyway
+  so labels and request IDs survive.
+
+## Methods
+
+Amounts are in UMB (up to 6 decimals; strings or numbers). Times are Unix seconds.
+Params can be a list (in the order below) or an object with the names below.
+
+### Chain
+
+| Method | Returns |
+|---|---|
+| `getblockcount` | the newest block's height |
+| `getbestblockhash` | its hash |
+| `getblockhash height` | the hash of the block at `height` |
+| `getblockchaininfo` | `chain`, `blocks`, `headers` (best peer), `bestblockhash`, `initialblockdownload`, `peers` |
+| `getnetworkinfo` | `connections`, `plain`, `version` |
+| `getinfo` | both of the above with `getwalletinfo` |
+| `help` | the method names |
+
+### Addresses
+
+| Method | Returns |
+|---|---|
+| `getnewaddress [label]` | a new deposit address (`umb1…`, 44 characters) |
+| `validateaddress address` | `isvalid`, `ismine`, `iswatchonly`, `index`, `label` (`getaddressinfo` is the same) |
+| `listaddresses` | every address with `index` (0 = main account), `label`, `balance` |
+
+Addresses are `umb1` followed by 40 hex characters, lower case. There is no checksum beyond
+that format, so check withdrawals' addresses with `validateaddress` before sending.
+
+### Balances and deposits
+
+| Method | Returns |
+|---|---|
+| `getbalance` | everything the wallet holds, less any vesting lock |
+| `getbalances` | `total`, `main`, `spendable` (main, less what is being sent), `on_deposit_addresses` (not yet swept), `sending`, `locked`, `staked` |
+| `getreceivedbyaddress address [minconf=1]` | the total ever received on an address |
+| `listreceivedbyaddress [minconf=1] [include_empty=false]` | per address: `amount`, `confirmations`, `txids` |
+| `listtransactions [label="*"] [count=10] [skip=0] [include_internal=false]` | entries, oldest first, newest `count` |
+| `listsinceblock [blockhash or height] [target_confirmations=1] [include_internal=false]` | `transactions` after that block, and `lastblock` to ask from next time |
+| `gettransaction txid` | `amount` (net), `fee`, `confirmations`, `status`, block fields, `details` (one per payment) |
+
+An entry (in `listtransactions`, `listsinceblock` and `details`):
+
+```json
+{
+  "address": "umb19ec0…",      // yours: where it arrived (receive) or what paid (send)
+  "category": "receive",       // receive | send | internal (sweeps, only with include_internal)
+  "amount": 125.5,             // negative for send
+  "fee": -0.001,               // send only, on the transaction's first entry
+  "label": "customer-1",
+  "from": "umb1b1bf…",         // receive; "to" on a send
+  "vout": 0,                   // which payment of a batch transaction
+  "confirmations": 3,
+  "blockhash": "…", "blockheight": 64410, "blockindex": 2, "blocktime": 1797969717,
+  "txid": "…", "time": 1797969717,
+  "status": "confirmed",       // confirmed | pending (sent, not in a block) | failed
+  "comment": "…", "request_id": "…"   // on your own sends, when given
+}
+```
+
+A batch payment that pays several of your addresses gives one entry per address, with the
+same `txid` and different `vout`. Credit by (`txid`, `vout`), not by `txid` alone.
+
+**Polling.** Keep the last `lastblock` you processed, call `listsinceblock <it>` every few
+seconds, credit every `receive` entry you haven't seen (by `txid` and `vout`) once it has your
+required confirmations, then store the new `lastblock`. A block every 4 seconds; most have no
+payments of yours.
+
+### Sending
+
+| Method | Returns |
+|---|---|
+| `sendtoaddress address amount [comment] [comment_to] [subtractfeefromamount=false] [request_id]` | the txid |
+| `sendmany "" {"address": amount, …} [minconf] [comment] [subtractfeefrom] [request_id]` | the txid |
+| `estimatefee` | the fees |
+| `sweepdeposits` | txids of sweeps started now (they also run by themselves after each block) |
+| `rescanblockchain [start_height=0]` | reads blocks again, adding what is missing; never lists anything twice |
+
+- **`request_id`** (last parameter, up to 128 characters): your withdrawal's own ID. Calling
+  again with the same one returns the first call's txid and sends nothing. The transaction is
+  signed and written to disk before it goes to the network, so after a crash the same
+  transaction goes out again at start, never a second one.
+- **Fees.** 0.001 UMB for each started 8 KB a transaction takes. A payment is about 5 KB (a
+  wallet's first one, which carries its public key, too), so 0.001 UMB. A batch (`sendmany`,
+  2 to 500 recipients, one signature) pays 0.001 UMB per 4 recipients.
+- `subtractfeefromamount` isn't supported (the fee is fixed and small).
+- **Pending and failed.** A sent transaction is `pending` until it is in a block, usually the
+  next one. If it can no longer go in (another transaction used its nonce, which this service
+  never does by itself), it becomes `failed` with a `reason`, and nothing was paid.
+- At most 256 of the main account's transactions wait at once; use `sendmany` for bursts.
+
+### Errors
+
+Bitcoin Core's codes where one fits:
+
+| Code | |
+|---|---|
+| -32700, -32600, -32601, -32602 | parse error, invalid request, unknown method, bad parameters |
+| -3 | bad amount (not positive, or more than 6 decimals) |
+| -4 | wallet error |
+| -5 | not an Umbra address, or not a transaction of this wallet |
+| -6 | insufficient funds (the message says how much is spendable) |
+| -13 | watch-only: no keys |
+| -26 | the network refused the transaction |
+| -28 | the node is catching up: wait until it has every block |
+
+HTTP 401 for a wrong password, 429 while an address is locked out, 413 over 1 MB, 405 for
+anything but POST. JSON-RPC 1.0 calls get `{result, error, id}`; 2.0 calls get 2.0 answers.
+Batches of up to 100 calls are answered in order.
+
+## What it doesn't list
+
+- **Private payments** (experimental, off on mainnet): coins leaving the private pool to one of
+  your addresses add to the balance but aren't listed as deposits.
+- **Payouts from shared accounts** (multi-signature): the same.
+- **Block rewards and webhost pay**: an exchange node shouldn't validate or host; these aren't
+  deposits.
+
+`getbalance` always counts them, since it reads balances from the chain's state.
+
+## Differences from bitcoind, briefly
+
+| bitcoind | Umbra |
+|---|---|
+| wait 6 confirmations | final at 1 (BFT) |
+| UTXOs, change | accounts; deposits are swept to the main account |
+| `walletpassphrase` | the node unlocks with `--passphrase-file` at start |
+| `fee` from fee rate | 0.001 UMB per started 8 KB |
+| addresses with checksums | `umb1` + 40 hex; check with `validateaddress` |
+| — | `request_id` on sends; `getbalances.on_deposit_addresses`; `include_internal` |

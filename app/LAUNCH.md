@@ -319,6 +319,13 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### A wallet RPC for exchanges, and plain nodes (1.4.7)
+
+- **`--wallet-rpc <port>`** serves a Bitcoin-style JSON-RPC wallet from a full node, on 127.0.0.1 with a password (`--rpc-password-file`, 16+ characters): a deposit address per customer (`getnewaddress`, from the recovery phrase), balances, every deposit with its txid, block and confirmations (`listtransactions`, `listsinceblock`, `gettransaction`), and withdrawals (`sendtoaddress`, `sendmany`) that are paid once per `request_id`, also across a crash. Deposits are moved to the main account by themselves (one 0.001 UMB fee each; `--no-sweep` to leave them). `--watch-only <file>` follows a list of addresses without keys. Everything is in **WALLET-RPC.md**, and `scripts/rpctest.js` tests it.
+- **`--plain`** runs a node with blocks and transactions only: no cover traffic, no chance contacts or tunnels to webhosts (so it signs no service receipts), no chaff or VPN, and it doesn't prove to peers which wallet runs it, which would tie that wallet to the server's address. For exchanges and payment services; not for validators or webhosts. It refuses `--cover`, `--vpn-server` and `--ws-path`.
+- A wallet can now have 100,000 receive addresses (was 10,000).
+- `deploy/mainnet/network.mainnet.json` lists the six umbraproject.net seeds (it had placeholders).
+
 ### Blocks take about a third of the disk (1.4.6)
 
 - **Block records in format 2** (`src/storage/blockcodec.js`): the validators' signatures are stored as bytes instead of hex text, and each block's `lastCommit` stores only what the previous block's commit doesn't already hold. With six validators an empty block went from about 91 KB to about 28 KB on disk: at one block every 4 seconds, about 0.6 GB a day instead of 2 GB. Blocks read back exactly as before; peers are still sent the older form, which every version reads.

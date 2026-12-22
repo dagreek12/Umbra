@@ -498,11 +498,17 @@ class UmbraEngine extends EventEmitter {
     const n = this.opts.network || {};
     // signature checks: on OpenSSL's thread pool with native crypto, else on worker threads
     this.verifyPool = createVerifier(n.verifyThreads);
+    // --plain (exchanges, payment services): blocks and transactions only. No cover traffic,
+    // chance tunnels, chaff or VPN, and peers aren't told which wallet runs the node (the
+    // proof of it would tie this server's address to that wallet's address)
+    this.plain = !!n.plain;
+    if (this.plain && (n.ws || n.vpnServer || (n.cover && n.cover !== 'off')))
+      throw new Error('--plain leaves out disguised links, the VPN server and cover traffic: drop --ws-path, --vpn-server and --cover');
     this.p2p = new P2PNode({
       chainId: this.chainId,
       genesisHash: this.genesis.hash,
       identity: this._nodeKey(),
-      wallet: this.wallet,
+      wallet: this.plain ? null : this.wallet,
       port: n.port ?? 7447,
       host: n.host || '0.0.0.0',
       listen: n.listen !== false,
@@ -513,6 +519,7 @@ class UmbraEngine extends EventEmitter {
       region: n.region || null,
       getHeight: () => this.chain.height,
     });
+    if (this.plain) this.p2p.quiet = true;
     this.traffic = new TrafficBook();
     // countries for the map from addresses, offline (network/geoip.js): only when a database is given
     this.geoip = null;
@@ -595,6 +602,7 @@ class UmbraEngine extends EventEmitter {
       vpnServer: this.vpnServer,
       tickMs: n.meshTickMs || 2500,
       receiptInfo: () => ({ chainId: this.chainId, epoch: epochOf(this.chain.height + 1, this.chain.params) }),
+      plain: !!n.plain,
       // (after the peers themselves: the seeds, then the webhosts it may turn to next)
       keepHosts: () =>
         [...(n.seeds || []), ...[...this.chain.state.webhosts.values()].map((w) => w && w.endpoint)]
@@ -778,8 +786,8 @@ class UmbraEngine extends EventEmitter {
         this.cover.setEnabled(true, was);
         this._applyCoverLevel(was);
       }
-      this.p2p.quiet = quiet;
-      if (this.mesh) this.mesh.refuseTunnels = level === 'over';
+      this.p2p.quiet = quiet || this.plain;
+      if (this.mesh) this.mesh.refuseTunnels = level === 'over' || this.plain;
     };
     const st0 = this.budget.status();
     this._log('network', `Daily bandwidth limit ${st0.limitGB} GB (UTC day ${st0.day}: ${st0.usedGB} GB used so far)`);
@@ -2084,12 +2092,27 @@ class UmbraEngine extends EventEmitter {
   /* ---------- hooks for core/wallet-tools.js ---------- */
   /** Sign fields with a key pair (the wallet or one of its receive addresses) and send them. */
   _wtSubmitAs(signer, fields) {
+    const tx = this.signAs(signer, fields);
+    this.sendSigned(tx);
+    return { id: tx.id, nonce: tx.nonce };
+  }
+  /**
+   * Sign fields with a key pair, with the next nonce for its address (counting the ones
+   * waiting in the mempool), without sending. The wallet RPC (rpc/wallet-rpc.js) keeps a
+   * signed transaction on disk before it goes out, so a crash or a retried request sends that
+   * same transaction again and never a second one.
+   */
+  signAs(signer, fields) {
     if (!this.running) throw new Error('wallet locked');
     const nonce = this.chain.nextNonce(signer.address);
     // (the least fee for its size, or the fee asked for if that is more: core/chain.js)
-    const tx = signTxWithFee({ ...fields, nonce }, signer, this.chainId, {
+    return signTxWithFee({ ...fields, nonce }, signer, this.chainId, {
       withPubKey: !this.chain.knowsKey(signer.address),
     });
+  }
+  /** Hand a transaction this wallet signed to the mempool and the network (throws if refused). */
+  sendSigned(tx) {
+    if (!this.running) throw new Error('wallet locked');
     this._ownTx(tx);
     this.chain.submitTx(tx);
     if (this.mode === 'network')
@@ -2099,7 +2122,7 @@ class UmbraEngine extends EventEmitter {
       'tx',
       `Submitted ${tx.type} ${tx.id.slice(0, 10)}... (${sigBytes(tx)}-byte ${sigAlgOf(sigBytes(tx)) || 'ML-DSA'} signature, ${txBytes(tx)} bytes in all)`,
     );
-    return { id: tx.id, nonce };
+    return { id: tx.id, nonce: tx.nonce };
   }
   /**
    * Note a transaction of this node's own before it goes out: it is offered to peers again
@@ -2212,6 +2235,7 @@ class UmbraEngine extends EventEmitter {
     return this._submit({ type: 'register_site', data: { url: String(url).trim() } });
   }
   setLiveCover({ enabled, intensity }) {
+    if (this.plain && enabled) throw new Error('this node runs with --plain: no cover traffic');
     this.cover.setEnabled(enabled, intensity);
     this._applyCoverLevel(enabled ? this.cover.intensity : 'off');
     return { enabled: this.cover.enabled, intensity: this.cover.intensity };

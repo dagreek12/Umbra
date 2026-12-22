@@ -52,6 +52,7 @@ class NetMesh extends EventEmitter {
     receiptInfo = null,
     keepHosts = null,
     prefer = null,
+    plain = false,
   }) {
     super();
     Object.assign(this, {
@@ -65,7 +66,11 @@ class NetMesh extends EventEmitter {
       receiptInfo,
       keepHosts,
       prefer,
+      // --plain: no chance contacts or tunnels (so no filler frames and no receipts signed
+      // with this wallet's key), and no tunnels hosted
+      plain: !!plain,
     });
+    if (this.plain) this.refuseTunnels = true;
     this.closedSids = new Map(); // sid -> {peerId, at}: receipts may arrive just after close
     this.startedAt = Date.now();
     this.vpnMs = 0; // time all traffic was inside a tunnel
@@ -129,7 +134,7 @@ class NetMesh extends EventEmitter {
         })
       : [];
     const pool = eager && (vpnHosts.length || this.prefer) ? vpnHosts : peers;
-    for (let k = 0; k < Math.max(1, Math.round(this.coverBoost)); k++) {
+    for (let k = 0; !this.plain && k < Math.max(1, Math.round(this.coverBoost)); k++) {
       if (!pool.length || random() >= (eager ? 1 : 0.6)) continue;
       const p = pool[(random() * pool.length) | 0];
       this.stats.dials++;

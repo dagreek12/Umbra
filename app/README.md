@@ -22,6 +22,8 @@ node scripts/node.js --help # headless validator / webhost
 node scripts/wallet.js help # command-line light wallet
 ```
 
+Exchanges and payment services run a node with `--plain --wallet-rpc <port>`: a Bitcoin-style JSON-RPC wallet (deposit addresses, deposits with confirmations, withdrawals). See [WALLET-RPC.md](WALLET-RPC.md).
+
 Use Node.js 24 for servers. Its OpenSSL 3.5 provides ML-DSA and ML-KEM natively, and `src/core/crypto.js` uses them automatically. The JavaScript fallback is there for runtimes without them (Electron's BoringSSL, Node 22) and for keys stored in the older expanded format. Both produce and accept identical keys and signatures (`scripts/interoptest.js`).
 
 Wallets sign with ML-DSA-65 by default. A wallet can be created with ML-DSA-44 instead (`wallet.js create --sig ml-dsa-44`, or the checkbox when the app creates a personal wallet). Its signatures are 2,420 bytes instead of 3,309 and take about a third less work to check. Its security is NIST category 2 instead of 3. The key's length tells every node which set it is, and an address is a hash of its key, so an address can never switch sets. Validators, blocks, votes and node identities stay on ML-DSA-65.
@@ -130,6 +132,7 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/network/traffic.js` | Signed per-minute traffic and cover reports behind the website's map and cover meter. |
 | `src/light/` | Light client (headers by commit, balances by Merkle proof; after an absence it goes to the newest block in one step when enough of the validators it trusts signed it; past its trust window, two thirds of the unstaking wait, it needs a `height:hash` checkpoint) and `LightEngine` for customers. |
 | `src/vpn/` | The system-wide VPN: WireGuard keys, the client controller and helper, and the webhost server. `outside.js` keeps Umbra's own links, and the payments that show a wallet's address, out of the tunnel. |
+| `src/rpc/wallet-rpc.js` | The wallet RPC for exchanges (`--wallet-rpc`): reads each block for payments to and from the wallet's addresses, sweeps deposits to the main account, and keeps each signed withdrawal on disk before sending it. [WALLET-RPC.md](WALLET-RPC.md). |
 | `src/api/server.js`, `metrics.js` | Read-only public API for the website (each answer reused for a second within a block); local Prometheus metrics for operators. |
 | `scripts/` | `node.js`, `wallet.js`, key, genesis and release tools, state sync (`lib/state-sync.js`), the VPN helper and the test suites. |
 | `tools/` | `loadtest.js` (local or `--remote` network, real crypto), `loadtest-private.js` (the same for private payments), `zk-bench.js` (making and checking a proof, both forms, every size), `fuzz.js`, `bench.js`, the QR check, and `upgrade-from-062.js` (a data folder left by 0.6.2 taken over by this release, a 0.6.2 node starting from this release's checkpoint, and validators of both releases on one network). |

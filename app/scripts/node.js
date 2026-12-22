@@ -56,6 +56,19 @@
  *   --zk-threads <n>        worker threads for the proofs of private payments (default: half the cores,
  *                           1 to 8). They start with the first private payment this node is sent
  *   --metrics-port <n>      serve Prometheus-style metrics at http://127.0.0.1:<n>/metrics (local only)
+ *   --plain                 blocks and transactions only, for exchanges and payment services: no cover
+ *                           traffic, chance tunnels to webhosts, chaff or VPN, and peers aren't told which
+ *                           wallet runs the node. Not for validators or webhosts
+ *   --wallet-rpc <port>     serve the wallet RPC (Bitcoin-style JSON-RPC: deposit addresses, balances,
+ *                           transactions with confirmations, sending) on 127.0.0.1:<port>. See WALLET-RPC.md
+ *   --rpc-password-file <f> the RPC's password (16+ characters; or set UMBRA_RPC_PASSWORD). Required
+ *   --rpc-user <name>       the RPC's user name (default umbra)
+ *   --rpc-host <ip>         address for the RPC (default 127.0.0.1). Anything else needs --rpc-allow-remote,
+ *                           and should sit behind TLS or a VPN: the RPC itself speaks plain HTTP
+ *   --watch-only <file>     wallet RPC without keys: follow the addresses listed in <file> (one per line);
+ *                           no sending, no new addresses. For a deposit server kept apart from the keys
+ *   --sweep-min <UMB>       move deposits of at least this much to the main account (default 0.01)
+ *   --no-sweep              leave deposits on their addresses (withdrawals are paid from the main account)
  *   --create-wallet         create a new wallet in --data if none exists
  *   --passphrase-file <f>   read the passphrase from a file (or set UMBRA_PASSPHRASE)
  */
@@ -105,6 +118,56 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
         .map((x) => x.trim())
         .filter(Boolean)
     : [];
+  if (a.plain && (a['ws-path'] || a['vpn-server'] || (a.cover !== undefined && String(a.cover) !== 'off')))
+    die('--plain leaves out disguised links, the VPN server and cover traffic: drop --ws-path, --vpn-server and --cover');
+  // the wallet RPC: everything checked before the node starts
+  let rpcOpts = null;
+  if (a['wallet-rpc'] !== undefined) {
+    const { isLoopback } = require('../src/rpc/wallet-rpc');
+    const { ADDR_RE } = require('../src/core/chain');
+    const port = Number(a['wallet-rpc']);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) die('--wallet-rpc needs a port number (1-65535)');
+    const host = a['rpc-host'] ? String(a['rpc-host']) : '127.0.0.1';
+    if (!isLoopback(host) && !a['rpc-allow-remote'])
+      die(
+        `--rpc-host ${host} would let other machines reach the wallet RPC, which speaks plain HTTP. Keep 127.0.0.1 and reach it through SSH or a VPN, or add --rpc-allow-remote and put TLS in front`,
+      );
+    const password = a['rpc-password-file']
+      ? fs.readFileSync(where(a['rpc-password-file'], '--rpc-password-file'), 'utf8').replace(/\r?\n$/, '')
+      : process.env.UMBRA_RPC_PASSWORD;
+    if (!password || password.length < 16)
+      die('the wallet RPC needs a password of 16+ characters: --rpc-password-file <file> or UMBRA_RPC_PASSWORD');
+    let watch = null;
+    if (a['watch-only']) {
+      const f = where(a['watch-only'], '--watch-only');
+      watch = [
+        ...new Set(
+          fs
+            .readFileSync(f, 'utf8')
+            .split(/\r?\n/)
+            .map((l) => l.replace(/#.*/, '').trim())
+            .filter(Boolean),
+        ),
+      ];
+      const bad = watch.find((x) => !ADDR_RE.test(x));
+      if (bad) die(`--watch-only: "${bad.slice(0, 60)}" in ${f} is not an Umbra address`);
+      if (!watch.length) die(`--watch-only: ${f} lists no addresses`);
+    }
+    if (a['sweep-min'] !== undefined && !(+a['sweep-min'] > 0)) die('--sweep-min needs an amount above 0');
+    rpcOpts = {
+      port,
+      host,
+      user: a['rpc-user'] ? String(a['rpc-user']) : 'umbra',
+      password,
+      watch,
+      sweep: !a['no-sweep'],
+      sweepMin: a['sweep-min'] !== undefined ? String(a['sweep-min']) : undefined,
+    };
+    if (a['prune-bodies'] !== undefined)
+      console.log(
+        'note: with --prune-bodies the wallet RPC lists payments in the blocks this node keeps; rescans reach no further back',
+      );
+  }
   if (a['prune-bodies'] !== undefined && !(+a['prune-bodies'] >= 10_000))
     die('--prune-bodies needs at least 10000 blocks (so nodes catching up and the explorer still find recent blocks)');
   if (a['state-sync']) {
@@ -168,6 +231,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
       signal: a.signal !== undefined ? String(a.signal) : undefined,
       zkThreads: a['zk-threads'] !== undefined ? Math.max(1, Math.min(8, +a['zk-threads'] | 0)) : undefined,
       metrics: a['metrics-port'] ? { port: +a['metrics-port'] } : undefined,
+      plain: !!a.plain,
     },
   });
   const st = await engine.init();
@@ -223,6 +287,32 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   };
   showUpgrades(true);
 
+  let walletRpc = null;
+  if (a.plain && o.founder.isValidator)
+    console.log(
+      `${ts()}  warning      --plain on a validator: peers aren't told which wallet runs this node. Validators run without --plain`,
+    );
+  if (rpcOpts) {
+    const { WalletRpc } = require('../src/rpc/wallet-rpc');
+    walletRpc = new WalletRpc(engine, {
+      ...rpcOpts,
+      dir: path.join(path.resolve(a.data), 'walletd'),
+      log: (t) => console.log(`${ts()}  wallet-rpc   ${t.replace(/^wallet RPC: /, '')}`),
+    });
+    try {
+      const r = await walletRpc.start();
+      console.log(
+        `${ts()}  wallet-rpc   listening on http://${r.host}:${r.port}/ (user ${rpcOpts.user})${rpcOpts.watch ? `, watch-only: ${rpcOpts.watch.length} address(es)` : `, main account ${o.founder.address}`}${rpcOpts.watch || !rpcOpts.sweep ? '' : ', deposits swept to the main account'}`,
+      );
+      if (!a.plain)
+        console.log(
+          `${ts()}  wallet-rpc   tip: add --plain so this node opens no chance tunnels and keeps its wallet address to itself`,
+        );
+    } catch (e) {
+      die(`wallet RPC: ${e.message}`);
+    }
+  }
+
   let lastLight = null;
   setInterval(() => {
     const x = engine.overview();
@@ -267,6 +357,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
 
   const shutdown = () => {
     console.log('shutting down');
+    if (walletRpc) walletRpc.stop();
     engine.stop();
     setTimeout(() => process.exit(0), 300);
   };

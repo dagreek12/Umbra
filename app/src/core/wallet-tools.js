@@ -30,7 +30,8 @@ const { sharedAddress, view: sharedView, LIMITS } = require('./shared');
 const { toMicro, fmt } = require('./amount');
 const { PARAMS, ADDR_RE } = require('./chain');
 
-const MAX_RECEIVE = 10_000;
+// (an exchange gives each customer their own deposit address: rpc/wallet-rpc.js)
+const MAX_RECEIVE = 100_000;
 const MAX_CONTACTS = 1_000;
 const NAME_MAX = 60;
 
@@ -147,7 +148,7 @@ const methods = {
   /** A new address for one payer or invoice. */
   newReceiveAddress({ label, amount } = {}) {
     this._wtNeedHd();
-    if (this.meta.receive.length >= MAX_RECEIVE) throw new Error('this wallet already has 10,000 receive addresses');
+    if (this.meta.receive.length >= MAX_RECEIVE) throw new Error('this wallet already has 100,000 receive addresses');
     const i = this.meta.receive.reduce((m, r) => Math.max(m, r.i), 0) + 1;
     this.meta.receive.push({ i, label: clean(label, NAME_MAX), created: Date.now() });
     this._wtSaveMeta();
