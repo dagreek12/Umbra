@@ -319,6 +319,12 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Room for wallets on the same server, and open nodes with the API (1.4.8)
+
+- **A connection from the node's own server is always let in.** A node with its 24 peers used to turn away every new connection, the wallet tool on the same server included, so staking from the server timed out ("connecting to any node", or "verifying the chain" when the wallet ended up on nodes that were behind). Links through the disguised entrance (`--ws-path`) all come from Apache on 127.0.0.1, so they don't count as local.
+- **A node that serves the API (`--api-port`) lets in every node that connects to it**, not only 24. It still dials out to no more than 24 itself. What stays limited is how many connections are in the middle of their handshake at once (64), so that a flood of half-open connections can't tie up the node.
+- A node without the API keeps to 24 peers as before (twice that while handshakes are under way).
+
 ### A wallet RPC for exchanges, and plain nodes (1.4.7)
 
 - **`--wallet-rpc <port>`** serves a Bitcoin-style JSON-RPC wallet from a full node, on 127.0.0.1 with a password (`--rpc-password-file`, 16+ characters): a deposit address per customer (`getnewaddress`, from the recovery phrase), balances, every deposit with its txid, block and confirmations (`listtransactions`, `listsinceblock`, `gettransaction`), and withdrawals (`sendtoaddress`, `sendmany`) that are paid once per `request_id`, also across a crash. Deposits are moved to the main account by themselves (one 0.001 UMB fee each; `--no-sweep` to leave them). `--watch-only <file>` follows a list of addresses without keys. Everything is in **WALLET-RPC.md**, and `scripts/rpctest.js` tests it.

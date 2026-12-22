@@ -13,7 +13,8 @@
  *   --seeds a:p,b:p         peers to dial at start
  *   --no-listen             outbound connections only
  *   --faucet <UMB>          give this many test UMB once per new wallet (testnets only)
- *   --api-port <n>          serve the read-only public API (for the website explorer)
+ *   --api-port <n>          serve the read-only public API (for the website explorer). Such a node also
+ *                           lets in every node that connects to it, not just the usual 24 peers
  *   --verify-threads <n>    signature checks that run at once (default: CPU cores - 1, at least 2; 0 = none)
  *   --host <ip>             address to listen on for peers (default 0.0.0.0)
  *   --block-ms <n>          time between blocks (default 4000); every validator must use the same

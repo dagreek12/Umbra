@@ -70,6 +70,13 @@ const zeros = (n) => (n <= ZEROS.length ? ZEROS.subarray(0, n) : Buffer.alloc(n)
 const MAX_FRAME = 32 * 1024 * 1024; // older peers may still send a whole block as one JSON frame
 const MAX_HELLO_FRAME = 64 * 1024; // before the handshake: hello and key exchange are ~15 KB
 const MAX_INFLIGHT = 384 * 1024 * 1024; // all peers' half-received large frames together
+// Who is let in (1.4.8). A connection from this same machine (a wallet on the server, say) always
+// is: a full node used to turn even those away. A node that serves the API (openInbound) lets in
+// every node that connects to it, however many; one that doesn't keeps to maxPeers as before. What
+// stays limited on an open node is how many connections are in the middle of their (post-quantum,
+// so costly) handshake at once, so that no one can flood it with them.
+const MAX_HANDSHAKES = 64;
+const isLoopback = (a) => /^(127\.|::1$|::ffff:127\.)/.test(String(a || ''));
 const BIG_FRAME = 1024 * 1024;
 const HANDSHAKE_MS = 10_000;
 const RATE_WINDOW_MS = 10_000;
@@ -488,6 +495,7 @@ class P2PNode extends EventEmitter {
     host = '0.0.0.0',
     seeds = [],
     maxPeers = 24,
+    openInbound = false,
     getHeight = () => 0,
     listen = true,
     ws = null,
@@ -507,6 +515,7 @@ class P2PNode extends EventEmitter {
       host,
       seeds,
       maxPeers,
+      openInbound: !!openInbound,
       getHeight,
       listenEnabled: listen,
       ws,
@@ -565,8 +574,12 @@ class P2PNode extends EventEmitter {
   async start() {
     if (this.listenEnabled) {
       this.server = net.createServer((s) => {
-        if (this.peers.size + this.pending.size >= this.maxPeers * 2) return s.destroy();
-        this._track(new Peer(this, s, false));
+        const local = isLoopback(s.remoteAddress);
+        if (!local && (this.openInbound ? this.pending.size >= MAX_HANDSHAKES : this.peers.size + this.pending.size >= this.maxPeers * 2))
+          return s.destroy();
+        const p = new Peer(this, s, false);
+        p.local = local;
+        this._track(p);
       });
       await new Promise((res, rej) => {
         this.server.once('error', rej);
@@ -578,7 +591,9 @@ class P2PNode extends EventEmitter {
       this.wsServer = createWsServer({
         ...this.ws,
         onSocket: (sock) => {
-          if (this.peers.size + this.pending.size >= this.maxPeers * 2) return sock.destroy();
+          // (these all come through Apache, from 127.0.0.1: none counts as local)
+          if (this.openInbound ? this.pending.size >= MAX_HANDSHAKES : this.peers.size + this.pending.size >= this.maxPeers * 2)
+            return sock.destroy();
           this._track(new Peer(this, sock, false));
         },
       });
@@ -657,7 +672,7 @@ class P2PNode extends EventEmitter {
   _onReady(p) {
     this.pending.delete(p);
     if (this.peers.has(p.id)) return p.close('duplicate');
-    if (this.peers.size >= this.maxPeers) return p.close('full');
+    if (this.peers.size >= this.maxPeers && !(!p.initiator && (p.local || this.openInbound))) return p.close('full');
     this.peers.set(p.id, p);
     p._startShaping();
     if (p.url) this.book.add(p.url);
