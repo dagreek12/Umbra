@@ -67,6 +67,8 @@ jobs:
         run: node scripts/nettest.js
       - name: Apache2 VPN test (CLI wallet through HTTPS webhosts)
         run: node scripts/vpntest.js
+      - name: Wallet RPC test (exchange node with --plain, deposits, sweeps, withdrawals, restarts)
+        run: node scripts/rpctest.js
       - name: Traffic reports for the website map
         run: node scripts/traffictest.js
       - name: Build the download packages

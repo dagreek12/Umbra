@@ -1,0 +1,401 @@
+'use strict';
+/*
+ * Wallet RPC test (src/rpc/wallet-rpc.js) and --plain nodes, on a small local network:
+ * a validator (also a webhost), an exchange node (--plain, wallet RPC) and an ordinary node.
+ * Every call goes over HTTP with Basic auth, as an exchange's code would make it.
+ *
+ *   node scripts/rpctest.js          (UMBRA_TEST_CRYPTO=1 for small test signatures)
+ */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const assert = require('assert');
+const C = require('../src/core/crypto');
+const { UmbraEngine } = require('../src/core/engine');
+const { Chain } = require('../src/core/chain');
+const { Keystore } = require('../src/core/wallet');
+const { WalletRpc } = require('../src/rpc/wallet-rpc');
+
+const PASS = 'rpc test passphrase';
+const RPC_PASS = 'rpc-test-password-0123456789';
+const BASE = 28440 + Math.floor(Math.random() * 400);
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-rpc-'));
+let n = 0;
+const ok = (m) => console.log(`  ✓ ${++n}. ${m}`);
+const sleep = (ms) =>
+  new Promise((r) => {
+    setTimeout(r, ms);
+  });
+async function waitFor(fn, ms, what) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await fn()) return;
+    await sleep(100);
+  }
+  throw new Error('timed out waiting for: ' + what);
+}
+const FAST = { blockMs: 250, timeouts: { propose: 1500, prevote: 700, precommit: 700, delta: 300 } };
+
+function client(port, pass = RPC_PASS) {
+  const auth = 'Basic ' + Buffer.from('umbra:' + pass).toString('base64');
+  const post = async (body) => {
+    const r = await fetch(`http://127.0.0.1:${port}/`, {
+      method: 'POST',
+      headers: { authorization: auth, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: r.status, body: await r.json() };
+  };
+  let id = 0;
+  const call = async (method, ...params) => {
+    const r = await post({ jsonrpc: '1.0', id: ++id, method, params });
+    if (r.body.error) throw Object.assign(new Error(r.body.error.message), { code: r.body.error.code });
+    return r.body.result;
+  };
+  return { call, post };
+}
+async function rejects(p, code, what) {
+  try {
+    await p;
+  } catch (e) {
+    assert.strictEqual(e.code, code, `${what}: code ${e.code} (${e.message})`);
+    return e;
+  }
+  throw new Error(`${what}: expected error ${code}`);
+}
+
+(async () => {
+  await C.init();
+  console.log(`crypto provider: ${C.provider().name}`);
+
+  const mk = (name) => {
+    const dir = path.join(root, name);
+    const ks = new Keystore(dir);
+    const kp = ks.create(PASS);
+    const rec = JSON.parse(fs.readFileSync(ks.file, 'utf8'));
+    return { dir, address: kp.address, pubKey: rec.publicKey, kemPub: rec.kemPublicKey };
+  };
+  const V = mk('validator');
+  const X = mk('exchange');
+  const N = mk('ordinary');
+  const genesis = Chain.buildGenesis({
+    chainId: 'umbra-rpctest',
+    timestamp: Date.now(),
+    founder: V.address,
+    founderPubKey: V.pubKey,
+    bootstrap: [{ address: V.address, pubKey: V.pubKey, webhost: { endpoint: `127.0.0.1:${BASE}`, kemPub: V.kemPub } }],
+    sites: ['https://www.wikipedia.org'],
+    params: { features: ['strict-blocks', 'fee-by-size', 'proposer-rotation'], stateTreeBits: 20 },
+  });
+  const start = async (o, i, extra = {}) => {
+    const e = new UmbraEngine(o.dir, {
+      mode: 'network',
+      blockMs: FAST.blockMs,
+      network: {
+        genesis,
+        port: BASE + i,
+        host: '127.0.0.1',
+        seeds: i === 0 ? [] : [`127.0.0.1:${BASE}`],
+        timeouts: FAST.timeouts,
+        blockMs: FAST.blockMs,
+        meshTickMs: 150, // chance contacts often, so a --plain node not making any shows
+        ...extra,
+      },
+    });
+    await e.init();
+    e.unlock(PASS);
+    return e;
+  };
+  const v = await start(V, 0);
+  const x = await start(X, 1, { plain: true, listen: false });
+  const o = await start(N, 2, { listen: false });
+  await waitFor(() => v.p2p.peers.size >= 2 && x.chain.height >= 3 && o.chain.height >= 3, 40000, 'nodes connected');
+
+  // --plain: no wallet proof to peers, no chance contacts or tunnels, no chaff
+  {
+    await sleep(2500);
+    const seen = [...v.p2p.peers.values()].map((p) => p.wallet);
+    assert.ok(seen.includes(N.address), 'an ordinary node tells peers its wallet');
+    assert.ok(!seen.includes(X.address), 'a --plain node does not');
+    assert.strictEqual(x.mesh.stats.dials, 0, 'no chance contacts');
+    assert.strictEqual(x.mesh.stats.encounters, 0, 'no chance tunnels');
+    assert.ok(o.mesh.stats.dials > 0, 'an ordinary node does make them');
+    assert.ok(x.p2p.quiet && x.mesh.refuseTunnels, 'no chaff, no tunnels hosted');
+    assert.throws(() => x.setLiveCover({ enabled: true, intensity: 'low' }), /--plain/);
+    await assert.rejects(
+      start(mk('bad'), 3, { plain: true, cover: 'low' }),
+      /--plain leaves out/,
+      'cover with --plain is refused',
+    );
+    ok('--plain: peers are not told its wallet; no chance contacts, tunnels, chaff or cover (an ordinary node makes them)');
+  }
+
+  // the exchange's wallet RPC, and one on the validator to pay deposits from
+  const xr = new WalletRpc(x, { dir: path.join(X.dir, 'walletd'), port: 0, password: RPC_PASS });
+  const vr = new WalletRpc(v, { dir: path.join(V.dir, 'walletd'), port: 0, password: RPC_PASS, sweep: false });
+  await xr.start();
+  await vr.start();
+  const X1 = client(xr.port);
+  const V1 = client(vr.port);
+  assert.throws(() => new WalletRpc(x, { dir: root, port: 0, password: 'short' }), /16 or more/);
+
+  // authentication
+  {
+    const bad = client(xr.port, 'wrong-password-wrong-password');
+    const r = await bad.post({ method: 'getblockcount', params: [], id: 1 });
+    assert.strictEqual(r.status, 401);
+    const raw = await fetch(`http://127.0.0.1:${xr.port}/`, { method: 'POST', body: '{}' });
+    assert.strictEqual(raw.status, 401);
+    // five wrong passwords in a minute: that address waits
+    for (let i = 0; i < 4; i++) await bad.post({ method: 'getblockcount', id: 1 });
+    assert.strictEqual((await bad.post({ method: 'getblockcount', id: 1 })).status, 429);
+    assert.strictEqual((await X1.post({ method: 'getblockcount', id: 1 })).status, 429, 'the whole address waits');
+    xr.authFails.clear();
+    ok('a wrong or missing password gets 401, and five in a minute lock that address out for a minute');
+  }
+
+  // basics
+  {
+    const info = await X1.call('getblockchaininfo');
+    assert.strictEqual(info.chain, 'umbra-rpctest');
+    assert.ok(info.blocks >= 3 && info.bestblockhash.length === 64);
+    assert.strictEqual(await X1.call('getblockcount'), x.chain.height);
+    const w = await X1.call('getwalletinfo');
+    assert.strictEqual(w.main_address, X.address);
+    assert.strictEqual(w.watch_only, false);
+    assert.strictEqual((await X1.call('getnetworkinfo')).plain, true);
+    await rejects(X1.call('nosuchmethod'), -32601, 'unknown method');
+    const r2 = await X1.post({ jsonrpc: '2.0', id: 'a', method: 'getblockcount' });
+    assert.ok(r2.body.jsonrpc === '2.0' && r2.body.id === 'a' && typeof r2.body.result === 'number' && !('error' in r2.body));
+    const batch = await X1.post([
+      { id: 1, method: 'getblockcount' },
+      { id: 2, method: 'validateaddress', params: { address: 'umb1nope' } },
+    ]);
+    assert.ok(Array.isArray(batch.body) && batch.body[1].result.isvalid === false);
+    const parse = await fetch(`http://127.0.0.1:${xr.port}/`, {
+      method: 'POST',
+      headers: { authorization: 'Basic ' + Buffer.from('umbra:' + RPC_PASS).toString('base64') },
+      body: '{nope',
+    });
+    assert.strictEqual((await parse.json()).error.code, -32700);
+    await rejects(X1.call('getreceivedbyaddress', 'x'), -5, 'bad address');
+    const named = await X1.post({ id: 3, method: 'listtransactions', params: { count: 5, bogus: 1 } });
+    assert.strictEqual(named.body.error.code, -32602);
+    ok('getblockchaininfo, getwalletinfo, JSON-RPC 1.0 and 2.0, batches, named parameters, and the error codes');
+  }
+
+  // deposit addresses
+  const dep = [];
+  for (let i = 0; i < 3; i++) dep.push(await X1.call('getnewaddress', `customer-${i + 1}`));
+  {
+    assert.strictEqual(new Set(dep).size, 3);
+    const va = await X1.call('validateaddress', dep[1]);
+    assert.ok(va.isvalid && va.ismine && va.index === 2 && va.label === 'customer-2');
+    assert.strictEqual((await X1.call('validateaddress', N.address)).ismine, false);
+    const list = await X1.call('listaddresses');
+    assert.strictEqual(list.length, 4);
+    // the same addresses come from the recovery phrase (as after a restore)
+    assert.strictEqual(x._wtKey(3).address, dep[2]);
+    ok('getnewaddress makes one deposit address per customer, from the recovery phrase; validateaddress knows them');
+  }
+
+  // deposits: payments to them are listed with their txid, block and confirmations, then swept
+  const amounts = ['125.5', '0.25', '3000'];
+  const depTx = [];
+  for (let i = 0; i < 3; i++) depTx.push(await V1.call('sendtoaddress', dep[i], amounts[i]));
+  // and a batch payment that pays two deposit addresses and someone else
+  const batchTx = await V1.call('sendmany', '', { [dep[0]]: 10, [dep[2]]: '0.5', [N.address]: 7 });
+  await waitFor(
+    async () => (await X1.call('listtransactions', '*', 100)).filter((t) => t.category === 'receive').length === 5,
+    30000,
+    'the deposits listed',
+  );
+  {
+    const recv = (await X1.call('listtransactions', '*', 100)).filter((t) => t.category === 'receive');
+    for (let i = 0; i < 3; i++) {
+      const t = recv.find((r) => r.txid === depTx[i]);
+      assert.ok(t, 'deposit listed');
+      assert.strictEqual(t.address, dep[i]);
+      assert.strictEqual(t.amount, Number(amounts[i]));
+      assert.strictEqual(t.from, V.address);
+      assert.strictEqual(t.label, `customer-${i + 1}`);
+      assert.ok(t.confirmations >= 1 && t.blockhash.length === 64 && t.blockheight > 0 && t.status === 'confirmed');
+      assert.strictEqual(x.chain.getBlock(t.blockheight).txs[t.blockindex].id, t.txid);
+    }
+    const fromBatch = recv.filter((r) => r.txid === batchTx);
+    assert.deepStrictEqual(fromBatch.map((r) => [r.address, r.amount]).sort(), [
+      [dep[0], 10],
+      [dep[2], 0.5],
+    ].sort());
+    assert.strictEqual(await X1.call('getreceivedbyaddress', dep[0]), 135.5);
+    assert.strictEqual(await X1.call('getreceivedbyaddress', dep[2], 1), 3000.5);
+    const big = await X1.call('getreceivedbyaddress', dep[2], 1_000_000);
+    assert.strictEqual(big, 0, 'minconf counts confirmations');
+    const byAddr = await X1.call('listreceivedbyaddress');
+    assert.strictEqual(byAddr.length, 3);
+    const tx = await X1.call('gettransaction', depTx[2]);
+    assert.ok(tx.amount === 3000 && tx.confirmations >= 1 && tx.details.length === 1 && tx.status === 'confirmed');
+    ok('deposits (and a batch payment to two of them) are listed with txid, block, position, confirmations and label');
+  }
+  // the sweeps move them to the main account; they are internal, never deposits
+  await waitFor(async () => (await X1.call('getbalances')).on_deposit_addresses === 0, 30000, 'deposits swept');
+  {
+    const b = await X1.call('getbalances');
+    const sweeps = (await X1.call('listtransactions', '*', 100, 0, true)).filter((t) => t.category === 'internal');
+    assert.strictEqual(sweeps.length, 3, 'one sweep per deposit address');
+    const fees = sweeps.reduce((t, s) => t + -(s.fee || 0), 0);
+    assert.strictEqual(Math.round((b.main + fees) * 1e6), Math.round(3136.25 * 1e6), 'deposits less sweep fees');
+    assert.strictEqual(b.total, b.main);
+    assert.strictEqual(await X1.call('getbalance'), b.main);
+    const visible = await X1.call('listtransactions', '*', 100);
+    assert.ok(!visible.some((t) => t.category === 'internal'), 'sweeps are hidden by default');
+    assert.strictEqual(visible.filter((t) => t.category === 'receive').length, 5, 'and never count as deposits');
+    ok(`deposits are swept to the main account (3 sweeps, ${fees} UMB in fees), listed only with include_internal`);
+  }
+
+  // withdrawals
+  const payee = await V1.call('getnewaddress', 'withdrawals');
+  {
+    const before = (await X1.call('getbalances')).main;
+    const id1 = await X1.call('sendtoaddress', payee, '12.345678', 'withdrawal 1', '', false, 'wd-1');
+    const again = await X1.call('sendtoaddress', payee, '12.345678', 'withdrawal 1', '', false, 'wd-1');
+    assert.strictEqual(again, id1, 'the same request_id gives the same transaction');
+    const pend = await X1.call('gettransaction', id1);
+    assert.ok(pend.status === 'pending' || pend.status === 'confirmed');
+    const id2 = await X1.call('sendmany', '', { [payee]: 1, [N.address]: 2, [V.address]: 3 }, 1, 'batch', [], 'wd-2');
+    await waitFor(
+      async () => (await X1.call('gettransaction', id2)).confirmations >= 1 && (await X1.call('gettransaction', id1)).confirmations >= 1,
+      30000,
+      'withdrawals in blocks',
+    );
+    assert.strictEqual(await V1.call('getreceivedbyaddress', payee), 13.345678, 'paid once, not twice');
+    const t1 = await X1.call('gettransaction', id1);
+    assert.ok(t1.amount === -12.345678 && t1.fee === -0.001 && t1.details[0].comment === 'withdrawal 1' && t1.details[0].request_id === 'wd-1');
+    const t2 = await X1.call('gettransaction', id2);
+    assert.strictEqual(t2.details.length, 3);
+    assert.strictEqual(t2.amount, -6);
+    const after = (await X1.call('getbalances')).main;
+    assert.strictEqual(Math.round((before - after) * 1e6), Math.round((12.345678 + 6 + t1.details[0].fee * -1 + -t2.fee) * 1e6));
+    await rejects(X1.call('sendtoaddress', payee, 1e9), -6, 'insufficient funds');
+    await rejects(X1.call('sendtoaddress', payee, '0.0000001'), -3, 'too many decimals');
+    await rejects(X1.call('sendtoaddress', 'umb1xyz', 1), -5, 'bad address');
+    await rejects(X1.call('sendtoaddress', payee, -1), -3, 'negative');
+    ok('sendtoaddress and sendmany pay once per request_id, with comment, fee and confirmations; bad sends are refused');
+  }
+
+  // listsinceblock: what an exchange polls
+  {
+    const h = x.chain.height;
+    const hash = x.chain.getHeader(h).hash;
+    const late = await V1.call('sendtoaddress', dep[1], 4);
+    await waitFor(async () => (await X1.call('listsinceblock', hash)).transactions.some((t) => t.txid === late), 30000, 'a new deposit');
+    const r = await X1.call('listsinceblock', hash);
+    assert.ok(r.transactions.every((t) => t.status !== 'confirmed' || t.blockheight > h));
+    assert.ok(r.lastblock.length === 64 && r.lastheight <= x.chain.height);
+    const byHeight = await X1.call('listsinceblock', String(h));
+    assert.strictEqual(byHeight.transactions.length, r.transactions.length);
+    ok('listsinceblock returns what came after a block (by hash or height) and the block to ask from next');
+  }
+
+  // restart: the ledger and the request IDs stay, nothing is listed twice
+  {
+    await waitFor(async () => (await X1.call('getbalances')).on_deposit_addresses === 0, 30000, 'last sweep');
+    const count = (await X1.call('listtransactions', '*', 10_000, 0, true)).length;
+    xr.stop();
+    const xr2 = new WalletRpc(x, { dir: path.join(X.dir, 'walletd'), port: 0, password: RPC_PASS });
+    await xr2.start();
+    const X2 = client(xr2.port);
+    assert.strictEqual((await X2.call('listtransactions', '*', 10_000, 0, true)).length, count);
+    const re = await X2.call('rescanblockchain', 0);
+    assert.strictEqual(re.found, 0, 'a rescan finds nothing new');
+    assert.strictEqual((await X2.call('listtransactions', '*', 10_000, 0, true)).length, count, 'and lists nothing twice');
+    assert.strictEqual(await X2.call('sendtoaddress', payee, '12.345678', '', '', false, 'wd-1'), (await X2.call('listtransactions', '*', 10_000)).find((t) => t.request_id === 'wd-1').txid);
+    assert.strictEqual((await X2.call('listaddresses')).length, 4);
+
+    // a crash after signing, before sending: the same transaction goes out at the next start
+    xr2.stop();
+    const st = JSON.parse(fs.readFileSync(path.join(X.dir, 'walletd', 'state.json'), 'utf8'));
+    const signed = x.signAs(x.wallet, { type: 'transfer', to: payee, amount: 2_000_000 });
+    st.pending.push({ tx: signed, kind: 'send', requestId: 'crash-1', at: x.chain.height, created: Date.now() });
+    fs.writeFileSync(path.join(X.dir, 'walletd', 'state.json'), JSON.stringify(st));
+    fs.appendFileSync(path.join(X.dir, 'walletd', 'requests.jsonl'), JSON.stringify({ id: 'crash-1', txid: signed.id }) + '\n');
+    const xr3 = new WalletRpc(x, { dir: path.join(X.dir, 'walletd'), port: 0, password: RPC_PASS });
+    await xr3.start();
+    const X3 = client(xr3.port);
+    assert.strictEqual(await X3.call('sendtoaddress', payee, 2, '', '', false, 'crash-1'), signed.id, 'the retry gets the same txid');
+    await waitFor(async () => (await X3.call('gettransaction', signed.id)).confirmations >= 1, 30000, 'the kept transaction in a block');
+    assert.strictEqual(await V1.call('getreceivedbyaddress', payee), 15.345678, 'and it paid once');
+
+    // one that can never go in (its nonce was used meanwhile) is marked failed, not sent again
+    xr3.stop();
+    const stale = x.signAs(x.wallet, { type: 'transfer', to: payee, amount: 1_000_000 });
+    const used = x.signAs(x.wallet, { type: 'transfer', to: payee, amount: 1_500_000 });
+    assert.strictEqual(stale.nonce, used.nonce);
+    x.sendSigned(used);
+    await waitFor(() => x.chain.state.nonce(X.address) >= used.nonce, 30000, 'the other transaction in a block');
+    const st2 = JSON.parse(fs.readFileSync(path.join(X.dir, 'walletd', 'state.json'), 'utf8'));
+    st2.pending.push({ tx: stale, kind: 'send', at: x.chain.height, created: Date.now() });
+    fs.writeFileSync(path.join(X.dir, 'walletd', 'state.json'), JSON.stringify(st2));
+    const xr4 = new WalletRpc(x, { dir: path.join(X.dir, 'walletd'), port: 0, password: RPC_PASS });
+    await xr4.start();
+    const X4 = client(xr4.port);
+    const f = await X4.call('gettransaction', stale.id);
+    assert.ok(f.status === 'failed' && /nonce/.test(f.reason) && f.confirmations === 0);
+    assert.ok(!(await X4.call('listtransactions', '*', 10_000)).some((t) => t.txid === stale.id), 'not listed as pending');
+    ok('after a restart: same ledger and request IDs; a transaction signed before a crash goes out once; a stale one is marked failed');
+
+    // watch-only: the deposit addresses without keys
+    const wf = path.join(root, 'watch.txt');
+    fs.writeFileSync(wf, dep.join('\n') + '\n');
+    const wr = new WalletRpc(x, {
+      dir: path.join(root, 'watch'),
+      port: 0,
+      password: RPC_PASS,
+      watch: fs.readFileSync(wf, 'utf8').trim().split('\n'),
+    });
+    await wr.start();
+    const W = client(wr.port);
+    const wl = (await W.call('listtransactions', '*', 100)).filter((t) => t.category === 'receive');
+    assert.strictEqual(wl.length, 6, 'the same six deposits');
+    assert.ok((await W.call('validateaddress', dep[0])).iswatchonly);
+    await rejects(W.call('getnewaddress'), -13, 'watch-only: no new addresses');
+    await rejects(W.call('sendtoaddress', payee, 1), -13, 'watch-only: no sending');
+    assert.ok(!wr.sweepOn);
+    await assert.rejects(
+      new WalletRpc(x, { dir: path.join(root, 'watch'), port: 0, password: RPC_PASS }).start(),
+      /watch-only/,
+      'a watch-only folder is not reused with keys',
+    );
+    wr.stop();
+    xr4.stop();
+    ok('watch-only: the same deposits from the address list alone; it cannot send or make addresses');
+  }
+
+  // a node catching up does not send (its nonce and balance would be out of date)
+  {
+    const late = new WalletRpc(o, { dir: path.join(N.dir, 'walletd'), port: 0, password: RPC_PASS });
+    await late.start();
+    const saved = late._best;
+    late._best = () => o.chain.height + 100;
+    await rejects(client(late.port).call('sendtoaddress', payee, 1), -28, 'catching up');
+    late._best = saved;
+    late.stop();
+    ok('a node that is catching up refuses to send (-28) until it has every block');
+  }
+
+  // the files are the owner's only
+  if (process.platform !== 'win32') {
+    for (const f of ['state.json', 'ledger.jsonl', 'addresses.jsonl', 'requests.jsonl'])
+      assert.strictEqual(fs.statSync(path.join(X.dir, 'walletd', f)).mode & 0o077, 0, f + ' owner-only');
+    ok("the RPC's files are readable by their owner only");
+  }
+
+  vr.stop();
+  for (const e of [v, x, o]) e.stop();
+  fs.rmSync(root, { recursive: true, force: true });
+  console.log(`\nAll ${n} wallet RPC checks passed.`);
+  setTimeout(() => process.exit(0), 300);
+})().catch((e) => {
+  console.error('\nFAILED:', e.stack || e.message);
+  process.exit(1);
+});
