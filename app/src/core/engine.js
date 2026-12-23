@@ -514,6 +514,8 @@ class UmbraEngine extends EventEmitter {
       listen: n.listen !== false,
       seeds: n.seeds || [],
       maxPeers: n.maxPeers || 24,
+      // a node that serves the API lets in every node that connects (p2p/node.js), unless told not to
+      openInbound: !!n.api && n.openPeers !== false,
       ws: n.ws || null,
       publicUrl: n.publicUrl || null,
       region: n.region || null,

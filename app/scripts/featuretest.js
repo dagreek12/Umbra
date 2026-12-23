@@ -3480,6 +3480,58 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     );
   }
 
+  {
+    // Who a node lets in (1.4.8, p2p/node.js). Connections from the same machine always (a full
+    // node used to turn away even the wallet on its own server); every other node only while it has
+    // fewer than maxPeers, unless it serves the API, which lets in all. The disguised (WebSocket)
+    // entrance stands for other machines here: those links all come through Apache, from 127.0.0.1,
+    // so none counts as local.
+    const { P2PNode } = require('../src/p2p/node');
+    const node = (o) => new P2PNode({ chainId: 'peer-limit-test', genesisHash: 'cd'.repeat(32), identity: newKeypair(), ...o });
+    const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+    const until = async (f, what) => {
+      for (const end = Date.now() + 20000; Date.now() < end; await pause(50)) if (f()) return;
+      throw new Error(`timed out waiting for ${what}`);
+    };
+    const all = [];
+    const start = async (o) => {
+      const x = node(o);
+      all.push(x);
+      await x.start();
+      return x;
+    };
+    const join = async (server, n, how) => {
+      const cs = [];
+      for (let i = 0; i < n; i++) {
+        const c = await start({ listen: false, maxPeers: 1 });
+        c.dial(how === 'ws' ? `ws://127.0.0.1:${server.ws.port}/p` : `127.0.0.1:${server.port}`);
+        cs.push(c);
+        await pause(150);
+      }
+      return cs;
+    };
+    try {
+      const WS = 27000 + Math.floor(Math.random() * 2000);
+      const shut = await start({ port: 0, host: '127.0.0.1', maxPeers: 2, ws: { port: WS, host: '127.0.0.1', path: '/p' } });
+      const local = await join(shut, 5, 'tcp');
+      await until(() => shut.peers.size === 5 && local.every((c) => c.peers.size === 1), 'five local nodes to connect');
+      const far = await join(shut, 3, 'ws');
+      await pause(2500);
+      assert.equal(shut.peers.size, 5, 'a node without the API lets no other machine in past maxPeers');
+      assert.ok(far.every((c) => c.peers.size === 0));
+      const open = await start({ port: 0, host: '127.0.0.1', maxPeers: 2, openInbound: true, ws: { port: WS + 1, host: '127.0.0.1', path: '/p' } });
+      const many = await join(open, 6, 'ws');
+      await until(() => open.peers.size === 6 && many.every((c) => c.peers.size === 1), 'six other machines to connect to the open node');
+      // its own connections out still keep to maxPeers
+      local[0].dial(`127.0.0.1:${open.port}`);
+      await pause(2000);
+      assert.equal(local[0].peers.size, 1, 'a node dials out to no more than maxPeers');
+    } finally {
+      for (const x of all) x.stop();
+    }
+    ok('peers: with maxPeers 2, a node lets in 5 connections from its own machine but none from others past 2; one serving the API lets in all 6; and either dials out to no more than maxPeers');
+  }
+
   console.log(`\nAll ${n} feature checks passed.`);
   process.exit(0);
 })().catch((err) => {
