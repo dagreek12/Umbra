@@ -71,6 +71,16 @@ function metricsText(engine) {
       dir: 'out',
     });
   }
+  if (engine.mesh && engine.mesh.stats) {
+    // a webhost's service (1.4.8): customers' chance tunnels it hosted, what went through them, and
+    // the receipts customers signed for them (what webhost pay is counted from)
+    const ms = engine.mesh.stats;
+    line(out, 'umbra_tunnels_hosted_total', 'Customer tunnels this node hosted as a webhost', 'counter', ms.hosted || 0);
+    line(out, 'umbra_tunnel_hosted_bytes_total', 'Bytes through the customer tunnels this node hosted, both ways', 'counter', ms.hostedBytes || 0);
+    line(out, 'umbra_receipts_received_total', 'Service receipts customers signed for this node', 'counter', ms.receiptsReceived || 0);
+    line(out, 'umbra_vpn_sessions_total', 'VPN sessions this node set up for customers', 'counter', ms.vpnSessions || 0);
+    line(out, 'umbra_tunnels_hosting', 'Customer tunnels open through this node now', 'gauge', engine.mesh.hosting ? engine.mesh.hosting.size : 0);
+  }
   if (engine.consensus) {
     const c = engine.consensus.info();
     line(out, 'umbra_consensus_round', 'Consensus round at the current height', 'gauge', c.round);
