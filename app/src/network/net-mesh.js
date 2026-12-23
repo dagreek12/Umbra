@@ -88,6 +88,7 @@ class NetMesh extends EventEmitter {
       framesVerified: 0,
       frameFailures: 0,
       hosted: 0,
+      hostedBytes: 0, // through the tunnels this node hosts as a webhost, both ways (1.4.8)
       vpnSessions: 0,
       receiptsSigned: 0,
       receiptsReceived: 0,
@@ -382,8 +383,10 @@ class NetMesh extends EventEmitter {
       });
     } else if (t === 'tun-frame') {
       const s = this.hosting.get(d.sid);
-      if (s && s.peerId === peer.id && this._openFrame(s.c2s, d.sid, d.box))
+      if (s && s.peerId === peer.id && this._openFrame(s.c2s, d.sid, d.box)) {
         peer.send('tun-back', { sid: d.sid, box: this._seal(s.s2c, d.sid) });
+        this.stats.hostedBytes += 2 * FRAME_SIZE;
+      }
     } else if (t === 'tun-back') {
       if (this.tunnel && this.tunnel.sid === d.sid && this._openFrame(this.tunnel.s2c, d.sid, d.box))
         this.tunnel.bytes += FRAME_SIZE;
