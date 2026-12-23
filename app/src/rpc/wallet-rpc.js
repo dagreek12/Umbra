@@ -110,6 +110,7 @@ class WalletRpc {
    * opts.port, opts.host ('127.0.0.1'), opts.user ('umbra'), opts.password (16+ characters)
    * opts.watch : null, or addresses to follow without keys (no sending, no new addresses)
    * opts.sweep : false to leave deposits on their addresses; opts.sweepMin (UMB, default 0.01)
+   * opts.backupDir : folder "backupwallet" writes into (default <data>/backups)
    * opts.log   : (text) => void
    */
   constructor(engine, opts) {
@@ -127,6 +128,8 @@ class WalletRpc {
     this.sweepOn = !this.watchOnly && opts.sweep !== false;
     this.sweepMin = toMicro(opts.sweepMin ?? '0.01');
     this.log = opts.log || (() => {});
+    // where "backupwallet" writes (owner-only): next to the wallet's folder unless told otherwise
+    this.backupDir = opts.backupDir || path.join(engine.dir || path.dirname(opts.dir), 'backups');
     this.files = {
       state: path.join(this.dir, 'state.json'),
       ledger: path.join(this.dir, 'ledger.jsonl'),
@@ -1028,6 +1031,50 @@ class WalletRpc {
         this.scanned = Math.min(this.scanned, h - 1);
         await this._scan();
         return { start_height: h, stop_height: this.chain.height, found: this.records.length - before };
+      },
+      // A backup of the wallet as one file (core/backup.js): the sealed keys, the receive
+      // addresses handed out, and the list of requests already paid. Always into the
+      // service's own backup folder under a name it makes itself, and never over a file that
+      // is there: a caller chooses a label, not a path.
+      backupwallet: (label) => {
+        if (this.watchOnly) throw new RpcError(CODE.WATCH_ONLY, 'a watch-only wallet holds no keys to back up');
+        if (
+          label !== undefined &&
+          label !== null &&
+          (typeof label !== 'string' || !/^[A-Za-z0-9._-]{1,40}$/.test(label))
+        )
+          throw new RpcError(CODE.BAD_PARAMS, 'label: up to 40 letters, digits, ".", "_" or "-"');
+        const backup = require('../core/backup');
+        fs.mkdirSync(this.backupDir, { recursive: true, mode: 0o700 });
+        const now = new Date();
+        let r = null;
+        // (two in the same second get a number each)
+        for (let i = 1; i <= 20 && !r; i++) {
+          const tag = [label || '', i > 1 ? String(i) : ''].filter(Boolean).join('-');
+          const file = path.join(this.backupDir, backup.backupName(this.engine.wallet.address, now, tag));
+          if (fs.existsSync(file)) continue;
+          try {
+            r = backup.writeBackup(this.engine.dir, file, {
+              chainId: this.engine.chainId,
+              app: require('../../package.json').version,
+            });
+          } catch (e) {
+            if (/exists already/.test(e.message)) continue;
+            throw new RpcError(CODE.WALLET, `backup failed: ${e.message}`);
+          }
+        }
+        if (!r) throw new RpcError(CODE.WALLET, 'backup failed: too many backups in the same second');
+        this.log(`wallet RPC: backup saved as ${r.file}`);
+        return {
+          file: r.file,
+          address: r.address,
+          created: r.created,
+          bytes: r.bytes,
+          sha256: r.sha256,
+          files: r.files.map((f) => f.name),
+          skipped: r.skipped.map((f) => f.name),
+          verified: true,
+        };
       },
     };
     return M;

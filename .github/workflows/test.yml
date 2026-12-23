@@ -3,6 +3,8 @@
 #   Node 22: the JavaScript implementation (noble), as the desktop app uses
 #   Node 24: the native one built into Node (OpenSSL 3.5), as validators should use,
 #            plus a check that the two accept each other's keys and signatures
+# and, in a job of its own, the desktop app inside Electron: its crypto, its disguised links
+# through the browser engine, and that it starts.
 name: Tests
 
 on:
@@ -65,8 +67,18 @@ jobs:
         run: node tools/fuzz.js --seconds 30
       - name: Network test (4 validators, private payments, light wallet, command-line wallet, WebSocket entrance, VPN relay)
         run: node scripts/nettest.js
-      - name: Apache2 VPN test (CLI wallet through HTTPS webhosts)
+      - name: Apache2 VPN test (CLI wallet through HTTPS webhosts; the helper's firewall; the leak check)
         run: node scripts/vpntest.js
+      - name: Disguised links through a real browser (the TLS greeting, the relay, a whole Umbra link)
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          node scripts/linktest.js
+        env:
+          UMBRA_BROWSER_REQUIRED: '1'
+      - name: The VPN helper's firewall with real packets (network namespaces; needs root)
+        run: |
+          command -v nft >/dev/null || (sudo apt-get update -q && sudo apt-get install -y -q nftables)
+          sudo env "PATH=$PATH" UMBRA_GUARD_REQUIRED=1 node scripts/guardtest.js
       - name: Wallet RPC test (exchange node with --plain, deposits, sweeps, withdrawals, restarts)
         run: node scripts/rpctest.js
       - name: Traffic reports for the website map
@@ -74,3 +86,51 @@ jobs:
       - name: Build the download packages
         working-directory: .
         run: bash scripts/build.sh
+
+  # The desktop app in Electron itself: what the suites above cannot see, since they run in Node.
+  electron:
+    name: The app in Electron
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Check out
+        working-directory: .
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 50 origin "${GITHUB_REF}"
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git checkout -q "${GITHUB_SHA}" 2>/dev/null || git checkout -q FETCH_HEAD
+          git log -1 --oneline
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install
+      # (Electron's sandbox needs unprivileged user namespaces, which Ubuntu 24.04 keeps from
+      # programs it has no profile for; a desktop install of the app has its own way in)
+      - name: Let Electron's sandbox start
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Which crypto the app uses (Electron's Node)
+        run: npx electron -e "require('./src/core/crypto').init().then(p => console.log(process.versions.electron, '| Chrome', process.versions.chrome, '| Node', process.versions.node, '|', p.name, '|', p.sigAlg, '|', p.kemAlg))"
+        env:
+          ELECTRON_RUN_AS_NODE: '1'
+      - name: Self-test with Electron's Node
+        run: npx electron scripts/selftest.js
+        env:
+          ELECTRON_RUN_AS_NODE: '1'
+      - name: Native and JavaScript crypto are interchangeable there too (if it has the native one)
+        run: npx electron scripts/interoptest.js --optional
+        env:
+          ELECTRON_RUN_AS_NODE: '1'
+      - name: Disguised links and a decoy visit through the app's own browser engine
+        run: xvfb-run -a npx electron scripts/electron-smoke.js
+      - name: The app starts
+        run: |
+          UMBRA_SMOKE=1 xvfb-run -a npx electron . 2>&1 | tee "$RUNNER_TEMP/smoke.log"
+          grep -q "SMOKE: app started (.*init ok)" "$RUNNER_TEMP/smoke.log"

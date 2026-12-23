@@ -13,6 +13,10 @@ const fs = require('fs');
 const { UmbraEngine } = require('./src/core/engine');
 const { LightEngine } = require('./src/light/engine');
 const walletSwitch = require('./src/core/wallet-switch');
+const { BrowserLinks, MODES: LINK_MODES } = require('./src/p2p/browser-link');
+const { setBrowserLinks } = require('./src/p2p/ws');
+const { setBrowserFetch } = require('./src/network/cover-traffic');
+const linkWindow = require('./src/app/link-window');
 
 // edition.json decides which app this is: "founder" (owner wallet with the 100M
 // allocation) or "customer" (personal wallet on a preview network).
@@ -44,6 +48,69 @@ function loadNetworkConfig() {
 let win = null;
 let engine = null;
 let initError = null;
+let linkPage = null; // the hidden page that opens disguised links (src/app/link-window.js)
+// UMBRA_SMOKE=1 is for the build machines: the app starts as it always does, in a new, empty
+// data folder of its own, says that its window has loaded, and ends. Nothing else differs.
+const SMOKE = process.env.UMBRA_SMOKE === '1';
+if (SMOKE) {
+  app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-smoke-')));
+  process.on('uncaughtException', (e) => {
+    console.error('SMOKE: failed:', e && e.stack ? e.stack : e);
+    app.exit(1);
+  });
+}
+// Whether this is the only Umbra running on this user's data folder. A second one still
+// starts; it just does not clear away "leftovers" of the VPN at start, which would be the
+// first one's tunnel (src/vpn/controller.js, tidy()).
+const FIRST_INSTANCE = app.requestSingleInstanceLock();
+const VPN_TIDY = FIRST_INSTANCE ? { vpnTidy: 'desktop' } : {};
+
+/**
+ * Before the app ends with the VPN on: the helper is asked to take the tunnel and its
+ * firewall down (engine.stop() asks, or this does), and this resolves when it has answered,
+ * four seconds at most. Without the wait the process would be gone before the request, and
+ * the tunnel would stay up with nothing behind it. null: there is nothing to wait for.
+ */
+function vpnOff() {
+  let pending = engine && engine.vpnStopping;
+  if (!pending && engine && engine.vpn && engine.vpn.enabled) pending = engine.vpn.disable();
+  if (!pending) return null;
+  return Promise.race([
+    Promise.resolve(pending).catch(() => {}),
+    new Promise((resolve) => {
+      setTimeout(resolve, 4000);
+    }),
+  ]);
+}
+
+/**
+ * Disguised links and decoy visits through Chromium's own network code, so that what an
+ * internet provider sees of them is what it sees of Chrome. network.json can say
+ * "browserTls": "prefer" (the default: Node's TLS if the page can't be had), "require"
+ * (no disguised link without it) or "off". Only on a real network: the local preview has
+ * no links to disguise.
+ */
+async function startBrowserTls(net) {
+  const mode = net && LINK_MODES.includes(net.browserTls) ? net.browserTls : 'prefer';
+  if (!net || mode === 'off') return;
+  const note = (text) => {
+    console.log(text);
+    if (engine && typeof engine._log === 'function') engine._log('net', text);
+  };
+  const links = new BrowserLinks({ mode, log: note });
+  setBrowserLinks(links);
+  try {
+    linkPage = await linkWindow.startBrowserLinks({
+      electron: require('electron'),
+      links,
+      appDir: __dirname,
+      log: note,
+    });
+    setBrowserFetch(linkWindow.browserFetch({ electron: require('electron') }));
+  } catch (e) {
+    links.fail(e.message);
+  }
+}
 
 // Only these engine methods are reachable from the UI.
 const METHODS = [
@@ -67,6 +134,7 @@ const METHODS = [
   'vpnEnable',
   'vpnDisable',
   'vpnInstallHelper',
+  'vpnCheck',
   'ispView',
   // 0.6.0: receiving privately, contacts, shared accounts, recovery phrase, upgrades, updates
   'restore',
@@ -99,6 +167,10 @@ const METHODS = [
   'walletShelf',
   'chooseWalletFile',
   'switchWallet',
+  // a backup of the wallet as one file (Security > Backup, and the first screen)
+  'backupWallet',
+  'checkBackup',
+  'restoreBackup',
   // private payments (experimental; core/shielded-wallet.js)
   'shieldedOverview',
   'shield',
@@ -186,6 +258,25 @@ function createWindow() {
     },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  if (SMOKE) {
+    win.webContents.once('did-fail-load', (_e, code, text) => {
+      console.error(`SMOKE: failed: the window did not load (${code} ${text})`);
+      app.exit(1);
+    });
+    win.webContents.once('did-finish-load', () =>
+      setTimeout(() => {
+        console.log(
+          `SMOKE: app started (${EDITION}, ${engine ? engine.constructor.name : 'no engine'}, ${initError ? 'init error: ' + initError : 'init ok'})`,
+        );
+        app.quit();
+      }, 2000),
+    );
+  }
+  // (the hidden link page goes with the window: a window nobody sees must not keep the app open)
+  win.on('closed', () => {
+    if (linkPage) linkPage.pause();
+  });
+  if (linkPage) linkPage.reopen();
   // never navigate the app window away; open external links in the OS browser
   win.webContents.on('will-navigate', (e) => e.preventDefault());
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -197,13 +288,17 @@ function createWindow() {
 app.whenReady().then(async () => {
   try {
     const net = loadNetworkConfig();
+    await startBrowserTls(net);
     const dataDir = net
       ? path.join(app.getPath('userData'), 'network-' + net.genesis.chainId)
       : path.join(app.getPath('userData'), EDITION === 'customer' ? 'umbra-wallet' : 'umbra-data');
     engine =
       net && net.light
-        ? new LightEngine(dataDir, { edition: EDITION, network: net })
-        : new UmbraEngine(dataDir, net ? { edition: EDITION, mode: 'network', network: net } : { edition: EDITION });
+        ? new LightEngine(dataDir, { edition: EDITION, network: net, ...VPN_TIDY })
+        : new UmbraEngine(
+            dataDir,
+            net ? { edition: EDITION, mode: 'network', network: net, ...VPN_TIDY } : { edition: EDITION },
+          );
   } catch (err) {
     initError = 'Could not read network settings: ' + err.message;
     engine = new UmbraEngine(path.join(app.getPath('userData'), 'umbra-data'), { edition: EDITION });
@@ -235,6 +330,8 @@ app.whenReady().then(async () => {
           'walletShelf',
           'chooseWalletFile',
           'switchWallet',
+          'checkBackup',
+          'restoreBackup',
         ].includes(method) &&
         !engine.running
       )
@@ -278,12 +375,101 @@ app.whenReady().then(async () => {
           result = walletSwitch.switchWallet(dir, file);
         } finally {
           // start again either way: with the chosen wallet, or (if a move failed) as it was
-          setTimeout(() => {
-            app.relaunch();
-            app.exit(0);
-          }, 400);
+          // (once the VPN, if it was on, is down)
+          Promise.resolve(vpnOff()).then(() =>
+            setTimeout(() => {
+              app.relaunch();
+              app.exit(0);
+            }, 400),
+          );
         }
         return { ok: true, data: { ...result, restarting: true } };
+      }
+      if (method === 'backupWallet' || method === 'checkBackup' || method === 'restoreBackup') {
+        const backup = require('./src/core/backup');
+        const dir = engine.keystore.dir;
+        const typed = (args || {}).password;
+        const pass = typeof typed === 'string' && typed ? typed : undefined;
+        if (method === 'backupWallet') {
+          if (!engine.keystore.exists()) throw new Error('there is no wallet here to back up');
+          // a backup only helps someone who can open it: the passphrase is tried on the copy,
+          // and before the dialog, so that a wrong one does not cost a trip through it
+          if (pass === undefined) throw new Error('type your passphrase first');
+          backup.makeBackup(dir, { passphrase: pass });
+          // the person chooses where; the page never supplies a path
+          const pick = await dialog.showSaveDialog(win, {
+            title: 'Save a backup of this wallet',
+            defaultPath: path.join(app.getPath('documents'), backup.backupName(engine.keystore.publicInfo().address)),
+            filters: [{ name: 'Umbra wallet backup', extensions: ['umbrabackup'] }],
+            properties: ['createDirectory', 'showOverwriteConfirmation'],
+          });
+          if (pick.canceled || !pick.filePath) return { ok: true, data: { cancelled: true } };
+          const r = backup.writeBackup(dir, pick.filePath, {
+            passphrase: pass,
+            chainId: engine.chainId || null,
+            app: app.getVersion(),
+            overwrite: true, // (the dialog has asked)
+          });
+          return { ok: true, data: { ...r, name: path.basename(r.file), folder: path.dirname(r.file) } };
+        }
+        const pick = await dialog.showOpenDialog(win, {
+          title: method === 'checkBackup' ? 'Choose a wallet backup to check' : 'Choose the wallet backup to restore',
+          properties: ['openFile'],
+          filters: [
+            { name: 'Umbra wallet backup', extensions: ['umbrabackup'] },
+            { name: 'All files', extensions: ['*'] },
+          ],
+        });
+        if (pick.canceled || !pick.filePaths.length) return { ok: true, data: { cancelled: true } };
+        const file = pick.filePaths[0];
+        // read and checked whole before anything else happens: a file that is not a backup changes nothing
+        const b = backup.readBackup(file, pass === undefined ? {} : { passphrase: pass });
+        const about = {
+          name: path.basename(file),
+          address: b.address,
+          created: b.created,
+          app: b.app,
+          chainId: b.chainId,
+          files: b.files,
+          opens: b.opens,
+        };
+        if (method === 'checkBackup') return { ok: true, data: about };
+        if (b.opens !== true)
+          throw new Error(
+            b.opens === false
+              ? 'that passphrase does not open the wallet in this backup'
+              : 'type the passphrase of the wallet in the backup first',
+          );
+        const current = engine.keystore.exists() ? engine.keystore.publicInfo().address : null;
+        const sure = await dialog.showMessageBox(win, {
+          type: 'question',
+          buttons: ['Restore and restart', 'Cancel'],
+          defaultId: 1,
+          cancelId: 1,
+          message: `Restore wallet ${b.address}?`,
+          detail: `From a backup made ${b.created ? new Date(b.created).toLocaleString() : 'at an unknown time'}. ${
+            current
+              ? current === b.address
+                ? 'It is the wallet in use now: its files as they are today are kept aside, and the ones from the backup take their place.'
+                : 'The wallet in use now is kept on this computer with its addresses and contacts; you can switch back under Security.'
+              : ''
+          } Umbra restarts and asks for the passphrase.`,
+        });
+        if (sure.response !== 0) return { ok: true, data: { cancelled: true } };
+        engine.stop();
+        let result;
+        try {
+          result = backup.restoreBackup(dir, file, { passphrase: pass });
+        } finally {
+          // start again either way: with the restored wallet, or (if it failed) as it was
+          Promise.resolve(vpnOff()).then(() =>
+            setTimeout(() => {
+              app.relaunch();
+              app.exit(0);
+            }, 400),
+          );
+        }
+        return { ok: true, data: { ...about, ...result, restarting: true } };
       }
       if (method === 'verifyDownload') {
         // the person picks the file here; the page never supplies a path
@@ -317,4 +503,15 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', () => {
   if (engine) engine.stop();
   if (process.platform !== 'darwin') app.quit();
+});
+
+// Quitting with the VPN on waits for the helper to take it down (see vpnOff).
+let leaving = false;
+app.on('before-quit', (e) => {
+  if (leaving) return;
+  const off = vpnOff();
+  if (!off) return;
+  e.preventDefault();
+  leaving = true;
+  off.then(() => app.quit());
 });

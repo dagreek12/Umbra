@@ -32,6 +32,7 @@ The app runs in one of two modes:
 
 * **Devnet** (no `network.json`): a preview network on this computer, with the other validators simulated.
 * **Network:** a `network.json` (see `deploy/network.example.json`) and a `genesis.json` next to the app or in its data folder. `"light": true` makes it a light wallet; otherwise it's a full node.
+  Privacy settings in `network.json`, all optional: `"browserTls"` (`"prefer"`, the default: disguised links through the app's browser engine, Node's TLS if that cannot be had; `"require"`; `"off"`), `"vpnFirewall": false` (the VPN on routes alone, without the helper's firewall), `"leakCheckUrl"` (where "Check for leaks" asks which address websites see; `false` to not ask) and `"leakCheckIpv6": false`.
 
 ## How the pieces fit
 
@@ -125,13 +126,16 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/storage/blockstore.js`, `blockcodec.js` | Segmented block database: binary records with the header first, a byte-bounded cache, durability off the main thread, pruning (signatures and the proofs of private payments from old blocks; whole bodies if asked), and starting from a checkpoint. The key log, where a node keeps its committed public keys (`KeyLogHandle`). |
 | `src/storage/snapfile.js` | A snapshot of the state as two files: the public keys in a log that each is written to once, and the rest in lines of a few KB. (One text of everything, as before 1.0.0, could not be written past 138,000 accounts with keys.) |
 | `src/p2p/node.js` | Post-quantum handshake (ML-KEM + ML-DSA), AES-GCM frames, gossip, capabilities, link shaping, rate and memory limits. |
-| `src/p2p/ws.js` | WebSocket transport for links that hide inside HTTPS behind Apache2. Uses browser-ordered TLS with X25519MLKEM768. |
+| `src/p2p/ws.js` | WebSocket transport for links that hide inside HTTPS behind Apache2. In the desktop app the link is made by the browser engine (below); elsewhere with Node's TLS, in browser order with X25519MLKEM768. |
+| `src/p2p/browser-link.js`, `src/app/link-window.js`, `renderer/link.js` | Disguised links through the app's own browser engine, so their TLS is Chromium's: a hidden sandboxed page opens the WebSocket, and a local relay connects it to exactly the address the wallet chose, one connection per link asked for. `tls-hello.js` reads the greeting that goes out (JA3, JA4) for the leak check and the tests. |
 | `src/network/txrelay.js` | Announce-then-fetch relay: each node downloads each transaction about once. |
 | `src/network/net-mesh.js` | Random contacts, chance tunnels, WireGuard relay, service receipts. |
 | `src/network/cover-traffic.js` | Decoy website visits (low to spam), with a per-site hourly cap. |
 | `src/network/traffic.js` | Signed per-minute traffic and cover reports behind the website's map and cover meter. |
 | `src/light/` | Light client (headers by commit, balances by Merkle proof; after an absence it goes to the newest block in one step when enough of the validators it trusts signed it; past its trust window, two thirds of the unstaking wait, it needs a `height:hash` checkpoint) and `LightEngine` for customers. |
-| `src/vpn/` | The system-wide VPN: WireGuard keys, the client controller and helper, and the webhost server. `outside.js` keeps Umbra's own links, and the payments that show a wallet's address, out of the tunnel. |
+| `src/vpn/` | The system-wide VPN: WireGuard keys, the client controller and helper, and the webhost server. `outside.js` keeps Umbra's own links, and the payments that show a wallet's address, out of the tunnel, and keeps the list of those links for the helper's firewall. `leakcheck.js` is "Check for leaks": DNS, IPv6, the address websites see. |
+| `scripts/vpn-helper.js` | The root helper: WireGuard through `wg-quick`, and on Linux one nftables table next to it (only the tunnel, the local network and Umbra nodes by address and port may leave; DNS into the tunnel; the kill switch). Self-contained, every field checked, no shell. |
+| `src/core/backup.js`, `wallet-switch.js` | A wallet backup as one file (the sealed keystore and the wallet's own records, checked when made and before it is restored); switching the app to another wallet file. Neither ever deletes a wallet. |
 | `src/rpc/wallet-rpc.js` | The wallet RPC for exchanges (`--wallet-rpc`): reads each block for payments to and from the wallet's addresses, sweeps deposits to the main account, and keeps each signed withdrawal on disk before sending it. [WALLET-RPC.md](WALLET-RPC.md). |
 | `src/api/server.js`, `metrics.js` | Read-only public API for the website (each answer reused for a second within a block); local Prometheus metrics for operators. |
 | `scripts/` | `node.js`, `wallet.js`, key, genesis and release tools, state sync (`lib/state-sync.js`), the VPN helper and the test suites. |
@@ -263,6 +267,8 @@ Everything is in the app's data folder, or in `--data` for a server:
 
 * `founder.keystore.json`: your wallet key, encrypted with your passphrase (scrypt + AES-256-GCM). Back it up together with the passphrase, or write down the 24-word recovery phrase (Security > Recovery phrase, or `wallet.js phrase`), which restores the wallet with a new passphrase.
 * `wallet-meta.json`: receive-address labels, contacts and followed shared accounts, encrypted with a key derived from the wallet seed.
+* `*.umbrabackup` (wherever you save it; `backups/` for the wallet RPC): both files above in one, made by Security > Backup, `wallet.js backup` or the RPC's `backupwallet`. As private as the keystore, and opened by the same passphrase.
+* `wallets/<address>/`: wallets used here before (after switching wallet files or restoring a backup). Nothing is deleted from it.
 * `node-key.json`: the node's P2P identity.
 * `db/blocks/`, `db/snapshots/`: the block database and state snapshots.
 * `devnet-validators.json` (devnet only): the local preview network, including its simulated validators' keys. Never reuse those keys on a real network.
@@ -275,7 +281,11 @@ node scripts/featuretest.js   # upgrades, unstaking, the pay ledger, fees by siz
 node scripts/zktest.js        # private payments: the proof system from the field up (JavaScript and WebAssembly), chain rules, wallets, light wallets (a minute and a half)
 node tools/fuzz.js --seconds 60   # mutated input against every decoder and the transaction rules; the state tree, the unstaking lists and the pay ledger against plainer second implementations
 node scripts/nettest.js       # real nodes on localhost: consensus, sync, private payments, light wallet, CLI wallet, shaping, VPN, API
-node scripts/vpntest.js       # CLI wallet VPN through Apache2-style HTTPS webhosts
+node scripts/vpntest.js       # CLI wallet VPN through Apache2-style HTTPS webhosts; the helper's firewall on a stand-in for nft; the leak check
+node scripts/linktest.js      # disguised links through a real browser (Chrome or Chromium on this machine): the TLS greeting, the relay, a whole Umbra link
+sudo node scripts/guardtest.js   # the helper's firewall with real packets between network namespaces (Linux; needs root, nft and ip)
+npx electron scripts/electron-smoke.js   # the same links, and a decoy visit, inside the app's own browser engine
+UMBRA_SMOKE=1 npx electron .  # the app starts, loads its window and ends
 node scripts/traffictest.js   # traffic and cover reports
 node scripts/interoptest.js   # native and noble crypto agree (needs npm install)
 UMBRA_TEST_CRYPTO=1 node scripts/selftest.js   # fast stand-in crypto while developing

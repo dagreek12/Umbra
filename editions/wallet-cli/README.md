@@ -47,6 +47,7 @@ For the local test network on your laptop, use this `network.json`:
 ./umbra-wallet send umb1... 25
 ./umbra-wallet send-many payroll.csv   # up to 500 payments in one transaction
 ./umbra-wallet stake 100000
+./umbra-wallet backup ~/usb            # the wallet as one file (see "Backing up")
 ./umbra-wallet help                    # every command and option
 ```
 
@@ -132,6 +133,18 @@ cp /path/to/keys/founder/founder.keystore.json ~/founder-wallet/
 ./umbra-wallet balance --data ~/founder-wallet
 ```
 
+## Backing up
+
+```bash
+./umbra-wallet backup ~/usb                      # writes umbra-backup-<address>-<date>.umbrabackup into ~/usb
+./umbra-wallet backup-check ~/usb/umbra-backup-…  # is it whole, whose wallet is it, does my passphrase open it?
+./umbra-wallet backup-restore ~/usb/umbra-backup-… --data ~/restored
+```
+
+A backup is one file with the sealed keys and the wallet's own records: receive addresses, labels, contacts. `backup` asks for the passphrase and tries it on the copy before it writes anything, since a backup only helps if you can open it; the file is then read back and checked. Nothing in it is unsealed, so it is as private as the wallet's folder, and worth nothing without the passphrase.
+
+It holds no coins and no history (any node gives those back), so an old backup still restores the whole balance. `backup-restore` into a folder that has a wallet needs `--replace`, and keeps that wallet in `wallets/<its address>/`. The 24-word recovery phrase (`./umbra-wallet phrase`) restores the keys too, without the labels and contacts.
+
 ## In scripts
 
 * Set `UMBRA_PASSPHRASE` or pass `--passphrase-file <file>` to skip the prompt.
@@ -151,6 +164,18 @@ sudo bash deploy/vpn/install-helper-linux.sh "$(command -v node)" "$PWD/scripts/
 ```
 
 (On macOS use `deploy/vpn/install-helper-macos.sh`. If the helper is missing, `vpn on` prints the exact command for your folder.)
+
+On Linux the helper keeps a firewall next to the tunnel (it needs `nftables`; run the installer again if your helper is from before 1.6.0, `vpn on` says so). With it:
+
+- `--kill-switch` blocks the internet from the moment the command starts, not only between tunnels. The wallet's own links stay open, by address and port, so it can find a webhost.
+- DNS goes into the tunnel whichever server the system asks, and IPv6 (which the tunnel does not carry) is refused at once.
+- A network that hands out its own routes cannot send your traffic around the tunnel.
+
+Run `vpn on` at the computer itself, not over SSH from another network: the tunnel takes that session's answers with it, and with `--kill-switch` the firewall cuts it at once (the wallet refuses to start that way unless you add `--force`).
+
+`./umbra-wallet vpn check` looks for leaks from this computer: where DNS goes, whether IPv6 gets out, which address websites see. It works from a second terminal while `vpn on` runs in the first; `vpn on --check` runs it once after the first tunnel. On macOS the VPN works on routes alone: the kill switch blocks between tunnels.
+
+The command-line wallet makes its HTTPS links with Node's TLS, which a network that inspects TLS can tell from a browser's. The desktop app makes them with its browser engine.
 
 ### Through webhosts behind Apache2
 

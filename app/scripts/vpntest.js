@@ -69,6 +69,7 @@ async function waitFor(fn, ms, what) {
     const slow = [];
     const h = new VpnHelper({
       confDir: path.join(tmp, 'wg-order'),
+      platform: 'linux',
       exec: async (cmd, args) => {
         slow.push(`${cmd} ${args[0]} start`);
         await sleep(cmd === 'wg-quick' && args[0] === 'up' ? 150 : 10);
@@ -84,8 +85,21 @@ async function waitFor(fn, ms, what) {
       peer: { publicKey: key, psk: key, endpoint: '127.0.0.1:51820' },
     };
     await Promise.all([h.run(upCmd), h.run({ op: 'down' })]);
-    assert.deepEqual(slow, ['wg-quick up start', 'wg-quick up end', 'wg-quick down start', 'wg-quick down end']);
+    // (on Linux the firewall goes on before the interface comes up, and off after it is down)
+    assert.deepEqual(slow, [
+      'nft --version start',
+      'nft --version end',
+      'nft -f start',
+      'nft -f end',
+      'wg-quick up start',
+      'wg-quick up end',
+      'wg-quick down start',
+      'wg-quick down end',
+      'nft -f start',
+      'nft -f end',
+    ]);
     assert.equal(h.state.up, false);
+    assert.equal(h.guard.on, false);
     await assert.rejects(h.run({ ...upCmd, address: '10.66.0.2; rm -rf /' }), /invalid interface settings/);
     ok('the root helper runs commands one at a time and refuses anything that fails its checks');
   }
@@ -358,6 +372,778 @@ async function waitFor(fn, ms, what) {
     await v.disable();
     ok(
       "Umbra's own links stay outside the tunnel: the webhost, peers and seeds are routed around it; a node is dialled only once its address is too (12 addresses fit); a link that would run through it is closed before the routes change; a failed change leaves only what is certain; only a tunnel inside the link is taken",
+    );
+  }
+
+  // The firewall next to the tunnel (Linux): what the root helper loads and when, on a stand-in
+  // for nft that records what it is given. scripts/guardtest.js sends real packets through the
+  // same rules.
+  {
+    const { guardScript, nodesScript } = require('./vpn-helper');
+    const key = 'A'.repeat(43) + '=';
+    const upCmd = (extra = {}) => ({
+      op: 'up',
+      privateKey: key,
+      address: '10.77.3.4',
+      dns: '1.1.1.1',
+      peer: { publicKey: key, psk: key, endpoint: '127.0.0.1:40000' },
+      ...extra,
+    });
+    let dirs = 0;
+    const mk = (o = {}) => {
+      const run = [];
+      const st = { missing: new Set(), fail: null };
+      const confDir = path.join(tmp, 'wg-fw-' + ++dirs);
+      const h = new VpnHelper({
+        confDir,
+        platform: 'linux',
+        has: () => false,
+        exec: async (cmd, args) => {
+          // (what nft is given: the file it is pointed at, as it is at that moment)
+          const input = cmd === 'nft' && args[0] === '-f' ? fs.readFileSync(args[1], 'utf8') : undefined;
+          run.push({ cmd, args, input, line: [cmd, ...args].join(' ') });
+          if (st.missing.has(cmd)) throw new Error(`${cmd} ${args[0] || ''}: spawn ${cmd} ENOENT`);
+          if (st.fail && st.fail(cmd, args)) throw new Error(`${cmd} ${args[0]}: failed`);
+          return '';
+        },
+        ...o,
+      });
+      return { h, run, st, confDir };
+    };
+    const loaded = (run) => run.filter((r) => r.cmd === 'nft' && r.args[0] === '-f').map((r) => r.input);
+    const last = (run) => loaded(run)[loaded(run).length - 1];
+    const GONE = 'table inet umbra_guard\ndelete table inet umbra_guard\n';
+
+    // the rules themselves
+    const plain = guardScript({ nodes: ['198.51.100.7:443', '203.0.113.9:7447'], inbound: ['198.51.100.8:7447'] });
+    assert.ok(plain.startsWith(GONE + 'table inet umbra_guard {'), 'replaced in one step');
+    assert.ok(
+      plain.includes('elements = { 198.51.100.7 . 443, 203.0.113.9 . 7447 }'),
+      'a node: its address and its port',
+    );
+    assert.ok(plain.includes('ip daddr . tcp dport @umbra_nodes accept'));
+    assert.ok(
+      plain.includes('ip daddr . tcp sport @umbra_inbound accept') && plain.includes('{ 198.51.100.8 . 7447 }'),
+    );
+    assert.ok(
+      plain.includes('meta nfproto ipv4 oifname "umbra0" accept'),
+      'IPv4 into the tunnel; IPv6 has no rule for it',
+    );
+    assert.ok(!/oifname "umbra0" accept\n(?!.*nfproto)/.test(plain.replace('meta nfproto ipv4 oifname', 'x')));
+    assert.ok(plain.includes('ip daddr @local_nets meta l4proto { tcp, udp } th dport != { 53, 853 } accept'));
+    assert.ok(!plain.includes('dnat'), 'no tunnel: DNS is refused, not sent anywhere');
+    assert.match(
+      plain,
+      /chain guard_post \{\n\s+type filter hook postrouting priority filter; policy accept;\n\s+jump guard_permit\n\s+drop\n/,
+    );
+    assert.match(
+      plain,
+      /chain guard_out \{[^}]*jump guard_permit\n\s+meta l4proto tcp reject with tcp reset\n\s+reject with icmpx type admin-prohibited\n/,
+    );
+    assert.match(plain, /chain guard_forward \{[^}]*jump guard_permit\n\s+meta l4proto tcp reject/);
+    const withDns = guardScript({ dns: '10.77.0.1', endpoint: '127.0.0.1:40000' });
+    assert.ok(
+      withDns.includes('oifname != { "lo", "umbra0" } meta l4proto { tcp, udp } th dport 53 dnat ip to 10.77.0.1'),
+    );
+    assert.ok(withDns.includes('fib daddr type != local meta l4proto { tcp, udp } th dport 53 dnat ip to 10.77.0.1'));
+    assert.ok(withDns.includes('ct status dnat ip daddr 10.77.0.1 meta l4proto { tcp, udp } th dport 53 accept'));
+    assert.ok(withDns.includes('oifname "umbra0" masquerade') && !withDns.includes('udp dport 40000'));
+    assert.ok(guardScript({ endpoint: '203.0.113.5:51820' }).includes('ip daddr 203.0.113.5 udp dport 51820 accept'));
+    // the tunnel's own address is reached through the tunnel or from this computer, never from the local network
+    assert.match(
+      guardScript({ address: '10.77.3.4' }),
+      /chain guard_in \{\n\s+type filter hook prerouting priority raw; policy accept;\n\s+iifname != "umbra0" ip daddr 10\.77\.3\.4 fib saddr type != local drop\n/,
+    );
+    assert.ok(!plain.includes('guard_in'), 'no interface: no address to guard');
+    for (const bad of [
+      { dns: '1.1.1.1; flush ruleset' },
+      { nodes: ['1.2.3.4'] },
+      { nodes: ['1.2.3.4:0'] },
+      { nodes: ['1.2.3.4:443 }\nflush ruleset'] },
+      { inbound: ['host.example:443'] },
+      { endpoint: 'x' },
+      { address: '10.77.0.2/32' },
+      { nodes: Array(257).fill('1.2.3.4:5') },
+    ])
+      assert.throws(() => guardScript(bad), /invalid/, JSON.stringify(bad).slice(0, 60));
+    assert.equal(
+      nodesScript({ nodes: ['1.2.3.4:443'], inbound: [] }),
+      'flush set inet umbra_guard umbra_nodes\nadd element inet umbra_guard umbra_nodes { 1.2.3.4 . 443 }\nflush set inet umbra_guard umbra_inbound\n',
+    );
+
+    // kill switch: the firewall is there before the first tunnel, between tunnels, and until it is turned off
+    {
+      const { h, run } = mk();
+      let r = await h.run({ op: 'guard', on: true, owner: 'aabbccdd00112233', nodes: ['198.51.100.7:443'] });
+      assert.ok(r.guard.on && r.guard.armed && r.guard.nodes === 1);
+      assert.equal(loaded(run).length, 1);
+      assert.ok(last(run).includes('198.51.100.7 . 443') && !last(run).includes('dnat'));
+      assert.ok(!run.some((x) => x.cmd === 'wg-quick'), 'no interface yet');
+      assert.deepEqual(fs.readdirSync(h.confDir), [], 'the script is not left lying about');
+      run.length = 0;
+      r = await h.run(upCmd({ nodes: ['198.51.100.7:443', '203.0.113.9:7447'] }));
+      const order = run.map((x) => x.line.replace(/ \/.*$/, ''));
+      assert.deepEqual(order, ['nft -f', 'wg-quick up'], 'the firewall first, then the interface');
+      assert.ok(last(run).includes('dnat ip to 1.1.1.1') && last(run).includes('203.0.113.9 . 7447'));
+      assert.ok(last(run).includes('iifname != "umbra0" ip daddr 10.77.3.4 fib saddr type != local drop'));
+      assert.equal(r.dnsBy, 'firewall');
+      assert.ok(r.guard.on && r.guard.dns === '1.1.1.1' && r.guard.error === null);
+      // the list of nodes changes: only the two sets, in one step
+      run.length = 0;
+      await h.run({ op: 'nodes', nodes: ['203.0.113.9:7447'], inbound: ['198.51.100.8:7447'] });
+      assert.deepEqual(loaded(run), [nodesScript({ nodes: ['203.0.113.9:7447'], inbound: ['198.51.100.8:7447'] })]);
+      // between tunnels: no DNS server to send DNS to
+      run.length = 0;
+      await h.run({ op: 'clear-peer' });
+      assert.ok(!last(run).includes('dnat') && last(run).includes('203.0.113.9 . 7447') && h.guard.on);
+      assert.ok(last(run).includes('guard_in'), 'the interface is still there, and so is its address');
+      await h.run({ op: 'set-peer', peer: { publicKey: key, psk: key, endpoint: '127.0.0.1:40001' } });
+      assert.ok(last(run).includes('dnat ip to 1.1.1.1') && last(run).includes('ip daddr 10.77.3.4 fib saddr'));
+      // the interface goes down (a tunnel could not be set up): the firewall stays
+      run.length = 0;
+      r = await h.run({ op: 'down' });
+      assert.deepEqual(
+        run.map((x) => x.line.replace(/ \/.*$/, '')),
+        ['wg-quick down', 'nft -f'],
+      );
+      assert.ok(r.guard.on && r.guard.armed && !last(run).includes('dnat') && last(run) !== GONE);
+      assert.ok(!last(run).includes('guard_in'));
+      const st = await h.run({ op: 'status' });
+      assert.ok(st.version >= 2 && st.owner === 'aabbccdd00112233' && st.guard.on && !st.up);
+      // the VPN is turned off: gone
+      run.length = 0;
+      r = await h.run({ op: 'down', disarm: true });
+      assert.deepEqual(loaded(run), [GONE]);
+      assert.ok(!r.guard.on && !r.guard.armed);
+    }
+    // without the kill switch the firewall goes with the tunnel, and a tunnel that cannot be set up leaves nothing
+    {
+      const { h, run, st } = mk();
+      await h.run(upCmd());
+      assert.ok(h.guard.on && !h.guard.armed);
+      await h.run({ op: 'guard', on: false });
+      assert.ok(h.guard.on, 'still with the tunnel');
+      await h.run({ op: 'down' });
+      assert.equal(last(run), GONE);
+      assert.ok(!h.guard.on);
+      st.fail = (cmd, args) => cmd === 'wg-quick' && args[0] === 'up';
+      await assert.rejects(h.run(upCmd()), /wg-quick up: failed/);
+      assert.equal(last(run), GONE);
+      assert.ok(!h.guard.on && !h.state.up);
+      // ... and with the kill switch it leaves the firewall as it was: blocked rather than open
+      await h.run({ op: 'guard', on: true });
+      await assert.rejects(h.run(upCmd()), /wg-quick up: failed/);
+      assert.ok(h.guard.on && h.guard.armed && !last(run).includes('dnat') && last(run) !== GONE);
+    }
+    // no nft on this computer: the tunnel works on its routes as before, and says so
+    {
+      const { h, run, st } = mk();
+      st.missing.add('nft');
+      const r = await h.run(upCmd());
+      assert.ok(h.state.up && run.some((x) => x.line.startsWith('wg-quick up')));
+      assert.ok(r.guard.available === false && !r.guard.on && /nftables/.test(r.guard.reason), JSON.stringify(r.guard));
+      assert.equal(r.dnsBy, 'none', 'nobody points DNS into the tunnel here');
+      await assert.rejects(h.run({ op: 'guard', on: true }), /cannot be used here/);
+      await h.run({ op: 'down' });
+      assert.equal(loaded(run).length, 0);
+    }
+    // something else clears every rule on the system: the helper notices when asked, and puts its table back
+    {
+      const { h, run, st } = mk();
+      await h.run({ op: 'guard', on: true, nodes: ['198.51.100.7:443'] });
+      await h.run(upCmd());
+      const before = last(run);
+      let s1 = await h.run({ op: 'status' });
+      assert.ok(s1.guard.on && s1.guard.restored === 0 && last(run) === before, 'there: nothing is written');
+      st.fail = (cmd, args) => cmd === 'nft' && args[0] === 'list';
+      s1 = await h.run({ op: 'status' });
+      assert.ok(s1.guard.on && s1.guard.restored === 1);
+      assert.equal(loaded(run).length, 3, 'written again');
+      assert.equal(last(run), before, 'as it was: the same links, DNS into the tunnel');
+      // (and if it cannot be put back, that is what is said)
+      st.fail = (cmd) => cmd === 'nft';
+      s1 = await h.run({ op: 'status' });
+      assert.ok(!s1.guard.on && s1.guard.available === false && /failed/.test(s1.guard.reason));
+    }
+    // the system refuses the rules: the same, with the reason
+    {
+      const { h, st } = mk();
+      st.fail = (cmd, args) => cmd === 'nft' && args[0] === '-f';
+      const r = await h.run(upCmd());
+      assert.ok(h.state.up && !r.guard.on && /nft -f: failed/.test(r.guard.error));
+    }
+    // macOS, and the firewall turned off: nft is never run
+    for (const o of [{ platform: 'darwin' }, { firewall: false }]) {
+      const { h, run } = mk(o);
+      await h.run({ op: 'status' });
+      await h.run(upCmd());
+      await h.run({ op: 'clear-peer' });
+      await h.run({ op: 'down', disarm: true });
+      assert.ok(!run.some((x) => x.cmd === 'nft'), JSON.stringify(o));
+      assert.equal((await h.run({ op: 'status' })).guard.available, false);
+      await assert.rejects(h.run({ op: 'guard', on: true }), /cannot be used here/);
+    }
+    {
+      const { h, run } = mk();
+      await h.run(upCmd({ guard: false }));
+      assert.ok(h.state.up && !run.some((x) => x.cmd === 'nft' && x.args[0] === '-f'), 'the app asked for no firewall');
+    }
+    // nothing the app sends reaches the rules unchecked
+    {
+      const { h, run } = mk();
+      for (const cmd of [
+        { op: 'guard', on: true, nodes: ['1.2.3.4:443; drop'] },
+        { op: 'guard', on: true, owner: 'not hex' },
+        { op: 'nodes', nodes: 'all' },
+        { op: 'nodes', inbound: ['::1:80'] },
+        upCmd({ nodes: [{ ip: '1.2.3.4' }] }),
+      ])
+        await assert.rejects(h.run(cmd), /invalid firewall settings/, JSON.stringify(cmd).slice(0, 80));
+      assert.equal(run.filter((x) => x.args[0] === '-f').length, 0);
+    }
+    // where DNS is pointed into the tunnel, and by whom
+    {
+      const a = mk({ has: (n) => n === 'resolvconf' });
+      const r1 = await a.h.run(upCmd());
+      assert.ok(fs.readFileSync(path.join(a.confDir, 'umbra0.conf'), 'utf8').includes('DNS = 1.1.1.1'));
+      assert.equal(r1.dnsBy, 'wg-quick');
+      const b = mk({ has: (n) => n === 'resolvectl' });
+      const r2 = await b.h.run(upCmd());
+      assert.ok(!fs.readFileSync(path.join(b.confDir, 'umbra0.conf'), 'utf8').includes('DNS ='));
+      assert.deepEqual(
+        b.run.filter((x) => x.cmd === 'resolvectl').map((x) => x.line),
+        ['resolvectl dns umbra0 1.1.1.1', 'resolvectl domain umbra0 ~.'],
+      );
+      assert.equal(r2.dnsBy, 'resolved');
+      const c = mk({ has: (n) => n === 'resolvectl' });
+      c.st.fail = (cmd) => cmd === 'resolvectl';
+      assert.equal(
+        (await c.h.run(upCmd())).dnsBy,
+        'firewall',
+        'systemd-resolved is not running: the firewall still does it',
+      );
+    }
+    // a helper that was killed: the next one takes its tunnel down, and keeps a kill switch that was on
+    {
+      const stateFile = path.join(tmp, 'helper-state.json');
+      const first = mk({ stateFile });
+      await first.h.run({ op: 'guard', on: true, owner: 'aabbccdd00112233', nodes: ['198.51.100.7:443'] });
+      await first.h.run(upCmd());
+      assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')), {
+        owner: 'aabbccdd00112233',
+        armed: true,
+        guard: true,
+        up: true,
+        nodes: ['198.51.100.7:443'],
+        inbound: [],
+      });
+      const next = mk({ stateFile });
+      fs.mkdirSync(next.confDir, { recursive: true });
+      fs.writeFileSync(path.join(next.confDir, 'umbra0.conf'), 'left behind');
+      await next.h.adopt();
+      assert.ok(next.run[0].line.startsWith('wg-quick down') && !fs.existsSync(path.join(next.confDir, 'umbra0.conf')));
+      assert.equal(next.run[1].line, 'nft list table inet umbra_guard');
+      assert.equal(loaded(next.run).length, 0, 'the rules are left exactly as they are');
+      const st = await next.h.run({ op: 'status' });
+      assert.ok(st.guard.on && st.guard.armed && st.guard.adopted && st.owner === 'aabbccdd00112233' && !st.up);
+      // (it knows which links the table lets through: written again, the table lets the same ones through)
+      assert.equal(st.guard.nodes, 1);
+      await next.h.run({ op: 'clear-peer' });
+      assert.ok(last(next.run).includes('198.51.100.7 . 443') && !last(next.run).includes('dnat'));
+      await next.h.run({ op: 'down', disarm: true });
+      assert.equal(last(next.run), GONE);
+      assert.ok(!fs.existsSync(stateFile), 'nothing left to remember');
+      // (a firewall that only went with a tunnel goes with it)
+      fs.writeFileSync(stateFile, JSON.stringify({ owner: null, armed: false, guard: true, up: true }));
+      const third = mk({ stateFile });
+      await third.h.adopt();
+      assert.equal(last(third.run), GONE);
+      assert.ok(!third.h.guard.on);
+      // (and with no table there is nothing to do)
+      const fourth = mk({ stateFile });
+      fourth.st.fail = (cmd, args) => cmd === 'nft' && args[0] === 'list';
+      await fourth.h.adopt();
+      assert.ok(!fourth.h.guard.on && loaded(fourth.run).length === 0);
+    }
+    ok(
+      'the firewall: only the tunnel, the local network (never its DNS) and Umbra nodes by address and port may leave; it is loaded before the interface comes up, stays between tunnels and through a restart of the helper with the kill switch, goes with the tunnel without it; DNS is sent into the tunnel; nothing unchecked reaches the rules; without nft the tunnel works as before and says so',
+    );
+  }
+
+  // ... and the app's side of it: the kill switch from the moment it is turned on, the list of
+  // links kept for the firewall, an older helper, and what an earlier run left behind
+  {
+    const lan = (ip) => ip.startsWith('127.') || ip.startsWith('192.168.1.');
+    const wgInfo = { pub: wgLib.genKeypair().publicKey, port: 51820, ip: '10.66.0.2', dns: '1.1.1.1' };
+    const psk = wgLib.genKeypair().publicKey;
+    const mkHelper = (o = {}) => {
+      const fh = {
+        asked: [],
+        up: false,
+        on: false,
+        armed: false,
+        adopted: false,
+        owner: null,
+        fail: null,
+        old: false,
+        ...o,
+        handle: async (cmd) => {
+          fh.asked.push(cmd);
+          if (fh.fail === cmd.op) throw new Error('helper said no');
+          const g = () =>
+            fh.old ? {} : { guard: { available: true, reason: null, on: fh.on, armed: fh.armed, adopted: fh.adopted } };
+          switch (cmd.op) {
+            case 'status':
+              return fh.old ? { up: fh.up } : { version: 2, up: fh.up, owner: fh.owner, ...g() };
+            case 'guard':
+              if (fh.old) throw new Error('unknown command');
+              fh.armed = !!cmd.on;
+              fh.on = fh.armed || fh.up;
+              if (cmd.owner) fh.owner = cmd.owner;
+              return { ok: true, ...g() };
+            case 'nodes':
+              if (fh.old) throw new Error('unknown command');
+              return { ok: true, ...g() };
+            case 'up':
+              fh.up = true;
+              if (!fh.old && cmd.guard !== false) fh.on = true;
+              if (cmd.owner) fh.owner = cmd.owner;
+              return { ok: true, dnsBy: 'firewall', ...g() };
+            case 'down':
+              fh.up = false;
+              if (cmd.disarm) fh.armed = false;
+              fh.on = fh.armed;
+              fh.adopted = false;
+              return { ok: true, ...g() };
+            default:
+              return { ok: true, ...g() };
+          }
+        },
+      };
+      return fh;
+    };
+    const ops = (fh) => fh.asked.filter((c) => c.op !== 'status');
+    const mkNet = () => {
+      const p2p = Object.assign(new EventEmitter(), { peers: new Map(), pending: new Set(), gate: null, allow: null });
+      const peer = (id, o) => ({
+        id,
+        initiator: true,
+        close() {
+          this.closed = true;
+          p2p.peers.delete(id);
+          p2p.pending.delete(this);
+        },
+        ...o,
+      });
+      p2p.peers
+        .set('a', peer('a', { remoteHost: '203.0.113.6', dialAddr: '203.0.113.6:7447' }))
+        .set(
+          'w',
+          peer('w', { remoteHost: '203.0.113.9', dialAddr: 'wss://203.0.113.9/assets/x', dialIp: '203.0.113.9' }),
+        )
+        .set('in', peer('in', { remoteHost: '198.51.100.20', initiator: false, socket: { localPort: 7447 } }))
+        .set('self', peer('self', { remoteHost: '127.0.0.1', dialAddr: '127.0.0.1:7447' }))
+        .set('gone', peer('gone', { remoteHost: '203.0.113.99', dialAddr: '203.0.113.99:7447', closed: true }));
+      // (a link still being opened: only the name and the address the gate gave it are known)
+      p2p.pending.add(
+        peer('p', { remoteHost: 'unresolved.example', dialAddr: 'unresolved.example:7448', dialIp: '203.0.113.11' }),
+      );
+      return p2p;
+    };
+    const LINKS = ['203.0.113.11:7448', '203.0.113.6:7447', '203.0.113.9:443'];
+
+    // kill switch on, firewall there: blocked from this moment, with this node's links let through
+    const fh = mkHelper();
+    const v = new VpnController({ helper: fh, local: lan, owner: 'aabbccdd00112233' });
+    v.platformSupported = () => true;
+    const p2p = mkNet();
+    keepLinksOutside({ vpn: v, p2p });
+    assert.deepEqual(v.permits(), { nodes: LINKS, inbound: ['198.51.100.20:7447'] });
+    assert.equal(await p2p.gate('203.0.113.50:7447'), true, 'VPN off: links are opened as always');
+    let info = await v.enable({ killSwitch: true, hosts: ['203.0.113.6', '203.0.113.6', ''] });
+    assert.deepEqual(ops(fh), [
+      { op: 'guard', on: true, owner: 'aabbccdd00112233', nodes: LINKS, inbound: ['198.51.100.20:7447'] },
+    ]);
+    assert.ok(v.guarded && v.armed && !v.routing && info.state === 'waiting');
+    assert.deepEqual(info.firewall, { available: true, on: true, reason: null, armed: true });
+    // a link is opened only once the firewall lets its address and port through
+    fh.asked.length = 0;
+    assert.equal(await p2p.gate('203.0.113.50:7447'), '203.0.113.50');
+    assert.deepEqual(ops(fh), [
+      { op: 'nodes', nodes: ['203.0.113.50:7447', ...LINKS].sort(), inbound: ['198.51.100.20:7447'] },
+    ]);
+    assert.equal(await p2p.gate('203.0.113.50:7447'), '203.0.113.50');
+    assert.equal(ops(fh).length, 1, 'already let through: the helper is not asked again');
+    assert.equal(await p2p.gate('wss://203.0.113.60/assets/x'), '203.0.113.60');
+    assert.ok(ops(fh)[1].nodes.includes('203.0.113.60:443'), 'an HTTPS entrance: port 443');
+    assert.equal(await p2p.gate('203.0.113.70'), false, 'no port: nothing the firewall could let through');
+    fh.fail = 'nodes';
+    assert.equal(await p2p.gate('203.0.113.80:7447'), false, 'the helper could not be told: not dialled');
+    fh.fail = null;
+    // the first tunnel: the lists go with it, in the same step
+    fh.asked.length = 0;
+    await v.onTunnel({
+      label: 'w',
+      host: '203.0.113.9',
+      wgInfo,
+      psk,
+      relayEndpoint: '127.0.0.1:40000',
+      keep: ['203.0.113.6'],
+    });
+    const up = ops(fh).find((c) => c.op === 'up');
+    assert.ok(up && up.owner === 'aabbccdd00112233' && up.guard === undefined);
+    assert.ok(up.nodes.includes('203.0.113.9:443') && up.nodes.includes('203.0.113.6:7447'));
+    assert.deepEqual(up.inbound, []);
+    assert.equal(v.info().dnsBy, 'firewall');
+    // (the link from another node, and the one being opened to an address that is not routed
+    // around this tunnel, were closed before the routes changed: rule 1)
+    assert.ok(!p2p.peers.has('in') && !up.nodes.includes('203.0.113.11:7448'));
+    // a link goes: its address comes off the list
+    fh.asked.length = 0;
+    p2p.peers.get('a').close();
+    p2p.emit('peer-gone', {});
+    await waitFor(() => ops(fh).some((c) => c.op === 'nodes'), 4000, 'the list to be sent again');
+    assert.ok(!ops(fh)[0].nodes.includes('203.0.113.6:7447') && ops(fh)[0].nodes.includes('203.0.113.9:443'));
+    // between tunnels the firewall stays, and so does the list
+    fh.asked.length = 0;
+    await v.onTunnelClosed();
+    assert.deepEqual(ops(fh), [{ op: 'clear-peer' }]);
+    assert.ok(v.guarded && v.status.state === 'blocked');
+    // off: all of it
+    await v.disable();
+    assert.deepEqual(ops(fh)[1], { op: 'down', disarm: true });
+    assert.ok(!v.guarded && !v.armed && !fh.on && v.info().firewall.on === false);
+
+    // no kill switch: nothing before the tunnel, the firewall with it, and gone with it
+    fh.asked.length = 0;
+    await v.enable({ killSwitch: false });
+    assert.deepEqual(ops(fh), []);
+    assert.ok(!v.guarded);
+    await v.onTunnel({ label: 'w', host: '203.0.113.9', wgInfo, psk, relayEndpoint: '127.0.0.1:40000' });
+    assert.ok(v.guarded && !v.armed);
+    fh.asked.length = 0;
+    await v.onTunnelClosed();
+    assert.deepEqual(ops(fh), [{ op: 'down', disarm: true }]);
+    assert.ok(!v.guarded && v.status.state === 'waiting');
+    await v.disable();
+
+    // a helper from before the firewall: everything as it was, and the app knows why
+    {
+      const old = mkHelper({ old: true });
+      const v2 = new VpnController({ helper: old, local: lan, owner: 'aabbccdd00112233' });
+      v2.platformSupported = () => true;
+      const net2 = mkNet();
+      keepLinksOutside({ vpn: v2, p2p: net2 });
+      const i2 = await v2.enable({ killSwitch: true, hosts: ['203.0.113.6'] });
+      assert.deepEqual(ops(old), []);
+      assert.deepEqual(i2.firewall, { available: false, on: false, reason: 'old-helper', armed: false });
+      assert.equal(await net2.gate('203.0.113.50:7447'), true);
+      await v2.onTunnel({ label: 'w', host: '203.0.113.9', wgInfo, psk, relayEndpoint: '127.0.0.1:40000' });
+      const up2 = ops(old).find((c) => c.op === 'up');
+      assert.ok(up2 && up2.nodes === undefined && up2.inbound === undefined && !v2.guarded);
+      // (a node dialled now is routed around the tunnel first, as before, and that is all)
+      assert.equal(await net2.gate('203.0.113.6:7447'), '203.0.113.6');
+      const sp = ops(old)[ops(old).length - 1];
+      assert.ok(sp.op === 'set-peer' && sp.nodes === undefined && sp.inbound === undefined);
+      assert.equal(await net2.gate('203.0.113.9:443'), '203.0.113.9');
+      assert.ok(!ops(old).some((c) => c.op === 'nodes' || c.op === 'guard'));
+      await v2.onTunnelClosed();
+      assert.deepEqual(ops(old)[ops(old).length - 1], { op: 'clear-peer' });
+      await v2.disable();
+      assert.deepEqual(ops(old)[ops(old).length - 1], { op: 'down', disarm: true });
+    }
+    // the firewall turned off in network.json: never asked for
+    {
+      const h3 = mkHelper();
+      const v3 = new VpnController({ helper: h3, local: lan, firewall: false });
+      v3.platformSupported = () => true;
+      await v3.enable({ killSwitch: true });
+      await v3.onTunnel({ label: 'w', host: '203.0.113.9', wgInfo, psk, relayEndpoint: '127.0.0.1:40000' });
+      const up3 = ops(h3).find((c) => c.op === 'up');
+      assert.ok(up3.guard === false && up3.nodes === undefined && !ops(h3).some((c) => c.op === 'guard'));
+      await v3.disable();
+    }
+    // the kill switch could not be loaded: it works on routes between tunnels, as it did
+    {
+      const h4 = mkHelper({ fail: 'guard' });
+      const v4 = new VpnController({ helper: h4, local: lan });
+      v4.platformSupported = () => true;
+      const i4 = await v4.enable({ killSwitch: true });
+      assert.ok(i4.enabled && !v4.guarded && !v4.armed && i4.firewall.reason === 'helper said no');
+    }
+    // what an earlier run left behind is cleared at start: this app's own, or nobody's; never another app's
+    {
+      const mine = 'aabbccdd00112233';
+      const tidy = async (state, owner = mine) => {
+        const h = mkHelper(state);
+        const c = new VpnController({ helper: h, owner });
+        c.platformSupported = () => true;
+        return [await c.tidy(), ops(h)];
+      };
+      assert.deepEqual(await tidy({ up: true, on: true, owner: mine }), [true, [{ op: 'down', disarm: true }]]);
+      assert.deepEqual(await tidy({ on: true, armed: true, owner: mine }), [true, [{ op: 'down', disarm: true }]]);
+      assert.deepEqual(await tidy({ up: true, on: true, owner: '0011223344556677' }), [false, []]);
+      assert.deepEqual(
+        await tidy({ up: true, owner: null }),
+        [false, []],
+        'no name on it: not known to be left behind',
+      );
+      assert.deepEqual(await tidy({ on: true, armed: true, adopted: true, owner: null }), [
+        true,
+        [{ op: 'down', disarm: true }],
+      ]);
+      assert.deepEqual(await tidy({ owner: mine }), [false, []], 'nothing there');
+      assert.deepEqual(
+        await tidy({ up: true, old: true }),
+        [false, []],
+        'an older helper says nothing about whose it is',
+      );
+      const h = mkHelper({ fail: 'status' });
+      const c = new VpnController({ helper: h, owner: mine });
+      c.platformSupported = () => true;
+      assert.equal(await c.tidy(), false, 'no helper: nothing to clear');
+    }
+    ok(
+      "the kill switch blocks from the moment it is turned on, with this node's links let through by address and port; a link is opened only after the firewall has it; the list follows the links; an older helper, or no firewall, works as before; what an earlier run of the app left behind is cleared at start, and another app's tunnel is left alone",
+    );
+  }
+
+  // "Is anything getting out around the VPN?": what the check says for what it finds (the look
+  // at the system is a stand-in here: DNS servers, IPv6, the address a website sees)
+  {
+    const { leakCheck, leakText } = require('../src/vpn/leakcheck');
+    const lan = (ip) => ip.startsWith('127.') || ip.startsWith('192.168.1.');
+    const mk = ({ info = {}, hs = { up: false, guard: { available: true, on: false, dns: null } }, io = {} } = {}) => {
+      const vpn = {
+        local: lan,
+        helper: { handle: async () => hs },
+        info: () => ({
+          enabled: false,
+          killSwitch: false,
+          state: 'off',
+          via: null,
+          webhostIp: null,
+          firewall: {
+            available: !!(hs && hs.guard && hs.guard.available),
+            on: !!(hs && hs.guard && hs.guard.on),
+            reason: null,
+          },
+          dnsBy: null,
+          ...info,
+        }),
+      };
+      const calls = { connect6: 0, seen: 0 };
+      const sys = {
+        dns: () => ({ servers: ['192.168.1.1'], through: null }),
+        v6: () => [],
+        connect6: async () => {
+          calls.connect6++;
+          return false;
+        },
+        seen: async () => {
+          calls.seen++;
+          return { ip: '198.51.100.44', country: 'NL' };
+        },
+        helper: async () => {
+          if (!hs) throw new Error('helper-missing');
+          return hs;
+        },
+        ...io,
+      };
+      return { vpn, io: sys, calls };
+    };
+    const by = (r) => Object.fromEntries(r.checks.map((c) => [c.id, c]));
+    const browserLook = {
+      mode: 'prefer',
+      using: 'browser',
+      browser: 'Chrome 158',
+      viaNodeTls: 0,
+      hello: { looksLike: 'Chrome', chromium: true, ja4: 't13d1516h1_8daaf6152771_x', postQuantum: true },
+    };
+    const wssPeer = { disguised: true, inbound: false };
+    const memory = {};
+
+    // VPN off: nothing to judge, and the address seen is kept for later
+    let t = mk();
+    let r = await leakCheck({ ...t, memory });
+    let c = by(r);
+    assert.deepEqual(
+      r.checks.map((x) => x.id),
+      ['tunnel', 'firewall', 'dns', 'ipv6', 'address', 'links'],
+    );
+    assert.ok(r.worst === 'info' && !r.connected && !r.blocked);
+    assert.ok(
+      c.tunnel.status === 'info' && c.dns.status === 'info' && c.address.status === 'info' && c.ipv6.status === 'info',
+    );
+    assert.match(c.address.title, /198\.51\.100\.44/);
+    assert.equal(memory.directIp, '198.51.100.44');
+    assert.equal(t.calls.connect6, 0, 'no IPv6 attempt when the answer would mean nothing');
+
+    // tunnel up, firewall on, DNS sent into the tunnel, the webhost's address seen: all good
+    const up = { enabled: true, state: 'connected', via: 'webhost-1', webhostIp: '203.0.113.9', dnsBy: 'firewall' };
+    const fwOn = { up: true, guard: { available: true, on: true, dns: '1.1.1.1' } };
+    t = mk({
+      info: up,
+      hs: fwOn,
+      io: { seen: async () => ({ ip: '203.0.113.9', country: 'DE' }), v6: () => ['2a01:db8::5'] },
+    });
+    r = await leakCheck({ ...t, memory, look: browserLook, peers: [wssPeer] });
+    c = by(r);
+    assert.equal(r.worst, 'ok', leakText(r));
+    assert.ok(r.connected && c.firewall.status === 'ok' && c.dns.status === 'ok' && /to 1\.1\.1\.1/.test(c.dns.detail));
+    assert.ok(c.ipv6.status === 'ok' && /firewall refuses IPv6/.test(c.ipv6.detail) && t.calls.connect6 === 1);
+    assert.ok(c.address.status === 'ok' && /webhost, 203\.0\.113\.9/.test(c.address.title));
+    assert.ok(c.links.status === 'ok' && /Chrome 158/.test(c.links.title) && /post-quantum/.test(c.links.detail));
+    // (rules that something else had cleared, and the helper put back: said, with the firewall on again)
+    t = mk({ info: up, hs: { up: true, guard: { available: true, on: true, dns: '1.1.1.1', restored: 2 } } });
+    c = by(await leakCheck({ ...t, memory, look: browserLook, peers: [wssPeer] }));
+    assert.ok(c.firewall.status === 'warn' && /put them back 2 times/.test(c.firewall.detail) && c.dns.status === 'ok');
+
+    // the usual leak: no firewall, and the home router is the DNS server
+    const noFw = { up: true }; // (an older helper says nothing of a firewall)
+    t = mk({
+      info: { ...up, dnsBy: null, firewall: { available: false, on: false, reason: 'old-helper' } },
+      hs: noFw,
+      io: { seen: async () => ({ ip: '203.0.113.200', country: 'DE' }) },
+    });
+    r = await leakCheck({ ...t, memory, look: browserLook, peers: [wssPeer] });
+    c = by(r);
+    assert.equal(r.worst, 'bad');
+    assert.ok(c.dns.status === 'bad' && /192\.168\.1\.1 is on your local network/.test(c.dns.detail));
+    assert.ok(
+      c.firewall.status === 'warn' &&
+        /older one/.test(c.firewall.detail) &&
+        /Install the VPN helper again/.test(c.firewall.fix),
+    );
+    // (a webhost that sends traffic out from another address than its entrance's is not a leak)
+    assert.ok(c.address.status === 'ok' && /198\.51\.100\.44 with the VPN off/.test(c.address.detail));
+    // ... with a public DNS server instead, the routes carry it into the tunnel
+    t = mk({
+      info: { ...up, firewall: { available: false, on: false, reason: 'nftables (the nft command) is not installed' } },
+      hs: { up: true, guard: { available: false, on: false, reason: 'nftables (the nft command) is not installed' } },
+      io: { dns: () => ({ servers: ['9.9.9.9', '2620:fe::fe'], through: 'systemd-resolved' }) },
+    });
+    t.vpn.inside = () => true;
+    c = by(await leakCheck({ ...t, memory }));
+    assert.ok(c.dns.status === 'ok' && /through systemd-resolved/.test(c.dns.detail));
+    assert.ok(/sudo apt install nftables/.test(c.firewall.fix));
+    // ... or with systemd-resolved told to ask the tunnel's server (it still lists the router's: that is no leak)
+    t = mk({
+      info: {
+        ...up,
+        dnsBy: 'resolved',
+        firewall: { available: false, on: false, reason: 'nftables (the nft command) is not installed' },
+      },
+      hs: {
+        up: true,
+        dnsBy: 'resolved',
+        guard: { available: false, on: false, reason: 'nftables (the nft command) is not installed' },
+      },
+      io: { dns: () => ({ servers: ['192.168.1.1', '1.1.1.1'], through: 'systemd-resolved' }) },
+    });
+    c = by(await leakCheck({ ...t, memory }));
+    assert.ok(c.dns.status === 'ok' && /told to ask the tunnel's DNS server/.test(c.dns.detail), c.dns.detail);
+    // ... and a local program that answers DNS itself cannot be judged
+    t = mk({
+      info: { ...up, firewall: { available: false, on: false, reason: 'only on Linux in this version' } },
+      hs: noFw,
+    });
+    t.io.dns = () => ({ servers: ['127.0.0.53'], through: null });
+    c = by(await leakCheck({ ...t, memory }));
+    assert.equal(c.dns.status, 'warn');
+    assert.match(c.firewall.detail, /On this operating system the VPN works on routes alone/);
+
+    // IPv6 that connects while a tunnel is up went around it; so did a request that shows the own address
+    t = mk({
+      info: { ...up, firewall: { available: false, on: false, reason: 'old-helper' } },
+      hs: noFw,
+      io: {
+        connect6: async () => true,
+        v6: () => ['2a01:db8::5'],
+        seen: async () => ({ ip: '198.51.100.44', country: 'NL' }),
+      },
+    });
+    r = await leakCheck({ ...t, memory });
+    c = by(r);
+    assert.ok(c.ipv6.status === 'bad' && /from 2a01:db8::5/.test(c.ipv6.detail));
+    assert.ok(c.address.status === 'bad' && /your own address, 198\.51\.100\.44/.test(c.address.title));
+    assert.equal(r.worst, 'bad');
+    // (with nothing to compare with, the address is reported and not judged)
+    t = mk({ info: up, hs: fwOn, io: { seen: async () => ({ ip: '203.0.113.77', country: null }) } });
+    c = by(await leakCheck({ ...t, memory: {} }));
+    assert.ok(c.address.status === 'info' && /once with the VPN off/.test(c.address.detail));
+    // (and a tunnel that carries nothing right now is said to)
+    t = mk({
+      info: up,
+      hs: fwOn,
+      io: {
+        seen: async () => {
+          throw new Error('timeout');
+        },
+      },
+    });
+    assert.equal(by(await leakCheck({ ...t, memory })).address.status, 'warn');
+
+    // kill switch, no tunnel: nothing must get out, and it is bad news when something does
+    const armed = { up: false, guard: { available: true, on: true, armed: true, dns: null } };
+    t = mk({ info: { enabled: true, killSwitch: true, state: 'waiting' }, hs: armed, io: { seen: async () => null } });
+    r = await leakCheck({ ...t, memory });
+    c = by(r);
+    assert.ok(r.blocked && r.worst === 'ok', leakText(r));
+    assert.ok(
+      /blocked/.test(c.tunnel.title) && c.dns.status === 'ok' && c.address.status === 'ok' && c.ipv6.status === 'ok',
+    );
+    t = mk({
+      info: { enabled: true, killSwitch: true, state: 'waiting' },
+      hs: armed,
+      io: { connect6: async () => true },
+    });
+    c = by(await leakCheck({ ...t, memory }));
+    assert.ok(c.address.status === 'bad' && c.ipv6.status === 'bad');
+    // (without a firewall the kill switch holds nothing back before the first tunnel: said plainly)
+    t = mk({
+      info: {
+        enabled: true,
+        killSwitch: true,
+        state: 'waiting',
+        firewall: { available: false, on: false, reason: 'old-helper' },
+      },
+      hs: noFw && { up: false },
+    });
+    c = by(await leakCheck({ ...t, memory }));
+    assert.ok(c.tunnel.status === 'warn' && /goes out directly/.test(c.tunnel.detail));
+
+    // another Umbra app's tunnel is checked like one's own; no helper at all is said too
+    t = mk({ hs: fwOn });
+    r = await leakCheck({ ...t, memory });
+    assert.ok(r.connected && /Another Umbra app/.test(by(r).tunnel.detail) && by(r).dns.status === 'ok');
+    t = mk({ hs: null, info: { firewall: { available: false, on: false, reason: null } } });
+    assert.match(by(await leakCheck({ ...t, memory })).firewall.detail, /helper is not installed/);
+
+    // how the links look: Node's TLS (the command-line wallet), plain addresses, both checks off
+    t = mk({ info: up, hs: fwOn });
+    c = by(
+      await leakCheck({
+        ...t,
+        memory,
+        look: { mode: 'node', using: 'node', reason: 'not the desktop app', hello: null, viaNodeTls: 2 },
+        peers: [wssPeer],
+      }),
+    );
+    assert.ok(c.links.status === 'warn' && /Node's TLS/.test(c.links.title));
+    c = by(
+      await leakCheck({ ...t, memory, look: browserLook, peers: [wssPeer, { disguised: false, inbound: false }] }),
+    );
+    assert.ok(c.links.status === 'warn' && /1 of this wallet's links is to a plain Umbra address/.test(c.links.detail));
+    c = by(await leakCheck({ ...t, memory, peers: [{ disguised: false, inbound: false }] }));
+    assert.ok(c.links.status === 'warn' && /plain Umbra addresses/.test(c.links.title));
+    t = mk({ info: up, hs: fwOn });
+    c = by(await leakCheck({ ...t, memory, traceUrl: false, ipv6: false }));
+    assert.ok(c.address.status === 'info' && /turned off/.test(c.address.title) && /not tried/.test(c.ipv6.title));
+    assert.deepEqual(t.calls, { connect6: 0, seen: 0 });
+    assert.match(leakText(r), /^✓ A tunnel is up\n {4}Another Umbra app/);
+    ok(
+      'the leak check: all clear with the firewall on; DNS that goes to the home router, IPv6 that connects, a website that sees the own address and anything that gets past the kill switch are each called what they are, with what to do; what cannot be judged is not',
     );
   }
 

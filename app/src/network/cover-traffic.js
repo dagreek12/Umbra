@@ -27,6 +27,21 @@ const TIMEOUT_MS = 12_000;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+/**
+ * The desktop app makes decoy visits with Chromium's own network code (src/app/link-window.js),
+ * so that their TLS hello is a browser's: Node's is not, and a watcher that compares hellos
+ * could otherwise tell a decoy from a person's visit. Elsewhere Node's fetch is used.
+ * @type {((url: string, init: any) => Promise<any>) | null}
+ */
+let browserFetch = null;
+const setBrowserFetch = (fn) => {
+  browserFetch = typeof fn === 'function' ? fn : null;
+};
+/** Whether an error from the browser's fetch is the network's doing (the site, the connection, a timeout). */
+const networkError = (e, signal) =>
+  (signal && signal.aborted) ||
+  (e && (e.name === 'AbortError' || /^net::|ERR_|abort|network|fetch failed/i.test(String(e.message))));
+
 /** Same-page resources a browser would fetch: images, scripts, stylesheets, icons. */
 function subresources(html, base) {
   const out = new Set();
@@ -127,15 +142,27 @@ class CoverTraffic extends EventEmitter {
   }
 
   async _get(url, budget, signal) {
-    const res = await fetch(url, {
-      signal,
-      redirect: 'follow',
-      headers: {
-        'User-Agent': UA,
-        Accept: 'text/html,application/xhtml+xml,image/avif,image/webp,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-      },
-    });
+    const headers = {
+      Accept: 'text/html,application/xhtml+xml,image/avif,image/webp,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+    };
+    let res = null;
+    if (browserFetch) {
+      try {
+        // (the browser's own user agent goes with its own hello)
+        res = await browserFetch(url, { signal, redirect: 'follow', headers });
+        this.stats.viaBrowser = (this.stats.viaBrowser || 0) + 1;
+      } catch (e) {
+        if (networkError(e, signal)) throw e;
+        // not the network: this fetch can't be used here. Node's from now on, and say so once.
+        browserFetch = null;
+        this.emit('event', {
+          kind: 'error',
+          text: `Decoy visits are using Node's network code, which does not look like a browser's (${e.message})`,
+        });
+      }
+    }
+    if (!res) res = await fetch(url, { signal, redirect: 'follow', headers: { 'User-Agent': UA, ...headers } });
     let bytes = 0;
     const chunks = [];
     const wantText = /text\/html/.test(res.headers.get('content-type') || '');
@@ -212,4 +239,7 @@ class CoverTraffic extends EventEmitter {
   }
 }
 
-module.exports = { CoverTraffic, INTENSITY, PER_SITE_HOURLY, subresources };
+/** The desktop app's browser fetch, when it has given one (null: Node's own). */
+const getBrowserFetch = () => browserFetch;
+
+module.exports = { CoverTraffic, INTENSITY, PER_SITE_HOURLY, subresources, setBrowserFetch, getBrowserFetch };

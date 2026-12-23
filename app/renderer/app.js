@@ -91,6 +91,25 @@ $('#gate-file').addEventListener('click', async () => {
     err.textContent = e.message.charAt(0).toUpperCase() + e.message.slice(1) + '.';
   }
 });
+// a wallet backup (one file): Umbra checks it and tries the passphrase typed above on it,
+// keeps the wallet it has now, and restarts
+$('#gate-backup').addEventListener('click', async () => {
+  const err = $('#gate-error');
+  err.textContent = '';
+  const password = $('#pass').value;
+  if (!password) {
+    err.textContent = 'Type the passphrase of the wallet in the backup in the box above, then choose the file.';
+    $('#pass').focus();
+    return;
+  }
+  try {
+    const r = await api('restoreBackup', { password });
+    if (r.cancelled) return;
+    $('#gate-note').textContent = `Restored wallet ${short(r.address, 14)} from ${r.name}. Umbra is restarting…`;
+  } catch (e) {
+    err.textContent = e.message.charAt(0).toUpperCase() + e.message.slice(1) + '.';
+  }
+});
 $('#restore-toggle').addEventListener('click', () => {
   S.restoring = !S.restoring;
   $('#phrase-wrap').hidden = !S.restoring;
@@ -551,6 +570,9 @@ function renderVpn(v) {
     hint = $('#vpn-hint'),
     inst = $('#vpn-install');
   st.className = 'vpn-state';
+  // (the leak check is about the system VPN: offered where there is one)
+  $('#vpn-check').hidden = v.available === false || v.supported === false;
+  if (v.available === false || v.supported === false) $('#vpn-fw').hidden = true;
   if (v.available === false) {
     on.disabled = true;
     $('#vpn-kill').disabled = true;
@@ -572,14 +594,40 @@ function renderVpn(v) {
   on.checked = !!v.enabled;
   $('#vpn-kill').checked = !!v.killSwitch;
   const missing = v.probe && v.probe.helper === false;
-  inst.hidden = !missing;
+  // the firewall next to the tunnel (Linux): on, or what is missing for it
+  const fw = v.firewall || {};
+  const fwLine = $('#vpn-fw');
+  const why = String(fw.reason || '');
+  const old = !missing && !fw.available && why === 'old-helper';
+  const fwText = missing
+    ? ''
+    : fw.on
+      ? "Firewall on: only the tunnel, your local network and Umbra's own links can leave this computer. DNS goes through the tunnel."
+      : fw.available
+        ? ''
+        : old
+          ? 'The VPN helper on this computer is from before the firewall. Install it again to block the internet from the moment the kill switch is on, keep DNS inside the tunnel, and stop a network from routing traffic around it.'
+          : /nft/.test(why)
+            ? 'No firewall next to the tunnel: nftables is not installed (Ubuntu: sudo apt install nftables). Without it the kill switch blocks between tunnels only, and DNS can go to your router.'
+            : /Linux/.test(why)
+              ? 'On this operating system the VPN works on routes alone: the kill switch blocks between tunnels, not before the first one.'
+              : why
+                ? `No firewall next to the tunnel: ${why}.`
+                : '';
+  fwLine.textContent = fwText;
+  fwLine.hidden = !fwText;
+  inst.hidden = !missing && !old;
+  inst.textContent = old ? 'Update VPN helper' : 'Install VPN helper';
   if (missing)
     hint.textContent =
       'The VPN helper is not installed yet. It needs WireGuard tools (Ubuntu: sudo apt install wireguard-tools · macOS: brew install wireguard-tools), then your administrator password once.';
   const text =
     {
       off: 'Off. Your traffic goes out directly.',
-      waiting: 'On. Waiting for your node to meet a webhost…',
+      waiting:
+        fw.on && fw.armed
+          ? "On. The internet is blocked until the first tunnel opens (kill switch). Umbra's own links stay open to find a webhost."
+          : 'On. Waiting for your node to meet a webhost…',
       connected: `This computer's traffic is going through ${v.via || 'a webhost'}${v.since ? ' since ' + new Date(v.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}. Umbra's own links, and every payment that shows your address, stay outside it.`,
       blocked: "Kill switch: internet is blocked until the next tunnel opens. Umbra's own links stay open to find it.",
       error: `Problem: ${v.error || 'unknown'}`,
@@ -613,12 +661,72 @@ $('#vpn-install').addEventListener('click', async () => {
   try {
     await api('vpnInstallHelper');
     msg.className = 'form-msg ok';
-    msg.textContent = 'VPN helper installed. You can turn the system VPN on now.';
+    msg.textContent = 'VPN helper installed. Turn the system VPN off and on again to use it.';
   } catch (err) {
     msg.className = 'form-msg err';
     msg.textContent = err.message;
   }
   refreshVpn();
+});
+
+/* "Is anything getting out around the VPN?" (src/vpn/leakcheck.js): one finding a row */
+const LEAK_WORD = { ok: 'Clear', warn: 'Weak spot', bad: 'Leak', info: 'Note' };
+function renderLeaks(r) {
+  const box = $('#vpn-leaks'),
+    list = $('#vpn-leak-list'),
+    sum = $('#vpn-leak-sum');
+  const bad = r.checks.filter((c) => c.status === 'bad').length;
+  const warn = r.checks.filter((c) => c.status === 'warn').length;
+  sum.className = 'vpn-state' + (bad ? ' bad' : r.worst === 'ok' ? ' on' : '');
+  sum.textContent = bad
+    ? `${bad} thing${bad === 1 ? ' is' : 's are'} getting out around the VPN.`
+    : !r.connected && !r.blocked
+      ? 'No tunnel is up, so there is nothing to compare against yet. This is what goes out now.'
+      : warn
+        ? `Nothing is leaking. ${warn} thing${warn === 1 ? '' : 's'} could be tighter.`
+        : r.blocked
+          ? 'Nothing is getting out: the kill switch is holding.'
+          : 'Nothing is getting out around the tunnel.';
+  list.replaceChildren(
+    ...r.checks.map((c) => {
+      const li = document.createElement('li');
+      li.className = `leak leak-${c.status}`;
+      const mark = document.createElement('span');
+      mark.className = 'leak-mark';
+      mark.textContent = LEAK_WORD[c.status] || '';
+      const body = document.createElement('div');
+      for (const [cls, text] of [
+        ['leak-title', c.title],
+        ['leak-detail', c.detail],
+        ['leak-fix', c.fix ? `What to do: ${c.fix}` : ''],
+      ]) {
+        if (!text) continue;
+        const p = document.createElement('p');
+        p.className = cls;
+        p.textContent = text;
+        body.append(p);
+      }
+      li.append(mark, body);
+      return li;
+    }),
+  );
+  box.hidden = false;
+}
+
+$('#vpn-check').addEventListener('click', async (e) => {
+  const msg = $('#vpn-msg');
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  msg.className = 'form-msg';
+  msg.textContent = 'Checking: DNS, IPv6, and the address websites see…';
+  try {
+    renderLeaks(await api('vpnCheck'));
+    msg.textContent = '';
+  } catch (err) {
+    msg.className = 'form-msg err';
+    msg.textContent = err.message;
+  }
+  btn.disabled = false;
 });
 
 $('#unjail-btn').addEventListener('click', async () => {

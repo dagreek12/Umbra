@@ -14,6 +14,9 @@ const SWITCHES = new Set([
   'no-listen',
   'create-wallet',
   'find',
+  'check',
+  'force',
+  'replace',
 ]);
 
 function args(argv = process.argv.slice(2)) {

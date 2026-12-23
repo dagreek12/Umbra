@@ -50,12 +50,14 @@ const { BlockStore } = require('../storage/blockstore');
 const { decodeBlock } = require('../storage/blockcodec');
 const { Mesh } = require('../network/mesh');
 const { NetMesh } = require('../network/net-mesh');
-const { CoverTraffic } = require('../network/cover-traffic');
+const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
+const { linkLook } = require('../p2p/ws');
 const { ispView } = require('../network/isp-view');
 const { Tendermint, proposalBytes } = require('../consensus/tendermint');
 const { P2PNode } = require('../p2p/node');
-const { VpnController } = require('../vpn/controller');
+const { VpnController, ownerOf } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
+const { leakCheck } = require('../vpn/leakcheck');
 const { VpnServer } = require('../vpn/server');
 const { startApi } = require('../api/server');
 const { startMetrics } = require('../api/metrics');
@@ -503,7 +505,9 @@ class UmbraEngine extends EventEmitter {
     // proof of it would tie this server's address to that wallet's address)
     this.plain = !!n.plain;
     if (this.plain && (n.ws || n.vpnServer || (n.cover && n.cover !== 'off')))
-      throw new Error('--plain leaves out disguised links, the VPN server and cover traffic: drop --ws-path, --vpn-server and --cover');
+      throw new Error(
+        '--plain leaves out disguised links, the VPN server and cover traffic: drop --ws-path, --vpn-server and --cover',
+      );
     this.p2p = new P2PNode({
       chainId: this.chainId,
       genesisHash: this.genesis.hash,
@@ -579,11 +583,25 @@ class UmbraEngine extends EventEmitter {
     this.consensus.on('log', (t) => this._log('chain', t));
     this.consensus.on('behind', () => this._askSync(false, true));
     this.consensus.on('evidence', (ev) => this._reportEvidence(ev));
-    this.vpn = this.opts.vpnController || new VpnController({ helper: this.opts.vpnHelper });
+    this.vpn =
+      this.opts.vpnController ||
+      new VpnController({
+        helper: this.opts.vpnHelper,
+        // (vpnTidy names the kind of app, "desktop" or "cli": only one of a kind runs on a data
+        // folder at a time, so what carries its name with no VPN turned on is a leftover)
+        owner: ownerOf(this.dir + (this.opts.vpnTidy ? ':' + this.opts.vpnTidy : '')),
+        firewall: n.vpnFirewall !== false, // (network.json "vpnFirewall": false leaves the helper's firewall out)
+      });
     this.vpn.on('status', (s) => {
       this.emit('vpn', s);
       if (s.state === 'error') this._log('error', `VPN: ${s.error}`);
     });
+    // (an earlier run that ended with the VPN on: its tunnel or firewall would still be there)
+    if (this.opts.vpnTidy)
+      this.vpn
+        .tidy()
+        .then((did) => did && this._log('net', 'Cleared the VPN tunnel and firewall an earlier run left behind'))
+        .catch(() => {});
     // this node's links, and the payments that show its wallet's address, stay outside the VPN
     this.outsideVpn = keepLinksOutside({ vpn: this.vpn, p2p: this.p2p, log: (k, t) => this._log(k, t) });
     if (n.vpnServer && n.vpnServer.enabled) {
@@ -861,7 +879,8 @@ class UmbraEngine extends EventEmitter {
     if (this.p2p) this.p2p.stop();
     if (this.api) this.api.close();
     if (this.metricsServer) this.metricsServer.close();
-    if (this.vpn && this.vpn.enabled) this.vpn.disable();
+    // (kept for whoever is about to end the process: the helper's answer is worth waiting for)
+    if (this.vpn && this.vpn.enabled) this.vpnStopping = this.vpn.disable().catch(() => {});
     if (this.vpnServer) this.vpnServer.stop();
     if (this.chain) this.chain.store.close && this.chain.store.close();
     this.running = false;
@@ -2289,11 +2308,28 @@ class UmbraEngine extends EventEmitter {
   }
   async vpnEnable({ killSwitch } = {}) {
     if (!this.vpn) throw new Error('the system VPN needs network mode');
-    return this.vpn.enable({ killSwitch });
+    // (hosts: with the kill switch their names are looked up before the firewall closes)
+    return this.vpn.enable({ killSwitch, hosts: this.mesh && this.mesh.keepHosts ? this.mesh.keepHosts() : [] });
   }
   async vpnDisable() {
     if (!this.vpn) return { enabled: false };
     return this.vpn.disable();
+  }
+  /** "Is anything getting out around the VPN?": what this computer can see and try for itself (vpn/leakcheck.js). */
+  async vpnCheck() {
+    if (!this.vpn) throw new Error('the system VPN needs network mode');
+    const n = this.opts.network || {};
+    this._leakMemory = this._leakMemory || {};
+    return leakCheck({
+      vpn: this.vpn,
+      look: linkLook(),
+      peers: this.p2p ? this.p2p.peerList() : [],
+      fetchImpl: getBrowserFetch() || globalThis.fetch,
+      traceUrl: n.leakCheckUrl === false ? false : n.leakCheckUrl || undefined,
+      ipv6: n.leakCheckIpv6 !== false,
+      memory: this._leakMemory,
+      io: this.opts.leakIo,
+    });
   }
 
   /* ---------- read models ---------- */

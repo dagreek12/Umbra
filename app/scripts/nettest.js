@@ -431,8 +431,15 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
     assert.equal(late.lc.height, 0);
     const good = `${at}:${nodes[2].chain.getHeader(at).hash}`;
     late.useCheckpoint(good);
+    // (its account is proved once per poll, every two blocks here: "following" is the newest
+    // header with the account proved no more than a poll behind it. Asking for the two to be
+    // equal at the moment of looking depended on how the wallet's clock fell against the
+    // blocks, and now and then never came true.)
     await waitFor(
-      () => late.lc.height >= nodes[0].chain.height - 1 && late.accountHeight === late.lc.height,
+      () =>
+        late.lc.height >= nodes[0].chain.height - 1 &&
+        late.accountHeight > at &&
+        late.accountHeight >= late.lc.height - 2,
       30000,
       'the wallet to follow from the checkpoint',
     );

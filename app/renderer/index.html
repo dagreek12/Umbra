@@ -34,6 +34,7 @@
         <button type="submit" class="btn btn-gold" id="gate-btn">Unlock</button>
         <button type="button" class="btn-link" id="restore-toggle" hidden>Restore a wallet from its recovery phrase</button>
         <button type="button" class="btn-link" id="gate-file">Use a wallet file…</button>
+        <button type="button" class="btn-link" id="gate-backup">Restore from a backup…</button>
       </form>
       <p class="gate-note" id="gate-note"></p>
     </div>
@@ -328,10 +329,18 @@
             </label>
           </div>
           <p class="vpn-state" id="vpn-state">Checking…</p>
-          <label class="check"><input type="checkbox" id="vpn-kill"> Block internet between tunnels (kill switch)</label>
+          <p class="hint" id="vpn-fw" hidden></p>
+          <label class="check"><input type="checkbox" id="vpn-kill"> Block the internet whenever no tunnel is up (kill switch)</label>
           <p class="hint" id="vpn-hint">When your node meets a webhost, this computer's traffic goes through it over WireGuard, with a pre-shared key from the ML-KEM handshake. Each tunnel lasts a random 2–6 minutes. Umbra's own links never go through it, and neither does a payment that shows your address: coming out of a webhost, they would tie your wallet to everything else leaving it.</p>
-          <div class="btn-row"><button class="btn btn-gold" id="vpn-install" type="button" hidden>Install VPN helper</button></div>
+          <div class="btn-row">
+            <button class="btn btn-gold" id="vpn-install" type="button" hidden>Install VPN helper</button>
+            <button class="btn btn-quiet" id="vpn-check" type="button">Check for leaks</button>
+          </div>
           <p class="form-msg" id="vpn-msg" role="status"></p>
+          <div id="vpn-leaks" role="status" hidden>
+            <p class="vpn-state" id="vpn-leak-sum"></p>
+            <ul class="leak-list" id="vpn-leak-list"></ul>
+          </div>
         </section>
 
         <section class="vpn-panel isp" aria-labelledby="isp-title">
@@ -401,6 +410,19 @@
             </form>
             <ol class="phrase" id="phrase-words" hidden></ol>
             <p class="form-msg" role="status" id="phrase-msg"></p>
+          </section>
+          <section class="sec-block" aria-labelledby="backup-title">
+            <h3 id="backup-title">Backup</h3>
+            <p>A backup is one file with your sealed keys, your receive addresses, labels and contacts. It opens only with your passphrase, so keep the two apart: the file on a USB stick or a second disk, the passphrase in your head or on paper. Your coins are on the network, not in the file; an old backup still restores all of them.</p>
+            <form class="inline-form rows" id="backup-form">
+              <label>Type your passphrase to make a backup you can open<input type="password" name="password" required minlength="10" autocomplete="off"></label>
+              <div class="btn-row">
+                <button class="btn btn-gold">Save a backup…</button>
+                <button class="btn btn-quiet" type="button" id="backup-check">Check a backup…</button>
+                <button class="btn btn-quiet" type="button" id="backup-restore">Restore from a backup…</button>
+              </div>
+            </form>
+            <p class="form-msg" role="status" id="backup-msg"></p>
           </section>
           <section class="sec-block" aria-labelledby="walletfile-title">
             <h3 id="walletfile-title">Wallet file</h3>

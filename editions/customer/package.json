@@ -1,7 +1,7 @@
 {
   "name": "umbra-client",
   "productName": "Umbra",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Umbra privacy network: wallet, cover node and chance VPN tunnels, secured with post-quantum cryptography.",
   "main": "main.js",
   "homepage": "https://umbra.example",
@@ -101,6 +101,12 @@
       "category": "Network",
       "artifactName": "Umbra.${ext}",
       "maintainer": "Umbra <CHANGE-ME@example.com>"
+    },
+    "deb": {
+      "recommends": [
+        "wireguard-tools",
+        "nftables"
+      ]
     },
     "publish": {
       "provider": "github",

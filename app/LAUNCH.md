@@ -319,6 +319,61 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Looking like a browser, and a firewall next to the VPN (1.6.0)
+
+A review of what the app shows a network that is watching, and of what the system VPN lets past it, found four things. Each is fixed here; none of it changes the chain, and 1.6.0 talks to every earlier node.
+
+**Disguised links are made by the browser engine (desktop app).** A disguised link is HTTPS to a webhost's website, with a WebSocket inside. The HTTPS was made by Node, and the first message of TLS (the "ClientHello") says who made it: Node's had 9 cipher suites and 12 extensions, and none of the random filler values every Chrome sends. It matched neither Chrome nor any other Node program, so a network that looks at greetings could pick Umbra's links out by it (as a JA4 fingerprint: `t13d0912h1_f91f431d341e_2c481c11c48b`). Decoy visits had the same problem with another greeting.
+
+- The desktop app now opens these links in a hidden, sandboxed page of its own browser engine (`src/app/link-window.js`, `renderer/link.js`): TLS and the WebSocket are Chromium's own, from the first byte to the last, post-quantum key exchange included. Decoy visits go through the same engine (`session.fetch`).
+- The rule from 0.6.2 still holds: a link goes to exactly the address that was routed around the VPN. The page's connections pass through a local relay in the app (`src/p2p/browser-link.js`) that takes one connection per link the wallet asked for and connects it to that address and no other. The relay reads the greeting as it passes, so the leak check can show what the links look like.
+- `network.json`: `"browserTls": "prefer"` (the default: Node's TLS if the page cannot be had, and the app says so), `"require"` (no disguised link without it) or `"off"`.
+- The command-line wallet and nodes have no browser engine: their disguised links still use Node's TLS. Use the desktop app where it matters that the links look like a browser's.
+- **Electron 39 → 45** (Chromium 142 → 156). Electron 39 no longer gets security fixes, and a greeting from a year-old Chrome is its own kind of mark. Electron 45 needs macOS 13 or later and is 64-bit only.
+
+**A firewall next to the tunnel (Linux).** Until now the VPN was routes and nothing else. Routes decide where a packet goes, not whether it may leave:
+
+- the kill switch could only block *between* tunnels (the interface with its routes stayed, without a peer). From turning the VPN on until the first tunnel, nothing was blocked;
+- where `resolvconf` is not installed (a stock Ubuntu desktop), the system kept asking its old DNS server. On a home network that is the router, which is outside the tunnel: every name looked up went to it and on to the internet provider;
+- a narrower route beats the tunnel's. A network can hand one out with its DHCP answer ("TunnelVision", CVE-2024-3661) and take any range it likes around the tunnel; or call public addresses its "local network" (the LocalNet attack of "TunnelCrack");
+- an Umbra node's address was left out of the tunnel as a whole: every port of it. A wallet made to believe that a website's address is a node's (by a forged DNS answer, the ServerIP attack of "TunnelCrack") would have sent that website's traffic around the tunnel.
+
+The helper now keeps one nftables table, `inet umbra_guard`, next to the tunnel (`scripts/vpn-helper.js`). While it is loaded a packet may leave the computer only
+
+- on the loopback, or into the tunnel (IPv4: the tunnel carries no IPv6, and IPv6 is refused at once instead of timing out inside it);
+- to an Umbra node this wallet is linked to, **by address and port** (the app keeps the list: its links, and the one it is about to open, `src/vpn/outside.js`);
+- to private addresses of the local network (10/8, 172.16/12, 192.168/16, link-local, local multicast), but never DNS;
+- as DHCP, or what IPv6 needs to keep its addresses on the link.
+
+Everything else is refused, whatever the routes say. DNS asked of any other server is sent to the tunnel's DNS server, inside the tunnel; DNS over TLS to the local network is refused. The decision is made twice: where packets are created, so that what is refused fails at once, and again after routing, on the interface a packet really leaves by.
+
+Coming in, one thing is dropped: what is addressed to this computer's address inside the tunnel and arrives from anywhere but the tunnel. That is how someone on the local network feels for a tunnel from outside, to learn its address and what is open in it (CVE-2019-14899). `wg-quick` sets the same rule itself when it is given a default route, which Umbra's routes are not.
+
+- **The kill switch is that table from the moment you turn it on**: before the first tunnel, between tunnels, and until the VPN is turned off. If the helper is restarted it keeps a kill switch that was on; a reboot always clears it; and the app clears what an earlier run of itself left behind (a crash with the VPN on) when it starts.
+- **Run the helper installer again** (`deploy/vpn/install-helper-linux.sh`; in the app: "Update VPN helper") and install `nftables` if `nft` is missing (`sudo apt install nftables`). The old helper keeps working with the new app, on routes alone as before, and the app says which it has. `network.json` `"vpnFirewall": false` leaves the firewall out.
+- Without the kill switch the firewall comes and goes with each tunnel, so between tunnels traffic goes out directly, as before.
+- If another tool clears every firewall rule on the system (`nft flush ruleset`, which a reload of `nftables.service` does), this table goes with them. The helper looks each time the app asks how things stand (at every tunnel, and when you check for leaks), puts the table back, and the leak check says that it happened.
+- **Not over SSH from another network.** A kill switch that blocks everything but the tunnel blocks the answers of a remote session too, from the first moment, and they go into the tunnel once one is up. `wallet.js vpn on --kill-switch` refuses to start in such a session (`--force` if it comes in another way); without the kill switch it warns. The wallet now also turns the VPN off when its terminal goes away or it is told to end (SIGHUP, SIGTERM), not only on Ctrl+C.
+- macOS: unchanged in this release, routes only (the kill switch blocks between tunnels, DNS is set by `wg-quick`). Windows has no system VPN, as before.
+- What it does not do: stop traffic to an Umbra node's own address *and* port (that is Umbra's link, which stays outside by design), or block anything after a reboot before the app has turned the VPN on.
+
+**A leak check.** Mesh > System-wide VPN > "Check for leaks", or `wallet.js vpn check` (also from a second terminal while `vpn on` runs; `vpn on --check` looks once after the first tunnel). It says whether a tunnel is up, whether the firewall is loaded and if not why, which DNS servers the computer asks and whether a question to them goes into the tunnel, whether a public IPv6 address can be reached (with a tunnel up, that went around it), which address websites see, and whether the disguised links look like a browser's. Two of those send something: one connection attempt to a public IPv6 address and one HTTPS request to `https://1.1.1.1/cdn-cgi/trace`, the same party that answers the tunnel's DNS (`network.json`: `"leakCheckIpv6": false`, `"leakCheckUrl": false` or another address that answers with `ip=…` lines). Run it once with the VPN off and once with it on: it then compares the two addresses.
+
+**A backup of the wallet in one file.** `src/core/backup.js`: the sealed keystore, `wallet-meta.json` (receive addresses, labels, contacts), and for a webhost or an exchange the receipts not yet claimed and the list of requests already paid. Nothing is unsealed to make it and nothing new is sealed: the file is as private as the wallet's folder and opens with the same passphrase. It is written in full or not at all, readable by its owner only, and read back and checked before it counts as saved.
+
+- App: Security > Backup ("Save a backup…" asks for the passphrase and tries it on the copy first; "Check a backup…"; "Restore from a backup…", also on the first screen). Restoring keeps the wallet that was in use, in `wallets/<its address>/`.
+- Command line: `wallet.js backup [file or folder]`, `backup-check <file>`, `backup-restore <file> [--replace]`.
+- Wallet RPC: `backupwallet [label]` writes into `<data>/backups` (or `--rpc-backup-dir`), under a name it makes itself and never over another file: a caller chooses a label, not a path. See WALLET-RPC.md.
+- A backup holds no coins and no history: any node gives those back. An old backup restores the whole balance. It is worth nothing without the passphrase (or the 24 words), to a thief and to you.
+
+**Also fixed**
+
+- Quitting the app, or switching wallets, with the VPN on now waits for the helper to take the tunnel down (four seconds at most). Before, the app could be gone before the request, and the tunnel stayed up with nothing behind it: no internet until the VPN was turned on and off again.
+- The helper installer restarts a helper that is running. An update used to leave the old one running until the next reboot.
+- A disguised link whose other side had closed its half of the connection stayed open until the next write (`src/p2p/ws.js`).
+
+**Checked by** `scripts/linktest.js` (a whole Umbra link through a real Chrome, and the greeting it sends), `scripts/guardtest.js` (the helper's rules with real packets between network namespaces: the home router's DNS, routes pushed around the tunnel, a container's traffic, IPv6; needs root), `scripts/vpntest.js` (the helper, the app's side, the leak check), `scripts/featuretest.js` and `scripts/rpctest.js` (backups), and in Electron itself on the build machines (`scripts/electron-smoke.js`, and the app started once with `UMBRA_SMOKE=1`).
+
 ### Payments that wait for a secret: hash locks (1.5.0)
 
 - **A new network upgrade, "hash-locks"** (`src/core/htlc.js`). A payment can be set aside for one recipient under the SHA-256 hash of a 32-byte secret and a block height. Before that height, whoever shows the secret releases it to the recipient; from that height on, it goes back to the sender. Nothing else can move it. Two chains that both have this can trade UMB for their coins with no one in between (an atomic swap): the same hash locks a payment on each, and claiming one shows the secret that claims the other.
@@ -677,7 +732,9 @@ On a Linux or macOS laptop:
 4. Check that https://ifconfig.me shows the webhost's IP address.
 5. Check that Umbra's own links are outside the tunnel: for the address of a node the wallet is connected to (Network tab, or `wallet.js peers`), `ip route get <address>` on Linux (`route -n get <address>` on macOS) names your usual network interface, not `umbra0` (or `utun…`). For any other address it names the tunnel.
 6. Send a small ordinary payment while the VPN is up, and check on the explorer that it arrived.
-7. Turn on the kill switch and check that the internet stops between tunnels, while the wallet stays connected and finds the next tunnel.
+7. Turn on the kill switch and check that the internet stops between tunnels, while the wallet stays connected and finds the next tunnel. On Linux with the 1.6.0 helper and `nftables`, it stops the moment the kill switch is on, before the first tunnel: `sudo nft list table inet umbra_guard` shows the rules, and the Umbra nodes let through by address and port.
+8. Press "Check for leaks" (or run `wallet.js vpn check` in a second terminal) with the VPN off, then with it on: DNS should go through the tunnel, no IPv6 should get out, and websites should see the webhost's address.
+9. On Linux, try what the firewall is there for: with a tunnel up, `sudo ip route add 93.184.216.0/24 via <your router>` sends that range around the tunnel as a hostile network could. `curl https://93.184.216.34` must fail at once; without the firewall it would go out directly. Remove the route afterwards.
 
 ## 8. Audit, then mainnet
 

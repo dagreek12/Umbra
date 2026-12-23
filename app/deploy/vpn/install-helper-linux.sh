@@ -31,5 +31,14 @@ RestartSec=2
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
-systemctl enable --now umbra-vpn-helper
+systemctl enable umbra-vpn-helper
+# (restart, not just start: when this is an update, the helper that is running is the old one.
+# Its tunnel goes down with it; a kill switch that is on stays on, and the new helper keeps it)
+systemctl restart umbra-vpn-helper
+if ! command -v nft >/dev/null 2>&1; then
+  echo "Note: nftables (the nft command) is not installed. The VPN works without it, on routes alone;"
+  echo "with it the helper adds a firewall: the kill switch blocks from the moment it is turned on,"
+  echo "DNS stays inside the tunnel, and a network cannot route traffic around it."
+  echo "Install it:  sudo apt install nftables   (Fedora: sudo dnf install nftables)"
+fi
 echo "Umbra VPN helper installed."
