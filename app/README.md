@@ -32,7 +32,7 @@ The app runs in one of two modes:
 
 * **Devnet** (no `network.json`): a preview network on this computer, with the other validators simulated.
 * **Network:** a `network.json` (see `deploy/network.example.json`) and a `genesis.json` next to the app or in its data folder. `"light": true` makes it a light wallet; otherwise it's a full node.
-  Privacy settings in `network.json`, all optional: `"browserTls"` (`"prefer"`, the default: disguised links through the app's browser engine, Node's TLS if that cannot be had; `"require"`; `"off"`), `"vpnFirewall": false` (the VPN on routes alone, without the helper's firewall), `"leakCheckUrl"` (where "Check for leaks" asks which address websites see; `false` to not ask) and `"leakCheckIpv6": false`.
+  Privacy settings in `network.json`, all optional: `"browserTls"` (`"prefer"`, the default: disguised links through the app's browser engine, Node's TLS if that cannot be had; `"require"`; `"off"`), `"vpnFirewall": false` (the VPN on routes alone, without the helper's firewall), `"leakCheckUrl"` (where "Check for leaks" asks which address websites see; `false` to not ask), `"leakCheckIpv6": false`, and for the private route `"privateRoute"` (`"prefer"`, the default: payments between notes are passed on by webhosts when a route can be had, else sent the usual way; `"require"`: by the route or not at all; `"off"`), `"routeHops"` (2 to 4, default 3), `"routeCover": false` or `"routeCoverMinutes"` (cover cells, every 20 minutes on average), and on a webhost `"routeRelay": false` (pass nothing on).
 
 ## How the pieces fit
 
@@ -130,6 +130,7 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/p2p/browser-link.js`, `src/app/link-window.js`, `renderer/link.js` | Disguised links through the app's own browser engine, so their TLS is Chromium's: a hidden sandboxed page opens the WebSocket, and a local relay connects it to exactly the address the wallet chose, one connection per link asked for. `tls-hello.js` reads the greeting that goes out (JA3, JA4) for the leak check and the tests. |
 | `src/network/txrelay.js` | Announce-then-fetch relay: each node downloads each transaction about once. |
 | `src/network/net-mesh.js` | Random contacts, chance tunnels, WireGuard relay, service receipts. |
+| `src/network/route.js`, `onion.js` | The private route (1.7.0): a payment between notes leaves through a chance tunnel as a cell wrapped once for each of three webhosts (ML-KEM-768, HKDF, AES-256-GCM), which pass it on and hand it to the network, so that no node sees both the wallet and the payment. Cover cells, limits, retries. PRIVACY-DESIGN.md section 9. |
 | `src/network/cover-traffic.js` | Decoy website visits (low to spam), with a per-site hourly cap. |
 | `src/network/traffic.js` | Signed per-minute traffic and cover reports behind the website's map and cover meter. |
 | `src/light/` | Light client (headers by commit, balances by Merkle proof; after an absence it goes to the newest block in one step when enough of the validators it trusts signed it; past its trust window, two thirds of the unstaking wait, it needs a `height:hash` checkpoint) and `LightEngine` for customers. |
@@ -281,6 +282,7 @@ node scripts/featuretest.js   # upgrades, unstaking, the pay ledger, fees by siz
 node scripts/zktest.js        # private payments: the proof system from the field up (JavaScript and WebAssembly), chain rules, wallets, light wallets (a minute and a half)
 node tools/fuzz.js --seconds 60   # mutated input against every decoder and the transaction rules; the state tree, the unstaking lists and the pay ledger against plainer second implementations
 node scripts/nettest.js       # real nodes on localhost: consensus, sync, private payments, light wallet, CLI wallet, shaping, VPN, API
+node scripts/routetest.js     # the private route: the cell format, a webhost's rules, a wallet's choices, and six webhosts with a light wallet on real links
 node scripts/vpntest.js       # CLI wallet VPN through Apache2-style HTTPS webhosts; the helper's firewall on a stand-in for nft; the leak check
 node scripts/linktest.js      # disguised links through a real browser (Chrome or Chromium on this machine): the TLS greeting, the relay, a whole Umbra link
 sudo node scripts/guardtest.js   # the helper's firewall with real packets between network namespaces (Linux; needs root, nft and ip)

@@ -81,6 +81,8 @@ jobs:
           sudo env "PATH=$PATH" UMBRA_GUARD_REQUIRED=1 node scripts/guardtest.js
       - name: Wallet RPC test (exchange node with --plain, deposits, sweeps, withdrawals, restarts)
         run: node scripts/rpctest.js
+      - name: The private route (cells, what a webhost takes and refuses, six webhosts with a light wallet and the command-line wallet)
+        run: node scripts/routetest.js
       - name: Traffic reports for the website map
         run: node scripts/traffictest.js
       - name: Build the download packages

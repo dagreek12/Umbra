@@ -319,6 +319,42 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Private payments leave through chance tunnels (1.7.0)
+
+A proof hides who paid whom on the ledger. It did not hide the wallet from the node it handed the payment to: a wallet sent its payments on its own links, and a link begins by naming the wallet. Those nodes learnt "this address made a private payment at this moment". From 1.7.0 they do not see that. Nothing on the chain changes, and 1.7.0 talks to every earlier node.
+
+**How a payment between notes leaves now** (`src/network/route.js`, `src/network/onion.js`; the design, with what it does not hide, is PRIVACY-DESIGN.md section 9):
+
+- The wallet wraps the payment three times: for the webhost its chance tunnel is with at that moment, and for two more it draws evenly from the registered webhosts. Each layer is an ML-KEM-768 encapsulation to that webhost's on-chain key, HKDF-SHA256 and AES-256-GCM.
+- The cell goes into the tunnel. Tunnels open by chance as before; the wallet does not open one because it has something to send. A payment waits up to 75 seconds for one, usually a few.
+- Each webhost opens its layer, holds the cell for a random second or two, and passes it on. The third finds the payment and hands it to its own node, which checks and announces it like any other.
+- So the first webhost sees the wallet and not the payment, the last sees the payment and not the wallet, the one between sees neither, and the other nodes the wallet is linked to see nothing of it.
+- The wallet watches for its payment in a block. Not there after 45 seconds: again, as a new cell by other webhosts, three times in all. A payment that still has not arrived is reported as not sent. It is never sent the usual way once it has gone into the route (a webhost that wanted to know who sends a payment would otherwise only have to drop it); its notes stay held until its last cell has expired, nine minutes at most, and are free again after that.
+- At random moments (every 20 minutes on average) a wallet sends a cell that holds nothing, the same way: about 13 MB a day for a wallet that stays online. Sending a cell then does not mean having paid.
+- A payment between notes now says when it was made to ten minutes only. That time is part of every transaction; to the millisecond it would say how long a payment had been on its way.
+
+Coins moved in from the public balance show the wallet's address in any case and go the usual way. Public payments are unchanged.
+
+**Settings** (`network.json`; the command-line wallet also takes `--route prefer|require|off` for one run):
+
+- `"privateRoute": "prefer"` is the default: by the route when one can be had, and the usual way when none can (no linked webhost passes cells on, fewer than two are known, or no tunnel opens within 75 seconds); the log says which and why. `"require"`: by the route or not at all (the payment is reported as not sent, and nothing is spent). `"off"`: as before 1.7.0.
+- `"routeHops": 2` to `4` (default 3). `"routeCover": false` for no cover cells; `"routeCoverMinutes"` for their average gap.
+- The app shows the state of the route under Wallet > Private payments, and each payment says how it left. `node scripts/wallet.js private` shows the same.
+
+**Webhosts: update, nothing else.** A webhost on 1.7.0 passes cells on, with the key it registered. It does not when it runs `--plain`, is over its daily bandwidth limit (`--daily-limit`), or has `"routeRelay": false` in `network.json`. Limits: four cells at once from one customer and then one every ten seconds; forty at once from another webhost and then one a second; sixty payments a minute handed to its node; 64 MB of cells waiting. Two webhosts that pass cells on may be linked beyond `maxPeers` (eight links more at most). Passing cells on is not paid: a customer's receipt is for its tunnel, as before, and cells are deliberately not counted in it. What it costs: a cover cell is received by three webhosts and sent on by two, so each wallet that is online all day adds about 65 MB a day to the webhosts' traffic, all of them together; it counts towards `--daily-limit` like everything else. `--metrics-port` shows the cells a webhost took, passed on, handed to its node and refused (`umbra_route_cells_total`).
+
+**A route needs at least two webhosts on 1.7.0 that are registered at different hosts**; with three it uses three. Until then wallets send the usual way (`"prefer"`) and say so.
+
+**What to know before relying on it**
+
+- While private payments are few, the first webhost can guess: it saw a wallet hand over a cell, and one private payment turned up in the next blocks. Cover cells make that a guess rather than a fact; more payments on the network make it a poor one. No setting replaces a busy network.
+- Webhosts that work together can match a cell to a payment by time, and with all three they know. **While one operator runs every webhost, that operator can do this.** The protection is as good as the webhosts are independent.
+- The command-line wallet connects, pays and leaves, so its cell is almost certainly a payment. For the cover to mean anything a wallet has to stay online: the app, or `wallet.js watch`.
+- With `"prefer"`, a wallet that is told there is no route sends the usual way. A wallet all of whose nodes belong to one party can be told that. `"require"` refuses instead.
+- It is new code that no outside reviewer has read.
+
+**Checked by** `scripts/routetest.js` (23 checks): the cell format against a second writer made from its description; one bit changed in each part of a cell; what a webhost takes, refuses and limits; which webhosts a wallet picks and when it gives up; and six webhosts with a light wallet and full nodes on real links, where every node gets the payment from a node and none from the wallet that made it, and where a payment that every webhost drops is given up without ever being sent another way.
+
 ### Looking like a browser, and a firewall next to the VPN (1.6.0)
 
 A review of what the app shows a network that is watching, and of what the system VPN lets past it, found four things. Each is fixed here; none of it changes the chain, and 1.6.0 talks to every earlier node.

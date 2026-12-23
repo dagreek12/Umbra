@@ -169,6 +169,7 @@
                 <textarea id="p-address" rows="3" readonly spellcheck="false"></textarea>
               </label>
               <div class="btn-row"><button class="btn btn-quiet" type="button" id="p-copy">Copy private address</button></div>
+              <p class="hint" id="p-route" hidden></p>
               <div class="private-forms">
                 <form id="p-shield">
                   <p class="kicker">Make coins private</p>
@@ -457,6 +458,7 @@
             <li>Ordinary payments are public on the ledger: sender, recipient address and amount. Fresh receive addresses keep payers from linking your payments together, and private notes hide what a note says, but moving coins between your own addresses links them.</li>
             <li>Private payments (Wallet) hide sender, recipient and amount behind a zero-knowledge proof built from hash functions only. They are experimental: the design follows published work, but this implementation has not had an outside audit, it works at the 128-bit security level (the rest of Umbra's signatures are a level higher), and moving coins in or out of private notes is itself visible, with its amount. A payment shows whether it could spend up to 1, 2, 4 or 8 notes (or none, when coins only come in), and nothing finer. PRIVACY-DESIGN.md has the details.</li>
             <li>A light wallet finds its private notes by reading every private payment made since it began (about 3 KB each) from a node, and checks each against the validators' signed state, so a node can keep it waiting but can't show it a false payment or a false set of notes to hide in.</li>
+            <li>A payment between private notes leaves this wallet through a chance tunnel and is passed on by three webhosts, so that no node sees both your wallet and the payment. The first of them still sees that your wallet sent something at that moment: while few private payments are made on the network, it can guess that a payment appearing soon after was yours, and webhosts that work together, or that all belong to one operator, can do better than guess. The wallet also sends cells that hold nothing, at random moments, so that sending one does not mean having paid; that works for a wallet that stays open. PRIVACY-DESIGN.md, section 9.</li>
             <li>A light wallet checks every balance it shows against a block signed by the validators, but a node can still hold information back from it (for example, say an account doesn't exist).</li>
             <li>The cryptography libraries are audited, but this protocol has not been. Get an independent review (AUDIT.md is the starting point) before holding real value on it.</li>
           </ul>

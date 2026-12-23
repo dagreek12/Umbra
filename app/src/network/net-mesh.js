@@ -53,6 +53,7 @@ class NetMesh extends EventEmitter {
     keepHosts = null,
     prefer = null,
     plain = false,
+    lifeMs = null,
   }) {
     super();
     Object.assign(this, {
@@ -70,6 +71,9 @@ class NetMesh extends EventEmitter {
       // with this wallet's key), and no tunnels hosted
       plain: !!plain,
     });
+    // how long a tunnel without the VPN lasts: 15 to 45 seconds (tests on fast chains give their own)
+    this.lifeMs =
+      Array.isArray(lifeMs) && lifeMs.length === 2 && lifeMs[0] > 0 && lifeMs[1] >= lifeMs[0] ? lifeMs : [15e3, 45e3];
     if (this.plain) this.refuseTunnels = true;
     this.closedSids = new Map(); // sid -> {peerId, at}: receipts may arrive just after close
     this.startedAt = Date.now();
@@ -215,7 +219,7 @@ class NetMesh extends EventEmitter {
     const sid = nodeCrypto.randomBytes(16).toString('hex');
     const P = C.provider();
     const vpnOn = !!(this.vpn && this.vpn.enabled);
-    const life = vpnOn ? rand(120e3, 360e3) : rand(15e3, 45e3);
+    const life = vpnOn ? rand(120e3, 360e3) : rand(this.lifeMs[0], this.lifeMs[1]);
     this.tunnel = {
       sid,
       peerId: peer.id,

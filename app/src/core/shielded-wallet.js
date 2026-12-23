@@ -39,7 +39,8 @@
  *   _shxRing(k, n)        -> ring k with its first n notes (a promise of RING * 32 bytes)
  *   _shxWalletSender()    -> { signer, nonce, withPubKey } for a payment the wallet's own account signs
  *   _shxPublicFree()      micro-UMB the wallet can move in from its public balance
- *   _shxSubmit(tx)        hand a finished payment to the network (a promise)
+ *   _shxSubmit(tx)        hand a finished payment to the network (a promise; it may give
+ *                         { via: 'route', hops } when webhosts pass it on, network/route.js)
  *   _shxPending(id)       true/false if the engine knows whether a payment still waits, else null
  *   _shxSpent(nullifier)  true/false if the engine can see whether a note was spent, else null
  * and, if it has them:
@@ -56,6 +57,13 @@ const { newKeypair } = require('./wallet');
 const { toMicro, fmt } = require('./amount');
 
 const PREFIX = 'uz1';
+/*
+ * A payment between notes says when it was made to ten minutes only. The time is part of
+ * every transaction and stays on the chain; to the millisecond it would tell whoever
+ * passed the payment on how long it had been on its way, and with that help tie it to the
+ * wallet that handed something over at just that moment (network/route.js).
+ */
+const STAMP_STEP = 10 * 60_000;
 const SALT = C.utf8('umbra/zk1/note');
 const MEMO_MAX = SH.NOTE_BODY - 41; // after the value (8), the blinding (32) and a length byte
 const LOG_MAX = 500;
@@ -212,6 +220,13 @@ const methods = {
       );
     }
     return this._shOpen;
+  },
+  /** Is this payment of ours in a block (as far as the wallet has read)? */
+  _shLanded(id) {
+    if (!this.meta || !this.meta.shielded) return false;
+    const log = this._shMeta().log;
+    for (let i = log.length - 1; i >= 0; i--) if (log[i].tx === id) return log[i].h !== undefined;
+    return false;
   },
   _shSave() {
     this._shDirty = false;
@@ -391,12 +406,20 @@ const methods = {
       history: m.log
         .slice(-100)
         .reverse()
-        .map(({ at, h, ...l }) => ({ ...l, height: h, waiting: at !== undefined && h === undefined && !l.lost })),
+        .map(({ at, h, ...l }) => {
+          const view = { ...l, height: h, waiting: at !== undefined && h === undefined && !l.lost };
+          // went into the private route and has not arrived: not sent another way, its notes held
+          // until its last cell has expired (network/route.js)
+          if (view.waiting && this.route && this.route.stateOf(l.tx) === 'lost') view.stuck = true;
+          return view;
+        }),
       scanned: m.count,
       height: view.height,
       catchingUp: on && m.count < view.notes,
       busy: this._shStep || null,
       gap: m.gap || null,
+      // how payments between notes leave this wallet: passed on by webhosts, or the usual way (network/route.js)
+      route: this.route ? this.route.status() : null,
     };
   },
 
@@ -599,7 +622,10 @@ const methods = {
         ),
       };
       if (publicOut) data.out = publicOut;
-      const fields = { type: 'shielded', fee, nonce: sender.nonce, timestamp: Date.now(), data };
+      const now = Date.now();
+      // (coins moved in show the wallet's address anyway: those keep the exact time, like every public payment)
+      const timestamp = publicIn > 0 ? now : now - (now % STAMP_STEP);
+      const fields = { type: 'shielded', fee, nonce: sender.nonce, timestamp, data };
       if (publicIn) fields.amount = publicIn;
       if (publicOut) fields.to = to;
       const message = SH.bindingOf({ ...fields, from: sender.signer.address }, this.chainId);
@@ -613,13 +639,15 @@ const methods = {
       const proveMs = Date.now() - t0;
       data.proof = proof.toString('base64');
       const tx = signTx(fields, sender.signer, this.chainId, { withPubKey: sender.withPubKey });
-      await this._shxSubmit(tx);
+      const how = (await this._shxSubmit(tx)) || {};
+      const routed = how.via === 'route';
       const height = this._shxView().height;
       for (const x of notes) {
         x.pend = tx.id;
         x.pendAt = height;
       }
       const logged = { t: Date.now(), tx: tx.id, fee: fee / DECIMALS, at: height, ...entry };
+      if (routed) logged.hops = how.hops; // (passed on by this many webhosts: none saw both this wallet and the payment)
       m.log.push(logged);
       if (m.log.length > LOG_MAX) m.log.splice(0, m.log.length - LOG_MAX);
       this._shWaiting().set(tx.id, logged);
@@ -634,6 +662,8 @@ const methods = {
         notes: notes.length,
         places: nIn,
         proveMs,
+        via: routed ? 'route' : 'direct',
+        hops: routed ? how.hops : 0,
         hiddenAmong: real.length ? real.map((r) => r[1]) : ringRefs.slice(0, 1).map((r) => r[1]),
       };
     } finally {

@@ -18,6 +18,7 @@ const { LightClient, parseCheckpoint, span } = require('./client');
 const { P2PNode } = require('../p2p/node');
 const { encodeTx, encodeBatch } = require('../core/txcodec');
 const { NetMesh } = require('../network/net-mesh');
+const { PrivateRoute, routeOptions } = require('../network/route');
 const { hostOf } = require('../p2p/dns-cache');
 const { isWsUrl, linkLook } = require('../p2p/ws');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
@@ -226,6 +227,7 @@ class LightEngine extends EventEmitter {
       coverStats: () => this.cover.stats,
       vpn: this.vpn,
       tickMs: this.net.meshTickMs || 2500,
+      lifeMs: this.net.meshLifeMs,
       receiptInfo: () => ({ chainId: this.chainId, epoch: epochOf(this.lc.height + 1, params) }),
       // (after the peers themselves: the seeds, then the webhosts it may turn to next)
       keepHosts: () =>
@@ -234,6 +236,22 @@ class LightEngine extends EventEmitter {
     });
     this.mesh.on('event', (e) => this._log(e.kind, e.text, e));
     this.mesh.on('tick', (t) => this.emit('mesh', t));
+    // Payments between private notes leave through a chance tunnel and are passed on by
+    // webhosts, so the nodes this wallet is linked to do not see it hand one over
+    // (network/route.js). A light wallet passes nothing on itself.
+    this.route = new PrivateRoute({
+      p2p: this.p2p,
+      mesh: this.mesh,
+      wallet: this.wallet,
+      chainId: this.chainId,
+      getWebhosts: () => this.webhosts,
+      getHeight: () => this.lc.height,
+      isDone: (id) => this._shLanded(id),
+      quiet: () => false,
+      log: (k, t) => this._log(k, t),
+      // (opts.privateRoute: for this run only, as the command-line wallet's --route gives it)
+      ...routeOptions(this.opts.privateRoute ? { ...this.net, privateRoute: this.opts.privateRoute } : this.net),
+    });
     this.p2p.on('peer', (p) => {
       this._log('net', `Connected to full node ${p.id.slice(0, 14)}... at ${p.remoteHost} (post-quantum handshake ok)`);
       p.send('getstatus', {});
@@ -286,6 +304,7 @@ class LightEngine extends EventEmitter {
   start() {
     this.webhostTimer = setInterval(() => this._dialWebhosts(), 10_000);
     this.mesh.start();
+    this.route.start();
     this.p2p
       .start()
       .then(() => this._log('net', 'Light wallet connecting to full nodes'))
@@ -299,6 +318,7 @@ class LightEngine extends EventEmitter {
     clearTimeout(this.saveTimer);
     this.saveTimer = null;
     if (this.mesh) this.mesh.stop();
+    if (this.route) this.route.stop();
     if (this.cover) this.cover.setEnabled(false);
     if (this.p2p) this.p2p.stop();
     // (kept for whoever is about to end the process: the helper's answer is worth waiting for)

@@ -75,11 +75,64 @@ function metricsText(engine) {
     // a webhost's service (1.4.8): customers' chance tunnels it hosted, what went through them, and
     // the receipts customers signed for them (what webhost pay is counted from)
     const ms = engine.mesh.stats;
-    line(out, 'umbra_tunnels_hosted_total', 'Customer tunnels this node hosted as a webhost', 'counter', ms.hosted || 0);
-    line(out, 'umbra_tunnel_hosted_bytes_total', 'Bytes through the customer tunnels this node hosted, both ways', 'counter', ms.hostedBytes || 0);
-    line(out, 'umbra_receipts_received_total', 'Service receipts customers signed for this node', 'counter', ms.receiptsReceived || 0);
-    line(out, 'umbra_vpn_sessions_total', 'VPN sessions this node set up for customers', 'counter', ms.vpnSessions || 0);
-    line(out, 'umbra_tunnels_hosting', 'Customer tunnels open through this node now', 'gauge', engine.mesh.hosting ? engine.mesh.hosting.size : 0);
+    line(
+      out,
+      'umbra_tunnels_hosted_total',
+      'Customer tunnels this node hosted as a webhost',
+      'counter',
+      ms.hosted || 0,
+    );
+    line(
+      out,
+      'umbra_tunnel_hosted_bytes_total',
+      'Bytes through the customer tunnels this node hosted, both ways',
+      'counter',
+      ms.hostedBytes || 0,
+    );
+    line(
+      out,
+      'umbra_receipts_received_total',
+      'Service receipts customers signed for this node',
+      'counter',
+      ms.receiptsReceived || 0,
+    );
+    line(
+      out,
+      'umbra_vpn_sessions_total',
+      'VPN sessions this node set up for customers',
+      'counter',
+      ms.vpnSessions || 0,
+    );
+    line(
+      out,
+      'umbra_tunnels_hosting',
+      'Customer tunnels open through this node now',
+      'gauge',
+      engine.mesh.hosting ? engine.mesh.hosting.size : 0,
+    );
+  }
+  if (engine.route && engine.route.stats) {
+    // the private route (1.7.0): cells this node took as a webhost and what became of them.
+    // Counts only: a cell says nothing here about where it came from or what it held.
+    const rs = engine.route.stats;
+    const refused = Object.values(rs.dropped || {}).reduce((x, y) => x + y, 0);
+    const cells = { taken: rs.taken, passed_on: rs.forwarded, handed_to_node: rs.exited, cover: rs.coverSeen, refused };
+    for (const [what, v] of Object.entries(cells))
+      line(
+        out,
+        'umbra_route_cells_total',
+        'Cells of the private route at this webhost since start',
+        'counter',
+        v || 0,
+        { what },
+      );
+    line(
+      out,
+      'umbra_route_passing_on',
+      '1 if this node passes cells of the private route on',
+      'gauge',
+      engine.route.relaying() ? 1 : 0,
+    );
   }
   if (engine.consensus) {
     const c = engine.consensus.info();

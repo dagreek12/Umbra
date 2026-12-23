@@ -617,11 +617,14 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
 - Network metadata. The node that first sends a payment can be seen doing so by whoever
   watches its links, unless Umbra's cover traffic and tunnels are in use. A node that
   serves a light wallet sees that the wallet follows private payments (section 2.8).
-- To the nodes it is linked to, which wallet sent it. A wallet sends its payments on its
-  own links, and a link names the wallet at its other end. Those nodes learn that this
-  wallet made a private payment at that moment, not what it pays or to whom. (Umbra's links
-  never run through the system-wide VPN, see LAUNCH.md: a payment sent through a webhost
-  would tie the wallet to everything else leaving that webhost.)
+- Who handed it to the network. Until 1.7.0 a wallet sent its payments on its own links,
+  and a link names the wallet at its other end: the nodes it was linked to learnt that this
+  wallet made a private payment at that moment (not what it pays or to whom). From 1.7.0 a
+  payment between notes leaves through a chance tunnel and is passed on by webhosts, none
+  of which sees both the wallet and the payment. Section 9 says how, and what is still
+  left to see. (Umbra's links never run through the system-wide VPN, see LAUNCH.md: a
+  payment sent through a webhost's VPN would tie the wallet to everything else leaving
+  that webhost.)
 
 ## 6. Limits of this version
 
@@ -710,6 +713,186 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
    could be dropped without relying on the validators of the time: today they are dropped
    on the strength of the block's commit (section 2.7).
 
+## 9. Who handed it over: the private route (1.7.0)
+
+Sections 1 to 8 are about what a payment says. This one is about who is seen sending it.
+
+### 9.1 The gap
+
+A proof hides the sender on the ledger. It does not hide the wallet from the node it hands
+the payment to. A light wallet is linked to a handful of nodes, each link begins with a
+hello that names the wallet, and a light wallet passes on nobody else's transactions: a
+node that is handed a private payment by a wallet knows that this wallet made it. It
+learns no amount and no recipient, but "this address made a private payment at 14:03" is
+exactly what a private payment should not say.
+
+### 9.2 What was looked at
+
+| Approach | What it does | Why not, or why |
+|---|---|---|
+| Dandelion++ (Fanti and others, 2018) | A new transaction is first passed along a line of nodes one at a time, then spread | Every node on the line reads the transaction and sees who gave it to them. A wallet that passes on nothing of others' can only be its origin |
+| Through the webhost's VPN | The payment leaves from the webhost's address | The webhost sees wallet and payment together, and the wallet is tied to everything else it sends that way |
+| Onion routing with circuits (Tor) | Keys are agreed hop by hop, then data flows both ways | Fresh keys for every circuit give forward secrecy, at the price of several round trips through a tunnel that lasts seconds. Kept for later (9.8) |
+| **Layered encryption of one message** (Chaum's mixes, 1981; Sphinx, 2009; with a key encapsulation per hop: Stainton 2023, Outfox 2024) with delays and cover traffic as in Loopix (2017) | The sender wraps the message once for every hop; each hop opens one layer, waits, and passes it on | Chosen. One message, no round trips, and it fits what is already there: webhosts with ML-KEM-768 keys on the chain, and chance tunnels to reach one |
+
+### 9.3 How it works
+
+1. **A cell.** The wallet picks three webhosts: the one its chance tunnel is with at that
+   moment, and two more, drawn evenly from the registered webhosts that pass cells on. It
+   wraps the payment for the third, the result for the second, that for the first
+   (`network/onion.js`). One layer is an ML-KEM-768 encapsulation to the webhost's on-chain
+   key, HKDF-SHA256 to keys that are used once, and AES-256-GCM over a small route block
+   (what to do, how long to wait, until which block height, who is next) and over the
+   rest. A cell has one of three sizes, 169, 273 or 485 KB, at every hop: the sender pads
+   the payment inside the innermost layer, and each webhost fills what it took off with
+   random bytes.
+2. **Into the tunnel.** The cell goes to the first webhost through the tunnel, as one more
+   message on the link. Tunnels open by chance as they always did (LAUNCH.md); the wallet
+   does not open one because it has something to send. A payment waits up to 75 seconds
+   for one.
+3. **Passed on.** Each webhost opens its layer, holds the cell for the time the sender
+   wrote into it (random, 1.2 s on average and 4.8 s at most, so that cells leave in
+   another order than they came), and sends it to the next webhost: over the link it has
+   to it, or over a new link to the address that webhost registered.
+4. **Handed to the network.** The third webhost finds the payment in its layer and gives it
+   to its own node, which checks its proof and announces it like any payment a peer sent.
+5. **Watched.** The wallet sees its payment in a block like everyone else. If it is not
+   there after 45 seconds, the wallet sends it again as a new cell by other webhosts, three
+   times in all. A payment that still has not arrived is given up: it is **not** sent the
+   usual way, its notes stay held until its last cell has expired and can no longer
+   arrive (nine minutes at most), and then they are free and nothing was spent.
+6. **Cover.** Every 20 minutes on average, at random moments, a wallet sends a cell that
+   holds nothing, the same way. Only its last webhost can tell, and drops it.
+
+What each webhost checks: that the cell opens with its key (changed in any bit, it does
+not); that it has not seen this cell before (each layer yields a number, kept until the
+cell's expiry); that the expiry has not passed and is not far ahead; that the next hop is
+a registered webhost; and that the sender stays within its limit (four cells at once from
+a customer, then one every ten seconds; forty at once from a webhost, then one a second).
+
+### 9.4 Who learns what
+
+| | Sees the wallet | Sees the payment | Also sees |
+|---|---|---|---|
+| The other nodes the wallet is linked to | yes (its hello) | when everyone does | nothing of the cell |
+| First webhost | yes | no | that this wallet sent a cell just now; its class; the second webhost |
+| Second webhost | no | no | the first and the third |
+| Third webhost | no | yes, first | the second; that the payment came by the route |
+| Everyone | no | yes | on the ledger: a one-time sender, and a time rounded to ten minutes |
+
+The time is part of every transaction. A wallet now writes it to the ten minutes for
+payments between notes: to the millisecond, it would say how long a payment had been on
+its way. Coins moved in from the public balance show the wallet's address in any case;
+those keep the exact time and go the usual way.
+
+A full node that sends its own payment this way does nothing with it that a node which
+never saw it would not do: it is not in that node's mempool, not announced by it, and its
+proof is not noted as checked, until it comes back from the network.
+
+### 9.5 What it does not hide
+
+Read this before relying on it.
+
+- **Timing, while private payments are few.** The first webhost knows that a wallet sent
+  a cell at 14:03:10. The ledger shows which private payments appeared in the blocks after
+  that. If one did, and they are rare, the guess is a good one. Cover cells are what makes
+  it a guess at all: most cells hold nothing. Roughly: say a wallet sends a hundred cover
+  cells for every payment, and after one cover cell in a hundred somebody else's private
+  payment happens to appear in the blocks that follow. Then a first webhost that sees a
+  cell and then a payment is right about half the time. With a private payment in every
+  block it learns next to nothing; with one a day on the whole network it is nearly sure.
+  The route gets better as the network gets busier, and no setting replaces that.
+- **Webhosts that work together.** The first and the third together can match a cell to a
+  payment by time, with fewer other cells in the way; all three together know. With every
+  webhost in one operator's hands, that operator can do all of this. Drawing webhosts
+  evenly from many independent ones is what the protection rests on, and the stake a
+  webhost puts up is what makes many of them cost something.
+- **Size and bursts.** A webhost sees a cell's class: a payment that spends up to two
+  notes (the common case, and what nearly every cover cell looks like), up to four, or up
+  to eight. Several cells from one wallet in a row look like several payments in a row.
+- **Someone who watches every wire** sees cell-sized messages move from link to link, and
+  can follow them by time as the first and third webhost together can. Links are encrypted
+  and, when disguised, padded; that hides what a message is, not that a large one passed.
+- **No forward secrecy for a cell.** A webhost's key is its on-chain key. A webhost on a
+  cell's way that kept the cell and later obtains the keys of the webhosts after it can
+  open it then. (Someone who only recorded the wire cannot: links use fresh keys.)
+- **Dropping.** A webhost can drop cells. The wallet sends again by others, three times in
+  all, and then reports the payment as not sent: an annoyance, not a leak. It never falls
+  back to the usual way for a payment that has gone into the route, because the webhost
+  that dropped it is likely one of the nodes the wallet is linked to, and would then be
+  handed the payment by the wallet itself. For the same reason a first webhost's "not
+  taken" counts as a try: three cells per payment, whatever becomes of them, so that
+  refusing cannot be used to steer which webhosts a wallet ends up with beyond three
+  draws.
+- **"prefer" sends the usual way when there is no route.** That is before anything has
+  gone in: when no linked webhost passes cells on, fewer than two are known, or no tunnel
+  opens within 75 seconds. A wallet all of whose nodes belong to one party can be told
+  there is no route; so can one whose only webhost keeps its tunnels busy. `"require"`
+  refuses instead, and is the setting for anyone to whom this matters.
+- **No pay for passing on.** A webhost is paid for the tunnels it serves, as before. Cells
+  are not counted in the receipt a customer signs: a receipt goes on the chain, and its
+  byte count would say which tunnel carried one. For the same reason cells are not counted
+  with the tunnel bytes in a webhost's public traffic report.
+- **Abuse.** Whoever sends junk cells makes webhosts pass them on and the last one check a
+  proof that fails. The limits above bound that, and proofs that come by the route never
+  hold up a block; a flood still crowds out real cells at the webhosts it reaches.
+- **New code.** About 1,100 lines with their comments, tested as section 9.7 says, read by no
+  outside auditor.
+
+### 9.6 What is published work and what is new here
+
+Published: layered encryption for anonymity (Chaum 1981; Tor; Sphinx), one key
+encapsulation per hop where keys cannot be re-randomised (Stainton's Post Quantum Sphinx,
+Outfox), delays chosen by the sender and cover traffic against timing (Stop-and-Go mixes,
+Loopix), authenticated layers against tagging, replay numbers with an expiry. The
+primitives are ML-KEM-768 (FIPS 203), HKDF (RFC 5869) and AES-256-GCM, combined as HPKE
+(RFC 9180) combines a key encapsulation with a cipher for one message.
+
+New here, and so unreviewed: this particular cell format (it is simpler than Sphinx or
+Outfox because it does not hide a webhost's position on the route, which the first and
+last know anyway; it has no proof of its own); entering through a chance tunnel; and the
+choice of webhosts from what peers report. The last is the weakest part: a wallet learns
+which webhosts pass cells on from the nodes it is linked to. Only webhosts on the wallet's
+own verified list are used, so a lying node can add nobody who has not staked, but it can
+leave out honest ones it does not like. A wallet asks all its nodes and uses what any of
+them said.
+
+### 9.7 Using it
+
+- It is on by default (`"privateRoute": "prefer"`: by the route when one can be had, the
+  usual way when none can): nothing to do. The app's private payments page and `node
+  scripts/wallet.js private` say whether a route can be had, and each payment says which
+  way it went.
+- `network.json`: `"privateRoute": "require"` (by the route or not at all) or `"off"`;
+  `"routeHops": 2` to `4` (3); `"routeCover": false` for no cover cells, or
+  `"routeCoverMinutes": 20` for their average gap. Cover cells cost a wallet that is
+  online all day about 13 MB of it, and the webhosts three times that.
+- A webhost passes cells on from 1.7.0 unless it runs with `--plain`, is over its daily
+  bandwidth limit, or has `"routeRelay": false`. It needs nothing else: the key is the one
+  it registered.
+- A route needs two webhosts on 1.7.0 or later that are not at the same host; with three
+  or more it uses three.
+- Tests: `node scripts/routetest.js` (23 checks, about two minutes): the cell format
+  against a second writer made from its description, a bit changed in every part of a
+  cell, what a webhost takes and refuses, which webhosts a wallet picks and when it gives
+  up, and a network of six webhosts on which a light wallet's payment arrives without any
+  node having been handed it by the wallet, and on which a payment that every webhost
+  drops is never sent another way.
+
+### 9.8 What would make it better
+
+1. More independent webhosts and more private payments. Nothing below matters as much.
+2. A hello that does not name the wallet (an encrypted handshake), so that the first
+   webhost sees an address on the internet and not a wallet address.
+3. Receipts a webhost can claim without the chain learning which customer signed them
+   (anonymous credentials), so that passing cells on can be paid for.
+4. Cover cells from webhosts as well as wallets, and loops by which a wallet notices
+   webhosts that drop.
+5. Circuits with fresh keys (forward secrecy) for wallets that stay linked to a webhost
+   for long.
+6. Which webhosts pass cells on, written on the chain instead of asked of peers.
+7. An outside audit of `network/onion.js` and `network/route.js`.
+
 ## Sources
 
 - VOLE-in-the-head: Baum, Braun, Delpech de Saint Guilhem, Klooß, Orsini, Roy, Scholl,
@@ -730,3 +913,24 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
 - LaBRADOR implementation failures: https://blog.zksecurity.xyz/posts/labrador-bugs/
 - SHA-3 and SHAKE: NIST FIPS 202. Zcash Sprout's note model: the Zcash protocol
   specification.
+
+For section 9:
+
+- Mixes: Chaum, "Untraceable Electronic Mail, Return Addresses, and Digital Pseudonyms",
+  Communications of the ACM 24(2), 1981.
+- Tor: Dingledine, Mathewson, Syverson, "Tor: The Second-Generation Onion Router", USENIX
+  Security 2004.
+- Sphinx: Danezis, Goldberg, "Sphinx: A Compact and Provably Secure Mix Format", IEEE
+  Symposium on Security and Privacy 2009.
+- Post Quantum Sphinx: Stainton, 2023. https://eprint.iacr.org/2023/1960
+- Outfox: Rial, Piotrowska, Halpin, "Outfox: a Postquantum Packet Format for Layered
+  Mixnets", 2024/2025. https://arxiv.org/abs/2412.19937
+- Stop-and-Go mixes: Kesdogan, Egner, Büschkes, Information Hiding 1998.
+- Loopix: Piotrowska, Hayes, Elahi, Meiser, Danezis, "The Loopix Anonymity System", USENIX
+  Security 2017.
+  https://www.usenix.org/conference/usenixsecurity17/technical-sessions/presentation/piotrowska
+- Dandelion++: Fanti and others, Proc. ACM Meas. Anal. Comput. Syst. 2(2), 2018.
+  https://arxiv.org/abs/1805.11060
+- Dropping to steer routes: Borisov, Danezis, Mittal, Tabriz, "Denial of Service or Denial
+  of Security?", ACM CCS 2007.
+- ML-KEM: NIST FIPS 203. HKDF: RFC 5869. HPKE: RFC 9180.

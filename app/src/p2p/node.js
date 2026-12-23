@@ -33,11 +33,21 @@ const PROTOCOL = 1;
 // txin2: this node takes binary transaction frames from any peer, wallets included
 // absent1: proves missing state; notes1: serves the records of private payments to light wallets (both 0.6.0)
 // tip1: answers 'gettip', the newest block with what a light wallet needs to check it without the headers before it (0.6.2)
-const CAPS = ['txrelay2', 'light', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1', 'lightcp1'];
+// mix1: passes private payments on as cells when it is a registered webhost, and says which webhosts it is linked to do (1.7.0, network/route.js)
+const CAPS = ['txrelay2', 'light', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1', 'lightcp1', 'mix1'];
+/** What a full node announces unless told otherwise. */
+const DEFAULT_CAPS = Object.freeze(['txrelay2', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1', 'lightcp1']);
+// Links beyond maxPeers that node.extra may let in (the engine: between webhosts that pass cells
+// on to each other, so that a cell's next webhost can be reached when both are full).
+const EXTRA_LINKS = 8;
 const floodsTo = (x) => !x.caps || !(x.caps.has('txrelay2') || x.caps.has('light')); // who still gets transaction floods
 const BIN_VPN = 1; // binary frame kinds (first plaintext byte); anything else is JSON
 const BIN_TXS = 2;
 const BIN_BLOCK = 3;
+// a cell of the private route (network/route.js). A kind of its own, so that cells count as
+// ordinary link traffic: counted with the tunnels' bytes, a webhost's public traffic report
+// (network/traffic.js) would show how many cells it took and passed on each minute.
+const BIN_CELL = 4;
 /*
  * Link shaping, on disguised links (WebSocket inside HTTPS, e.g. behind Apache2).
  * An observer of such a link sees only TLS records: their sizes and timing. Without
@@ -55,7 +65,7 @@ const BIN_BLOCK = 3;
 const SHAPED = 0xfe;
 const CHAFF = 0xfd;
 /** The first plaintext byte of a frame, as a buffer ready for the cipher (made once, not for every frame). */
-const KIND_BYTE = Object.fromEntries([BIN_VPN, BIN_TXS, BIN_BLOCK, CHAFF].map((k) => [k, Buffer.from([k])]));
+const KIND_BYTE = Object.fromEntries([BIN_VPN, BIN_TXS, BIN_BLOCK, BIN_CELL, CHAFF].map((k) => [k, Buffer.from([k])]));
 const padTo = (n) =>
   n <= 1024
     ? 1024
@@ -273,6 +283,12 @@ class Peer extends EventEmitter {
       this.rate.n++;
       return this.node.emit('blockpart', this, pt.subarray(1));
     }
+    if (pt[0] === BIN_CELL) {
+      // a cell of the private route: only nodes that said they pass cells on are sent any
+      if (!this.node.caps.includes('mix1')) throw new Error('unexpected binary frame');
+      this.rate.n++;
+      return this.node.emit('cell', this, pt.subarray(1));
+    }
     this.rate.n++;
     const msg = JSON.parse(pt.toString());
     if (!msg || typeof msg.t !== 'string') throw new Error('bad message');
@@ -420,6 +436,11 @@ class Peer extends EventEmitter {
     this._sendEncrypted(BIN_BLOCK, head, data);
   }
 
+  /** A cell of the private route (only to peers with the mix1 ability). */
+  sendCell(buf) {
+    this._sendEncrypted(BIN_CELL, buf);
+  }
+
   /** Raw bytes on the encrypted link (used for VPN packets). */
   sendBinary(buf) {
     const n = this._sendEncrypted(BIN_VPN, buf);
@@ -501,7 +522,7 @@ class P2PNode extends EventEmitter {
     ws = null,
     publicUrl = null,
     region = null,
-    caps = ['txrelay2', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1', 'lightcp1'],
+    caps = DEFAULT_CAPS,
     relay = true,
     chaffMs = 400,
   }) {
@@ -542,6 +563,7 @@ class P2PNode extends EventEmitter {
     this.gate = null; // see dial()
     this.gating = new Set();
     this.allow = null; // see Peer._begin()
+    this.extra = null; // (peer) -> true: this link may be one of EXTRA_LINKS beyond maxPeers
     this.book = new Set(seeds); // "host:port"
     this.seen = new Map();
     this.timer = null;
@@ -683,7 +705,12 @@ class P2PNode extends EventEmitter {
   _onReady(p) {
     this.pending.delete(p);
     if (this.peers.has(p.id)) return p.close('duplicate');
-    if (this.peers.size >= this.maxPeers && !(!p.initiator && (p.local || this.openInbound))) return p.close('full');
+    if (
+      this.peers.size >= this.maxPeers &&
+      !(!p.initiator && (p.local || this.openInbound)) &&
+      !(this.extra && this.peers.size < this.maxPeers + EXTRA_LINKS && this.extra(p))
+    )
+      return p.close('full');
     this.peers.set(p.id, p);
     p._startShaping();
     if (p.url) this.book.add(p.url);
@@ -825,4 +852,4 @@ class P2PNode extends EventEmitter {
   }
 }
 
-module.exports = { CAPS, P2PNode, PROTOCOL, Peer }; // Peer: for tools/fuzz.js
+module.exports = { CAPS, DEFAULT_CAPS, P2PNode, PROTOCOL, Peer }; // Peer: for tools/fuzz.js
