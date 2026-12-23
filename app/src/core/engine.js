@@ -746,6 +746,10 @@ class UmbraEngine extends EventEmitter {
           region: n.region,
           tunnelsOpen: () => (this.mesh ? this.mesh.hosting.size : 0),
           coverBytes: () => (this.cover ? this.cover.stats.bytes : 0),
+          isOperator: (w) => {
+            const s = this.chain.state;
+            return s.stake(w) >= s.minStake || s.webhosts.has(w);
+          },
         })
       : null;
     this.trafficTimer = setInterval(() => {

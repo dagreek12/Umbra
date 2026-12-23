@@ -319,6 +319,14 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Traffic between countries without a database on every node (1.4.9)
+
+The website's map draws arcs from what validators and webhosts report about their peers. Until now a node could only name a peer's country if it had the country database itself (`--geoip`), so with the database on the API node alone every arc was "unplaced" and the map showed none.
+
+- Reports are now version 3: bytes to a peer whose country the node doesn't know are listed by that peer's node ID, when the peer is a staked validator or a webhost. The API node, which has the database, places both ends. Only the API node needs `--geoip`.
+- Operators already report themselves, so this names no one new. A customer's wallet app is never named: its bytes count as unplaced, as before. Links through an Apache entrance are placed now too, since the peer is named rather than placed by its address.
+- Update the API node and the validators and webhosts; arcs appear as each one does. Nodes on 1.4.8 and older still report (version 2) and still count, but they don't pass version 3 reports on, so update the nodes between your reporters and the API node first.
+
 ### Room for wallets on the same server, and open nodes with the API (1.4.8)
 
 - **A connection from the node's own server is always let in.** A node with its 24 peers used to turn away every new connection, the wallet tool on the same server included, so staking from the server timed out ("connecting to any node", or "verifying the chain" when the wallet ended up on nodes that were behind). Links through the disguised entrance (`--ws-path`) all come from Apache on 127.0.0.1, so they don't count as local.

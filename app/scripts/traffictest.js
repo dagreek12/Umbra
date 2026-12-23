@@ -112,18 +112,24 @@ const sleep = (ms) =>
     });
     decoys = 5_000_000; // 5 MB of decoy website visits since the last report
     const rc = cov.report();
-    assert.equal(rc.v, 2);
+    assert.equal(rc.v, 3);
     assert.equal(rc.cover, 5_000_000);
     assert.equal(chk(rc), true);
     assert.equal(chk({ ...rc, cover: 1 }), false, 'an edited cover figure breaks the signature');
     assert.equal(chk({ ...rc, chaff: rc.up + 1 }), false, 'chaff cannot exceed what the node sent');
-    const { cover: _c, chaff: _h, sig: _s, ...v1 } = { ...rc, v: 1 };
+    const { cover: _c, chaff: _h, sig: _s, via: _v, ...v1 } = { ...rc, v: 1 };
     const { dsaPub: _d, walletSig: _w, ...v1body } = v1;
     const old = {
       ...v1,
       sig: Buffer.from(C.provider().dsa.sign(nodes[2].p2p.identity.secretKey, msgOf(v1body))).toString('base64'),
     };
     assert.equal(chk(old), true, 'a version 1 report from an older node is still accepted');
+    {
+      const { sig: _s2, via: _v2, dsaPub: _d2, walletSig: _w2, ...v2body } = { ...rc, v: 2 };
+      const v2 = { ...rc, v: 2, sig: Buffer.from(C.provider().dsa.sign(nodes[2].p2p.identity.secretKey, msgOf(v2body))).toString('base64') };
+      delete v2.via;
+      assert.equal(chk(v2), true, 'a version 2 report (1.4.7 and older) is still accepted');
+    }
     const book = new TrafficBook();
     const now = Date.now();
     const rep = (node, up, tunnel, cover, chaff) => ({
@@ -164,6 +170,54 @@ const sleep = (ms) =>
     console.log(
       `  ✓ cover figures are signed (an edited one is refused), split into cover / private / chain traffic, rated covered / partly / uncovered, and old reports still count; live API: ${t2.cover.status}`,
     );
+  }
+  // links between countries without a country database on the reporting node (version 3):
+  // bytes to a peer whose country it doesn't know are listed by that peer's node ID when the
+  // peer is a staked operator, and the API node places both ends; a customer is never named
+  {
+    const { TrafficBook } = require('../src/network/traffic');
+    const chk = (r) => checkReport(r, { chainId: genesis.chainId, state: st });
+    const op = nodes[1]; // a staked validator, reporting as itself
+    const customer = newKeypair(); // a wallet app: no stake
+    const custNode = newKeypair();
+    const peers = new Map([
+      [op.p2p.id, { id: op.p2p.id, wallet: op.wallet.address, bytesIn: 0, bytesOut: 4_000_000, tunnelIn: 0, tunnelOut: 0 }],
+      [custNode.address, { id: custNode.address, wallet: customer.address, bytesIn: 0, bytesOut: 1_000_000, tunnelIn: 0, tunnelOut: 0 }],
+      ['x3', { id: 'x3', country: 'FR', bytesIn: 0, bytesOut: 2_000_000, tunnelIn: 0, tunnelOut: 0 }],
+    ]);
+    const me = nodes[2];
+    const rep = new Reporter({
+      chainId: genesis.chainId,
+      p2p: { id: me.p2p.id, identity: me.p2p.identity, peers },
+      wallet: me.wallet,
+      region: null,
+      isOperator: (w) => st.stake(w) >= st.minStake || st.webhosts.has(w),
+    });
+    const r = rep.report();
+    assert.equal(r.v, 3);
+    assert.deepEqual(r.via, { [op.p2p.id]: 4_000_000 }, 'only the operator is named');
+    assert.equal(r.links['??'], 1_000_000, "the customer's bytes stay unplaced, unnamed");
+    assert.equal(r.links.FR, 2_000_000);
+    assert.ok(!JSON.stringify(r).includes(custNode.address) && !JSON.stringify(r).includes(customer.address));
+    assert.equal(chk(r), true);
+    assert.equal(chk({ ...r, via: { [op.p2p.id]: 9_000_000 } }), false, 'an edited peer list breaks the signature');
+    assert.equal(chk({ ...r, via: { [r.node]: 1 } }), false, 'a report cannot name its own node');
+    assert.equal(chk({ ...r, via: { 'not-a-node': 1 } }), false);
+    const many = Object.fromEntries(Array.from({ length: 81 }, () => [newKeypair().address, 1]));
+    assert.equal(chk({ ...r, via: many }), false, 'at most 80 named peers');
+
+    const book = new TrafficBook();
+    const now = Date.now();
+    book.add({ ...r, t: now });
+    book.add({ v: 3, chainId: 'x', node: op.p2p.id, wallet: op.wallet.address, region: 'JP', t: now, window: 60, up: 1, down: 1, tunnel: 0, tunnels: 0, peers: 1, links: {}, cover: 0, chaff: 0, via: {} });
+    // the API node places the reporter by its link address (geoip); it never needed a database
+    const snap = book.snapshot(now, (id) => (id === me.p2p.id ? 'BR' : null));
+    const got = Object.fromEntries(snap.links.map((l) => [l.a + '-' + l.b, l.bps]));
+    assert.equal(got['BR-JP'], Math.round(4_000_000 / r.window), 'the named operator becomes a BR-JP link');
+    assert.equal(got['BR-FR'], Math.round(2_000_000 / r.window));
+    assert.equal(Object.keys(got).length, 2, 'the customer adds no link');
+    assert.equal(book.snapshot(now).links.filter((l) => l.a === 'JP' || l.b === 'JP').length, 0, 'an unplaced reporter draws no link');
+    console.log('  ✓ version 3: bytes to staked operators are named by node ID and placed by the API node (BR-JP); customers are never named; edited or oversized lists are refused; version 2 reports still count');
   }
   for (const e of nodes) e.stop();
   console.log('\nAll traffic checks passed.');
