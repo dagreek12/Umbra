@@ -15,6 +15,8 @@
  *   --faucet <UMB>          give this many test UMB once per new wallet (testnets only)
  *   --api-port <n>          serve the read-only public API (for the website explorer). Such a node also
  *                           lets in every node that connects to it, not just the usual 24 peers
+ *   --no-open-peers         with --api-port: keep to the usual 24 peers anyway (for an API kept for
+ *                           the server's own tools)
  *   --verify-threads <n>    signature checks that run at once (default: CPU cores - 1, at least 2; 0 = none)
  *   --host <ip>             address to listen on for peers (default 0.0.0.0)
  *   --block-ms <n>          time between blocks (default 4000); every validator must use the same
@@ -210,6 +212,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
       faucet: a.faucet ? { amountUmb: +a.faucet } : undefined,
       trust: typeof a.trust === 'string' ? a.trust : undefined,
       api: a['api-port'] ? { port: +a['api-port'], host: a['api-host'] || '0.0.0.0' } : undefined,
+      openPeers: a['no-open-peers'] ? false : undefined,
       vpnServer: a['vpn-server'] ? { enabled: true, port: +a['vpn-server'] } : undefined,
       ws: a['ws-path']
         ? {

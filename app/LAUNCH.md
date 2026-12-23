@@ -322,7 +322,7 @@ Version 0.4.0:
 ### Room for wallets on the same server, and open nodes with the API (1.4.8)
 
 - **A connection from the node's own server is always let in.** A node with its 24 peers used to turn away every new connection, the wallet tool on the same server included, so staking from the server timed out ("connecting to any node", or "verifying the chain" when the wallet ended up on nodes that were behind). Links through the disguised entrance (`--ws-path`) all come from Apache on 127.0.0.1, so they don't count as local.
-- **A node that serves the API (`--api-port`) lets in every node that connects to it**, not only 24. It still dials out to no more than 24 itself. What stays limited is how many connections are in the middle of their handshake at once (64), so that a flood of half-open connections can't tie up the node.
+- **A node that serves the API (`--api-port`) lets in every node that connects to it**, not only 24. `--no-open-peers` keeps such a node to 24 (for an API that is only there for the server's own tools). It still dials out to no more than 24 itself. What stays limited is how many connections are in the middle of their handshake at once (64), so that a flood of half-open connections can't tie up the node.
 - A node without the API keeps to 24 peers as before (twice that while handshakes are under way).
 
 ### A wallet RPC for exchanges, and plain nodes (1.4.7)
