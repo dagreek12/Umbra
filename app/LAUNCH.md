@@ -330,6 +330,7 @@ A review of what the app shows a network that is watching, and of what the syste
 - `network.json`: `"browserTls": "prefer"` (the default: Node's TLS if the page cannot be had, and the app says so), `"require"` (no disguised link without it) or `"off"`.
 - The command-line wallet and nodes have no browser engine: their disguised links still use Node's TLS. Use the desktop app where it matters that the links look like a browser's.
 - **Electron 39 → 45** (Chromium 142 → 156). Electron 39 no longer gets security fixes, and a greeting from a year-old Chrome is its own kind of mark. Electron 45 needs macOS 13 or later and is 64-bit only.
+- **The app's own crypto stays the JavaScript one.** Electron's Node is built on BoringSSL, not OpenSSL. Up to Electron 39 it had no ML-DSA and the app used the JavaScript implementation (noble) without being asked. Electron 45's has ML-DSA and ML-KEM, so the app would have picked it as "native", and then failed on the first hash: BoringSSL has no SHA-3. The first run of the app's self-test inside Electron found that before any installer was built. `nativeFits` in `src/core/crypto.js` now says what "native" means (Node's own OpenSSL, with SHA-3), and the build machines check that the app is on the JavaScript implementation inside Electron.
 
 **A firewall next to the tunnel (Linux).** Until now the VPN was routes and nothing else. Routes decide where a packet goes, not whether it may leave:
 

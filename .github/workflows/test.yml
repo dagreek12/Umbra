@@ -116,8 +116,11 @@ jobs:
       # programs it has no profile for; a desktop install of the app has its own way in)
       - name: Let Electron's sandbox start
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: Which crypto the app uses (Electron's Node)
-        run: npx electron -e "require('./src/core/crypto').init().then(p => console.log(process.versions.electron, '| Chrome', process.versions.chrome, '| Node', process.versions.node, '|', p.name, '|', p.sigAlg, '|', p.kemAlg))"
+      # (Electron's Node is built on BoringSSL: from Electron 45 it offers ML-DSA and ML-KEM of
+      # its own, without SHA-3. The app keeps to the JavaScript implementation: see nativeFits
+      # in src/core/crypto.js.)
+      - name: Which crypto the app uses (Electron's Node; it must be the JavaScript one)
+        run: npx electron -e "require('./src/core/crypto').init().then(p => { console.log(process.versions.electron, '| Chrome', process.versions.chrome, '| Node', process.versions.node, '|', p.name, '|', p.sigAlg, '|', p.kemAlg); if (p.name !== 'noble') { console.error('inside Electron the app must use the JavaScript implementation'); process.exit(1); } })"
         env:
           ELECTRON_RUN_AS_NODE: '1'
       - name: Self-test with Electron's Node
