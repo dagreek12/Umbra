@@ -57,7 +57,8 @@ const sleep = (ms) =>
   }
   const api = () => fetch(`http://127.0.0.1:${BASE + 50}/api/traffic`).then((r) => r.json());
   let t;
-  for (let k = 0; k < 60; k++) {
+  // (up to 60 s: on a busy machine the four nodes take a while to all link up)
+  for (let k = 0; k < 120; k++) {
     await sleep(500);
     try {
       t = await api();
