@@ -55,7 +55,8 @@
  *                           memos) or "all". By default a validator signals every upgrade this release knows
  *                           (see "Network upgrades" in LAUNCH.md)
  *   --signal <list>         validators: experimental upgrades to vote FOR, by name (shielded: private
- *                           payments). Experimental upgrades are never signalled unless named here
+ *                           payments; hash-locks: payments that wait for a secret, for trading
+ *                           with other chains). Experimental upgrades are never signalled unless named here
  *   --zk-threads <n>        worker threads for the proofs of private payments (default: half the cores,
  *                           1 to 8). They start with the first private payment this node is sent
  *   --metrics-port <n>      serve Prometheus-style metrics at http://127.0.0.1:<n>/metrics (local only)
@@ -122,7 +123,9 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
         .filter(Boolean)
     : [];
   if (a.plain && (a['ws-path'] || a['vpn-server'] || (a.cover !== undefined && String(a.cover) !== 'off')))
-    die('--plain leaves out disguised links, the VPN server and cover traffic: drop --ws-path, --vpn-server and --cover');
+    die(
+      '--plain leaves out disguised links, the VPN server and cover traffic: drop --ws-path, --vpn-server and --cover',
+    );
   // the wallet RPC: everything checked before the node starts
   let rpcOpts = null;
   if (a['wallet-rpc'] !== undefined) {

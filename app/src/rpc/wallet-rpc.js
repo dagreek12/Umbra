@@ -27,6 +27,7 @@ const http = require('http');
 const nodeCrypto = require('crypto');
 const { ADDR_RE, PARAMS } = require('../core/chain');
 const { toMicro, fmt, batchPayment } = require('../core/amount');
+const HL = require('../core/htlc');
 
 const CODE = {
   PARSE: -32700,
@@ -120,10 +121,7 @@ class WalletRpc {
     this.port = opts.port;
     this.host = opts.host || '127.0.0.1';
     this.user = opts.user || 'umbra';
-    this.authHash = nodeCrypto
-      .createHash('sha256')
-      .update(`${this.user}:${opts.password}`)
-      .digest();
+    this.authHash = nodeCrypto.createHash('sha256').update(`${this.user}:${opts.password}`).digest();
     this.watchOnly = Array.isArray(opts.watch);
     this.watchList = this.watchOnly ? opts.watch : [];
     this.sweepOn = !this.watchOnly && opts.sweep !== false;
@@ -134,7 +132,12 @@ class WalletRpc {
       ledger: path.join(this.dir, 'ledger.jsonl'),
       addresses: path.join(this.dir, 'addresses.jsonl'),
       requests: path.join(this.dir, 'requests.jsonl'),
+      htlc: path.join(this.dir, 'htlc.jsonl'),
     };
+    this.htlcs = new Map(); // lock id -> every hash lock in the blocks read, open or closed
+    this.htlcByTx = new Map(); // the transaction that made a lock, or closed it -> its id
+    this.htlcByHash = new Map(); // a secret's hash -> ids of the locks under it
+    this.htlcLines = []; // what the blocks being read add to htlc.jsonl
     this.addrs = new Map(); // address -> { index, label }
     this.records = []; // ledger entries, in chain order
     this.recordKeys = new Set();
@@ -205,6 +208,7 @@ class WalletRpc {
       appendLines(this.files.addresses, add);
     }
     for (const rec of readLines(this.files.ledger)) this._remember(rec);
+    for (const e of readLines(this.files.htlc)) this._htlcEvent(e);
     this._saveState();
   }
   _saveState() {
@@ -263,6 +267,8 @@ class WalletRpc {
             this._readBlock(b, lines);
           }
           appendLines(this.files.ledger, lines);
+          appendLines(this.files.htlc, this.htlcLines);
+          this.htlcLines = [];
           this.scanned = to;
           this._afterBlocks();
           this._saveState();
@@ -279,14 +285,17 @@ class WalletRpc {
   _readBlock(b, lines) {
     const time = b.timestamp;
     b.txs.forEach((tx, pos) => {
-      const ours = this.addrs.has(tx.from);
+      // a hash lock pays its own address; a claim or refund pays out of it (core/htlc.js)
+      const hl = HL.HTLC_TYPES.has(tx.type) ? this._readHtlc(tx, b) : null;
+      const from = hl ? hl.from : tx.from;
+      const ours = this.addrs.has(from);
       const mine = this.pending.get(tx.id);
       if (mine) {
         this.pending.delete(tx.id);
         if (mine.kind === 'sweep') this.sweeping.delete(mine.index);
       }
       let first = true;
-      outputsOf(tx).forEach(([to, amount], vout) => {
+      (hl ? hl.outs : outputsOf(tx)).forEach(([to, amount], vout) => {
         const toOurs = this.addrs.has(to);
         if (!ours && !toOurs) return;
         const category = ours && toOurs ? 'internal' : ours ? 'send' : 'receive';
@@ -294,8 +303,8 @@ class WalletRpc {
           txid: tx.id,
           vout,
           category,
-          address: category === 'send' ? tx.from : to,
-          other: category === 'receive' ? tx.from : category === 'send' ? to : tx.from,
+          address: category === 'send' ? from : to,
+          other: category === 'receive' ? from : category === 'send' ? to : from,
           amount,
           fee: ours && first ? tx.fee : 0,
           height: b.height,
@@ -312,6 +321,137 @@ class WalletRpc {
       });
     });
   }
+  /** One line of htlc.jsonl into the index (twice does no harm: a crash can repeat lines). */
+  _htlcEvent(e) {
+    if (e.e === 'lock') {
+      if (this.htlcs.has(e.id)) return;
+      this.htlcs.set(e.id, {
+        id: e.id,
+        txid: e.txid,
+        from: e.from,
+        to: e.to,
+        amount: e.amount,
+        hash: e.hash,
+        until: e.until,
+        height: e.height,
+        blockhash: e.blockhash,
+        time: e.time,
+        spend: null,
+      });
+      this.htlcByTx.set(e.txid, e.id);
+      const same = this.htlcByHash.get(e.hash);
+      if (same) same.push(e.id);
+      else this.htlcByHash.set(e.hash, [e.id]);
+    } else if (e.e === 'close') {
+      const r = this.htlcs.get(e.id);
+      if (r && !r.spend) {
+        r.spend = {
+          how: e.how,
+          txid: e.txid,
+          secret: e.secret,
+          height: e.height,
+          blockhash: e.blockhash,
+          time: e.time,
+        };
+        this.htlcByTx.set(e.txid, e.id);
+      }
+    }
+  }
+  /**
+   * A hash-lock transaction in a block (so it was accepted): keeps the index of locks and
+   * says which address paid which, as _readBlock needs it. Every lock on the chain is
+   * indexed, not only this wallet's: `gethtlc` is how someone else checks a lock or a claim.
+   */
+  _readHtlc(tx, b) {
+    const d = tx.data || {};
+    const at = { height: b.height, blockhash: b.hash, time: b.timestamp };
+    let e;
+    if (tx.type === 'htlc_lock') {
+      const id = HL.lockId(tx.from, tx.nonce);
+      e = {
+        e: 'lock',
+        id,
+        txid: tx.id,
+        from: tx.from,
+        to: tx.to,
+        amount: tx.amount,
+        hash: d.hash,
+        until: d.until,
+        ...at,
+      };
+      if (!this.htlcs.has(id)) this.htlcLines.push(e);
+      this._htlcEvent(e);
+      return { from: tx.from, outs: [[id, tx.amount]] };
+    }
+    const r = this.htlcs.get(d.id);
+    if (!r) return { from: d.id, outs: [] }; // made in a block this node no longer has
+    const how = tx.type === 'htlc_claim' ? 'claim' : 'refund';
+    e = { e: 'close', id: r.id, how, txid: tx.id, secret: how === 'claim' ? d.secret : undefined, ...at };
+    if (!r.spend) this.htlcLines.push(e);
+    this._htlcEvent(e);
+    return { from: r.id, outs: [[how === 'claim' ? r.to : r.from, r.amount]] };
+  }
+  _htlcView(r) {
+    const open = !r.spend;
+    const v = {
+      id: r.id,
+      txid: r.txid,
+      state: open ? 'open' : r.spend.how === 'claim' ? 'claimed' : 'refunded',
+      from: r.from,
+      to: r.to,
+      amount: fmt(r.amount),
+      hash: r.hash,
+      until: r.until,
+      blocks_left: open ? Math.max(0, r.until - 1 - this.chain.height) : 0, // blocks a claim can still go into
+      height: r.height,
+      blockhash: r.blockhash,
+      time: sec(r.time),
+      confirmations: this._conf(r.height),
+      mine: this.addrs.has(r.from) || this.addrs.has(r.to),
+    };
+    if (r.spend)
+      v.spend = {
+        txid: r.spend.txid,
+        height: r.spend.height,
+        blockhash: r.spend.blockhash,
+        time: sec(r.spend.time),
+        confirmations: this._conf(r.spend.height),
+        secret: r.spend.secret,
+      };
+    return v;
+  }
+  /** The lock an id or the id of its transaction names (the index, then the chain's open locks). */
+  _htlcFind(v) {
+    const k = String(v ?? '')
+      .trim()
+      .toLowerCase();
+    const r = this.htlcs.get(this.htlcByTx.get(k) || k);
+    if (r) return r;
+    throw new RpcError(
+      CODE.NO_TX,
+      ADDR_RE.test(k) && this.chain.state.htlcs.get(k)
+        ? 'that lock is open, but this node has not read the block it was made in (rescanblockchain, on a node that keeps every block)'
+        : 'no hash lock with that id or transaction id in the blocks this node has read',
+    );
+  }
+  _htlcOn() {
+    if (!this.chain.featureOn('hash-locks'))
+      throw new RpcError(CODE.REFUSED, 'hash locks are not switched on for this network yet');
+  }
+  /** Sign with `signer` and send; `need` is what its account must be able to spend first. */
+  _htlcSend(signer, fields, need, rid) {
+    const ps = this.chain._pending().state;
+    const can = ps.bal(signer.address) - ps.locked(signer.address, this.chain.height + 1);
+    if (need > can) throw new RpcError(CODE.FUNDS, `insufficient funds: ${fmt(Math.max(0, can))} UMB spendable now`);
+    let tx;
+    try {
+      tx = this.engine.signAs(signer, fields);
+    } catch (e) {
+      throw new RpcError(CODE.WALLET, e.message);
+    }
+    return { tx, txid: this._keepAndSend({ tx, kind: 'htlc', requestId: rid }) };
+  }
+
   /** After reading blocks: resend or give up on what is still unsent, then sweep new deposits. */
   _afterBlocks() {
     this._resend();
@@ -402,13 +542,19 @@ class WalletRpc {
     return p.tx.id;
   }
   _canSend() {
-    if (this.watchOnly) throw new RpcError(CODE.WATCH_ONLY, 'this wallet RPC is watch-only: it has no keys to send with');
+    if (this.watchOnly)
+      throw new RpcError(CODE.WATCH_ONLY, 'this wallet RPC is watch-only: it has no keys to send with');
     if (!this.engine.running) throw new RpcError(CODE.WALLET, 'wallet locked');
     if (this._catchingUp())
       throw new RpcError(
         CODE.SYNCING,
         `the node is catching up (block ${this.chain.height} of ${this._best()}); sending waits until it has`,
       );
+  }
+  /** The time between blocks this node runs with (what a count of blocks is worth in time). */
+  _blockMs() {
+    const o = this.engine.opts || {};
+    return (this.engine.mode === 'network' ? (o.network || {}).blockMs : undefined) ?? o.blockMs ?? 4000;
   }
   _best() {
     let best = this.chain.height;
@@ -421,12 +567,17 @@ class WalletRpc {
   _requestId(v) {
     if (v === undefined || v === null || v === '') return null;
     const id = String(v);
-    if (id.length > 128 || /[\u0000-\u001f]/.test(id)) throw new RpcError(CODE.BAD_PARAMS, 'request_id: up to 128 characters');
+    if (id.length > 128 || /[\u0000-\u001f]/.test(id))
+      throw new RpcError(CODE.BAD_PARAMS, 'request_id: up to 128 characters');
     return id;
   }
   _comment(v) {
     if (v === undefined || v === null) return undefined;
-    return String(v).replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 200) || undefined;
+    return (
+      String(v)
+        .replace(/[\u0000-\u001f\u007f]/g, ' ')
+        .slice(0, 200) || undefined
+    );
   }
   _amount(v, what = 'amount') {
     try {
@@ -518,7 +669,8 @@ class WalletRpc {
       getbestblockhash: () => this.chain.tip.hash,
       getblockhash: (height) => {
         const h = Number(height);
-        if (!Number.isInteger(h) || h < 0 || h > this.chain.height) throw new RpcError(CODE.BAD_PARAMS, 'no block at that height');
+        if (!Number.isInteger(h) || h < 0 || h > this.chain.height)
+          throw new RpcError(CODE.BAD_PARAMS, 'no block at that height');
         return this.chain.getHeader(h).hash;
       },
       getblockchaininfo: () => ({
@@ -531,6 +683,8 @@ class WalletRpc {
         initialblockdownload: this._catchingUp(),
         peers: this.engine.p2p ? this.engine.p2p.peers.size : 0,
         finality: 'a block is final once it appears (BFT): it is never replaced',
+        block_seconds: this._blockMs() / 1000,
+        hash_locks: this.chain.featureOn('hash-locks'),
       }),
       getwalletinfo: () => ({
         walletname: this.watchOnly ? 'watch-only' : this.engine.wallet.address,
@@ -675,7 +829,9 @@ class WalletRpc {
           }
         }
         const tc = Math.max(1, Number(targetConfirmations) | 0);
-        const txs = this.records.filter((r) => r.height > from && this._filter(includeInternal)(r)).map((r) => this._view(r));
+        const txs = this.records
+          .filter((r) => r.height > from && this._filter(includeInternal)(r))
+          .map((r) => this._view(r));
         for (const p of this.pending.values())
           txs.push(...this._unsentViews(p, 'pending').filter((v) => includeInternal || v.category !== 'internal'));
         const lastH = Math.max(0, this.chain.height - tc + 1);
@@ -687,7 +843,9 @@ class WalletRpc {
         const recs = this.byTx.get(id);
         const p = this.pending.get(id) || this.failed.get(id);
         if (!recs && !p) throw new RpcError(CODE.NO_TX, 'not a transaction of this wallet');
-        const details = recs ? recs.map((r) => this._view(r)) : this._unsentViews(p, this.pending.has(id) ? 'pending' : 'failed');
+        const details = recs
+          ? recs.map((r) => this._view(r))
+          : this._unsentViews(p, this.pending.has(id) ? 'pending' : 'failed');
         const r0 = recs && recs[0];
         let net = 0;
         let fee = 0;
@@ -718,9 +876,13 @@ class WalletRpc {
         this._canSend();
         const to = this._address(address);
         const m = this._amount(amount);
-        if (subtractFee) throw new RpcError(CODE.BAD_PARAMS, 'subtractfeefromamount is not supported: the fee is 0.001 UMB');
+        if (subtractFee)
+          throw new RpcError(CODE.BAD_PARAMS, 'subtractfeefromamount is not supported: the fee is 0.001 UMB');
         if (m + PARAMS.MIN_FEE > this._spendable())
-          throw new RpcError(CODE.FUNDS, `insufficient funds: ${fmt(Math.max(0, this._spendable()))} UMB spendable now`);
+          throw new RpcError(
+            CODE.FUNDS,
+            `insufficient funds: ${fmt(Math.max(0, this._spendable()))} UMB spendable now`,
+          );
         let tx;
         try {
           tx = this.engine.signAs(this.engine.wallet, { type: 'transfer', to, amount: m });
@@ -756,7 +918,10 @@ class WalletRpc {
           total = b.total + b.fee;
         }
         if (total > this._spendable())
-          throw new RpcError(CODE.FUNDS, `insufficient funds: ${fmt(Math.max(0, this._spendable()))} UMB spendable now`);
+          throw new RpcError(
+            CODE.FUNDS,
+            `insufficient funds: ${fmt(Math.max(0, this._spendable()))} UMB spendable now`,
+          );
         let tx;
         try {
           tx = this.engine.signAs(this.engine.wallet, fields);
@@ -775,6 +940,83 @@ class WalletRpc {
         this._canSend();
         return this._sweep(true);
       },
+      /* hash locks (core/htlc.js): payments that wait for a secret */
+      htlclock: (address, amount, hash, until, requestId) => {
+        const rid = this._requestId(requestId);
+        if (rid && this.requests.has(rid)) {
+          const txid = this.requests.get(rid);
+          const p = this.pending.get(txid);
+          const known = this.htlcByTx.get(txid);
+          return {
+            txid,
+            id: known || (p ? HL.lockId(p.tx.from, p.tx.nonce) : null),
+            until: p ? p.tx.data.until : null,
+          };
+        }
+        this._canSend();
+        this._htlcOn();
+        const to = this._address(address);
+        const m = this._amount(amount);
+        const h = String(hash ?? '').toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(h))
+          throw new RpcError(CODE.BAD_PARAMS, 'hash: the SHA-256 of the 32-byte secret, 64 hex characters');
+        const u = Number(until);
+        const next = this.chain.height + 1;
+        if (!Number.isSafeInteger(u) || u < next + HL.LIMITS.MIN_BLOCKS || u > next + HL.LIMITS.MAX_BLOCKS)
+          throw new RpcError(
+            CODE.BAD_PARAMS,
+            `until: the block height the lock ends at, from ${next + HL.LIMITS.MIN_BLOCKS} to ${next + HL.LIMITS.MAX_BLOCKS}`,
+          );
+        const fields = { type: 'htlc_lock', to, amount: m, data: { hash: h, until: u } };
+        const { tx, txid } = this._htlcSend(this.engine.wallet, fields, m + PARAMS.MIN_FEE, rid);
+        return { txid, id: HL.lockId(tx.from, tx.nonce), until: u };
+      },
+      htlcclaim: (id, secret, requestId) => {
+        const rid = this._requestId(requestId);
+        if (rid && this.requests.has(rid)) return this.requests.get(rid);
+        this._canSend();
+        this._htlcOn();
+        const r = this._htlcFind(id);
+        const sx = String(secret ?? '').toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(sx)) throw new RpcError(CODE.BAD_PARAMS, 'secret: 32 bytes as 64 hex characters');
+        if (r.spend)
+          throw new RpcError(CODE.REFUSED, `that lock is closed (${r.spend.how === 'claim' ? 'claimed' : 'refunded'})`);
+        if (HL.hashOf(sx) !== r.hash) throw new RpcError(CODE.REFUSED, 'that is not the secret of this lock');
+        if (this.chain.height + 1 >= r.until)
+          throw new RpcError(CODE.REFUSED, `too late to claim: the lock ended at block ${r.until}`);
+        // signed by the recipient's own key when this wallet has it: the fee then comes out
+        // of what the claim pays, so a wallet with nothing in it can claim
+        const own = this.addrs.get(r.to);
+        const signer = own && own.index > 0 ? this.engine._wtKey(own.index) : this.engine.wallet;
+        const need = signer.address === r.to ? 0 : PARAMS.MIN_FEE;
+        return this._htlcSend(signer, { type: 'htlc_claim', data: { id: r.id, secret: sx } }, need, rid).txid;
+      },
+      htlcrefund: (id, requestId) => {
+        const rid = this._requestId(requestId);
+        if (rid && this.requests.has(rid)) return this.requests.get(rid);
+        this._canSend();
+        this._htlcOn();
+        const r = this._htlcFind(id);
+        if (r.spend)
+          throw new RpcError(CODE.REFUSED, `that lock is closed (${r.spend.how === 'claim' ? 'claimed' : 'refunded'})`);
+        if (this.chain.height + 1 < r.until)
+          throw new RpcError(
+            CODE.REFUSED,
+            `too early to refund: the lock ends at block ${r.until} (now ${this.chain.height})`,
+          );
+        return this._htlcSend(this.engine.wallet, { type: 'htlc_refund', data: { id: r.id } }, PARAMS.MIN_FEE, rid)
+          .txid;
+      },
+      gethtlc: (id) => this._htlcView(this._htlcFind(id)),
+      findhtlcs: (hash) => {
+        const h = String(hash ?? '').toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(h)) throw new RpcError(CODE.BAD_PARAMS, 'hash: 64 hex characters');
+        return (this.htlcByHash.get(h) || []).map((id) => this._htlcView(this.htlcs.get(id)));
+      },
+      listhtlcs: (openOnly = false) =>
+        [...this.htlcs.values()]
+          .filter((r) => (this.addrs.has(r.from) || this.addrs.has(r.to)) && !(openOnly && r.spend))
+          .map((r) => this._htlcView(r)),
       rescanblockchain: async (startHeight = 0) => {
         const h = Math.max(0, Number(startHeight) | 0);
         if (h > this.chain.height) throw new RpcError(CODE.BAD_PARAMS, 'start_height is past the newest block');
@@ -849,11 +1091,20 @@ class WalletRpc {
       try {
         body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       } catch (_) {
-        return send(200, { jsonrpc: '2.0', id: null, result: null, error: { code: CODE.PARSE, message: 'parse error' } });
+        return send(200, {
+          jsonrpc: '2.0',
+          id: null,
+          result: null,
+          error: { code: CODE.PARSE, message: 'parse error' },
+        });
       }
       if (Array.isArray(body)) {
         if (!body.length || body.length > MAX_BATCH)
-          return send(200, { id: null, result: null, error: { code: CODE.INVALID_REQUEST, message: `1 to ${MAX_BATCH} calls in a batch` } });
+          return send(200, {
+            id: null,
+            result: null,
+            error: { code: CODE.INVALID_REQUEST, message: `1 to ${MAX_BATCH} calls in a batch` },
+          });
         const out = [];
         for (const c of body) out.push(await this.call(c));
         return send(200, out);
@@ -866,7 +1117,11 @@ class WalletRpc {
     const v2 = c && c.jsonrpc === '2.0';
     const id = c && c.id !== undefined ? c.id : null;
     const reply = (result, error) =>
-      v2 ? (error ? { jsonrpc: '2.0', id, error } : { jsonrpc: '2.0', id, result }) : { result: error ? null : result, error: error || null, id };
+      v2
+        ? error
+          ? { jsonrpc: '2.0', id, error }
+          : { jsonrpc: '2.0', id, result }
+        : { result: error ? null : result, error: error || null, id };
     if (!c || typeof c !== 'object' || typeof c.method !== 'string')
       return reply(null, { code: CODE.INVALID_REQUEST, message: 'invalid request' });
     const M = this.methods();
@@ -901,6 +1156,12 @@ const PARAM_NAMES = {
   sendtoaddress: ['address', 'amount', 'comment', 'comment_to', 'subtractfeefromamount', 'request_id'],
   sendmany: ['dummy', 'amounts', 'minconf', 'comment', 'subtractfeefrom', 'request_id'],
   rescanblockchain: ['start_height'],
+  htlclock: ['address', 'amount', 'hash', 'until', 'request_id'],
+  htlcclaim: ['id', 'secret', 'request_id'],
+  htlcrefund: ['id', 'request_id'],
+  gethtlc: ['id'],
+  findhtlcs: ['hash'],
+  listhtlcs: ['open_only'],
 };
 function namedArgs(method, obj) {
   const names = PARAM_NAMES[method] || [];

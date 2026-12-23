@@ -31,6 +31,7 @@ const KEYED_MAPS = {
   pools: 'v:', // the webhost pool of each open period (the "pay-leaves" rule)
   served: 'h:', // and which webhosts each customer of a period counts for
   payq: 'q:', // and the customers of each period in the order they came, with the head counts
+  htlcs: 't:', // open hash locks (core/htlc.js, the "hash-locks" rule)
 };
 // With the "key-leaves" rule an account's public key is a leaf of its own, "p:<address>"
 // (from the same `pubkeys` map: see leafValue).
@@ -366,6 +367,7 @@ class State {
     if (p === 'v:') return this.pools.get(a);
     if (p === 'h:') return this.served.get(a);
     if (p === 'q:') return this.payq.get(a);
+    if (p === 't:') return this.htlcs.get(a);
     if (p === KEY_LEAF) return this._keyLeaves() ? this.pubkeys.get(a) : undefined;
     if (key === 'x:unbonding') return this.unbonding.length ? this.unbonding : undefined;
     if (key === 'x:slashed') return this.slashed.size ? [...this.slashed].sort() : undefined;

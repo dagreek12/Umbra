@@ -119,6 +119,13 @@ const FEATURES = Object.freeze({
     about:
       'Coins taken out of a stake are released after 21 days instead of two minutes, proof that a validator signed twice is accepted for as long, and the penalty also takes its share of coins that left the stake after the offence. Before, a validator could sign twice, unstake, and have its coins back long before the proof was in a block.',
   }),
+  'hash-locks': Object.freeze({
+    bit: 15,
+    title: 'Payments that wait for a secret',
+    about:
+      'A payment can be set aside under the hash of a secret and a block height: whoever shows the secret before that height releases it to the recipient, and after it the coins go back to the sender (core/htlc.js). It lets UMB be traded for coins of other chains without a middleman. Experimental: validators vote for it only if their operators ask (--signal hash-locks).',
+    experimental: true,
+  }),
 });
 
 const BITS = 31; // signal is a whole number below 2^31

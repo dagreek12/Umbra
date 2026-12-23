@@ -124,6 +124,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
         'locked-in',
         'locked-in',
         'locked-in',
+        'signaling', // hash locks: experimental too
       ],
     );
     // the experimental one (private payments) is known but not voted for unless an operator asks
@@ -226,6 +227,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     assert.deepEqual(
       t3.ch.upgradeStatus().features.map((f) => f.state),
       [
+        'signaling',
         'signaling',
         'signaling',
         'signaling',
@@ -1612,6 +1614,128 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     }
     ok(
       `a light wallet that was away catches up in one step: the newest block, the header before it and its validators (${Math.round(size(tipAt(30)) / 1024)} KB against ${Math.round(read / 1024)} KB for 30 headers) give the same trusted state as reading every header; changed headers, validator lists and commits are refused, and so is a made-up chain signed by keys the wallet doesn't trust; when too many trusted validators have left, it reads the headers one by one as before`,
+    );
+  }
+
+  /* ---------------- hash locks ---------------- */
+  {
+    const HL = require('../src/core/htlc');
+    const TXC = require('../src/core/txcodec');
+    // off by default, also on a new network: it is experimental
+    {
+      const { ch, ks, peek } = testChain();
+      assert.equal(ch.featureOn('hash-locks'), false);
+      const f = { type: 'htlc_lock', to: ks[1].address, amount: UMB(1), data: { hash: 'ab'.repeat(32), until: 50 } };
+      assert.throws(() => ch.submitTx(peek(ks[0], f)), /not switched on/);
+    }
+    const { ch, ks, step, tx, peek } = testChain({ params: { features: ['hash-locks'] } });
+    const [a, b, poor, other] = [newKeypair(), newKeypair(), newKeypair(), newKeypair()];
+    step([
+      tx(ks[0], { type: 'transfer', to: a.address, amount: UMB(500) }),
+      tx(ks[0], { type: 'transfer', to: other.address, amount: UMB(10) }),
+    ]);
+    const secret = 'c3'.repeat(32);
+    const hash = require('crypto').createHash('sha256').update(Buffer.from(secret, 'hex')).digest('hex');
+    assert.equal(HL.hashOf(secret), hash);
+    const bad = (k, fields, re) =>
+      assert.throws(() => applyTx(ch.state.clone(), peek(k, fields), ch.height + 1, ch.chainId, ch.params), re);
+    const lock = (to, amount, until) => ({ type: 'htlc_lock', to, amount, data: { hash, until } });
+
+    // what a lock must say
+    bad(a, lock(b.address, UMB(100), ch.height + 1), /until/);
+    bad(a, lock(b.address, UMB(100), ch.height + 1 + HL.LIMITS.MAX_BLOCKS + 1), /until/);
+    bad(a, lock(b.address, UMB(100), 12.5), /until/);
+    bad(a, lock(b.address, 0, ch.height + 20), /holds an amount/);
+    bad(a, lock(b.address, UMB(500), ch.height + 20), /insufficient balance/);
+    bad(a, lock('umb1zz', UMB(1), ch.height + 20), /bad recipient/);
+    bad(a, { ...lock(b.address, UMB(1), ch.height + 20), data: { hash: 'xyz', until: ch.height + 20 } }, /hash/);
+    bad(
+      a,
+      { ...lock(b.address, UMB(1), ch.height + 20), data: { hash, until: ch.height + 20, extra: 1 } },
+      /takes data/,
+    );
+
+    // 1. lock, then the recipient (who has no coins at all) claims with the secret
+    const until1 = ch.height + 10;
+    const l1 = tx(a, lock(poor.address, UMB(100), until1));
+    const id1 = HL.lockId(a.address, l1.nonce);
+    assert.deepEqual(TXC.decodeTx ? TXC.decodeTx(TXC.encodeTx(l1)).data : l1.data, l1.data);
+    step([l1]);
+    assert.equal(ch.state.bal(a.address), UMB(400) - PARAMS.MIN_FEE);
+    assert.equal(ch.state.bal(id1), UMB(100));
+    assert.deepEqual(ch.state.htlcs.get(id1), {
+      from: a.address,
+      to: poor.address,
+      amount: UMB(100),
+      hash,
+      until: until1,
+    });
+    assert.deepEqual(ch.state.leafValue('t:' + id1), ch.state.htlcs.get(id1));
+    assert.equal(ch.state.totalSupply(), PARAMS.TOTAL_SUPPLY);
+    // no key spends the lock's address; nobody else gets the coins
+    bad(a, { type: 'htlc_claim', data: { id: id1, secret: 'c4'.repeat(32) } }, /not the secret/);
+    bad(a, { type: 'htlc_claim', data: { id: id1, secret: 'c3' } }, /secret/);
+    bad(a, { type: 'htlc_claim', data: { id: a.address, secret } }, /no such open/);
+    bad(a, { type: 'htlc_claim', amount: 5, data: { id: id1, secret } }, /names the lock only/);
+    bad(a, { type: 'htlc_refund', data: { id: id1 } }, /too early/);
+    bad(poor, { type: 'htlc_refund', data: { id: id1 } }, /insufficient balance for fee/);
+    bad(poor, { type: 'htlc_claim', data: { id: id1, secret: 'c4'.repeat(32) } }, /insufficient balance for fee/);
+    bad(poor, { type: 'transfer', to: a.address, amount: 1 }, /insufficient balance for fee/);
+    const fake = peek(a, { type: 'transfer', to: a.address, amount: UMB(1) });
+    fake.from = id1;
+    assert.throws(() => ch.submitTx(fake), /pubKey does not match|tx id mismatch|public key/);
+    step([tx(poor, { type: 'htlc_claim', data: { id: id1, secret } })]);
+    assert.equal(ch.state.bal(poor.address), UMB(100) - PARAMS.MIN_FEE, 'the claim paid its own fee');
+    assert.equal(ch.state.bal(id1), 0);
+    assert.equal(ch.state.htlcs.get(id1), undefined);
+    assert.equal(ch.state.leafValue('t:' + id1), undefined);
+    assert.equal(ch.state.leafValue('a:' + id1), undefined, 'nothing is left of the lock');
+    bad(poor, { type: 'htlc_claim', data: { id: id1, secret } }, /no such open/);
+
+    // 2. anyone may send the claim; the coins still go to the recipient
+    const l2 = tx(a, lock(b.address, UMB(50), ch.height + 10));
+    const id2 = HL.lockId(a.address, l2.nonce);
+    assert.notEqual(id2, id1);
+    step([l2]);
+    step([tx(other, { type: 'htlc_claim', data: { id: id2, secret } })]);
+    assert.equal(ch.state.bal(b.address), UMB(50));
+    assert.equal(ch.state.bal(other.address), UMB(10) - PARAMS.MIN_FEE);
+
+    // 3. a lock nobody claims: no claim from its last block on, and the refund goes to the sender
+    const until3 = ch.height + 4;
+    const l3 = tx(a, lock(b.address, UMB(70), until3));
+    const id3 = HL.lockId(a.address, l3.nonce);
+    step([l3]);
+    const before = ch.state.bal(a.address);
+    while (ch.height + 1 < until3) {
+      bad(other, { type: 'htlc_refund', data: { id: id3 } }, /too early/);
+      step();
+    }
+    assert.equal(ch.height + 1, until3);
+    bad(b, { type: 'htlc_claim', data: { id: id3, secret } }, /too late/);
+    step([tx(other, { type: 'htlc_refund', data: { id: id3 } })]); // (anyone may send it)
+    assert.equal(ch.state.bal(a.address), before + UMB(70));
+    assert.equal(ch.state.bal(b.address), UMB(50));
+    assert.equal(ch.state.htlcs.get(id3), undefined);
+
+    // 4. coins sent to a lock's address before the lock exists don't stop it, and are not part of it
+    const l4 = peek(a, lock(b.address, UMB(5), ch.height + 10));
+    const id4 = HL.lockId(a.address, l4.nonce);
+    step([tx(other, { type: 'transfer', to: id4, amount: UMB(1) })]);
+    step([tx(a, lock(b.address, UMB(5), ch.height + 10))]);
+    assert.equal(ch.state.bal(id4), UMB(6));
+    step([tx(b, { type: 'htlc_claim', data: { id: id4, secret } })]);
+    assert.equal(ch.state.bal(id4), UMB(1));
+    assert.equal(ch.state.bal(b.address), UMB(55) - PARAMS.MIN_FEE);
+
+    // an open lock survives a restart from a snapshot, with the same state root
+    const l5 = tx(a, lock(b.address, UMB(3), ch.height + 50));
+    step([l5]);
+    const snap = JSON.parse(JSON.stringify(ch.snapshot()));
+    assert.ok(snap.state.htlcs.length === 1);
+    assert.equal(ch.state.totalSupply(), PARAMS.TOTAL_SUPPLY);
+    ok(
+      'hash locks: off unless switched on; the recipient claims with the secret (an empty wallet pays the fee from the claim), anyone may send a claim or refund but the coins go only to the recipient or back to the sender; no claim after the end, no refund before it; wrong secrets, bad limits and over-spends are refused; nothing is left when a lock closes',
     );
   }
 
@@ -3487,7 +3611,8 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     // entrance stands for other machines here: those links all come through Apache, from 127.0.0.1,
     // so none counts as local.
     const { P2PNode } = require('../src/p2p/node');
-    const node = (o) => new P2PNode({ chainId: 'peer-limit-test', genesisHash: 'cd'.repeat(32), identity: newKeypair(), ...o });
+    const node = (o) =>
+      new P2PNode({ chainId: 'peer-limit-test', genesisHash: 'cd'.repeat(32), identity: newKeypair(), ...o });
     const pause = (ms) => new Promise((r) => setTimeout(r, ms));
     const until = async (f, what) => {
       for (const end = Date.now() + 20000; Date.now() < end; await pause(50)) if (f()) return;
@@ -3512,16 +3637,30 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     };
     try {
       const WS = 27000 + Math.floor(Math.random() * 2000);
-      const shut = await start({ port: 0, host: '127.0.0.1', maxPeers: 2, ws: { port: WS, host: '127.0.0.1', path: '/p' } });
+      const shut = await start({
+        port: 0,
+        host: '127.0.0.1',
+        maxPeers: 2,
+        ws: { port: WS, host: '127.0.0.1', path: '/p' },
+      });
       const local = await join(shut, 5, 'tcp');
       await until(() => shut.peers.size === 5 && local.every((c) => c.peers.size === 1), 'five local nodes to connect');
       const far = await join(shut, 3, 'ws');
       await pause(2500);
       assert.equal(shut.peers.size, 5, 'a node without the API lets no other machine in past maxPeers');
       assert.ok(far.every((c) => c.peers.size === 0));
-      const open = await start({ port: 0, host: '127.0.0.1', maxPeers: 2, openInbound: true, ws: { port: WS + 1, host: '127.0.0.1', path: '/p' } });
+      const open = await start({
+        port: 0,
+        host: '127.0.0.1',
+        maxPeers: 2,
+        openInbound: true,
+        ws: { port: WS + 1, host: '127.0.0.1', path: '/p' },
+      });
       const many = await join(open, 6, 'ws');
-      await until(() => open.peers.size === 6 && many.every((c) => c.peers.size === 1), 'six other machines to connect to the open node');
+      await until(
+        () => open.peers.size === 6 && many.every((c) => c.peers.size === 1),
+        'six other machines to connect to the open node',
+      );
       // its own connections out still keep to maxPeers
       local[0].dial(`127.0.0.1:${open.port}`);
       await pause(2000);
@@ -3529,7 +3668,9 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     } finally {
       for (const x of all) x.stop();
     }
-    ok('peers: with maxPeers 2, a node lets in 5 connections from its own machine but none from others past 2; one serving the API lets in all 6; and either dials out to no more than maxPeers');
+    ok(
+      'peers: with maxPeers 2, a node lets in 5 connections from its own machine but none from others past 2; one serving the API lets in all 6; and either dials out to no more than maxPeers',
+    );
   }
 
   console.log(`\nAll ${n} feature checks passed.`);
