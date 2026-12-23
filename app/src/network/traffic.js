@@ -29,6 +29,8 @@ const MAX_NODES = 2000;
 const HISTORY_POINTS = 1440; // one per minute: 24 hours
 const REGION_RE = /^[A-Z]{2}$/;
 const MAX_BYTES = 1e13;
+const MAX_VIA = 80; // peers named in one report
+const NODE_RE = /^umb1[0-9a-f]{40}$/; // a node ID (the address of its network key)
 
 const b64 = (u8) => Buffer.from(u8).toString('base64');
 const unb64 = (s) => new Uint8Array(Buffer.from(String(s), 'base64'));
@@ -48,10 +50,11 @@ const bodyOf = (r) => {
     peers: r.peers,
     links: r.links,
   };
-  if (r.v === 2) {
+  if (r.v >= 2) {
     b.cover = r.cover;
     b.chaff = r.chaff;
   }
+  if (r.v === 3) b.via = r.via;
   return b;
 };
 const msgOf = (body) => C.hash('umbra-netstat:' + canonical(body));
@@ -59,7 +62,15 @@ const msgOf = (body) => C.hash('umbra-netstat:' + canonical(body));
 /** Builds this node's report from the change in its peer-link counters since the last one. */
 class Reporter {
   /** coverBytes(): this node's decoy website bytes so far (core/cover-traffic stats) */
-  constructor({ chainId, p2p, wallet, region, tunnelsOpen = () => 0, coverBytes = () => 0 }) {
+  /**
+   * isOperator(wallet): whether a wallet is a staked validator or a webhost. Bytes to a peer
+   * whose country this node doesn't know are listed by that peer's node ID (`via`) when the
+   * peer is such an operator, so the API node can place both ends (it has the country
+   * database; the reporting node needs none). Operators report themselves anyway, so this
+   * names no one new. Any other peer (a customer's wallet app) is never named: its bytes
+   * count under '??'.
+   */
+  constructor({ chainId, p2p, wallet, region, tunnelsOpen = () => 0, coverBytes = () => 0, isOperator = () => false }) {
     Object.assign(this, {
       chainId,
       p2p,
@@ -67,6 +78,7 @@ class Reporter {
       region: REGION_RE.test(region || '') ? region : null,
       tunnelsOpen,
       coverBytes,
+      isOperator,
     });
     this.prevCover = coverBytes();
     this.prev = new Map(); // peer id -> counters at the last report
@@ -82,6 +94,7 @@ class Reporter {
     let tunnel = 0;
     let chaff = 0;
     const links = {};
+    let via = {};
     const seen = new Map();
     for (const p of this.p2p.peers.values()) {
       const was = this.prev.get(p.id) || { i: 0, o: 0, ti: 0, to: 0, co: 0, sock: p };
@@ -97,16 +110,26 @@ class Reporter {
       down += d.i;
       tunnel += d.ti + d.to;
       chaff += d.co;
-      const cc = p.region || p.country || '??'; // declared, or from its address (network/geoip.js)
-      links[cc] = (links[cc] || 0) + d.o;
+      const cc = p.region || p.country || null; // declared, or from its address (network/geoip.js)
+      if (cc) links[cc] = (links[cc] || 0) + d.o;
+      else if (p.wallet && NODE_RE.test(p.id || '') && p.id !== this.p2p.id && this.isOperator(p.wallet))
+        via[p.id] = (via[p.id] || 0) + d.o;
+      else links['??'] = (links['??'] || 0) + d.o;
       seen.set(p.id, { i: p.bytesIn, o: p.bytesOut, ti: p.tunnelIn, to: p.tunnelOut, co: p.coverOut || 0, sock: p });
     }
     this.prev = seen;
+    // at most MAX_VIA peers by name: the busiest; the rest count as unplaced
+    const named = Object.entries(via).filter(([, b]) => b > 0);
+    if (named.length > MAX_VIA) {
+      named.sort((a, b) => b[1] - a[1]);
+      for (const [, b] of named.slice(MAX_VIA)) links['??'] = (links['??'] || 0) + b;
+    }
+    via = Object.fromEntries(named.slice(0, MAX_VIA));
     const coverNow = this.coverBytes();
     const cover = Math.max(0, coverNow - this.prevCover);
     this.prevCover = coverNow;
     const body = {
-      v: 2,
+      v: 3,
       chainId: this.chainId,
       node: this.p2p.id,
       wallet: this.wallet.address,
@@ -121,6 +144,7 @@ class Reporter {
       links,
       cover,
       chaff: Math.min(chaff, up),
+      via,
     };
     if (!this.walletSig)
       this.walletSig = b64(C.provider().dsa.sign(this.wallet.secretKey, C.hash('umbra-node-wallet:' + this.p2p.id)));
@@ -135,9 +159,14 @@ class Reporter {
 
 /** Checks a report: shape, both signatures, and that its wallet is a staked operator. */
 function checkReport(r, { chainId, state, now = Date.now() }) {
-  if (!r || typeof r !== 'object' || (r.v !== 1 && r.v !== 2) || r.chainId !== chainId) return false;
+  if (!r || typeof r !== 'object' || ![1, 2, 3].includes(r.v) || r.chainId !== chainId) return false;
   const num = (x) => Number.isFinite(x) && x >= 0 && x <= MAX_BYTES;
-  if (r.v === 2 && (!num(r.cover) || !num(r.chaff) || r.chaff > r.up)) return false;
+  if (r.v >= 2 && (!num(r.cover) || !num(r.chaff) || r.chaff > r.up)) return false;
+  if (r.v === 3) {
+    if (!r.via || typeof r.via !== 'object' || Array.isArray(r.via)) return false;
+    const ids = Object.keys(r.via);
+    if (ids.length > MAX_VIA || !ids.every((k) => NODE_RE.test(k) && k !== r.node && num(r.via[k]))) return false;
+  }
   if (
     ![r.up, r.down, r.tunnel].every(num) ||
     !Number.isInteger(r.tunnels) ||
@@ -237,9 +266,18 @@ class TrafficBook {
     const links = new Map();
     let unplaced = 0;
     let tunnels = 0;
-    for (const r0 of rs) {
+    // every report's country first (declared, or from this node's link to it), so a link
+    // named by node ID (`via`) can be placed at both ends
+    const placed = rs.map((r0) => {
       const guess = !r0.region && placeOf ? placeOf(r0.node) : null;
-      const r = guess && REGION_RE.test(guess) ? { ...r0, region: guess } : r0;
+      return guess && REGION_RE.test(guess) ? { ...r0, region: guess } : r0;
+    });
+    const regionOf = new Map(placed.filter((r) => r.region).map((r) => [r.node, r.region]));
+    const addLink = (a, b, bps) => {
+      const key = a < b ? a + '-' + b : b + '-' + a; // both directions on one line
+      links.set(key, (links.get(key) || 0) + bps);
+    };
+    for (const r of placed) {
       tunnels += r.tunnels;
       if (!r.region) {
         unplaced++;
@@ -252,8 +290,13 @@ class TrafficBook {
         regions.set(r.region, g);
         for (const [cc, bytes] of Object.entries(r.links)) {
           if (cc === '??' || !bytes) continue;
-          const key = r.region < cc ? r.region + '-' + cc : cc + '-' + r.region; // both directions on one line
-          links.set(key, (links.get(key) || 0) + bytes / r.window);
+          addLink(r.region, cc, bytes / r.window);
+        }
+        for (const [id, bytes] of Object.entries(r.via || {})) {
+          if (!bytes) continue;
+          const g = placeOf ? placeOf(id) : null;
+          const cc = regionOf.get(id) || (g && REGION_RE.test(g) ? g : null);
+          if (cc) addLink(r.region, cc, bytes / r.window);
         }
       }
     }
@@ -328,7 +371,7 @@ function coverOf(rs) {
     const w = r.window;
     up += r.up / w;
     priv += r.tunnel / 2 / w;
-    if (r.v === 2) {
+    if (r.v >= 2) {
       v2++;
       decoy += r.cover / w;
       chaff += r.chaff / w;
