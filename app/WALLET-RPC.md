@@ -191,6 +191,53 @@ payments of yours.
   never does by itself), it becomes `failed` with a `reason`, and nothing was paid.
 - At most 256 of the main account's transactions wait at once; use `sendmany` for bursts.
 
+### Hash locks
+
+A payment that waits for a secret: the "hash-locks" network upgrade (`src/core/htlc.js`).
+The sender sets coins aside for one recipient under the SHA-256 hash of a 32-byte secret
+and a block height. Before that height, the secret releases them to the recipient. From
+that height on, they go back to the sender. Two chains that both have this can trade with
+no one in between: the same hash locks a payment on each, and claiming one shows the
+secret that claims the other.
+
+The upgrade is experimental. It is off until the network's validators vote it in (each with
+`--signal hash-locks`), or a new network's genesis lists it. `getblockchaininfo` says
+whether it is on (`hash_locks`), and how long a block takes (`block_seconds`).
+
+| Method | Returns |
+|---|---|
+| `htlclock address amount hash until [request_id]` | `{txid, id, until}`: the lock's transaction and its id |
+| `htlcclaim id secret [request_id]` | the txid of the claim |
+| `htlcrefund id [request_id]` | the txid of the refund |
+| `gethtlc id` | one lock, open or closed, whoever made it |
+| `findhtlcs hash` | every lock under that hash, whoever made them |
+| `listhtlcs [open_only=false]` | the locks to or from this wallet's addresses |
+
+- **`hash`**: 64 hex characters, the SHA-256 of the secret's 32 bytes. **`secret`**: those
+  32 bytes as 64 hex characters.
+- **`until`** is a block height, not a time. A claim can go into any block before it, a
+  refund into that block or any later one. It can be from 2 blocks to 1,296,000 blocks
+  ahead (60 days at 4 seconds a block). Blocks can come slower than `block_seconds` when
+  validators are down, never faster, so a lock never ends earlier in time than its count of
+  blocks says, and can end later.
+- **`id`** is the lock's own address (`umb1…`), where the coins sit while it is open. No key
+  signs for it. `gethtlc`, `htlcclaim` and `htlcrefund` take that id or the lock's txid
+  (`gethtlc` also the txid of the claim or refund that closed it).
+- **Who pays the fee.** Anyone may send a claim or a refund, and the coins only ever go to
+  the lock's recipient or back to its sender. `htlcclaim` signs with the recipient's own
+  key when this wallet has it, and the 0.001 UMB then comes out of what the claim pays: an
+  address with nothing on it can claim. Otherwise the main account pays.
+- **`gethtlc`** answers `{id, txid, state, from, to, amount, hash, until, blocks_left,
+  height, blockhash, time, confirmations, mine}` with `state` one of `open`, `claimed`,
+  `refunded`, and for a closed lock `spend: {txid, height, blockhash, time, confirmations,
+  secret}`. The secret is there once the lock was claimed: that is how the other side of a
+  trade learns it. It covers every lock in the blocks this node has read, so run it on a
+  node that keeps every block (no `--prune-bodies`); the index is in `htlc.jsonl`.
+- A lock shows in `listtransactions` as a payment out (to the lock's id), and a claim or
+  refund as a payment in to whichever of your addresses it paid.
+- A wrong secret, a claim after the end, a refund before it and a closed lock are refused
+  with -26. An unknown id is -5.
+
 ### Errors
 
 Bitcoin Core's codes where one fits:

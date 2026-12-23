@@ -64,6 +64,10 @@ const TYPES = [
   'shared_approve',
   'shared_cancel',
   'shielded', // private payments (core/shielded.js)
+  // hash locks (core/htlc.js)
+  'htlc_lock',
+  'htlc_claim',
+  'htlc_refund',
 ];
 // no prototype: `'constructor' in CODE` would otherwise be true and encode as type 0
 const CODE = Object.assign(Object.create(null), Object.fromEntries(TYPES.map((t, i) => [t, i])));

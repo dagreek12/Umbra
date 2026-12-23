@@ -32,6 +32,7 @@ const Rec = require('./recovery'); // network recovery points
 const SH = require('./shielded');
 const { snapshot, unchanged } = require('./snap');
 const { applyShared } = require('./shared');
+const HL = require('./htlc');
 
 const { DECIMALS, UMB, PARAMS, DEFAULT_LIVENESS, DEFAULT_PARAMS, MAX_BLOCK_TX_BYTES } = require('./params');
 const EARLY_MAX = 5000; // txs held because an earlier nonce from the same sender hasn't arrived yet
@@ -669,7 +670,13 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
   const amt = tx.amount || 0;
   if (!Number.isSafeInteger(amt) || amt < 0) throw new Error('bad amount');
   // a private payment pays its fee out of the notes it spends, not from the sender's balance
-  if (tx.type !== 'shielded' && state.bal(tx.from) < tx.fee) throw new Error('insufficient balance for fee');
+  // (and a hash lock's recipient may pay a claim's fee out of what the claim pays: core/htlc.js)
+  if (
+    tx.type !== 'shielded' &&
+    state.bal(tx.from) < tx.fee &&
+    !(tx.type === 'htlc_claim' && state.bal(tx.from) + HL.claimPays(state, tx, height) >= tx.fee)
+  )
+    throw new Error('insufficient balance for fee');
 
   switch (tx.type) {
     case 'transfer': // its recipient address was checked with the content-only checks above
@@ -859,6 +866,13 @@ function applyTx(state, tx, height, chainId, P = DEFAULT_PARAMS, allowPruned = f
       if (!U.isOn(state.upgrades, 'shared-accounts', height))
         throw new Error('shared accounts are not switched on for this network yet');
       applyShared(state, tx, height, (a) => state.bal(a) - state.locked(a, height));
+      break;
+    case 'htlc_lock':
+    case 'htlc_claim':
+    case 'htlc_refund':
+      if (!U.isOn(state.upgrades, 'hash-locks', height))
+        throw new Error('hash locks are not switched on for this network yet');
+      HL.applyHtlc(state, tx, height, (a) => state.bal(a) - state.locked(a, height));
       break;
     case 'shielded': {
       if (!U.isOn(state.upgrades, 'shielded', height))

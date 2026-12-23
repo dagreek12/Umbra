@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const assert = require('assert');
+const nodeCrypto = require('crypto');
 const C = require('../src/core/crypto');
 const { UmbraEngine } = require('../src/core/engine');
 const { Chain } = require('../src/core/chain');
@@ -85,7 +86,7 @@ async function rejects(p, code, what) {
     founderPubKey: V.pubKey,
     bootstrap: [{ address: V.address, pubKey: V.pubKey, webhost: { endpoint: `127.0.0.1:${BASE}`, kemPub: V.kemPub } }],
     sites: ['https://www.wikipedia.org'],
-    params: { features: ['strict-blocks', 'fee-by-size', 'proposer-rotation'], stateTreeBits: 20 },
+    params: { features: ['strict-blocks', 'fee-by-size', 'proposer-rotation', 'hash-locks'], stateTreeBits: 20 },
   });
   const start = async (o, i, extra = {}) => {
     const e = new UmbraEngine(o.dir, {
@@ -127,7 +128,9 @@ async function rejects(p, code, what) {
       /--plain leaves out/,
       'cover with --plain is refused',
     );
-    ok('--plain: peers are not told its wallet; no chance contacts, tunnels, chaff or cover (an ordinary node makes them)');
+    ok(
+      '--plain: peers are not told its wallet; no chance contacts, tunnels, chaff or cover (an ordinary node makes them)',
+    );
   }
 
   // the exchange's wallet RPC, and one on the validator to pay deposits from
@@ -166,7 +169,9 @@ async function rejects(p, code, what) {
     assert.strictEqual((await X1.call('getnetworkinfo')).plain, true);
     await rejects(X1.call('nosuchmethod'), -32601, 'unknown method');
     const r2 = await X1.post({ jsonrpc: '2.0', id: 'a', method: 'getblockcount' });
-    assert.ok(r2.body.jsonrpc === '2.0' && r2.body.id === 'a' && typeof r2.body.result === 'number' && !('error' in r2.body));
+    assert.ok(
+      r2.body.jsonrpc === '2.0' && r2.body.id === 'a' && typeof r2.body.result === 'number' && !('error' in r2.body),
+    );
     const batch = await X1.post([
       { id: 1, method: 'getblockcount' },
       { id: 2, method: 'validateaddress', params: { address: 'umb1nope' } },
@@ -223,10 +228,13 @@ async function rejects(p, code, what) {
       assert.strictEqual(x.chain.getBlock(t.blockheight).txs[t.blockindex].id, t.txid);
     }
     const fromBatch = recv.filter((r) => r.txid === batchTx);
-    assert.deepStrictEqual(fromBatch.map((r) => [r.address, r.amount]).sort(), [
-      [dep[0], 10],
-      [dep[2], 0.5],
-    ].sort());
+    assert.deepStrictEqual(
+      fromBatch.map((r) => [r.address, r.amount]).sort(),
+      [
+        [dep[0], 10],
+        [dep[2], 0.5],
+      ].sort(),
+    );
     assert.strictEqual(await X1.call('getreceivedbyaddress', dep[0]), 135.5);
     assert.strictEqual(await X1.call('getreceivedbyaddress', dep[2], 1), 3000.5);
     const big = await X1.call('getreceivedbyaddress', dep[2], 1_000_000);
@@ -264,23 +272,35 @@ async function rejects(p, code, what) {
     assert.ok(pend.status === 'pending' || pend.status === 'confirmed');
     const id2 = await X1.call('sendmany', '', { [payee]: 1, [N.address]: 2, [V.address]: 3 }, 1, 'batch', [], 'wd-2');
     await waitFor(
-      async () => (await X1.call('gettransaction', id2)).confirmations >= 1 && (await X1.call('gettransaction', id1)).confirmations >= 1,
+      async () =>
+        (await X1.call('gettransaction', id2)).confirmations >= 1 &&
+        (await X1.call('gettransaction', id1)).confirmations >= 1,
       30000,
       'withdrawals in blocks',
     );
     assert.strictEqual(await V1.call('getreceivedbyaddress', payee), 13.345678, 'paid once, not twice');
     const t1 = await X1.call('gettransaction', id1);
-    assert.ok(t1.amount === -12.345678 && t1.fee === -0.001 && t1.details[0].comment === 'withdrawal 1' && t1.details[0].request_id === 'wd-1');
+    assert.ok(
+      t1.amount === -12.345678 &&
+        t1.fee === -0.001 &&
+        t1.details[0].comment === 'withdrawal 1' &&
+        t1.details[0].request_id === 'wd-1',
+    );
     const t2 = await X1.call('gettransaction', id2);
     assert.strictEqual(t2.details.length, 3);
     assert.strictEqual(t2.amount, -6);
     const after = (await X1.call('getbalances')).main;
-    assert.strictEqual(Math.round((before - after) * 1e6), Math.round((12.345678 + 6 + t1.details[0].fee * -1 + -t2.fee) * 1e6));
+    assert.strictEqual(
+      Math.round((before - after) * 1e6),
+      Math.round((12.345678 + 6 + t1.details[0].fee * -1 + -t2.fee) * 1e6),
+    );
     await rejects(X1.call('sendtoaddress', payee, 1e9), -6, 'insufficient funds');
     await rejects(X1.call('sendtoaddress', payee, '0.0000001'), -3, 'too many decimals');
     await rejects(X1.call('sendtoaddress', 'umb1xyz', 1), -5, 'bad address');
     await rejects(X1.call('sendtoaddress', payee, -1), -3, 'negative');
-    ok('sendtoaddress and sendmany pay once per request_id, with comment, fee and confirmations; bad sends are refused');
+    ok(
+      'sendtoaddress and sendmany pay once per request_id, with comment, fee and confirmations; bad sends are refused',
+    );
   }
 
   // listsinceblock: what an exchange polls
@@ -288,7 +308,11 @@ async function rejects(p, code, what) {
     const h = x.chain.height;
     const hash = x.chain.getHeader(h).hash;
     const late = await V1.call('sendtoaddress', dep[1], 4);
-    await waitFor(async () => (await X1.call('listsinceblock', hash)).transactions.some((t) => t.txid === late), 30000, 'a new deposit');
+    await waitFor(
+      async () => (await X1.call('listsinceblock', hash)).transactions.some((t) => t.txid === late),
+      30000,
+      'a new deposit',
+    );
     const r = await X1.call('listsinceblock', hash);
     assert.ok(r.transactions.every((t) => t.status !== 'confirmed' || t.blockheight > h));
     assert.ok(r.lastblock.length === 64 && r.lastheight <= x.chain.height);
@@ -308,8 +332,15 @@ async function rejects(p, code, what) {
     assert.strictEqual((await X2.call('listtransactions', '*', 10_000, 0, true)).length, count);
     const re = await X2.call('rescanblockchain', 0);
     assert.strictEqual(re.found, 0, 'a rescan finds nothing new');
-    assert.strictEqual((await X2.call('listtransactions', '*', 10_000, 0, true)).length, count, 'and lists nothing twice');
-    assert.strictEqual(await X2.call('sendtoaddress', payee, '12.345678', '', '', false, 'wd-1'), (await X2.call('listtransactions', '*', 10_000)).find((t) => t.request_id === 'wd-1').txid);
+    assert.strictEqual(
+      (await X2.call('listtransactions', '*', 10_000, 0, true)).length,
+      count,
+      'and lists nothing twice',
+    );
+    assert.strictEqual(
+      await X2.call('sendtoaddress', payee, '12.345678', '', '', false, 'wd-1'),
+      (await X2.call('listtransactions', '*', 10_000)).find((t) => t.request_id === 'wd-1').txid,
+    );
     assert.strictEqual((await X2.call('listaddresses')).length, 4);
 
     // a crash after signing, before sending: the same transaction goes out at the next start
@@ -318,12 +349,23 @@ async function rejects(p, code, what) {
     const signed = x.signAs(x.wallet, { type: 'transfer', to: payee, amount: 2_000_000 });
     st.pending.push({ tx: signed, kind: 'send', requestId: 'crash-1', at: x.chain.height, created: Date.now() });
     fs.writeFileSync(path.join(X.dir, 'walletd', 'state.json'), JSON.stringify(st));
-    fs.appendFileSync(path.join(X.dir, 'walletd', 'requests.jsonl'), JSON.stringify({ id: 'crash-1', txid: signed.id }) + '\n');
+    fs.appendFileSync(
+      path.join(X.dir, 'walletd', 'requests.jsonl'),
+      JSON.stringify({ id: 'crash-1', txid: signed.id }) + '\n',
+    );
     const xr3 = new WalletRpc(x, { dir: path.join(X.dir, 'walletd'), port: 0, password: RPC_PASS });
     await xr3.start();
     const X3 = client(xr3.port);
-    assert.strictEqual(await X3.call('sendtoaddress', payee, 2, '', '', false, 'crash-1'), signed.id, 'the retry gets the same txid');
-    await waitFor(async () => (await X3.call('gettransaction', signed.id)).confirmations >= 1, 30000, 'the kept transaction in a block');
+    assert.strictEqual(
+      await X3.call('sendtoaddress', payee, 2, '', '', false, 'crash-1'),
+      signed.id,
+      'the retry gets the same txid',
+    );
+    await waitFor(
+      async () => (await X3.call('gettransaction', signed.id)).confirmations >= 1,
+      30000,
+      'the kept transaction in a block',
+    );
     assert.strictEqual(await V1.call('getreceivedbyaddress', payee), 15.345678, 'and it paid once');
 
     // one that can never go in (its nonce was used meanwhile) is marked failed, not sent again
@@ -341,8 +383,13 @@ async function rejects(p, code, what) {
     const X4 = client(xr4.port);
     const f = await X4.call('gettransaction', stale.id);
     assert.ok(f.status === 'failed' && /nonce/.test(f.reason) && f.confirmations === 0);
-    assert.ok(!(await X4.call('listtransactions', '*', 10_000)).some((t) => t.txid === stale.id), 'not listed as pending');
-    ok('after a restart: same ledger and request IDs; a transaction signed before a crash goes out once; a stale one is marked failed');
+    assert.ok(
+      !(await X4.call('listtransactions', '*', 10_000)).some((t) => t.txid === stale.id),
+      'not listed as pending',
+    );
+    ok(
+      'after a restart: same ledger and request IDs; a transaction signed before a crash goes out once; a stale one is marked failed',
+    );
 
     // watch-only: the deposit addresses without keys
     const wf = path.join(root, 'watch.txt');
@@ -383,8 +430,124 @@ async function rejects(p, code, what) {
     ok('a node that is catching up refuses to send (-28) until it has every block');
   }
 
+  // hash locks: a payment that waits for a secret (core/htlc.js)
+  {
+    const or = new WalletRpc(o, { dir: path.join(N.dir, 'walletd'), port: 0, password: RPC_PASS, sweep: false });
+    await or.start();
+    const O1 = client(or.port);
+    const info = await V1.call('getblockchaininfo');
+    assert.strictEqual(info.hash_locks, true);
+    assert.strictEqual(info.block_seconds, FAST.blockMs / 1000);
+    const R = await O1.call('getnewaddress', 'swap'); // an address of the ordinary node's that nothing was ever on
+    assert.strictEqual(o.chain.state.bal(R), 0);
+    const secret = nodeCrypto.randomBytes(32).toString('hex');
+    const hash = nodeCrypto.createHash('sha256').update(Buffer.from(secret, 'hex')).digest('hex');
+    const tip = () => V1.call('getblockcount');
+
+    // what is refused
+    await rejects(V1.call('htlclock', N.address, 5, 'abc', (await tip()) + 50), -32602, 'bad hash');
+    await rejects(V1.call('htlclock', N.address, 5, hash, await tip()), -32602, 'until in the past');
+    await rejects(V1.call('htlclock', 'umb1nope', 5, hash, (await tip()) + 50), -5, 'bad address');
+    await rejects(O1.call('htlclock', V.address, 5000, hash, (await tip()) + 50), -6, 'no funds');
+    await rejects(V1.call('gethtlc', 'ff'.repeat(32)), -5, 'unknown lock');
+
+    // 1. the validator locks 5 UMB for an empty address of the ordinary node, which claims with that address's key
+    const until = (await tip()) + 60;
+    const l = await V1.call('htlclock', R, '5', hash, until, 'swap-1');
+    assert.ok(/^[0-9a-f]{64}$/.test(l.txid) && /^umb1[0-9a-f]{40}$/.test(l.id) && l.until === until);
+    assert.deepStrictEqual(
+      await V1.call('htlclock', R, '5', hash, until, 'swap-1'),
+      l,
+      'the same request_id: the same lock',
+    );
+    let h;
+    await waitFor(
+      async () => {
+        try {
+          h = await O1.call('gethtlc', l.txid); // (another node's view, by the transaction's id)
+          return true;
+        } catch (_) {
+          return false;
+        }
+      },
+      20000,
+      'lock in a block',
+    );
+    assert.strictEqual(h.id, l.id);
+    assert.strictEqual(h.state, 'open');
+    assert.strictEqual(Number(h.amount), 5);
+    assert.strictEqual(h.from, V.address);
+    assert.strictEqual(h.to, R);
+    assert.strictEqual(h.hash, hash);
+    assert.strictEqual(h.until, until);
+    assert.ok(h.confirmations >= 1 && h.blocks_left > 0 && h.mine === true && /^[0-9a-f]{64}$/.test(h.blockhash));
+    assert.strictEqual((await O1.call('gethtlc', l.id)).txid, l.txid, 'by the lock id too');
+    assert.strictEqual(v.chain.state.bal(l.id), 5_000_000, 'the coins sit on the lock');
+    const sent = (await V1.call('gettransaction', l.txid)).details || [];
+    assert.ok(
+      sent.some((d) => d.category === 'send'),
+      "the lock is in the sender's list as a payment out",
+    );
+    await rejects(O1.call('htlcclaim', l.id, 'ab'.repeat(32)), -26, 'wrong secret');
+    await rejects(V1.call('htlcrefund', l.id), -26, 'too early to refund');
+    const claim = await O1.call('htlcclaim', l.id, secret);
+    await waitFor(async () => (await V1.call('gethtlc', l.id)).state === 'claimed', 20000, 'claim in a block');
+    h = await V1.call('gethtlc', l.id); // the sender reads the secret from its own node
+    assert.strictEqual(h.spend.txid, claim);
+    assert.strictEqual((await O1.call('gethtlc', claim)).id, l.id, "found by the claim's id too");
+    assert.deepStrictEqual(
+      (await O1.call('findhtlcs', hash)).map((x) => x.id),
+      [l.id],
+      'and by the hash',
+    );
+    assert.strictEqual(h.spend.secret, secret);
+    assert.ok(h.spend.confirmations >= 1 && h.blocks_left === 0);
+    await waitFor(() => o.chain.state.bal(R) === 4_999_000, 20000, 'the claim paid, less its own fee');
+    const got = await O1.call('listtransactions', '*', 100);
+    assert.ok(
+      got.some((t) => t.txid === claim && t.category === 'receive' && Number(t.amount) === 5 && t.address === R),
+      'listed as received',
+    );
+    assert.strictEqual(v.chain.state.bal(l.id), 0);
+    await rejects(O1.call('htlcclaim', l.id, secret), -26, 'already claimed');
+
+    // 2. a lock nobody claims goes back to its sender once it has ended
+    const before = v.chain.state.bal(V.address);
+    const until2 = (await tip()) + 8;
+    const l2 = await V1.call('htlclock', N.address, 3, hash, until2);
+    await waitFor(async () => (await tip()) + 1 >= until2, 30000, 'the lock ends');
+    assert.strictEqual((await V1.call('gethtlc', l2.id)).state, 'open');
+    await rejects(O1.call('htlcclaim', l2.id, secret), -26, 'too late to claim');
+    const back = await V1.call('htlcrefund', l2.txid);
+    await waitFor(async () => (await O1.call('gethtlc', l2.id)).state === 'refunded', 20000, 'refund in a block');
+    h = await O1.call('gethtlc', l2.id);
+    assert.strictEqual(h.spend.txid, back);
+    assert.strictEqual(h.spend.secret, undefined);
+    assert.ok(v.chain.state.bal(V.address) >= before - 2 * 1000, 'the 3 UMB came back (fees and rewards aside)');
+    assert.deepStrictEqual((await V1.call('listhtlcs')).map((x) => x.state).sort(), ['claimed', 'refunded']);
+    assert.deepStrictEqual(await V1.call('listhtlcs', true), []);
+
+    // 3. the index is on disk: a restarted RPC still answers for closed locks
+    or.stop();
+    const or2 = new WalletRpc(o, { dir: path.join(N.dir, 'walletd'), port: 0, password: RPC_PASS, sweep: false });
+    await or2.start();
+    const again = await client(or2.port).call('gethtlc', l.txid);
+    assert.strictEqual(again.spend.secret, secret);
+    assert.strictEqual(again.state, 'claimed');
+    or2.stop();
+    ok(
+      'hash locks: lock, claim with the secret from an empty wallet (the fee comes out of the claim), the sender reads the secret from its own node; a lock nobody claims is refunded after its end and not before; wrong secrets and late claims are refused; closed locks are still answered for after a restart',
+    );
+  }
+
   // the files are the owner's only
   if (process.platform !== 'win32') {
+    for (const f of ['state.json', 'ledger.jsonl', 'addresses.jsonl', 'requests.jsonl'])
+      assert.strictEqual(
+        fs.statSync(path.join(N.dir, 'walletd', 'htlc.jsonl')).mode & 0o077,
+        0,
+        'htlc.jsonl owner-only',
+      );
     for (const f of ['state.json', 'ledger.jsonl', 'addresses.jsonl', 'requests.jsonl'])
       assert.strictEqual(fs.statSync(path.join(X.dir, 'walletd', f)).mode & 0o077, 0, f + ' owner-only');
     ok("the RPC's files are readable by their owner only");
