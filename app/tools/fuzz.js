@@ -1518,6 +1518,9 @@ function timed(target, fn, input, limit = SLOW_MS) {
       if (out > took) fail('cells', 'a webhost passed on more than it took', input.subarray(0, 2000));
       if (node.heldBytes < 0 || node.heldBytes > 64 * 1024 * 1024)
         fail('cells', 'a webhost lost count of what it holds', input.subarray(0, 64));
+      // (and of whose it holds: nothing waits here now, so no webhost has a share of the room)
+      if (!node.held.length && node.heldBy.size)
+        fail('cells', "a webhost lost count of one webhost's share of what it holds", input.subarray(0, 64));
       for (const c of sentCells.splice(0))
         if (c.length !== 1 + ONION.SIZES[cls])
           fail('cells', 'a cell left a webhost at another size than its class', c.subarray(0, 64));

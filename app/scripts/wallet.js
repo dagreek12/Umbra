@@ -101,7 +101,9 @@
  *                                  it hand over a private payment (PRIVACY-DESIGN.md, section 9).
  *                                  prefer (default): by the route when there is one, else the usual
  *                                  way. require: by the route or not at all. off: the usual way.
- *                                  The default can be set as "privateRoute" in network.json.
+ *                                  The default can be set as "privateRoute" in network.json. ("quiet",
+ *                                  there or chosen in the app, is for a wallet that stays open: a
+ *                                  command that pays and ends counts it as require.)
  *                                  Waiting for a chance tunnel can take up to a minute
  *
  * Address book (stored encrypted with the wallet)
@@ -565,6 +567,10 @@ async function waitFor(fn, ms, what) {
     ephemeralNodeKey: true,
     extraSeeds,
     privateRoute: a.route,
+    // (the app or network.json may ask for "quiet" sending, where a payment waits for one of
+    // the wallet's cover cells: that takes a wallet that stays open. A command that pays and
+    // ends sends by the route at once instead, and never the usual way.)
+    routeOneShot: true,
     via: cmd === 'vpn' ? a.via : undefined,
     // ("vpn on" clears away what an earlier "vpn on" in this folder left behind when it was killed)
     ...(cmd === 'vpn' && a._[1] === 'on' ? { vpnTidy: 'cli' } : {}),
@@ -731,15 +737,21 @@ async function waitFor(fn, ms, what) {
           { ...r, status: 'submitted' },
         );
       }
-      if (!json) process.stderr.write(` ${made}. Submitted ${r.id.slice(0, 16)}… waiting for a block`);
+      if (!json)
+        process.stderr.write(
+          ` ${made}. Submitted ${r.id.slice(0, 16)}… waiting for a block${r.via === 'route' ? ' (webhosts hold it for a random time on its way: a minute or so at most)' : ''}`,
+        );
       await waitFor(
         () => {
-          engine._lsKick();
+          // (a payment that webhosts pass on is looked for when the wallet next reads the chain,
+          // as it does every few seconds anyway: asking for it now would tell the nodes this
+          // wallet is linked to that the cell it just sent was no cover cell)
+          if (r.via !== 'route') engine._lsKick();
           const h = engine.shieldedOverview().history.find((x) => x.tx === r.id);
           if (h && h.lost) throw new Error('the network did not include this payment; nothing was spent');
           if (h && h.stuck)
             throw new Error(
-              'this payment went into the private route and has not arrived. It was not sent another way (a webhost that drops payments would otherwise learn who sends them). Its notes are held for a few minutes in case it still arrives; if it does not, nothing was spent. Look with "private" in a while, then send it again',
+              'this payment went into the private route and has not arrived. It was not sent another way (a webhost that drops payments would otherwise learn who sends them). Its notes are held for up to a quarter of an hour in case it still arrives; if it does not, nothing was spent. Look with "private" in a while, then send it again',
             );
           return !!(h && h.height);
         },

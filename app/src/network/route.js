@@ -19,8 +19,8 @@
  *     registered ones, and goes into that tunnel as one cell (three cells a minute through
  *     one tunnel at most, each a few seconds after the last). The odds of a tunnel are not
  *     changed for it: tunnels open as they always do.
- *   - it is watched until it is in a block. If it is not after 45 s it goes again, by other
- *     webhosts, three times in all.
+ *   - it is watched until it is in a block. If it is not after a minute and a half it goes
+ *     again, by other webhosts, three times in all.
  *   - mode "prefer" (the default): when no route can be had, or no tunnel opens in time, the
  *     payment is sent the old way, and the log says so. Mode "require": it is never sent
  *     the old way. Mode "off": always the old way.
@@ -30,15 +30,25 @@
  *     again once its last cell has expired and can no longer arrive.
  *   - cover cells: now and then (every 20 minutes on average) the wallet sends a cell that
  *     holds nothing, by the same way, so that sending a cell does not mean having paid.
+ *   - mode "quiet": a payment leaves only in the place of a cover cell, at the moment and in
+ *     the size that cell would have had, and every cell of the wallet asks for a longer hold
+ *     on its way (two minutes on average instead of 15 seconds). The cells this wallet sends
+ *     are then the same whether it pays or not (Loopix sends this way), and many more cells
+ *     of other wallets lie between a payment and the cell it left in. The price is the
+ *     wait for the next cover cell. Never the old way, like "require".
  *
  * As a webhost (full nodes that are registered webhosts):
  *   - a cell is taken from a customer through its open tunnel, or from another webhost; one
- *     layer comes off; it is held for the time its sender asked for (so cells leave in
- *     another order than they came in) and passed to the next webhost, over the link to it
+ *     layer comes off; it is held for the time its sender asked for (a second or two at the
+ *     first and the last webhost, 15 seconds on average at the one between, two minutes for
+ *     a quiet wallet's cells: cells leave in another order than they came in, and a
+ *     payment's block says little about when its cell was sent) and passed to the next
+ *     webhost, over the link to it
  *     or over a new link to its registered address; the last webhost hands the payment to
  *     its own node, which checks and announces it like any other.
  *   - each cell is passed on once (the number its layer gives it is remembered until the
- *     block height it expires at), and each peer may send only so many.
+ *     block height it expires at), and each peer may send only so many. A cell whose
+ *     expiry passes while it is held here is dropped, not passed on late.
  *
  * Which webhosts pass cells on is asked of the peers ("getrelays"); only webhosts on this
  * node's verified list are ever used, so an answer can add no one who has not staked. The
@@ -59,7 +69,7 @@ const CAP = 'mix1';
 // A cell travels in a frame of its own kind (p2p/node.js, sendCell), with one byte in front:
 const CELL_IN = 1; // [1][16-byte tunnel session][4-byte tag][cell]: a customer's cell, through its tunnel
 const CELL_HOP = 2; // [2][cell]: from one webhost to the next
-const MODES = Object.freeze(['off', 'prefer', 'require']);
+const MODES = Object.freeze(['off', 'prefer', 'require', 'quiet']);
 const ADDR_RE = /^umb1[0-9a-f]{40}$/;
 
 const MIN_HOPS = 2; // fewer webhosts than this is no route
@@ -69,7 +79,8 @@ const RELAY_FRESH_MS = 5 * 60_000; // how long a peer's word that a webhost pass
 const ASK_MS = 60_000;
 const HOLD_BLOCKS = 8; // after its last cell's expiry, before a payment that did not arrive is given up for good
 const LEARN_MS = 3000; // how long a peer's answer to "who passes cells on?" is waited for
-const MAX_DELAY_MS = 20_000; // the longest a webhost holds a cell, whatever the cell asks
+const MAX_DELAY_MS = 8 * 60_000; // the longest a webhost holds a cell that another webhost passed to it, whatever the cell asks
+const MAX_IN_DELAY_MS = 10_000; // and a customer's cell: a wallet asks its first webhost for a second or so, never more
 const MAX_AHEAD = 1024; // blocks a cell's expiry may lie ahead
 /*
  * Every webhost on a cell's way reads the cell's expiry. Were it "this block plus sixty", it
@@ -86,6 +97,7 @@ const COVER_CLASSES = Object.freeze([
   [1, 2],
 ]);
 const MAX_HELD = 64 * 1024 * 1024; // bytes of cells waiting out their delay or their link, all together
+const HOP_SHARE = 4; // of that room, the cells one webhost passed here take a quarter at most
 const DIAL_MS = 10_000;
 const EXIT_PER_MIN = 60; // payments this node takes off the route a minute
 const BUCKETS = Object.freeze({
@@ -106,7 +118,7 @@ class PrivateRoute extends EventEmitter {
    * isDone(id):    this payment is with the network (in a block, or in this node's mempool from a peer)
    * deliver(buf):  a payment that leaves the route here -> true if it was one (webhosts)
    * relay:         pass cells on (full nodes; it takes a registered webhost to be asked to)
-   * quiet():       near the day's bandwidth limit: no cover cells
+   * sparing():     near the day's bandwidth limit: no cover cells
    * @param {any} o
    */
   constructor({
@@ -124,24 +136,33 @@ class PrivateRoute extends EventEmitter {
     sameHost = false,
     coverMs = 20 * 60_000,
     delayMs = 1200,
-    ttlBlocks = 60,
+    holdMs = 15_000,
+    quietHoldMs = 120_000,
+    ttlBlocks = 150,
     handoverMs = 75_000,
     settleMs = 8_000,
-    retryMs = 45_000,
+    retryMs = 30_000,
     tries = 3,
     tunnelGapMs = [4000, 9000],
     tickMs = 1000,
-    quiet = () => false,
+    sparing = () => false,
     log = () => {},
   }) {
     super();
-    Object.assign(this, { p2p, mesh, wallet, chainId, getWebhosts, getHeight, isDone, deliver, quiet, log });
+    Object.assign(this, { p2p, mesh, wallet, chainId, getWebhosts, getHeight, isDone, deliver, sparing, log });
     this.mode = MODES.includes(mode) ? mode : 'prefer';
     this.hops = Math.min(O.MAX_HOPS, Math.max(MIN_HOPS, hops | 0 || 3));
     this.sameHost = !!sameHost; // webhosts registered at one host may share a route (test networks on one machine)
     this.relayOn = !!relay;
     this.coverMs = coverMs > 0 ? coverMs : 0;
-    Object.assign(this, { delayMs, ttlBlocks, handoverMs, settleMs, retryMs, tries, tunnelGapMs, tickMs });
+    if (this.mode === 'quiet' && !this.coverMs)
+      throw new Error(
+        '"privateRoute": "quiet" sends payments in the place of cover cells: it cannot go with "routeCover": false',
+      );
+    Object.assign(this, { delayMs, holdMs, quietHoldMs, ttlBlocks, handoverMs, settleMs, retryMs, tries });
+    Object.assign(this, { tunnelGapMs, tickMs });
+    // (quiet sending: how long a payment waits for a cover cell to take the place of, before it is given up)
+    this.quietMaxMs = Math.max(12 * this.coverMs, 10 * 60_000);
     this.jobs = new Map(); // payment id -> job (and 'cover:n' for a cover cell)
     this.relays = new Map(); // webhost address -> when a peer last said it passes cells on
     this.asked = new WeakMap(); // peer -> when it was last asked
@@ -152,6 +173,9 @@ class PrivateRoute extends EventEmitter {
     this.seen = new Map(); // cell number -> the height it expires at
     this.held = []; // cells waiting out their delay, soonest first
     this.heldBytes = 0;
+    // webhost address -> bytes of the cells it passed here that still wait (by address, not by
+    // link: a webhost that closes its link and opens another has not emptied its share)
+    this.heldBy = new Map();
     this.waiting = []; // cells waiting for a link to their next webhost
     this.buckets = new WeakMap();
     this.exits = [];
@@ -203,6 +227,7 @@ class PrivateRoute extends EventEmitter {
     this.held = [];
     this.waiting = [];
     this.heldBytes = 0;
+    this.heldBy = new Map();
   }
 
   /* ------------------------------------------------------------------ sending */
@@ -310,7 +335,12 @@ class PrivateRoute extends EventEmitter {
   send(tx) {
     if (this.mode === 'off') return Promise.resolve({ via: 'direct', why: 'the private route is switched off' });
     const have = this.jobs.get(tx.id);
-    if (have) return Promise.resolve({ via: 'route', hops: have.route ? have.route.length : this.hops });
+    if (have)
+      return Promise.resolve({
+        via: 'route',
+        hops: have.route ? have.route.length : this.hops,
+        ...(this.takeable(tx.id) ? { quiet: true, coverMs: this.coverMs } : {}),
+      });
     let bytes;
     try {
       bytes = encodeTx(tx);
@@ -319,6 +349,37 @@ class PrivateRoute extends EventEmitter {
     }
     const cls = bytes ? O.classFor(bytes.length) : -1;
     if (cls < 0) return this._cannot(null, 'this payment does not fit a cell');
+    if (this.mode === 'quiet') {
+      // It leaves in the place of one of this wallet's cover cells (_pump), whenever that is:
+      // the caller is told at once that it is on its way, and its notes are held meanwhile.
+      const p = this.possible();
+      if (!p.ok && !p.learning) return this._cannot(null, p.why);
+      if (this.sparing())
+        return this._cannot(
+          null,
+          "this node is near its day's bandwidth limit and sends no cover cells until tomorrow",
+        );
+      const job = {
+        id: tx.id,
+        tx,
+        bytes: Buffer.from(bytes),
+        cls,
+        real: true,
+        quiet: true,
+        state: 'queued',
+        tries: 0,
+        queuedAt: Date.now(),
+        settle: null,
+        avoid: new Set(),
+      };
+      this.jobs.set(job.id, job);
+      const minutes = Math.max(1, Math.round(this.coverMs / 60_000));
+      this.log(
+        'tx',
+        `Private payment ${tx.id.slice(0, 10)}... leaves at one of this wallet's cover times, in the place of a cell that would have held nothing: in about ${minutes} minute${minutes === 1 ? '' : 's'} on average`,
+      );
+      return Promise.resolve({ via: 'route', hops: this.hops, quiet: true, coverMs: this.coverMs });
+    }
     return new Promise((resolve, reject) => {
       const job = {
         id: tx.id,
@@ -337,13 +398,56 @@ class PrivateRoute extends EventEmitter {
     });
   }
 
-  /** No route for this payment: the old way (prefer) or an error (require). */
+  /** Can this payment still be taken back? It waits for a cover cell and has never left this wallet. */
+  takeable(id) {
+    const j = this.jobs.get(id);
+    return !!(j && j.real && j.quiet && !j.tries && j.state === 'queued');
+  }
+
+  /**
+   * Take back a payment that waits for a cover cell to leave in (quiet sending). True when it
+   * was taken back: nothing of it has left this wallet, so nothing can arrive. A payment that
+   * has gone into a tunnel, even once, cannot be taken back.
+   */
+  cancel(id) {
+    if (!this.takeable(id)) return false;
+    this.jobs.delete(id);
+    this.log(
+      'tx',
+      `Private payment ${String(id).slice(0, 10)}... was taken back before it left this wallet: nothing was spent`,
+    );
+    return true;
+  }
+
+  /**
+   * Send another way from now on (the app's setting). Not while a payment is still with the
+   * route: what becomes of that one was decided when it was made.
+   */
+  setMode(mode) {
+    if (!MODES.includes(mode)) throw new Error('the private route is "prefer", "require", "quiet" or "off"');
+    if (mode === this.mode) return this.mode;
+    for (const j of this.jobs.values())
+      if (j.real)
+        throw new Error(
+          'a private payment is still on its way or waiting to leave: change this once it has arrived or been taken back',
+        );
+    if (mode === 'quiet' && !this.coverMs)
+      throw new Error('quiet sending puts payments in the place of cover cells: it cannot go with "routeCover": false');
+    const was = this.mode;
+    this.mode = mode;
+    if (mode === 'off')
+      this.jobs.clear(); // (cover cells that waited for a tunnel)
+    else if (was === 'off') for (const p of this.p2p.peers.values()) this._ask(p);
+    return this.mode;
+  }
+
+  /** No route for this payment: the old way (prefer) or an error (require, quiet). */
   _cannot(job, why) {
     if (job) this.jobs.delete(job.id);
     const settle = job && job.settle;
-    if (this.mode === 'require') {
+    if (this.mode === 'require' || this.mode === 'quiet') {
       const e = new Error(
-        `this payment was not sent: ${why}, and this wallet sends private payments by the private route only (privateRoute "require"). Nothing was spent`,
+        `this payment was not sent: ${why}, and this wallet sends private payments by the private route only (privateRoute "${this.mode}"). Nothing was spent`,
       );
       if (settle) return void settle.reject(e);
       return Promise.reject(e);
@@ -370,8 +474,30 @@ class PrivateRoute extends EventEmitter {
     );
   }
 
-  _delay() {
-    return Math.min(4 * this.delayMs, -Math.log(1 - random()) * this.delayMs);
+  /**
+   * How long webhost number i on a route (0: the first) is asked to hold a cell: random, a
+   * second or so on average; at the webhost after the first, 15 seconds on average, and two
+   * minutes for the cells of a wallet that sends quietly. That one hold is what spreads a
+   * payment's arrival over the blocks of the next minute (or of the next minutes), so that
+   * the block it lands in says little about when its cell was handed over; and it sits
+   * between the first webhost and the last, so that the two cannot match a cell by its
+   * timing either. Cover cells are held the same way as payments.
+   */
+  _delay(i = 0) {
+    const hold = this._hold();
+    const mean = i === 1 && hold > 0 ? hold : this.delayMs;
+    return Math.min(4 * mean, -Math.log(1 - random()) * mean);
+  }
+  /** The average of the long hold this wallet's cells ask for now. */
+  _hold() {
+    return Math.max(0, this.mode === 'quiet' ? this.quietHoldMs : this.holdMs);
+  }
+  /**
+   * How long a payment that went into a tunnel is given to show up in a block before it goes
+   * again: the longest it can be held on its way, and half a minute.
+   */
+  _patience() {
+    return this.retryMs + 4 * this._hold();
   }
 
   /** Put the next waiting cell into the open tunnel, if there is one that can carry it. */
@@ -390,12 +516,24 @@ class PrivateRoute extends EventEmitter {
     // that it starts at another webhost; unless this tunnel will be open for longer than the
     // payment may wait (a VPN tunnel lasts minutes), and there is no other to be had in time.
     const stays = t.expires - now > this.handoverMs;
+    const fits = (j) => j.state === 'queued' && (j.sid !== t.sid || stays);
     let job = null;
-    for (const j of this.jobs.values())
-      if (j.state === 'queued' && (j.sid !== t.sid || stays) && (!job || (j.real && !job.real))) job = j;
+    for (const j of this.jobs.values()) if (fits(j) && !j.quiet && (!job || (j.real && !job.real))) job = j;
     if (!job) return;
-    const route = this._pick(t.hostAddr, wh, job.avoid);
+    // Quiet sending: a payment that waits takes this cover cell's place. The cell leaves when
+    // the cover cell would have, as large as the cover cell would have been (or as large as
+    // the payment needs, if that is larger), and no cover cell is sent beside it.
+    let ride = null;
+    if (!job.real) for (const j of this.jobs.values()) if (!ride && j.quiet && fits(j)) ride = j;
+    let route = ride ? this._pick(t.hostAddr, wh, ride.avoid) : null;
+    if (!route) {
+      ride = null;
+      route = this._pick(t.hostAddr, wh, job.avoid);
+    }
     if (!route) return;
+    const cover = ride ? job : null;
+    const cls = ride ? Math.max(ride.cls, job.cls) : job.cls;
+    if (ride) job = ride;
     const expiry = Math.ceil((this.getHeight() + this.ttlBlocks) / EXPIRY_STEP) * EXPIRY_STEP;
     let cell;
     try {
@@ -403,9 +541,9 @@ class PrivateRoute extends EventEmitter {
         hops: route.map((a) => ({ address: a, kemPub: C.fromHex(wh.get(a).kemPub) })),
         chainId: this.chainId,
         payload: job.real ? job.bytes : null,
-        cls: job.cls,
+        cls,
         expiry,
-        delays: route.map(() => this._delay()),
+        delays: route.map((_, i) => this._delay(i)),
       });
     } catch (e) {
       // (a webhost whose registered key is no key: leave it out from now on)
@@ -416,6 +554,7 @@ class PrivateRoute extends EventEmitter {
     peer.sendCell(Buffer.concat([Buffer.from([CELL_IN]), Buffer.from(t.sid, 'hex'), tag, cell]));
     u.times.push(now);
     u.next = now + this.tunnelGapMs[0] + random() * (this.tunnelGapMs[1] - this.tunnelGapMs[0]);
+    if (cover) this.jobs.delete(cover.id);
     if (!job.real) {
       this.jobs.delete(job.id);
       this.stats.coverSent++;
@@ -463,7 +602,7 @@ class PrivateRoute extends EventEmitter {
     job.queuedAt = Date.now();
     this.log(
       'tx',
-      `Private payment ${job.id.slice(0, 10)}... was not taken by that webhost (${why}): it goes again through the next chance tunnel`,
+      `Private payment ${job.id.slice(0, 10)}... was not taken by that webhost (${why}): it goes again ${job.quiet ? "in the place of this wallet's next cover cell" : 'through the next chance tunnel'}`,
     );
   }
 
@@ -504,12 +643,17 @@ class PrivateRoute extends EventEmitter {
             'tx',
             `Private payment ${name}... reached the network by the private route${job.tries > 1 ? ` on try ${job.tries}` : ''}`,
           );
-        } else if (now - job.handAt > this.retryMs) {
+        } else if (now - job.handAt > this._patience()) {
           if (job.tries >= this.tries) this._giveUp(job, `not in a block after ${job.tries} tries`);
           else {
             job.state = 'queued';
             job.queuedAt = now;
-            this.log('tx', `Private payment ${name}... is not in a block yet: sending it again by other webhosts`);
+            this.log(
+              'tx',
+              job.quiet
+                ? `Private payment ${name}... is not in a block yet: it goes again by other webhosts, in the place of this wallet's next cover cell`
+                : `Private payment ${name}... is not in a block yet: sending it again by other webhosts`,
+            );
           }
         }
         continue;
@@ -534,6 +678,18 @@ class PrivateRoute extends EventEmitter {
             `Private payment ${name}... waits for a chance tunnel with a webhost (they open by chance: usually within seconds, ${Math.round(this.handoverMs / 1000)} s at most)`,
           );
         }
+      } else if (job.quiet) {
+        // waits for a cover cell to take the place of; none in all that time: given up
+        if (waited > this.quietMaxMs) {
+          if (job.tries) this._giveUp(job, 'no cover cell left for it to go again in');
+          else {
+            this.jobs.delete(job.id);
+            this.log(
+              'error',
+              `Private payment ${name}... found no cover cell to leave in (${p.ok ? 'no chance tunnel carried one' : p.why}) and was not sent: nothing was spent`,
+            );
+          }
+        }
       } else if (waited > this.handoverMs) {
         // on its way again after a try that came to nothing: a tunnel that never comes is a try too
         if (++job.tries >= this.tries) this._giveUp(job, p.ok ? noTunnel : p.why);
@@ -541,7 +697,7 @@ class PrivateRoute extends EventEmitter {
       }
     }
     // cover cells, at random moments (the gaps are exponential: no rhythm)
-    if (this.coverMs && this.mode !== 'off' && !this.quiet()) {
+    if (this.coverMs && this.mode !== 'off' && !this.sparing()) {
       if (!this.nextCover) this.nextCover = now - Math.log(1 - random()) * this.coverMs;
       if (now >= this.nextCover) {
         this.nextCover = now - Math.log(1 - random()) * this.coverMs;
@@ -608,7 +764,7 @@ class PrivateRoute extends EventEmitter {
         ? no('off')
         : !this._take(peer, 'in')
           ? no('rate')
-          : this._accept(buf.subarray(21), no);
+          : this._accept(buf.subarray(21), no, peer, 'in');
       peer.send('mix-ack', r.ok ? { tag, ok: true } : { tag, ok: false, why: r.why === 'rate' ? 'busy' : r.why });
       return;
     }
@@ -617,11 +773,11 @@ class PrivateRoute extends EventEmitter {
     if (!peer.wallet || !this.getWebhosts().has(peer.wallet)) return;
     if (!this.relaying()) return void no('off');
     if (!this._take(peer, 'hop')) return void no('rate');
-    this._accept(buf.subarray(1), no);
+    this._accept(buf.subarray(1), no, peer, 'hop');
   }
 
-  /** Open a cell that arrived and line it up for what it asks. */
-  _accept(cell, no) {
+  /** Open a cell that arrived (kind 'in': from a customer; 'hop': from the webhost `peer`) and line it up for what it asks. */
+  _accept(cell, no, peer = null, kind = 'hop') {
     let o;
     try {
       o = O.open(cell, {
@@ -645,13 +801,20 @@ class PrivateRoute extends EventEmitter {
     if (o.kind === O.KIND.FORWARD) {
       if (o.next === this.wallet.address || !this.getWebhosts().has(o.next)) return no('next');
     } else if (!this.deliver) return no('next');
+    // (no one webhost's cells fill the room: it could otherwise ask for long holds and leave
+    // none for the cells that others pass here)
+    const from = kind === 'hop' && peer && peer.wallet ? peer.wallet : null;
+    if (from && (this.heldBy.get(from) || 0) + o.body.length > MAX_HELD / HOP_SHARE) return no('busy');
     if (this.heldBytes + o.body.length > MAX_HELD) return no('busy');
+    if (from) this.heldBy.set(from, (this.heldBy.get(from) || 0) + o.body.length);
     const item = {
-      at: Date.now() + Math.min(o.delayMs, MAX_DELAY_MS),
+      from,
+      at: Date.now() + Math.min(o.delayMs, kind === 'in' ? MAX_IN_DELAY_MS : MAX_DELAY_MS),
       kind: o.kind,
       next: o.next,
       cls: o.cls,
       body: o.body,
+      expiry: o.expiry,
     };
     let i = this.held.length;
     while (i > 0 && this.held[i - 1].at > item.at) i--;
@@ -674,6 +837,18 @@ class PrivateRoute extends EventEmitter {
     while (this.held.length && this.held[0].at <= now) {
       const item = this.held.shift();
       this.heldBytes -= item.body.length;
+      if (item.from) {
+        const left = (this.heldBy.get(item.from) || 0) - item.body.length;
+        if (left > 0) this.heldBy.set(item.from, left);
+        else this.heldBy.delete(item.from);
+      }
+      // A cell is good until its expiry and no longer, held or not: its sender frees the notes
+      // of a payment that did not arrive a few blocks after that, and counts on no webhost
+      // handing the payment over later.
+      if (item.expiry < this.getHeight()) {
+        this.stats.dropped.expired++;
+        continue;
+      }
       try {
         if (item.kind === O.KIND.FORWARD) this._forward(item.next, O.pad(item.body, item.cls));
         else this._exit(item.body);
@@ -769,22 +944,29 @@ class PrivateRoute extends EventEmitter {
     const wh = this.getWebhosts();
     let relays = 0;
     for (const [a, at] of this.relays) if (at >= fresh && wh.has(a)) relays++;
-    let waiting = 0;
+    let waiting = 0; // for a chance tunnel
+    let waitingForCover = 0; // quiet sending: for a cover cell to take the place of
     let onTheWay = 0;
     for (const j of this.jobs.values()) {
       if (!j.real) continue;
       if (j.state === 'sent') onTheWay++;
-      else if (j.state === 'queued') waiting++;
+      else if (j.state === 'queued') {
+        if (j.quiet) waitingForCover++;
+        else waiting++;
+      }
     }
     const d = this.stats.dropped;
     return {
       mode: this.mode,
       hops: this.hops,
+      coverMinutes: this.coverMs / 60_000,
+      holdSeconds: this._hold() / 1000, // (the second webhost's, on average)
       ready: p.ok,
       why: p.ok ? '' : p.why,
       relays,
       relaying: this.relaying(),
       waiting,
+      waitingForCover,
       onTheWay,
       sent: this.stats.sent,
       delivered: this.stats.delivered,
@@ -801,8 +983,11 @@ class PrivateRoute extends EventEmitter {
 
 /**
  * The route's settings as network.json names them:
- *   "privateRoute": "prefer" (default) | "require" | "off"
+ *   "privateRoute": "prefer" (default) | "require" | "quiet" | "off"
  *   "routeHops": 2 to 4 webhosts (default 3)
+ *   "routeHoldSeconds": how long, on average, the webhost after the first holds a cell
+ *       (default 15; it holds up to four times that); "routeQuietHoldSeconds": the same for a
+ *       wallet that sends quietly (default 120). Both 0 to 120.
  *   "routeCover": false for no cover cells; "routeCoverMinutes": their average gap (default 20)
  *   "routeSameHost": true lets webhosts registered at one host share a route (test networks)
  * and, for tests on fast chains: routeDelayMs, routeRetryMs, routeHandoverMs, routeSettleMs,
@@ -812,7 +997,7 @@ function routeOptions(n = {}) {
   const o = {};
   if (n.privateRoute !== undefined) {
     if (!MODES.includes(n.privateRoute))
-      throw new Error('"privateRoute" in network.json is "prefer", "require" or "off"');
+      throw new Error('"privateRoute" in network.json is "prefer", "require", "quiet" or "off"');
     o.mode = n.privateRoute;
   }
   if (n.routeHops !== undefined) {
@@ -822,6 +1007,16 @@ function routeOptions(n = {}) {
   }
   if (n.routeCover === false) o.coverMs = 0;
   else if (n.routeCoverMinutes > 0) o.coverMs = n.routeCoverMinutes * 60_000;
+  for (const [key, name] of [
+    ['routeHoldSeconds', 'holdMs'],
+    ['routeQuietHoldSeconds', 'quietHoldMs'],
+  ]) {
+    if (n[key] === undefined) continue;
+    // (a webhost holds a cell for eight minutes at most, and a wallet asks for up to four times the average)
+    if (!(n[key] >= 0 && n[key] <= MAX_DELAY_MS / 4000))
+      throw new Error(`"${key}" in network.json is a number from 0 to ${MAX_DELAY_MS / 4000}`);
+    o[name] = n[key] * 1000;
+  }
   if (n.routeSameHost) o.sameHost = true;
   const more = {
     routeDelayMs: 'delayMs',
@@ -836,4 +1031,13 @@ function routeOptions(n = {}) {
   return o;
 }
 
-module.exports = { PrivateRoute, routeOptions, CAP, CELL_IN, CELL_HOP, MODES };
+/**
+ * How many blocks ahead a cell's expiry is set on a chain with this block time: ten minutes'
+ * worth (a cell is held for up to eight on its way, and waits for a link after that), and
+ * sixty at least. Never so many that a webhost would refuse the cell as too far ahead. It
+ * is the same for every cell, so that an expiry says nothing about how a wallet sends.
+ */
+const ttlFor = (blockMs) =>
+  Math.min(MAX_AHEAD - 2 * EXPIRY_STEP, Math.max(60, Math.ceil(600_000 / Math.max(1, +blockMs || 4000))));
+
+module.exports = { PrivateRoute, routeOptions, ttlFor, CAP, CELL_IN, CELL_HOP, MODES };

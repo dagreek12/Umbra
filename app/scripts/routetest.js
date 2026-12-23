@@ -18,7 +18,8 @@ const nodeCrypto = require('crypto');
 const { EventEmitter } = require('events');
 const C = require('../src/core/crypto');
 const O = require('../src/network/onion');
-const { PrivateRoute, routeOptions, CAP, CELL_IN, CELL_HOP } = require('../src/network/route');
+const { PrivateRoute, routeOptions, ttlFor, CAP, CELL_IN, CELL_HOP } = require('../src/network/route');
+const { Reporter } = require('../src/network/traffic');
 const SH = require('../src/core/shielded');
 const { encodeTx } = require('../src/core/txcodec');
 const { Chain, DECIMALS, signTx } = require('../src/core/chain');
@@ -108,6 +109,9 @@ function setup(wallet, hosts, opts = {}) {
     },
     log: (k, t) => world.logs.push(t),
     delayMs: 20,
+    holdMs: 0, // (no longer hold at the second webhost, unless a check asks for one)
+    quietHoldMs: 0,
+    retryMs: 90_000,
     coverMs: 0,
     ...opts,
   });
@@ -349,7 +353,7 @@ const cellTo = (hops, payload, more = {}) =>
   {
     const w = webhostA();
     const tag = rnd(4);
-    const cell = cellTo([A, B, D], payment, { delays: [150, 0, 0] });
+    const cell = cellTo([A, B, D], payment, { delays: [400, 0, 0] });
     const t0 = Date.now();
     w.p2p.emit('cell', w.cust, fromCustomer(w.sid, cell, tag));
     assert.deepEqual(acks(w.cust), [{ tag: tag.toString('hex'), ok: true }], 'taken, and said so at once');
@@ -357,7 +361,7 @@ const cellTo = (hops, payload, more = {}) =>
     await sleep(60);
     assert.equal(w.pb.cells.length, 0);
     await waitFor(() => w.pb.cells.length === 1, 2000, 'the cell to be passed on');
-    assert.ok(Date.now() - t0 >= 140, 'not before its time');
+    assert.ok(Date.now() - t0 >= 390, 'not before its time');
     const out = w.pb.cells[0];
     assert.equal(out[0], CELL_HOP);
     assert.equal(out.length, 1 + O.SIZES[0], 'as large as it came');
@@ -377,13 +381,24 @@ const cellTo = (hops, payload, more = {}) =>
     w.p2p.emit('cell', other, fromWebhost(cellTo([A, B], payment)));
     await waitFor(() => w.pb.cells.length === 2, 2000, 'a cell from a webhost to be passed on');
     assert.equal(w.route.stats.taken, 2);
-    // however long a cell asks to be held, it is not held for more than 20 seconds
-    w.p2p.emit('cell', w.pd, fromWebhost(cellTo([A, B], payment, { delays: [600_000, 0] })));
-    const until = w.route.held[0].at - Date.now();
-    assert.ok(until > 19_000 && until <= 20_000);
+    // a cell that another webhost passes here may ask for a long hold (15 seconds on average
+    // and a minute at most; two minutes and eight for a quiet wallet's)...
+    w.p2p.emit('cell', w.pd, fromWebhost(cellTo([A, B], payment, { delays: [400_000, 0] })));
+    const asked = w.route.held[0].at - Date.now();
+    assert.ok(asked > 398_000 && asked <= 400_000, String(asked));
+    // ...but however long it asks to be held, not for more than eight minutes
+    w.p2p.emit('cell', w.pd, fromWebhost(cellTo([A, B], payment, { delays: [650_000, 0] })));
+    const until = w.route.held[1].at - Date.now();
+    assert.ok(until > 478_000 && until <= 480_000, String(until));
+    // and a customer's cell for ten seconds at most: a wallet asks its first webhost for a second or so
+    w.route.buckets = new WeakMap();
+    w.p2p.emit('cell', w.cust, fromCustomer(w.sid, cellTo([A, B], payment, { delays: [650_000, 0] })));
+    assert.equal(w.route.held.length, 3);
+    const mine = w.route.held[0].at - Date.now();
+    assert.ok(mine > 8000 && mine <= 10_000, String(mine));
     w.route.stop();
     ok(
-      "a webhost takes a customer's cell only through a tunnel that customer has open with it and says at once whether it took it; it holds the cell for the time asked (20 s at most) and passes it, as large as it came and with nothing of the payment to be seen, to the webhost it names; from a peer that is no webhost it takes none",
+      "a webhost takes a customer's cell only through a tunnel that customer has open with it and says at once whether it took it; it holds the cell for the time asked (a customer's for ten seconds at most, one that another webhost passed to it for eight minutes) and passes it, as large as it came and with nothing of the payment to be seen, to the webhost it names; from a peer that is no webhost it takes none",
     );
   }
 
@@ -417,6 +432,18 @@ const cellTo = (hops, payload, more = {}) =>
     );
     send(cellTo([A, B], payment, { expiry: 2000, delays: [0, 0] }), Buffer.from('00000005', 'hex'));
     assert.equal(acks(w.cust)[4].ok, true, 'at its last height it is still taken');
+    await waitFor(() => w.pb.cells.length === 2, 2000, 'that one to be passed on');
+    // one whose expiry passes while it is held here is dropped, not passed on late: the last
+    // webhost hands no payment to the network after the height its sender counted on
+    const last = webhostA();
+    last.world.height = 2000;
+    last.p2p.emit('cell', last.pd, fromWebhost(cellTo([A], payment, { expiry: 2000, delays: [150] })));
+    last.p2p.emit('cell', last.pd, fromWebhost(cellTo([A, B], payment, { expiry: 2000, delays: [150, 0] })));
+    assert.equal(last.route.stats.taken, 2);
+    last.world.height = 2001;
+    await waitFor(() => last.route.stats.dropped.expired === 2, 3000, 'the held cells to be dropped');
+    assert.deepEqual([last.world.delivered.length, last.pb.cells.length, last.route.heldBytes], [0, 0, 0]);
+    last.route.stop();
     // its number is kept until then, and no longer
     assert.equal(w.route.seen.size, 2);
     w.world.height = 2001;
@@ -430,7 +457,7 @@ const cellTo = (hops, payload, more = {}) =>
     );
     w.route.stop();
     ok(
-      "a webhost passes each cell on once: the same cell again is refused, whoever brings it; a cell is taken until the block height it names and not when that lies more than 1,024 blocks ahead; a cell's number is forgotten only once the cell is too old to be taken",
+      "a webhost passes each cell on once: the same cell again is refused, whoever brings it; a cell is taken until the block height it names and not when that lies more than 1,024 blocks ahead, and one whose height passes while it is held is dropped rather than passed on late; a cell's number is forgotten only once the cell is too old to be taken",
     );
   }
 
@@ -461,9 +488,24 @@ const cellTo = (hops, payload, more = {}) =>
     w.route.heldBytes = 64 * 1024 * 1024 - 1000;
     w.p2p.emit('cell', w.pd, fromWebhost(cellTo([A, B], payment, { delays: [5000, 0] })));
     assert.deepEqual([w.route.stats.taken, w.route.stats.dropped.busy], [before + 1, 1]);
+    // and of that room, the cells of one webhost take a quarter at most: asking for long
+    // holds, it could otherwise leave none for the cells others pass here
+    w.route.heldBytes = 0;
+    w.route.heldBy.set(D.address, 16 * 1024 * 1024 - 1000);
+    w.route.buckets = new WeakMap();
+    w.p2p.emit('cell', w.pd, fromWebhost(cellTo([A, B], payment, { delays: [5000, 0] })));
+    assert.equal(w.route.stats.dropped.busy, 2, 'no more of this webhost for now');
+    const held = w.route.held.length;
+    w.p2p.emit('cell', w.pb, fromWebhost(cellTo([A, D], payment, { delays: [5000, 0] })));
+    assert.deepEqual([w.route.held.length, w.route.stats.dropped.busy], [held + 1, 2], "another's is taken");
+    assert.ok(w.route.heldBy.get(B.address) > 160_000);
+    // (its share is counted by its address: a new link to the same webhost is not a new share)
+    const again = w.p2p.add(new FakePeer('umb1' + 'dd'.repeat(20), { wallet: D.address }));
+    w.p2p.emit('cell', again, fromWebhost(cellTo([A, B], payment, { delays: [5000, 0] })));
+    assert.equal(w.route.stats.dropped.busy, 3);
     w.route.stop();
     ok(
-      'limits at a webhost: four cells at once from one customer, then one every ten seconds; forty at once from another webhost, then one a second; 64 MB of cells waiting in all; what is over is refused, and a customer is told the webhost is busy',
+      'limits at a webhost: four cells at once from one customer, then one every ten seconds; forty at once from another webhost, then one a second; 64 MB of cells waiting in all, a quarter of it at most from one webhost; what is over is refused, and a customer is told the webhost is busy',
     );
   }
 
@@ -650,6 +692,7 @@ const cellTo = (hops, payload, more = {}) =>
     assert.equal(frame[0], CELL_IN);
     let cell = frame.subarray(21);
     const via = [];
+    const delays = [];
     for (;;) {
       const at = all.find((h) => {
         try {
@@ -662,7 +705,8 @@ const cellTo = (hops, payload, more = {}) =>
       assert.ok(at, 'a registered webhost opens it');
       via.push(at);
       const o = O.open(cell, at.keys);
-      if (o.kind !== O.KIND.FORWARD) return { via, kind: o.kind, body: o.body, expiry: o.expiry };
+      delays.push(o.delayMs);
+      if (o.kind !== O.KIND.FORWARD) return { via, kind: o.kind, body: o.body, expiry: o.expiry, delays, cls: o.cls };
       assert.equal(o.next !== at.address, true);
       cell = O.pad(o.body, o.cls);
     }
@@ -780,29 +824,48 @@ const cellTo = (hops, payload, more = {}) =>
     assert.match((await plain.route.send(tx())).why, /opens no tunnels/);
     plain.route.stop();
     // a route could be had, but no tunnel opens in time
-    const slow = wallet({ handoverMs: 150 });
-    const waiting = slow.route.send(tx());
+    // (time is moved by hand in these: how long this machine takes over a signature or a cell
+    // then decides nothing)
+    const later = (w, t, ms) => (w.route.jobs.get(t.id).queuedAt -= ms);
+    const slow = wallet({ handoverMs: 60_000 });
+    const ts = tx();
+    const waiting = slow.route.send(ts);
     slow.route.tick();
-    await sleep(60);
+    later(slow, ts, 59_000);
     slow.route.tick();
     assert.equal(slow.route.status().waiting, 1, 'it waits for a chance tunnel');
-    await sleep(120);
+    later(slow, ts, 1001);
     slow.route.tick();
     assert.match((await waiting).why, /no chance tunnel/);
     slow.route.stop();
-    const slowStrict = wallet({ handoverMs: 100, mode: 'require' });
-    const p = slowStrict.route.send(tx());
-    await sleep(130);
+    const slowStrict = wallet({ handoverMs: 60_000, mode: 'require' });
+    const tss = tx();
+    const p = slowStrict.route.send(tss);
+    later(slowStrict, tss, 60_001);
     slowStrict.route.tick();
     await assert.rejects(p, /no chance tunnel.*Nothing was spent/);
     slowStrict.route.stop();
     // while a peer that was just asked has not answered, the wallet waits a moment before it decides
-    const early = setup(me, all, { settleMs: 300 });
+    const hasty = setup(me, all, { settleMs: 8000 });
+    hasty.p2p.add(new FakePeer('umb1' + 'a1'.repeat(20), { wallet: A.address }));
+    const th = tx();
+    let decided = null;
+    hasty.route.send(th).then((r) => (decided = r));
+    later(hasty, th, 7000);
+    hasty.route.tick();
+    await sleep(5);
+    assert.equal(decided, null, 'not decided while the answer may still come');
+    later(hasty, th, 1001);
+    hasty.route.tick();
+    await sleep(5);
+    assert.match(decided.why, /fewer than two webhosts/, 'decided once it has waited long enough');
+    hasty.route.stop();
+    const early = setup(me, all, { settleMs: 8000 });
     const pa = early.p2p.add(new FakePeer('umb1' + 'a1'.repeat(20), { wallet: A.address }));
     let settled = null;
     early.route.send(tx()).then((r) => (settled = r));
-    await sleep(40);
     early.route.tick();
+    await sleep(5);
     assert.equal(settled, null, 'not decided yet');
     early.p2p.emit('direct', 'relays', { v: 1, list: [B.address, D.address] }, pa);
     early.tunnel = null;
@@ -825,9 +888,27 @@ const cellTo = (hops, payload, more = {}) =>
       coverMs: 0,
     });
     assert.deepEqual(routeOptions({ routeCoverMinutes: 5 }), { coverMs: 300_000 });
-    assert.throws(() => routeOptions({ privateRoute: 'requre' }), /"prefer", "require" or "off"/);
+    assert.deepEqual(routeOptions({ privateRoute: 'quiet', routeHoldSeconds: 10, routeQuietHoldSeconds: 90 }), {
+      mode: 'quiet',
+      holdMs: 10_000,
+      quietHoldMs: 90_000,
+    });
+    assert.throws(() => routeOptions({ privateRoute: 'requre' }), /"prefer", "require", "quiet" or "off"/);
+    assert.throws(
+      () => routeOptions({ routeHoldSeconds: 121 }),
+      /"routeHoldSeconds" in network.json is a number from 0 to 120/,
+    );
+    assert.throws(
+      () => routeOptions({ routeQuietHoldSeconds: -1 }),
+      /"routeQuietHoldSeconds" in network.json is a number from 0 to 120/,
+    );
     assert.throws(() => routeOptions({ routeHops: 1 }), /whole number from 2 to 4/);
     assert.throws(() => routeOptions({ routeHops: 5 }), /whole number from 2 to 4/);
+    // a cell's expiry lies ten minutes of blocks ahead, sixty blocks at least, and never further than a webhost takes
+    assert.deepEqual(
+      [ttlFor(4000), ttlFor(undefined), ttlFor(15_000), ttlFor(1000), ttlFor(100)],
+      [150, 150, 60, 600, 896],
+    );
     ok(
       'no route to be had (no linked webhost passes cells on, fewer than two are known, the node opens no tunnels, or no chance tunnel opens in time): "prefer" sends the usual way and says why, "require" refuses and says nothing was spent, "off" asks nothing of anyone; a misspelt setting is an error, not a silent default',
     );
@@ -870,18 +951,23 @@ const cellTo = (hops, payload, more = {}) =>
     const delays = [];
     for (let i = 0; i < 200; i++) delays.push(w.route._delay());
     assert.ok(Math.max(...delays) <= 2000 && Math.min(...delays) < 100 && new Set(delays.map(Math.round)).size > 100);
+    assert.ok(f.delays.every((x) => x <= 2000));
     assert.equal(w.route.tracking(t1.id), true);
     assert.deepEqual([w.route.status().onTheWay, w.route.status().sent], [1, 1]);
     // three cells a minute through one tunnel at most, each a while after the last
-    const gap = wallet({ tunnelGapMs: [120, 120] });
+    // (the wallet's clock is moved by hand: nothing here depends on how fast this machine is)
+    const gap = wallet({ tunnelGapMs: [600_000, 600_000] });
+    const gapOver = () => (gap.route.used.next = Date.now() - 1);
     gap.tunnel(gap.pa, A);
     const four = [tx(), tx(), tx(), tx()];
     const done = four.map((t) => gap.route.send(t));
     gap.route.tick();
     gap.route.tick();
     assert.equal(gap.pa.cells.length, 1, 'the second waits a moment');
+    const left = gap.route.used.next - Date.now();
+    assert.ok(left > 540_000 && left <= 600_000, 'for as long as the wallet was told');
     for (let i = 0; i < 3; i++) {
-      await sleep(140);
+      gapOver();
       gap.route.tick();
       gap.route.tick();
     }
@@ -903,8 +989,8 @@ const cellTo = (hops, payload, more = {}) =>
     const more = () => gap.route.send(tx()).catch(() => {}); // (the last one is still waiting when this wallet is stopped)
     more();
     gap.route.tick();
-    assert.equal(gap.pb.cells.length, 1);
-    await sleep(140);
+    assert.equal(gap.pb.cells.length, 1, 'not before its gap is over');
+    gapOver();
     gap.route.tick();
     assert.equal(gap.pb.cells.length, 2);
     gap.tunnel(gap.pa, A);
@@ -917,8 +1003,28 @@ const cellTo = (hops, payload, more = {}) =>
     gap.route.tick();
     assert.equal(gap.pa.cells.length, 4, 'the one from over a minute ago no longer counts');
     more();
+    gapOver();
     gap.route.tick();
     assert.equal(gap.pa.cells.length, 4);
+    // the gap a wallet leaves by itself: four to nine seconds, drawn anew each time
+    const usual = setup(me, all, {});
+    const ua = usual.p2p.add(new FakePeer('umb1' + 'a1'.repeat(20), { wallet: A.address }));
+    usual.p2p.emit('direct', 'relays', { v: 1, list: [B.address, D.address] }, ua);
+    const gaps = [];
+    for (let i = 0; i < 12; i++) {
+      usual.mesh.tunnel = {
+        sid: rnd(16).toString('hex'),
+        peerId: ua.id,
+        hostAddr: A.address,
+        ok: true,
+        expires: Date.now() + 30_000,
+      };
+      const before = Date.now();
+      await usual.route.send(tx());
+      gaps.push(usual.route.used.next - before);
+    }
+    assert.ok(gaps.every((g) => g >= 4000 && g <= 9000 + 2000) && new Set(gaps.map(Math.round)).size > 6, String(gaps));
+    usual.route.stop();
     // the same payment handed over twice is one payment on its way
     const jobs = gap.route.jobs.size;
     const again = await gap.route.send(four[0]);
@@ -1126,15 +1232,15 @@ const cellTo = (hops, payload, more = {}) =>
     await sent;
     assert.ok(follow(q.pa.cells[0]).body.equals(encodeTx(t1)));
     // none near the day's bandwidth limit, none when the route is off or cannot be had
-    let quiet = true;
-    const calm = wallet({ coverMs: 1, quiet: () => quiet });
+    let nearLimit = true;
+    const calm = wallet({ coverMs: 1, sparing: () => nearLimit });
     calm.tunnel(calm.pa, A);
     for (let i = 0; i < 5; i++) {
       calm.route.tick();
       await sleep(5);
     }
     assert.equal(calm.pa.cells.length, 0);
-    quiet = false;
+    nearLimit = false;
     for (let i = 0; i < 5; i++) {
       calm.route.tick();
       await sleep(5);
@@ -1165,6 +1271,423 @@ const cellTo = (hops, payload, more = {}) =>
     );
   }
 
+  {
+    // the long hold: at the webhost after the first, and nowhere else
+    const w = wallet({ delayMs: 500, holdMs: 15_000 });
+    const draw = (i) => Array.from({ length: 400 }, () => w.route._delay(i));
+    const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
+    const [first, second, third] = [draw(0), draw(1), draw(2)];
+    assert.ok(Math.max(...first) <= 2000 && Math.max(...third) <= 2000, 'a second or so at the first and the last');
+    assert.ok(Math.max(...second) <= 60_000, 'a minute at most');
+    assert.ok(mean(second) > 11_000 && mean(second) < 19_000, `15 seconds on average (${Math.round(mean(second))} ms)`);
+    assert.ok(
+      second.filter((x) => x > 20_000).length > 40 && second.filter((x) => x < 5000).length > 40,
+      'and spread wide: a payment is as likely to take the next block as one half a minute on',
+    );
+    // what the webhosts read in the cells themselves
+    const held = [[], [], []];
+    for (let i = 0; i < 40; i++) {
+      w.tunnel(w.pa, A);
+      await w.route.send(tx());
+      follow(w.pa.cells[w.pa.cells.length - 1]).delays.forEach((d, k) => held[k].push(d));
+    }
+    assert.ok(Math.max(...held[0]) <= 2000 && Math.max(...held[2]) <= 2000);
+    assert.ok(Math.max(...held[1]) <= 60_000 && Math.max(...held[1]) > 5000);
+    assert.ok(mean(held[1]) > 6000 && mean(held[1]) < 25_000, String(Math.round(mean(held[1]))));
+    // a cover cell is held the same way; and with two webhosts the second is the last
+    w.route.jobs.set('cover:t', { id: 'cover:t', real: false, cls: 0, state: 'queued', queuedAt: Date.now() });
+    w.tunnel(w.pa, A);
+    w.route.tick();
+    const cover = follow(w.pa.cells[w.pa.cells.length - 1]);
+    assert.deepEqual([cover.kind, cover.delays.length], [O.KIND.DROP, 3]);
+    assert.ok(cover.delays[0] <= 2000 && cover.delays[1] <= 60_000 && cover.delays[2] <= 2000);
+    const two = wallet({ hops: 2, delayMs: 500, holdMs: 15_000 });
+    const twoHeld = [];
+    for (let i = 0; i < 12; i++) {
+      two.tunnel(two.pa, A);
+      await two.route.send(tx());
+      const f = follow(two.pa.cells[two.pa.cells.length - 1]);
+      assert.deepEqual([f.via.length, f.delays[0] <= 2000, f.delays[1] <= 60_000], [2, true, true]);
+      twoHeld.push(f.delays[1]);
+    }
+    assert.ok(Math.max(...twoHeld) > 2000);
+    // a wallet that sends quietly asks for two minutes on average and eight at most, in its
+    // cover cells and its payments alike
+    const calm = wallet({ mode: 'quiet', coverMs: 1e9, delayMs: 500, holdMs: 15_000, quietHoldMs: 120_000 });
+    const long = Array.from({ length: 400 }, () => calm.route._delay(1));
+    assert.ok(Math.max(...long) <= 480_000, 'eight minutes at most');
+    assert.ok(mean(long) > 90_000 && mean(long) < 146_000, `two minutes on average (${Math.round(mean(long))} ms)`);
+    assert.ok(Math.max(...long.map(() => calm.route._delay(0)), ...long.map(() => calm.route._delay(2))) <= 2000);
+    const quietCells = [];
+    for (let i = 0; i < 12; i++) {
+      calm.tunnel(calm.pa, A);
+      if (i % 2) await calm.route.send(tx()); // (a payment, waiting for the cover cell below)
+      calm.route.jobs.set('cover:t', { id: 'cover:t', real: false, cls: 0, state: 'queued', queuedAt: Date.now() });
+      calm.route.tick();
+      quietCells.push(follow(calm.pa.cells[calm.pa.cells.length - 1]));
+    }
+    assert.deepEqual(
+      quietCells.map((f) => f.kind),
+      Array.from({ length: 12 }, (_, i) => (i % 2 ? O.KIND.EXIT : O.KIND.DROP)),
+    );
+    assert.ok(quietCells.every((f) => f.delays[0] <= 2000 && f.delays[1] <= 480_000 && f.delays[2] <= 2000));
+    assert.ok(Math.max(...quietCells.map((f) => f.delays[1])) > 60_000, 'longer than any other wallet asks for');
+    // how long a payment is given to reach a block before it goes again: the longest it can be held, and half a minute
+    assert.deepEqual(
+      [wallet({ retryMs: 30_000, holdMs: 15_000 }).route._patience(), wallet({ retryMs: 30_000 }).route._patience()],
+      [90_000, 30_000],
+    );
+    assert.equal(
+      wallet({ mode: 'quiet', coverMs: 1e9, retryMs: 30_000, holdMs: 15_000, quietHoldMs: 120_000 }).route._patience(),
+      510_000,
+    );
+    w.route.stop();
+    two.route.stop();
+    calm.route.stop();
+    ok(
+      `the hold: a wallet asks the webhost after the first to hold its cell for 15 seconds on average and a minute at most (${Math.round(mean(second) / 100) / 10} s over 400 draws), the others for a second or so; a cover cell is held the same way; a wallet that sends quietly asks for two minutes on average and eight at most (${Math.round(mean(long) / 1000)} s over 400 draws), and waits that much longer before it sends a payment again`,
+    );
+  }
+
+  {
+    // quiet sending: a payment leaves only in the place of a cover cell
+    const QUIET = { mode: 'quiet', coverMs: 1e9 }; // (no cover cell by itself while this runs: each is called for below)
+    const coverTime = (w) => {
+      w.route.nextCover = 1;
+      w.route.tick();
+    };
+    const coverDue = (w, cls = 0) =>
+      w.route.jobs.set('cover:t', { id: 'cover:t', real: false, cls, state: 'queued', queuedAt: Date.now() });
+    const kinds = (w) => [...w.pa.cells, ...w.pb.cells].map((c) => follow(c).kind);
+    assert.throws(() => wallet({ mode: 'quiet' }), /cannot go with "routeCover": false/);
+    const q = wallet(QUIET);
+    q.tunnel(q.pa, A);
+    const t1 = tx();
+    const r = await q.route.send(t1);
+    assert.deepEqual([r.via, r.quiet, r.hops, r.coverMs], ['route', true, 3, 1e9], 'the caller is told at once');
+    for (let i = 0; i < 5; i++) q.route.tick();
+    assert.equal(q.pa.cells.length, 0, 'a tunnel is open, and still nothing leaves');
+    assert.deepEqual(
+      [q.route.stateOf(t1.id), q.route.tracking(t1.id), q.route.takeable(t1.id)],
+      ['waiting', true, true],
+      'its notes are held meanwhile',
+    );
+    const st = q.route.status();
+    assert.deepEqual([st.mode, st.waitingForCover, st.waiting, st.onTheWay], ['quiet', 1, 0, 0]);
+    assert.ok(q.world.logs.some((l) => /leaves at one of this wallet's cover times, in the place of a cell/.test(l)));
+    // a cover time comes: one cell leaves, and it is the payment
+    coverTime(q);
+    assert.equal(q.pa.cells.length, 1);
+    const f1 = follow(q.pa.cells[0]);
+    assert.ok(f1.kind === O.KIND.EXIT && f1.body.equals(encodeTx(t1)) && f1.via.length === 3);
+    assert.deepEqual(
+      [q.route.stats.coverSent, q.route.stats.sent, q.route.jobs.size, q.route.stateOf(t1.id), q.route.takeable(t1.id)],
+      [0, 1, 1, 'sent', false],
+    );
+    for (let i = 0; i < 5; i++) q.route.tick();
+    assert.equal(q.pa.cells.length, 1, 'and no cover cell beside it');
+    q.world.done.add(t1.id);
+    q.route.tick();
+    assert.deepEqual([q.route.tracking(t1.id), q.route.stats.delivered], [false, 1]);
+
+    // what the first webhost gets from a wallet that pays and from one that does not: the same
+    const idle = wallet(QUIET);
+    const paying = wallet(QUIET);
+    const t2 = tx();
+    await paying.route.send(t2);
+    for (const w of [idle, paying]) {
+      w.tunnel(w.pa, A);
+      coverDue(w);
+      w.route.tick();
+      w.route.tick();
+    }
+    assert.deepEqual([idle.pa.cells.length, paying.pa.cells.length], [1, 1], 'one cell each, at the cover time');
+    assert.equal(idle.pa.cells[0].length, paying.pa.cells[0].length, 'of one size');
+    assert.deepEqual(
+      idle.pa.sent.map(([t]) => t),
+      paying.pa.sent.map(([t]) => t),
+      'and nothing else is said to it',
+    );
+    assert.deepEqual([kinds(idle), kinds(paying)], [[O.KIND.DROP], [O.KIND.EXIT]], 'only the last webhost can tell');
+    assert.ok(follow(paying.pa.cells[0]).body.equals(encodeTx(t2)));
+
+    // as large as the cover cell would have been; larger only when the payment needs it
+    const big = wallet(QUIET);
+    const t3 = tx();
+    await big.route.send(t3);
+    big.tunnel(big.pa, A);
+    coverDue(big, 2);
+    big.route.tick();
+    const f3 = follow(big.pa.cells[0]);
+    assert.deepEqual([O.classOfSize(big.pa.cells[0].length - 21), f3.cls, f3.body.equals(encodeTx(t3))], [2, 2, true]);
+    const t4 = tx();
+    await big.route.send(t4);
+    big.route.jobs.get(t4.id).cls = 1; // (as if it spent up to four notes)
+    big.tunnel(big.pb, B);
+    coverDue(big, 0);
+    big.route.tick();
+    assert.deepEqual([big.pb.cells.length, O.classOfSize(big.pb.cells[0].length - 21)], [1, 1]);
+    assert.ok(follow(big.pb.cells[0]).body.equals(encodeTx(t4)));
+
+    // not in a block in time: it goes again, and again only in the place of a cover cell
+    const again = wallet({ ...QUIET, retryMs: 60_000 });
+    const overdue = (w, t) => {
+      w.route.jobs.get(t.id).handAt -= 60_001;
+      w.route.tick();
+    };
+    const t5 = tx();
+    await again.route.send(t5);
+    again.tunnel(again.pa, A);
+    coverTime(again);
+    assert.equal(again.pa.cells.length, 1);
+    overdue(again, t5);
+    assert.equal(again.route.stateOf(t5.id), 'waiting');
+    assert.ok(
+      again.world.logs.some((l) =>
+        /it goes again by other webhosts, in the place of this wallet's next cover cell/.test(l),
+      ),
+    );
+    assert.equal(again.route.takeable(t5.id), false, 'no longer to be taken back: a cell of it is out');
+    again.tunnel(again.pb, B);
+    for (let i = 0; i < 5; i++) again.route.tick();
+    assert.equal(
+      again.pa.cells.length + again.pb.cells.length,
+      1,
+      'another tunnel is open, and it waits for a cover time all the same',
+    );
+    coverTime(again);
+    assert.equal(again.pb.cells.length, 1);
+    assert.ok(follow(again.pb.cells[0]).body.equals(encodeTx(t5)));
+    assert.deepEqual([again.route.stats.sent, again.route.stats.resent, again.route.stats.coverSent], [1, 1, 0]);
+    // (a cover time while the tunnel its last cell went into is still the open one: that cover
+    // cell stays a cover cell, and the payment waits for another tunnel as any payment does)
+    overdue(again, t5);
+    coverTime(again);
+    assert.deepEqual([again.pb.cells.length, follow(again.pb.cells[1]).kind], [2, O.KIND.DROP]);
+    assert.equal(again.route.stats.coverSent, 1);
+    again.tunnel(again.pa, A);
+    coverTime(again);
+    assert.equal(again.pa.cells.length, 2, 'the third try');
+    overdue(again, t5);
+    assert.deepEqual([again.route.stateOf(t5.id), again.route.stats.lost, again.route.stats.direct], ['lost', 1, 0]);
+    coverTime(again);
+    assert.equal(again.pa.cells.length + again.pb.cells.length, 5, 'given up: the next cover cell is a cover cell');
+
+    // (with the times of a real network: eight and a half minutes, where another wallet waits one and a half)
+    const patient = wallet({ ...QUIET, retryMs: 30_000, holdMs: 15_000, quietHoldMs: 120_000 });
+    const tp = tx();
+    await patient.route.send(tp);
+    patient.tunnel(patient.pa, A);
+    coverTime(patient);
+    assert.equal(patient.route.stateOf(tp.id), 'sent');
+    patient.route.jobs.get(tp.id).handAt -= 500_000;
+    patient.route.tick();
+    assert.equal(patient.route.stateOf(tp.id), 'sent', 'its cell may still be held on its way');
+    patient.route.jobs.get(tp.id).handAt -= 10_001;
+    patient.route.tick();
+    assert.equal(patient.route.stateOf(tp.id), 'waiting');
+    patient.route.stop();
+
+    // "not taken" by the first webhost: no cell at once, the next cover time
+    const refused = wallet(QUIET);
+    const t6 = tx();
+    await refused.route.send(t6);
+    refused.tunnel(refused.pa, A);
+    coverTime(refused);
+    const tag = refused.pa.cells[0].subarray(17, 21).toString('hex');
+    refused.p2p.emit('direct', 'mix-ack', { tag, ok: false, why: 'busy' }, refused.pa);
+    assert.equal(refused.route.stateOf(t6.id), 'waiting');
+    refused.tunnel(refused.pb, B);
+    for (let i = 0; i < 5; i++) refused.route.tick();
+    assert.equal(refused.pa.cells.length + refused.pb.cells.length, 1);
+    assert.ok(refused.world.logs.some((l) => /it goes again in the place of this wallet's next cover cell/.test(l)));
+
+    // a payment that has not left can be taken back, and then nothing of it ever leaves
+    const back = wallet(QUIET);
+    const t7 = tx();
+    await back.route.send(t7);
+    assert.equal(back.route.cancel(t7.id), true);
+    assert.deepEqual([back.route.tracking(t7.id), back.route.jobs.size, back.route.cancel(t7.id)], [false, 0, false]);
+    back.tunnel(back.pa, A);
+    coverTime(back);
+    assert.deepEqual(kinds(back), [O.KIND.DROP], 'the next cover cell holds nothing');
+    const t8 = tx();
+    await back.route.send(t8);
+    back.tunnel(back.pb, B);
+    coverTime(back);
+    assert.deepEqual(
+      [back.pb.cells.length, back.route.cancel(t8.id), back.route.tracking(t8.id)],
+      [1, false, true],
+      'one that has left cannot be',
+    );
+    const usual = wallet();
+    const t9 = tx();
+    usual.route.send(t9).catch(() => {}); // (still waiting for a tunnel when this wallet is stopped)
+    assert.equal(usual.route.cancel(t9.id), false, 'nor one that waits for a tunnel in the other modes');
+
+    // never the usual way; and no cover cells, no quiet sending
+    const none = wallet(QUIET, []);
+    none.p2p.peers.delete(none.pb.id);
+    none.route.relays.clear();
+    await assert.rejects(
+      none.route.send(tx()),
+      /was not sent: fewer than two webhosts.*privateRoute "quiet"\)\. Nothing was spent/,
+    );
+    const limit = wallet({ ...QUIET, sparing: () => true });
+    await assert.rejects(limit.route.send(tx()), /near its day's bandwidth limit and sends no cover cells/);
+    // a payment that finds no cover cell for hours is dropped, and nothing was spent
+    const never = wallet({ mode: 'quiet', coverMs: 60_000 });
+    never.route.nextCover = Date.now() + 1e9;
+    const t10 = tx();
+    await never.route.send(t10);
+    never.route.jobs.get(t10.id).queuedAt -= 12 * 60_000 - 5000;
+    never.route.tick();
+    assert.equal(never.route.tracking(t10.id), true);
+    never.route.jobs.get(t10.id).queuedAt -= 5001;
+    never.route.tick();
+    assert.equal(never.route.tracking(t10.id), false);
+    assert.ok(
+      never.world.logs.some((l) => /found no cover cell to leave in .* and was not sent: nothing was spent/.test(l)),
+    );
+
+    // the setting can be changed while the wallet runs, but not under a payment
+    const sw = wallet({ coverMs: 1e9 });
+    assert.equal(sw.route.setMode('quiet'), 'quiet');
+    const t11 = tx();
+    assert.equal((await sw.route.send(t11)).quiet, true);
+    assert.throws(() => sw.route.setMode('prefer'), /still on its way or waiting to leave/);
+    assert.equal(sw.route.mode, 'quiet');
+    sw.route.cancel(t11.id);
+    coverDue(sw);
+    assert.equal(sw.route.setMode('off'), 'off');
+    assert.equal(sw.route.jobs.size, 0, 'a cover cell that waited goes with it');
+    assert.equal((await sw.route.send(tx())).via, 'direct');
+    assert.equal(sw.route.setMode('require'), 'require');
+    assert.throws(() => sw.route.setMode('sometimes'), /"prefer", "require", "quiet" or "off"/);
+    assert.throws(() => wallet().route.setMode('quiet'), /cannot go with "routeCover": false/);
+    for (const x of [q, idle, paying, big, again, refused, back, usual, none, limit, never, sw]) x.route.stop();
+    ok(
+      'quiet sending: a payment waits, with a tunnel open, until a cover cell is due and leaves in its place, in a cell of the size that one would have had (larger only when the payment needs it) and with no cover cell beside it; a wallet that pays and one that does not hand their first webhost the same; a payment goes again, or after "not taken", only in the place of a later cover cell; one that has not left can be taken back; it is never sent the usual way',
+    );
+  }
+
+  {
+    // what a webhost publishes about its traffic: cells are in none of the figures
+    const identity = newKeypair();
+    const peer = (id, wallet) => ({
+      id,
+      wallet,
+      bytesIn: 0,
+      bytesOut: 0,
+      tunnelIn: 0,
+      tunnelOut: 0,
+      coverOut: 0,
+      cellIn: 0,
+      cellOut: 0,
+    });
+    const customer = peer('umb1' + 'c3'.repeat(20), addrOf());
+    const next = peer('umb1' + 'b2'.repeat(20), B.address);
+    const p2p = { id: identity.address, identity, peers: new Map([customer, next].map((x) => [x.id, x])) };
+    const reporter = new Reporter({ chainId: CHAIN, p2p, wallet: newKeypair(), isOperator: (w) => w === B.address });
+    reporter.report();
+    // a minute in which a customer's cell came in and went on to the next webhost, among other traffic
+    const size = O.SIZES[0] + 41;
+    Object.assign(customer, { bytesIn: 5000 + size, cellIn: size, bytesOut: 900 });
+    Object.assign(next, { bytesOut: 7000 + size, cellOut: size, bytesIn: 1100 });
+    const withCell = reporter.report();
+    assert.deepEqual(
+      [withCell.down, withCell.up, withCell.via[next.id], withCell.links['??'], withCell.tunnel],
+      [6100, 7900, 7000, 900, 0],
+      'as if no cell had passed',
+    );
+    // a cell that is still arriving when a report is made is taken off once it is in: never below zero
+    customer.bytesIn += 100_000;
+    assert.equal(reporter.report().down, 100_000);
+    Object.assign(customer, { bytesIn: customer.bytesIn + size - 100_000 + 300, cellIn: customer.cellIn + size });
+    const after = reporter.report();
+    assert.ok(after.down >= 0 && after.down <= 300, String(after.down));
+    ok(
+      "a webhost's public traffic report counts no cell: not with the tunnels' bytes, and not with the link's either, so the report of a minute does not show that a cell came in or where it went",
+    );
+  }
+
+  {
+    // links between webhosts: two that open a link to each other at the same moment keep one, the same one
+    // (a webhost dials the next webhost of a cell; that one may be dialling it for a cell of its own)
+    const { P2PNode } = require('../src/p2p/node');
+    const ends = [0, 1]
+      .map(() => new P2PNode({ chainId: CHAIN, genesisHash: '00'.repeat(32), identity: newKeypair(), listen: false }))
+      .sort((x, y) => (x.id < y.id ? -1 : 1));
+    const [low, high] = ends;
+    /** One end of a link as its node sees it. `by`: the node that opened the link. */
+    const end = (node, other, by, name) => ({
+      name,
+      id: other.id,
+      initiator: by === node,
+      remoteHost: '127.0.0.1',
+      listenPort: 7447,
+      bytesIn: 0,
+      bytesOut: 0,
+      closedFor: null,
+      _startShaping() {},
+      close(why) {
+        if (this.closedFor) return;
+        this.closedFor = why;
+        node._onClose(this, why);
+      },
+    });
+    const meet = (first) => {
+      for (const n of ends) n.peers.clear();
+      // two links: one opened by each node. `first[i]`: the opener of the link that is ready first at ends[i]
+      const kept = ends.map((node, i) => {
+        const other = ends[1 - i];
+        const links = [end(node, other, low, 'opened by the lower'), end(node, other, high, 'opened by the higher')];
+        const order = first[i] === low ? links : [links[1], links[0]];
+        for (const l of order) node._onReady(l);
+        assert.equal(links.filter((l) => !l.closedFor).length, 1, 'one of the two stays');
+        assert.equal(links.find((l) => l.closedFor).closedFor, 'duplicate');
+        assert.equal(
+          node.peers.get(other.id),
+          links.find((l) => !l.closedFor),
+        );
+        return links.find((l) => !l.closedFor).name;
+      });
+      return kept;
+    };
+    // whichever link is ready first on either side: both keep the one the node with the lower ID opened.
+    // (Each keeping the first one ready on its own side is what closes both, when the sides see them in opposite order.)
+    for (const first of [
+      [low, low],
+      [high, high],
+      [low, high],
+      [high, low],
+    ])
+      assert.deepEqual(meet(first), ['opened by the lower', 'opened by the lower']);
+    // a link that has been up for a while is not given up for a new one
+    low.peers.clear();
+    const old = end(low, high, high, 'old');
+    low._onReady(old);
+    old.readyAt -= 11_000;
+    const late = end(low, high, low, 'late');
+    low._onReady(late);
+    assert.deepEqual([old.closedFor, late.closedFor, low.peers.get(high.id) === old], [null, 'duplicate', true]);
+    // and the node is told of a link that was replaced as of one that went and one that came
+    const seen = [];
+    high.peers.clear();
+    high.on('peer', (p) => seen.push('came: ' + p.name));
+    high.on('peer-gone', (p, why) => seen.push(`went: ${p.name} (${why})`));
+    high._onReady(end(high, low, high, 'opened by the higher'));
+    high._onReady(end(high, low, low, 'opened by the lower'));
+    assert.deepEqual(seen, [
+      'came: opened by the higher',
+      'went: opened by the higher (duplicate)',
+      'came: opened by the lower',
+    ]);
+    ok(
+      'two nodes that dial each other at the same moment keep one of the two links, and both the same one (the one the node with the lower ID opened), in whichever order the links come up on either side; a link that has been up for a while is not given up for a new one',
+    );
+  }
+
   /* ================================================================ on a network */
   const PASS = 'route test passphrase';
   const BASE = 28440 + Math.floor(Math.random() * 400);
@@ -1175,6 +1698,8 @@ const cellTo = (hops, payload, more = {}) =>
   const ROUTE = {
     routeSameHost: true,
     routeDelayMs: 60,
+    routeHoldSeconds: 0.06, // (the second webhost's hold: 15 seconds on a real network,
+    routeQuietHoldSeconds: 0.06, // and two minutes for a wallet that sends quietly)
     routeRetryMs: 20_000, // (long enough that a slow machine sends nothing twice where once is expected)
     // (a payment waits for a tunnel with a webhost that passes cells on; one in six of this
     // network's does not, and a tunnel with it is no use: long enough for the one after)
@@ -1332,6 +1857,13 @@ const cellTo = (hops, payload, more = {}) =>
       const tunnelBytes = () =>
         nodes.map((e) => [...e.p2p.peers.values()].reduce((a, p) => a + p.tunnelIn + p.tunnelOut, 0));
       const tb0 = tunnelBytes();
+      // what each webhost would publish about this stretch (network/traffic.js), and what its links really carried
+      const reporters = nodes.map(
+        (e) => new Reporter({ chainId: CHAIN, p2p: e.p2p, wallet: e.wallet, isOperator: () => true }),
+      );
+      const linkCounts = (p) => ({ i: p.bytesIn, o: p.bytesOut, ci: p.cellIn, co: p.cellOut });
+      reporters.forEach((x) => x.report());
+      const links0 = nodes.map((e) => new Map([...e.p2p.peers.values()].map((p) => [p, linkCounts(p)])));
       const before = nodes.map((e) => ({ ...e.route.stats }));
       got.length = 0;
       const to = nodes[3].shieldedOverview().address;
@@ -1379,17 +1911,40 @@ const cellTo = (hops, payload, more = {}) =>
           [...e.p2p.peers.values()].some((p) => p.wallet === cust.wallet.address),
       );
       assert.ok(entry >= 0 && entry <= 2);
-      // cells are ordinary link traffic: nothing of them is counted with the tunnels' bytes
-      // that a webhost's public traffic report shows
+      // nothing of a cell is counted with the tunnels' bytes that a webhost's public traffic
+      // report shows, and nothing with the link's bytes either: three webhosts took a cell in,
+      // two sent one on, and each one's report reads as if its links had carried no cell
       assert.deepEqual(tunnelBytes(), tb0);
-      // on the chain: a one-time sender, and a time that says no more than "these ten minutes"
+      const reports = reporters.map((x) => x.report());
+      const carried = nodes.map((e, i) => {
+        const c = { up: 0, down: 0, cellsIn: 0, cellsOut: 0 };
+        for (const p of e.p2p.peers.values()) {
+          const was = links0[i].get(p) || { i: 0, o: 0, ci: 0, co: 0 };
+          const now = linkCounts(p);
+          c.up += now.o - now.co - (was.o - was.co);
+          c.down += now.i - now.ci - (was.i - was.ci);
+          c.cellsIn += now.ci - was.ci;
+          c.cellsOut += now.co - was.co;
+        }
+        return c;
+      });
+      assert.deepEqual(
+        [carried.filter((c) => c.cellsIn >= O.SIZES[0]).length, carried.filter((c) => c.cellsOut >= O.SIZES[0]).length],
+        [3, 2],
+      );
+      assert.deepEqual(
+        reports.map((x) => [x.up, x.down]),
+        carried.map((c) => [c.up, c.down]),
+        'no cell in any figure of a report',
+      );
+      // on the chain: a one-time sender, and a time that says no more than the day
       const block = nodes[0].chain.getBlock(
         nodes[3].shieldedOverview().notes.find((x) => x.memo === 'by the private route').height,
       );
       const onChain = block.txs.find((x) => x.id === r1.id);
       assert.ok(onChain && onChain.from !== cust.wallet.address && !showsSender(onChain));
-      assert.equal(onChain.timestamp % 600_000, 0);
-      assert.ok(Date.now() - onChain.timestamp < 600_000 + 60_000);
+      assert.equal(onChain.timestamp % 86_400_000, 0);
+      assert.ok(onChain.timestamp <= Date.now() && Date.now() - onChain.timestamp < 86_400_000 + 60_000);
       await settled();
       const h = pv().history.find((x) => x.tx === r1.id);
       assert.deepEqual([h.hops, h.waiting, h.height > 0], [3, false, true]);
@@ -1399,7 +1954,7 @@ const cellTo = (hops, payload, more = {}) =>
       assert.ok(cust.events.some((e) => /reached the network by the private route/.test(e.text)));
       assert.deepEqual([pv().route.sent, pv().route.delivered, pv().route.direct], [1, 1, 0]);
       ok(
-        `on a network of six webhosts (one of them passing nothing on): a light wallet's payment between notes went into a chance tunnel, was passed on by two webhosts and handed to the network by a third; all six nodes got it from a node and none from the wallet; coins moved in, which show the wallet's address anyway, went the usual way`,
+        `on a network of six webhosts (one of them passing nothing on): a light wallet's payment between notes went into a chance tunnel, was passed on by two webhosts and handed to the network by a third; all six nodes got it from a node and none from the wallet; no webhost's traffic report shows the cell; on the chain it carries the day and no time; coins moved in, which show the wallet's address anyway, went the usual way`,
       );
     }
 
@@ -1653,6 +2208,87 @@ const cellTo = (hops, payload, more = {}) =>
     }
 
     {
+      // quiet sending on the network: a payment waits for one of the wallet's cover cells
+      const QUIET_NET = {
+        privateRoute: 'quiet',
+        routeCover: undefined,
+        routeCoverMinutes: 0.1,
+        routeTunnelGapMs: [50, 100],
+      };
+      let hush = light('hush', QUIET_NET);
+      await hush.init();
+      hush.setup(PASS);
+      await fund(hush, 200);
+      await hush.shield({ amount: 60 });
+      const hv = () => hush.shieldedOverview();
+      await waitFor(() => hv().balance === 60, 30000, 'its first note');
+      await hush.shield({ amount: 50 });
+      await waitFor(() => hv().balance === 110, 30000, 'its second note');
+      await waitFor(() => hv().route.ready, 20000, 'a route');
+      assert.deepEqual([hv().route.mode, hv().route.coverMinutes], ['quiet', 0.1]);
+      got.length = 0;
+      const to = nodes[2].shieldedOverview().address;
+      const r = await hush.sendShielded({ to, amount: 12, memo: 'in a cover cell' });
+      // told at once that it is on its way; it has not left, and its notes are held
+      assert.deepEqual([r.via, r.quiet, r.hops, r.coverMinutes], ['route', true, 3, 0.1]);
+      const h0 = hv().history.find((x) => x.tx === r.id);
+      assert.deepEqual([h0.waiting, h0.queued, h0.takeable, !!h0.stuck], [true, true, true, false]);
+      assert.ok(hv().pending > 0 && hush.route.stats.sent === 0);
+      // (the way of sending is not changed under a payment)
+      assert.throws(() => hush.setPrivateRoute({ mode: 'prefer' }), /still on its way or waiting to leave/);
+      // a second payment, taken back before it leaves: its note is free again at once
+      const r2 = await hush.sendShielded({ to, amount: 5, memo: 'taken back' });
+      assert.equal(hv().history.find((x) => x.tx === r2.id).takeable, true);
+      const held = hv().pending;
+      assert.deepEqual(hush.cancelShielded({ id: r2.id }), { ok: true, id: r2.id });
+      const h2 = hv().history.find((x) => x.tx === r2.id);
+      assert.deepEqual([h2.back, h2.lost, h2.waiting, !!h2.queued], [true, true, false, false]);
+      assert.ok(hv().pending < held && hv().balance > 0, 'its note is free again');
+      assert.throws(() => hush.cancelShielded({ id: r2.id }), /cannot be taken back/);
+      // the first leaves in the place of a cover cell and arrives like any payment by the route
+      await waitFor(
+        () => nodes[2].shieldedOverview().notes.some((x) => x.memo === 'in a cover cell'),
+        90000,
+        'the payment to leave in a cover cell and arrive',
+      );
+      await settled(hush);
+      const mine = got.filter((g) => g.id === r.id);
+      // (once, as a rule: a slow machine may see it go a second time and leave the route twice)
+      assert.ok(mine.filter((g) => g.from === null).length >= 1, 'it left the route at a webhost');
+      assert.equal(
+        mine.filter((g) => g.wallet === hush.wallet.address).length,
+        0,
+        'no node was handed it by the wallet',
+      );
+      const h1 = hv().history.find((x) => x.tx === r.id);
+      assert.deepEqual([h1.height > 0, h1.waiting, !!h1.queued, h1.quiet, h1.hops], [true, false, false, true, 3]);
+      assert.ok(hush.events.some((e) => /leaves at one of this wallet's cover times/.test(e.text)));
+      assert.ok(hush.events.some((e) => /was taken back before it left this wallet: nothing was spent/.test(e.text)));
+      // cover cells go on, and nothing of the payment that was taken back ever reaches a node
+      const cover0 = hush.route.stats.coverSent;
+      await waitFor(() => hush.route.stats.coverSent >= cover0 + 2, 60000, 'two more cover cells');
+      assert.equal(got.filter((g) => g.id === r2.id).length, 0);
+      assert.ok(!nodes[2].shieldedOverview().notes.some((x) => x.memo === 'taken back'));
+      const st = hush.route.stats;
+      assert.deepEqual([st.sent, st.direct, st.lost], [1, 0, 0]);
+      // the choice is kept with the wallet: after a restart it is the one made in the app,
+      // whatever network.json says
+      assert.deepEqual(hush.setPrivateRoute({ mode: 'require' }), { mode: 'require', kept: true });
+      assert.equal(hv().route.mode, 'require');
+      assert.throws(() => hush.setPrivateRoute({ mode: 'sometimes' }), /choose one of: prefer, require, quiet, off/);
+      hush.stop();
+      hush = light('hush', QUIET_NET);
+      await hush.init();
+      hush.unlock(PASS);
+      assert.equal(hush.route.mode, 'require');
+      assert.equal(hush.setPrivateRoute({ mode: 'quiet' }).mode, 'quiet');
+      hush.stop();
+      ok(
+        `quiet sending on the network: a light wallet's payment was reported as on its way at once, waited for a cover cell with its notes held, left in that cell's place and arrived, handed to the network by a webhost and to no node by the wallet; a second one was taken back before it left and never reached a node (${st.coverSent} cover cells went meanwhile); the choice of how payments leave is kept with the wallet`,
+      );
+    }
+
+    {
       // the command-line wallet: a light wallet that connects, pays and leaves
       const { execFile } = require('child_process');
       const cliDir = path.join(root, 'cli-wallet');
@@ -1669,7 +2305,7 @@ const cellTo = (hops, payload, more = {}) =>
           ...ROUTE,
         }),
       );
-      const run = (args, json = true) =>
+      const run = (args, json = true, net = netFile) =>
         new Promise((res, rej) => {
           execFile(
             process.execPath,
@@ -1677,7 +2313,7 @@ const cellTo = (hops, payload, more = {}) =>
               path.join(__dirname, 'wallet.js'),
               ...args,
               '--network',
-              netFile,
+              net,
               '--data',
               cliDir,
               ...(json ? ['--json'] : []),
@@ -1737,8 +2373,20 @@ const cellTo = (hops, payload, more = {}) =>
         cli('send-private', to, '1', '--route', 'sometimes'),
         /--route takes one of: prefer, require, off/,
       );
+      // settings that ask for quiet sending: a command that pays and ends cannot wait for a
+      // cover cell, so it sends by the route at once, and never the usual way
+      const quietFile = path.join(root, 'cli-quiet.json');
+      fs.writeFileSync(
+        quietFile,
+        JSON.stringify({ ...JSON.parse(fs.readFileSync(netFile, 'utf8')), privateRoute: 'quiet' }),
+      );
+      assert.equal((await run(['private'], true, quietFile)).route.mode, 'require');
+      await assert.rejects(
+        cli('send-private', to, '1', '--route', 'quiet'),
+        /--route takes one of: prefer, require, off/,
+      );
       ok(
-        'the command-line wallet: send-private goes into a chance tunnel and is passed on by three webhosts (no node is handed it by the wallet), says so, shows the state of the route with "private", and takes --route require, prefer or off for one run',
+        'the command-line wallet: send-private goes into a chance tunnel and is passed on by three webhosts (no node is handed it by the wallet), says so, shows the state of the route with "private", and takes --route require, prefer or off for one run; where the settings ask for quiet sending it sends by the route only',
       );
     }
 

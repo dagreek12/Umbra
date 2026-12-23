@@ -40,13 +40,16 @@ const DEFAULT_CAPS = Object.freeze(['txrelay2', 'blocks2', 'shape1', 'txin2', 'a
 // Links beyond maxPeers that node.extra may let in (the engine: between webhosts that pass cells
 // on to each other, so that a cell's next webhost can be reached when both are full).
 const EXTRA_LINKS = 8;
+// Two links to one node that came up within this long of each other were opened at the same
+// moment, one from each side (P2PNode._onReady).
+const TWIN_LINK_MS = 10_000;
 const floodsTo = (x) => !x.caps || !(x.caps.has('txrelay2') || x.caps.has('light')); // who still gets transaction floods
 const BIN_VPN = 1; // binary frame kinds (first plaintext byte); anything else is JSON
 const BIN_TXS = 2;
 const BIN_BLOCK = 3;
-// a cell of the private route (network/route.js). A kind of its own, so that cells count as
-// ordinary link traffic: counted with the tunnels' bytes, a webhost's public traffic report
-// (network/traffic.js) would show how many cells it took and passed on each minute.
+// a cell of the private route (network/route.js). A kind of its own, counted on its own
+// (cellIn, cellOut): with the tunnels' bytes, or with the link's, a webhost's public traffic
+// report (network/traffic.js) would show how many cells it took and passed on each minute.
 const BIN_CELL = 4;
 /*
  * Link shaping, on disguised links (WebSocket inside HTTPS, e.g. behind Apache2).
@@ -120,6 +123,10 @@ class Peer extends EventEmitter {
     this.bytesOut = 0;
     this.tunnelIn = 0;
     this.tunnelOut = 0;
+    // cells of the private route on this link: left out of what a node publishes about its
+    // traffic (network/traffic.js), so that the report of a minute does not show a cell pass
+    this.cellIn = 0;
+    this.cellOut = 0;
     this.shaped = false;
     this.coverOut = 0;
     this.coverIn = 0;
@@ -287,6 +294,7 @@ class Peer extends EventEmitter {
       // a cell of the private route: only nodes that said they pass cells on are sent any
       if (!this.node.caps.includes('mix1')) throw new Error('unexpected binary frame');
       this.rate.n++;
+      this.cellIn += frame.length + 4;
       return this.node.emit('cell', this, pt.subarray(1));
     }
     this.rate.n++;
@@ -438,7 +446,12 @@ class Peer extends EventEmitter {
 
   /** A cell of the private route (only to peers with the mix1 ability). */
   sendCell(buf) {
+    const out = this.bytesOut;
+    const pad = this.coverOut;
     this._sendEncrypted(BIN_CELL, buf);
+    // (all it took on the wire, a shaped link's padding included: none of it is reported)
+    this.cellOut += this.bytesOut - out;
+    this.coverOut = pad;
   }
 
   /** Raw bytes on the encrypted link (used for VPN packets). */
@@ -704,7 +717,18 @@ class P2PNode extends EventEmitter {
 
   _onReady(p) {
     this.pending.delete(p);
-    if (this.peers.has(p.id)) return p.close('duplicate');
+    const have = this.peers.get(p.id);
+    if (have) {
+      // Two nodes that dial each other at the same moment get two links. Were each to keep
+      // the one that came up first on its own side, the two could each close a link (not the
+      // same one), dial again in step, and never stay linked. So of two links that came up
+      // within seconds of each other, both keep the one the node with the lower ID opened.
+      // A link that has been up for longer is not given up for a new one.
+      const byLower = (x) => (x.initiator ? this.id < x.id : x.id < this.id);
+      if (byLower(have) || !byLower(p) || Date.now() - (have.readyAt || 0) > TWIN_LINK_MS) return p.close('duplicate');
+      have.close('duplicate'); // (the other node closes the same one)
+    }
+    p.readyAt = Date.now();
     if (
       this.peers.size >= this.maxPeers &&
       !(!p.initiator && (p.local || this.openInbound)) &&

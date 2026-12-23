@@ -18,7 +18,7 @@ const { LightClient, parseCheckpoint, span } = require('./client');
 const { P2PNode } = require('../p2p/node');
 const { encodeTx, encodeBatch } = require('../core/txcodec');
 const { NetMesh } = require('../network/net-mesh');
-const { PrivateRoute, routeOptions } = require('../network/route');
+const { PrivateRoute, routeOptions, ttlFor } = require('../network/route');
 const { hostOf } = require('../p2p/dns-cache');
 const { isWsUrl, linkLook } = require('../p2p/ws');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
@@ -247,10 +247,11 @@ class LightEngine extends EventEmitter {
       getWebhosts: () => this.webhosts,
       getHeight: () => this.lc.height,
       isDone: (id) => this._shLanded(id),
-      quiet: () => false,
       log: (k, t) => this._log(k, t),
-      // (opts.privateRoute: for this run only, as the command-line wallet's --route gives it)
-      ...routeOptions(this.opts.privateRoute ? { ...this.net, privateRoute: this.opts.privateRoute } : this.net),
+      ttlBlocks: ttlFor(this.net.blockMs),
+      // (how payments leave: the command line's --route for this run, else what was chosen in
+      // the app, else network.json)
+      ...routeOptions(this._routeNet(this.net)),
     });
     this.p2p.on('peer', (p) => {
       this._log('net', `Connected to full node ${p.id.slice(0, 14)}... at ${p.remoteHost} (post-quantum handshake ok)`);

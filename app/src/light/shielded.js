@@ -605,10 +605,10 @@ const methods = {
     if (this.route && !showsSender(tx)) {
       const r = await this.route.send(tx); // (this can take a while: it waits for a chance tunnel)
       if (!this.running) throw new Error('wallet locked');
-      if (r.via === 'route') {
-        this._lsKick();
-        return r;
-      }
+      // (nothing is asked of any node on account of it: the wallet reads its payment's block
+      // when it reads everyone's, so that a node cannot tell a payment from a cover cell by
+      // what the wallet asks next)
+      if (r.via === 'route') return r;
       if (this.route.mode !== 'off')
         this._log('tx', `Private payment ${tx.id.slice(0, 10)}... is sent the usual way: ${r.why}`);
     }

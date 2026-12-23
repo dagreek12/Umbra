@@ -50,7 +50,7 @@ const { BlockStore } = require('../storage/blockstore');
 const { decodeBlock } = require('../storage/blockcodec');
 const { Mesh } = require('../network/mesh');
 const { NetMesh } = require('../network/net-mesh');
-const { PrivateRoute, routeOptions, CAP: ROUTE_CAP } = require('../network/route');
+const { PrivateRoute, routeOptions, ttlFor, CAP: ROUTE_CAP } = require('../network/route');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
 const { linkLook } = require('../p2p/ws');
 const { ispView } = require('../network/isp-view');
@@ -512,7 +512,9 @@ class UmbraEngine extends EventEmitter {
       );
     // private payments are passed on by webhosts (network/route.js): a full node says it takes
     // part unless it is plain or was told not to ("routeRelay": false)
-    const routeSet = routeOptions(this.opts.privateRoute ? { ...n, privateRoute: this.opts.privateRoute } : n);
+    // (how payments leave: the command line's --route, else what was chosen in the app, else network.json)
+    const routeSet = routeOptions(this._routeNet(n));
+    if (routeSet.ttlBlocks === undefined) routeSet.ttlBlocks = ttlFor(n.blockMs ?? this.opts.blockMs);
     const passesOn = !this.plain && n.routeRelay !== false;
     this.p2p = new P2PNode({
       chainId: this.chainId,
@@ -657,7 +659,7 @@ class UmbraEngine extends EventEmitter {
       isDone: (id) => this.chain.mempool.has(id) || this._shLanded(id),
       deliver: (buf) => this._routeDeliver(buf),
       relay: passesOn,
-      quiet: () => !!this.p2p.quiet,
+      sparing: () => !!this.p2p.quiet, // (near the day's bandwidth limit: no cover cells)
       log: (k, t) => this._log(k, t),
       ...routeSet,
       ...(this.plain ? { mode: 'off' } : {}),

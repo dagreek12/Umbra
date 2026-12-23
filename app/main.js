@@ -178,6 +178,9 @@ const METHODS = [
   'unshield',
   'combineShielded',
   'rescanShielded',
+  // how payments between notes leave (network/route.js), and taking back one that has not left
+  'setPrivateRoute',
+  'cancelShielded',
   // a light wallet that was away too long starts again from a checkpoint (src/light/client.js)
   'useCheckpoint',
 ];
