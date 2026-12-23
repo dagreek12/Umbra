@@ -351,7 +351,8 @@ app.whenReady().then(async () => {
           // the person picks the file here; the page never supplies a path
           const pick = await dialog.showOpenDialog(win, {
             title: 'Choose a wallet file (founder.keystore.json)',
-            properties: ['openFile', 'showHiddenFiles'],
+            // (Electron 43 took "showHiddenFiles" away on Linux, where the dialog has its own switch for it)
+            properties: process.platform === 'linux' ? ['openFile'] : ['openFile', 'showHiddenFiles'],
             filters: [
               { name: 'Umbra wallet', extensions: ['json'] },
               { name: 'All files', extensions: ['*'] },

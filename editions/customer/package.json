@@ -33,7 +33,7 @@
     "@noble/post-quantum": "^0.5.0"
   },
   "devDependencies": {
-    "electron": "^39.0.0",
+    "electron": "^45.0.0",
     "electron-builder": "^26.0.0"
   },
   "build": {
