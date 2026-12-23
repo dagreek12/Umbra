@@ -250,7 +250,10 @@ async function rejects(p, code, what) {
   {
     const b = await X1.call('getbalances');
     const sweeps = (await X1.call('listtransactions', '*', 100, 0, true)).filter((t) => t.category === 'internal');
-    assert.strictEqual(sweeps.length, 3, 'one sweep per deposit address');
+    // (an address is swept after each block that paid it. Two of the three were paid twice, by
+    // a payment of their own and by the batch: one sweep each when both landed in one block,
+    // two when they did not. Which it is depends on the machine's speed, not on the wallet.)
+    assert.ok(sweeps.length >= 3 && sweeps.length <= 5, `a sweep per deposit address and block: ${sweeps.length}`);
     const fees = sweeps.reduce((t, s) => t + -(s.fee || 0), 0);
     assert.strictEqual(Math.round((b.main + fees) * 1e6), Math.round(3136.25 * 1e6), 'deposits less sweep fees');
     assert.strictEqual(b.total, b.main);
@@ -258,7 +261,9 @@ async function rejects(p, code, what) {
     const visible = await X1.call('listtransactions', '*', 100);
     assert.ok(!visible.some((t) => t.category === 'internal'), 'sweeps are hidden by default');
     assert.strictEqual(visible.filter((t) => t.category === 'receive').length, 5, 'and never count as deposits');
-    ok(`deposits are swept to the main account (3 sweeps, ${fees} UMB in fees), listed only with include_internal`);
+    ok(
+      `deposits are swept to the main account (${sweeps.length} sweeps, ${fees} UMB in fees), listed only with include_internal`,
+    );
   }
 
   // withdrawals
