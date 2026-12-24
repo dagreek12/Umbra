@@ -319,6 +319,14 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Payments that wait for a secret: hash locks (1.5.0)
+
+- **A new network upgrade, "hash-locks"** (`src/core/htlc.js`). A payment can be set aside for one recipient under the SHA-256 hash of a 32-byte secret and a block height. Before that height, whoever shows the secret releases it to the recipient; from that height on, it goes back to the sender. Nothing else can move it. Two chains that both have this can trade UMB for their coins with no one in between (an atomic swap): the same hash locks a payment on each, and claiming one shows the secret that claims the other.
+- Three new transactions: `htlc_lock`, `htlc_claim`, `htlc_refund`. A lock is open for 2 to 1,296,000 blocks (60 days at 4 s). A recipient with an empty wallet can still claim: the fee comes out of what the claim pays.
+- In the wallet RPC (`--wallet-rpc`): `htlclock`, `htlcclaim`, `htlcrefund`, `gethtlc`, `findhtlcs`, `listhtlcs`, and `hash_locks` / `block_seconds` in `getblockchaininfo`. See WALLET-RPC.md.
+- **Off until the validators vote it in.** It is experimental: a validator votes for it only when its operator adds `--signal hash-locks`, and it switches on like any upgrade (80% of a 1,000-block window, then 21,600 blocks' notice). Until then every hash-lock transaction is refused, and 1.5.0 behaves like 1.4.9 on the network.
+- Validators that will vote for it should all be on 1.5.0 first: an older node can't apply these transactions once the upgrade is on.
+
 ### Traffic between countries without a database on every node (1.4.9)
 
 The website's map draws arcs from what validators and webhosts report about their peers. Until now a node could only name a peer's country if it had the country database itself (`--geoip`), so with the database on the API node alone every arc was "unplaced" and the map showed none.
