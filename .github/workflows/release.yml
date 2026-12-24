@@ -28,6 +28,8 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    # (a step that never ends would otherwise hold the machine for six hours)
+    timeout-minutes: 60
     steps:
       # This repository uses SHA-256 object IDs. actions/checkout fetches the commit by its ID,
       # which GitHub doesn't serve for SHA-256 repositories, so fetch the pushed ref by name.
@@ -59,6 +61,7 @@ jobs:
       - name: The app starts
         working-directory: dist/umbra-app
         shell: bash
+        timeout-minutes: 8
         run: |
           run() { if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a "$@"; else "$@"; fi; }
           UMBRA_SMOKE=1 run npx electron . 2>&1 | tee ../smoke.log
@@ -70,6 +73,7 @@ jobs:
         working-directory: dist/umbra-app
         shell: bash
         continue-on-error: ${{ runner.os != 'Linux' }}
+        timeout-minutes: 8
         run: |
           run() { if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a "$@"; else "$@"; fi; }
           run npx electron scripts/electron-smoke.js
