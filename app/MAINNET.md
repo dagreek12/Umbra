@@ -91,6 +91,8 @@ Use a new key for mainnet. Never reuse a testnet key.
 - [ ] Watch the live explorer and server logs for the first 24 hours. Every block should show signatures from most validators.
 - [ ] Jailed validators show on the website. Contact the operator, fix their node, and have them send an unjail transaction when allowed.
 - [ ] Keep the testnet running for trying out upgrades before they reach mainnet.
+- [ ] **Update validators one at a time.** Stop one, update it, start it, and wait until its height follows the others' before you stop the next, so that more than 2/3 of the stake is online throughout (five of seven). From 1.7.1 a validator records what it signs and goes on where it was after a restart; the first start of 1.7.1 on each validator is the one restart without that record. See "Validators that are stopped and started again" in LAUNCH.md.
+- [ ] **One key, one machine.** Never start a second node with a validator's keystore while the first may still be running. When a validator moves, its data folder's `consensus` folder moves with the keystore.
 
 ## Not in the software, still needed
 

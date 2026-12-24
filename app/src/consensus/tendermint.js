@@ -13,11 +13,21 @@
  * Every proposal and vote is ML-DSA signed. A validator caught signing two
  * different votes for the same height/round/type is reported as evidence, which
  * the chain turns into slashing.
+ *
+ * Restarts. The paper's processes never stop and never forget. A validator here records
+ * every proposal and vote on disk before it signs it, and keeps the newest block it saw 2/3
+ * of the stake prevote for, with those prevotes (consensus/journal.js). Started again in
+ * the height it had left, it goes on in the round and step of its last signature, locked as
+ * it was: it signs nothing a second time and nothing for a step it has left (_slot, _resume).
+ * A block that is proposed again goes out with the prevotes that allow it (_sendProof), so
+ * that validators that were not there in that round can check it (rule L28) - the paper
+ * takes for granted that every message one correct process has received reaches them all.
  */
 const { random } = require('../core/rand');
 const { EventEmitter } = require('events');
 const C = require('../core/crypto');
-const { canonical, signVote, verifyVote, verifySig, isQuorum } = require('../core/chain');
+const { canonical, signVote, verifyVote, verifySig, isQuorum, txId } = require('../core/chain');
+const { Journal, STEPS, BIG_BLOCK_TXS } = require('./journal');
 
 const NIL = 'nil';
 
@@ -33,8 +43,22 @@ class Tendermint extends EventEmitter {
    * chain   : Chain instance (the source of truth for validator set and block validity)
    * signer  : { address, publicKey, secretKey } or null for a non-validating observer
    * send    : (msg) => void  broadcast to the network (our own messages are also handled locally)
+   * journalDir : the folder for the record of what this validator signs (consensus/journal.js);
+   *           without one (tests, tools) nothing is kept from one run to the next
+   * catchingUp : () => true while the node is applying blocks it fetched because it was
+   *           behind; nothing is signed meanwhile (see onExternalCommit)
    */
-  constructor({ chain, signer, send, timeouts = {}, commitDelayMs = 3000, resendMs = 2000 }) {
+  constructor({
+    chain,
+    signer,
+    send,
+    timeouts = {},
+    commitDelayMs = 3000,
+    resendMs = 2000,
+    journalDir = null,
+    bigBlockTxs = BIG_BLOCK_TXS,
+    catchingUp = null,
+  }) {
     super();
     this.chain = chain;
     this.signer = signer;
@@ -45,10 +69,57 @@ class Tendermint extends EventEmitter {
     this.future = [];
     this.timers = new Set();
     this.running = false;
+    this.bigBlockTxs = bigBlockTxs; // (a block with more payments is kept on disk a moment later: journal.js)
+    this.catchingUp = catchingUp;
+    this.journal = journalDir && signer ? new Journal(journalDir, chain.chainId, signer.address) : null;
+    if (this.journal)
+      this.journal.onError = (e) => this.emit('log', `could not keep a block with its proof: ${e.message}`);
+    this.mute = null; // why this validator signs nothing (its journal cannot be opened), or null
+    this.noSignUpTo = -1; // nothing is signed at heights up to this one (a damaged journal)
+    this.quietUntil = 0; // nothing is signed before this time (the first start with no journal yet; while catching up)
+    this.quietWhy = null;
+  }
+
+  /** Read the journal. A validator that cannot record what it signs does not sign. */
+  _openJournal() {
+    if (!this.journal) return;
+    this.mute = null;
+    this.noSignUpTo = -1;
+    this.quietUntil = 0;
+    try {
+      this.journal.open();
+    } catch (e) {
+      this.mute = `the record of what it signed cannot be opened (${e.message})`;
+      this.emit('log', `This validator will not vote: ${this.mute}`);
+      return;
+    }
+    if (this.journal.unsure) {
+      // What was signed at the heights the file covers is not certain: nothing more is signed there.
+      this.noSignUpTo = Math.max(this.chain.height + 1, this.journal.highest());
+      this.emit(
+        'log',
+        `The record of what this validator signed is damaged: it will not vote before block #${this.noSignUpTo + 1}`,
+      );
+    } else if (this.journal.isNew) {
+      // No record yet: the first start of a release that keeps one, or a data folder made
+      // anew. What this key signed at the height it starts in is not known, so it waits a
+      // moment: a node that is behind has begun to catch up by then (onExternalCommit), and
+      // signs again at a height it cannot have signed at before. (On a chain that stands
+      // still it then votes as every release before this one did.) Not on a chain that has
+      // only just been made: there is nothing it could have signed.
+      const tip = this.chain.tip;
+      const young = this.chain.height === 0 && !(tip && Date.now() - tip.timestamp > 60_000);
+      if (!young)
+        this._quiet(
+          Math.min(10_000, 2 * this.commitDelayMs + this.t.propose),
+          'the first moments after a start with no record of earlier signatures',
+        );
+    }
   }
 
   start() {
     this.running = true;
+    this._openJournal();
     this._newHeight(0);
     // Re-send our own messages for the current height so peers that connected late or
     // dropped a message still converge (votes are idempotent on the receiving side). Only
@@ -56,34 +127,68 @@ class Tendermint extends EventEmitter {
     // nothing. (The timer used to re-send whatever was there when it fired, a proposal made
     // a moment before included, and every node passes a re-sent message on: with full
     // blocks that was the list of a block's 25,000 transactions, sent round the network again.)
-    this.resender = setInterval(
-      () => {
-        const now = Date.now();
-        for (const e of (this.mine || []).slice(-6)) {
-          // each re-send waits twice as long as the one before (up to MAX_RESEND_GAP): when
-          // the network can't decide (a stall) the same votes used to go round every 2 s, a
-          // signature of 3.3 KB each, passed on by every node: gigabytes a day for nothing.
-          // A new round or height sends new messages, which start again at resendMs.
-          const gap = e.gap || this.resendMs;
-          if (now - e.last < gap) continue;
-          e.last = now;
-          e.gap = Math.min(gap * 2, Math.max(MAX_RESEND_GAP, this.resendMs));
-          this.send({ ...e.msg, resend: random() });
-        }
-      },
-      Math.max(50, Math.round(this.resendMs / 2)),
-    );
+    this.resender = setInterval(() => this._resend(), Math.max(50, Math.round(this.resendMs / 2)));
+  }
+  _resend() {
+    if (!this.running) return;
+    this._payOwed();
+    const now = Date.now();
+    for (const e of (this.mine || []).slice(-6)) {
+      // each re-send waits twice as long as the one before (up to MAX_RESEND_GAP): when
+      // the network can't decide (a stall) the same votes used to go round every 2 s, a
+      // signature of 3.3 KB each, passed on by every node: gigabytes a day for nothing.
+      // A new round or height sends new messages, which start again at resendMs.
+      const gap = e.gap || this.resendMs;
+      if (now - e.last < gap) continue;
+      e.last = now;
+      e.gap = Math.min(gap * 2, Math.max(MAX_RESEND_GAP, this.resendMs));
+      this.send({ ...e.msg, resend: random() });
+      // (a block proposed again goes with the prevotes that allow it, each time)
+      if (e.msg.kind === 'proposal' && e.msg.validRound >= 0) this._sendProof(e.msg.validRound, e.msg.block.hash);
+    }
   }
   stop() {
     this.running = false;
     clearInterval(this.resender);
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
+    if (this.journal) this.journal.close();
   }
 
-  /** Called when a block arrived by sync instead of through our own consensus. */
-  onExternalCommit() {
+  /**
+   * Another validator's node has connected: what this validator sent last for the block
+   * being decided goes to that node now (`send` reaches it alone, and it passes on what is
+   * new to it). While a chain stands still the waits between re-sends grow to half a
+   * minute, which a validator that has just come back would sit out; and a validator that
+   * has itself just started sent its votes before anyone was linked to it.
+   */
+  again(send) {
+    if (!this.running) return;
+    for (const e of (this.mine || []).slice(-6)) {
+      send({ ...e.msg, resend: random() });
+      if (e.msg.kind === 'proposal' && e.msg.validRound >= 0) this._sendProof(e.msg.validRound, e.msg.block.hash, send);
+    }
+  }
+
+  /**
+   * Called when a block arrived by sync instead of through our own consensus. `more`: the
+   * node is still catching up (the peer it came from has later blocks). For a moment nothing
+   * is signed then, so that a validator does not vote at heights the network has long
+   * decided - heights its key may have voted at before, on another machine or before its
+   * data folder was made anew, which no journal here knows of. (A moment, and no longer
+   * than half a block's time: a peer that hands this node each new block and says it has
+   * more must not be able to keep it from voting on the next. While blocks are being
+   * applied, and for a height the chain already has, nothing is signed in any case: _behind.)
+   */
+  onExternalCommit(more = false) {
+    if (more) this._quiet(Math.min(2000, this.commitDelayMs / 2), 'it is catching up with the chain');
     if (this.running && this.chain.height + 1 !== this.h) this._newHeight(0);
+  }
+  _quiet(ms, why) {
+    const until = Date.now() + ms;
+    if (until <= this.quietUntil) return;
+    this.quietUntil = until;
+    this.quietWhy = why;
   }
 
   info() {
@@ -93,7 +198,27 @@ class Tendermint extends EventEmitter {
       step: this.step,
       validator: this._isValidator(),
       lockedRound: this.lockedRound,
+      notVoting: this._notVoting(),
     };
+  }
+
+  /** Why this validator signs nothing at the moment, in a few words, or null. */
+  _notVoting() {
+    if (!this._isValidator()) return null;
+    if (this.mute) return this.mute;
+    if (this.h <= this.noSignUpTo)
+      return `its record of signatures is damaged: no votes before block #${this.noSignUpTo + 1}`;
+    if (this._behind()) return 'it is catching up with the chain';
+    if (Date.now() < this.quietUntil) return this.quietWhy;
+    return null;
+  }
+  /**
+   * Whether this node knows it is behind: the chain already has the block this instance is
+   * still deciding (blocks are being applied one after another, and it is told at the end:
+   * onExternalCommit), or the node is in the middle of applying blocks it fetched.
+   */
+  _behind() {
+    return this.h !== this.chain.height + 1 || !!(this.catchingUp && this.catchingUp());
   }
 
   /* ---------------------------------------------------------- state machine */
@@ -123,16 +248,44 @@ class Tendermint extends EventEmitter {
     this.fired = new Set(); // one-shot rule guards
     this.decided = false;
     this.mine = [];
+    // what this validator has signed at this height, "round:type" -> { x: hash or null, vr }:
+    // the journal's own table, which holds what it signed here before a restart
+    this.signed = this.journal ? this.journal.at(this.h) : new Map();
+    this.lastSigned = this.journal ? this.journal.last(this.h) : null; // { round, step } of the last signature
+    if (this.journal) this.journal.cancelValid(); // (a large block of the height before, not yet written: decided, so not needed)
+    if (this.journal && !this.mute) {
+      try {
+        this.journal.prune(this.h);
+      } catch (e) {
+        this.emit('log', `could not tidy the record of what this validator signed: ${e.message}`);
+      }
+    }
     const st = this.chain.state;
     this.vals = new Map(st.validators());
     this.total = [...this.vals.values()].reduce((a, b) => a + b, 0);
-    this._later(delay, () => {
-      if (this.h !== this.chain.height + 1) return;
-      this._startRound(0);
-      const queued = this.future.filter((m) => m.height === this.h);
-      this.future = this.future.filter((m) => m.height > this.h);
-      for (const m of queued) this.handle(m);
-    });
+    this.owed = new Map(); // what could not be signed for the moment: type -> { round, hash } (see _slot, _payOwed)
+    this._later(delay, () => this._begin());
+  }
+
+  /** Into this height's first round, or on from where the journal has this validator. */
+  _begin() {
+    if (this.h !== this.chain.height + 1) return;
+    // While it holds its votes back for a moment (_quiet: the first start with no journal,
+    // a node that is catching up) a validator takes no step either. A step taken without
+    // its vote is a vote that is never cast, and with no more than 2/3 of the stake online
+    // the others would wait for it for good - as every validator would for every other on
+    // a network that is started again all at once. What arrives meanwhile waits (handle()).
+    const wait = this._isValidator() && !this.mute ? this.quietUntil - Date.now() : 0;
+    if (wait > 0) {
+      this._later(wait + 1, () => this._begin());
+      return;
+    }
+    // (a validator that signed at this height before it stopped goes on from there)
+    if (this.lastSigned && !this.mute && this._isValidator()) this._resume(this.lastSigned);
+    else this._startRound(0);
+    const queued = this.future.filter((m) => m.height === this.h);
+    this.future = this.future.filter((m) => m.height > this.h);
+    for (const m of queued) this.handle(m);
   }
 
   _isValidator() {
@@ -168,23 +321,219 @@ class Tendermint extends EventEmitter {
           this.emit('log', `could not build proposal: ${e.message}`);
         }
       }
-      if (block) {
-        const vr = this.validValue ? this.validRound : -1;
-        const sig = C.toHex(
-          C.provider().dsa.sign(this.signer.secretKey, proposalBytes(this.chain.chainId, this.h, r, vr, block.hash)),
-        );
-        this._broadcast({
-          kind: 'proposal',
-          height: this.h,
-          round: r,
-          validRound: vr,
-          block,
-          proposer: this.signer.address,
-          sig,
-        });
-      }
+      if (block) this._propose(r, block, this.validValue ? this.validRound : -1);
     }
     if (this.h === h) this._check();
+  }
+
+  /**
+   * Go on at this height from what the journal has: in the round of this validator's last
+   * signature and the step after it, locked on the block of its last precommit, holding the
+   * newest block it saw 2/3 of the stake prevote for. What it signed in that round goes out
+   * again (the same votes); for an earlier round or step it signs nothing.
+   */
+  _resume(last) {
+    const h = this.h;
+    const kept = this.journal.valid(h, { txId, maxTxs: this.chain.maxBlockTxs });
+    if (kept) {
+      // (read from a file, and checked like what comes from the network: the proposer's
+      // signature, the block itself, every vote)
+      this._onProposal(kept.proposal);
+      const p = this.proposals.get(kept.proposal.round);
+      if (p && p.block.hash === kept.proposal.block.hash && this._isValid(p.block)) {
+        for (const v of kept.prevotes) this._onVote(v);
+        if (this._q(kept.proposal.round, 'prevote', p.block.hash)) {
+          this.validValue = p.block;
+          this.validRound = kept.proposal.round;
+        }
+      }
+    }
+    // Locked on the block of its last precommit that was not for nil: rule L36 is the only
+    // place such a precommit is made, and it locks.
+    let lr = -1;
+    let lx = null;
+    for (const [key, e] of this.signed) {
+      if (!e.x || !key.endsWith(':precommit')) continue;
+      const r = +key.slice(0, key.indexOf(':'));
+      if (r > lr) {
+        lr = r;
+        lx = e.x;
+      }
+    }
+    if (lr >= 0) {
+      const have = !!this.validValue && this.validValue.hash === lx;
+      this.lockedRound = lr;
+      // (without the block itself the lock holds all the same: the rules compare hashes)
+      this.lockedValue = have ? this.validValue : { hash: lx, height: h };
+      if (!have && (!this.validValue || this.validRound < lr)) {
+        // (what is held is older than the lock, so it cannot be proposed against it)
+        this.validValue = null;
+        this.validRound = -1;
+        this.emit(
+          'log',
+          `locked on block ${String(lx).slice(0, 10)} of #${h} (round ${lr}), which is not on this disk: it goes on when a validator that holds the block proposes it again, or when the block arrives as decided`,
+        );
+      }
+    }
+    let r = last.round;
+    this.step = last.step === STEPS.precommit ? 'precommit' : last.step === STEPS.prevote ? 'prevote' : 'propose';
+    if (this.validRound > r) {
+      // (it saw 2/3 prevote in a round it signed nothing in - it was not signing yet, see
+      // quietUntil - and rule L36 only runs once a validator is past its prevote there)
+      r = this.validRound;
+      this.step = 'prevote';
+    }
+    this.round = r;
+    this.emit('round', { height: h, round: r });
+    this.emit('log', `back at #${h} in round ${r} (${this.step}), as its record of signatures has it`);
+    if (this.step === 'propose')
+      this._later(this.t.propose + r * this.t.delta, () => {
+        if (this.h === h && this.round === r && this.step === 'propose') this._prevote(null);
+      });
+    // What it signed last goes out again, as it would have without the restart: the same
+    // content, signed again, oldest first - its last six messages, which is what a validator
+    // keeps sending while a block is not decided (start()). Of its proposals only this
+    // round's, and only if the block is still here: then it is the block it holds with its proof.
+    const again = [];
+    for (const [key, e] of this.signed) {
+      const i = key.indexOf(':');
+      again.push({ round: +key.slice(0, i), type: key.slice(i + 1), e });
+    }
+    again.sort((a, b) => a.round - b.round || STEPS[a.type] - STEPS[b.type]);
+    for (const a of again.slice(-6)) {
+      if (this.h !== h) return;
+      if (a.type === 'proposal') {
+        const here = this.validValue && this.validValue.hash === a.e.x && this._proposer(r) === this.signer.address;
+        if (a.round === r && this.round === r && here) this._propose(r, this.validValue, a.e.vr);
+        continue;
+      }
+      // (unless a rule has sent it already, on the way here)
+      if (this.mine.some((m) => m.msg.kind === 'vote' && m.msg.round === a.round && m.msg.type === a.type)) continue;
+      this._broadcast({ kind: 'vote', ...signVote(this.signer, this.chain.chainId, h, a.round, a.type, a.e.x) });
+    }
+    if (this.h === h) this._check();
+  }
+
+  /**
+   * The one thing this validator signs for a round and `type` (proposal, prevote or
+   * precommit): what it signed there before, also before a restart, or else `hash`, which
+   * is on disk before it is signed. Null when nothing may be signed, with the reason in
+   * this.why: 'left' for a step it has left (a round before its last signature's, or an
+   * earlier step of that round), 'mute' while its journal cannot be relied on, 'held' while
+   * it holds its signatures back for a moment (_held), 'write' if the record could not be
+   * written. The last two are owed (_cast, _propose) and made afterwards (_payOwed).
+   */
+  _slot(round, type, hash, validRound) {
+    this.why = null; // why nothing could be signed: 'mute', 'left', 'held' or 'write'
+    const key = `${round}:${type}`;
+    const had = this.signed.get(key);
+    if (had) return had;
+    if (this.mute || this.h <= this.noSignUpTo) {
+      this.why = 'mute';
+      return null;
+    }
+    const step = STEPS[type];
+    const L = this.lastSigned;
+    if (L && (round < L.round || (round === L.round && step < L.step))) {
+      this.why = 'left';
+      return null;
+    }
+    if (this._held()) {
+      this.why = 'held';
+      return null;
+    }
+    let rec = type === 'proposal' ? { x: hash, vr: validRound } : { x: hash || null };
+    if (this.journal) {
+      try {
+        rec = this.journal.record(this.h, round, type, rec.x, rec.vr);
+      } catch (e) {
+        this.why = 'write';
+        // (said once in a while: the vote is owed, and tried again every second)
+        if (Date.now() - (this.saidWrite || 0) > 30_000) {
+          this.saidWrite = Date.now();
+          this.emit('log', `not signing a ${type} for #${this.h}: its record could not be written (${e.message})`);
+        }
+        return null;
+      }
+    } else this.signed.set(key, rec);
+    this.lastSigned = { round, step };
+    return rec;
+  }
+
+  /** Whether this validator holds its signatures back for the moment (and makes them afterwards: _payOwed). */
+  _held() {
+    return Date.now() < this.quietUntil || this._behind();
+  }
+
+  /**
+   * What _slot could not let through for the moment, now that it can: the proposal if this
+   * round is still waiting for one, then the prevote, then the precommit, each only if the
+   * round is still the one it was meant for. Called every half re-send interval.
+   */
+  _payOwed() {
+    if (!this.owed || !this.owed.size || !this.running || !this._isValidator() || this.decided) return;
+    const h = this.h;
+    for (const type of ['proposal', 'prevote', 'precommit']) {
+      const o = this.owed.get(type);
+      if (!o) continue;
+      if (this.h !== h) return;
+      if (o.round !== this.round || this.signed.has(`${o.round}:${type}`)) {
+        this.owed.delete(type);
+        continue;
+      }
+      if (this._held()) return;
+      this.owed.delete(type);
+      if (type !== 'proposal') this._cast(o.round, type, o.hash);
+      else if (this.step === 'propose') this._propose(o.round, o.block, o.vr);
+    }
+  }
+
+  _propose(r, block, vr) {
+    const rec = this._slot(r, 'proposal', block.hash, vr);
+    if (!rec && (this.why === 'held' || this.why === 'write')) this.owed.set('proposal', { round: r, block, vr });
+    if (!rec || rec.x !== block.hash || rec.vr !== vr) return; // (never a second, different proposal for a round)
+    const h = this.h;
+    const sig = C.toHex(
+      C.provider().dsa.sign(this.signer.secretKey, proposalBytes(this.chain.chainId, h, r, vr, block.hash)),
+    );
+    this._broadcast({
+      kind: 'proposal',
+      height: h,
+      round: r,
+      validRound: vr,
+      block,
+      proposer: this.signer.address,
+      sig,
+    });
+    if (this.h === h && vr >= 0) this._sendProof(vr, block.hash);
+  }
+
+  /**
+   * The prevotes of round `round` for a block, sent on: they are what allows that block to
+   * be proposed again in a later round (rule L28 asks every validator for 2/3 of them). A
+   * validator that was not there in that round, or has been started again since, has none
+   * of them, and no validator sends its own old votes again for long.
+   */
+  _sendProof(round, hash, send = this.send) {
+    const box = this.votes.get(`${round}:prevote`);
+    if (!box) return;
+    for (const v of box.values()) if (v.hash === hash) send({ kind: 'vote', ...v, resend: random() });
+  }
+
+  /** The block 2/3 of the stake prevoted in this round, to disk with those prevotes (before this validator precommits it). */
+  _keepValid(r, p) {
+    if (!this.journal || this.mute || !this._isValidator()) return;
+    try {
+      const box = this.votes.get(`${r}:prevote`);
+      const prevotes = box ? [...box.values()].filter((v) => v.hash === p.block.hash) : [];
+      const kept = { round: r, validRound: p.validRound, proposer: p.proposer, sig: p.sig, block: p.block };
+      // (a large block: a moment later, and not at all once it is decided - see journal.js)
+      const large = Array.isArray(p.block.txs) && p.block.txs.length > this.bigBlockTxs;
+      if (large) this.journal.putValidLater(this.h, kept, prevotes);
+      else this.journal.putValid(this.h, kept, prevotes);
+    } catch (e) {
+      this.emit('log', `could not keep block ${String(p.block.hash).slice(0, 10)} with its proof: ${e.message}`);
+    }
   }
 
   _broadcast(msg) {
@@ -194,9 +543,20 @@ class Tendermint extends EventEmitter {
   }
 
   _vote(type, hash) {
-    if (!this._isValidator()) return;
-    const v = signVote(this.signer, this.chain.chainId, this.h, this.round, type, hash);
-    this._broadcast({ kind: 'vote', ...v });
+    if (this._isValidator()) this._cast(this.round, type, hash);
+  }
+  /**
+   * Sign a vote for a round and send it. One that cannot be signed for the moment (the
+   * node is catching up, or the record could not be written) is owed, and made by _payOwed
+   * as soon as it can be: a vote that is never cast is one the others may wait for for good.
+   */
+  _cast(round, type, hash) {
+    const rec = this._slot(round, type, hash);
+    if (!rec) {
+      if (this.why === 'held' || this.why === 'write') this.owed.set(type, { round, hash: hash || null });
+      return;
+    }
+    this._broadcast({ kind: 'vote', ...signVote(this.signer, this.chain.chainId, this.h, round, type, rec.x) });
   }
   _prevote(hash) {
     this.step = 'prevote';
@@ -242,7 +602,12 @@ class Tendermint extends EventEmitter {
       )
     )
       return;
-    this.proposals.set(m.round, { block: m.block, validRound: Number.isInteger(m.validRound) ? m.validRound : -1 });
+    this.proposals.set(m.round, {
+      block: m.block,
+      validRound: Number.isInteger(m.validRound) ? m.validRound : -1,
+      proposer: m.proposer,
+      sig: m.sig,
+    });
   }
 
   _onVote(v) {
@@ -395,6 +760,7 @@ class Tendermint extends EventEmitter {
       // to the next height, and this height's block must not leak into it
       this.validValue = p.block;
       this.validRound = r;
+      this._keepValid(r, p);
       if (this.step === 'prevote') {
         this.lockedValue = p.block;
         this.lockedRound = r;

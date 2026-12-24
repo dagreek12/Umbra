@@ -311,8 +311,16 @@ const cellTo = (hops, payload, more = {}) =>
     assert.deepEqual([fwd.kind, fwd.next, fwd.left], [O.KIND.FORWARD, nextHost.address, 1]);
     assert.ok(O.open(O.pad(fwd.body, 0), nextHost.keys).body.equals(pay));
     // what is not written the one way a cell is written
+    // (An ML-KEM-768 key exchange fills its room, so no byte lies after it. There the head is
+    // made to say that the key exchange is one byte shorter, which puts its last byte after
+    // it; that byte is then set. Setting it alone would change nothing in one run of 256.)
+    const afterKeyExchange = (x) => {
+      const n = x.readUInt16BE(0);
+      if (2 + n === x.length) x.writeUInt16BE(n - 1, 0);
+      x[x.length - 1] |= 1;
+    };
     const refused = {
-      'a set byte after the key exchange': { body: exitBody(pay), tweak: { head: (x) => (x[1089] = 1) } },
+      'a set byte after the key exchange': { body: exitBody(pay), tweak: { head: afterKeyExchange } },
       'a set byte in the unused part of the route': { body: exitBody(pay), tweak: { route: (r) => (r[40] = 1) } },
       'a next webhost named by a cell that ends here': { body: exitBody(pay), tweak: { route: (r) => (r[20] = 1) } },
       'another version': { body: exitBody(pay), tweak: { route: (r) => (r[0] = 2) } },

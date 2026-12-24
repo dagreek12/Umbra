@@ -287,6 +287,9 @@ Batches of up to 100 calls are answered in order.
 Stop the node, replace the node package, start it with the same options. The folder is taken
 over as it is: the chain, the keystore and `<data>/walletd/`.
 
+- **1.7.1 changes nothing in the RPC either.** It is about validators that are stopped and
+  started again (LAUNCH.md has it). An exchange node is no validator and signs no votes; it
+  only gains a `consensus` folder in its data folder, with a record file that stays empty.
 - **1.7.0 changes nothing in the RPC.** The calls, their answers and the files are the same.
   1.7.0 is about how payments between private notes leave a wallet (LAUNCH.md, "Private
   payments leave through chance tunnels"); the RPC sends and lists public payments only, and

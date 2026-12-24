@@ -328,6 +328,8 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
     console.log(
       `${ts()}  status       height #${x.height} | peers ${x.network.peers.length} | round ${x.network.consensus.round} ${x.network.consensus.step} | mempool ${x.mempool} | db ${(x.storage.bytes / 1048576).toFixed(1)} MB${x.founder.jailedUntil ? ' | JAILED until #' + x.founder.jailedUntil : ''}${x.network.vpnServer ? ' | vpn clients ' + x.network.vpnServer.clients : ''}${x.network.bandwidth ? ` | bandwidth ${x.network.bandwidth.usedGB}/${x.network.bandwidth.limitGB} GB today` : ''}`,
     );
+    if (x.network.consensus.notVoting)
+      console.log(`${ts()}  validator    NOT VOTING: ${x.network.consensus.notVoting}`);
     if (!x.network.peers.length)
       console.log(
         `${ts()}  network      no peers yet: ${seedList.length ? `check that ${seedList.join(', ')} ${seedList.length > 1 ? 'are' : 'is'} running and reachable (firewall: TCP ${a.port ? +a.port : 7447})` : 'this node has no --seeds and no one has connected to it'}`,

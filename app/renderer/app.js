@@ -304,7 +304,9 @@ async function refresh() {
         ? `Syncing: block ${nf0.format(o.height)} of ${nf0.format(n.bestPeerHeight)}`
         : o.light
           ? `Light wallet · ${n.peers.length} peer${n.peers.length === 1 ? '' : 's'}`
-          : `${n.peers.length} peer${n.peers.length === 1 ? '' : 's'} · round ${Math.max(0, n.consensus.round)}`;
+          : `${n.peers.length} peer${n.peers.length === 1 ? '' : 's'} · ${n.consensus.notVoting ? 'not voting' : 'round ' + Math.max(0, n.consensus.round)}`;
+    // (a validator that signs nothing at the moment, and why: src/consensus/tendermint.js, _notVoting)
+    $('#rail-preview').title = (!o.light && n.consensus && n.consensus.notVoting) || '';
     $('#faucet-panel').hidden = o.founder.isFounder || !/test|dev|preview/i.test(o.chainId || '');
     if (o.founder.isFounder) $('#ov-kicker').textContent = 'Founder wallet';
   }

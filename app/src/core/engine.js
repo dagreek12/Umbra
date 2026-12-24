@@ -591,6 +591,12 @@ class UmbraEngine extends EventEmitter {
       send: (msg) => this.p2p.gossip('cons', this._compact(msg)),
       timeouts: n.timeouts,
       commitDelayMs: n.blockMs ?? this.opts.blockMs,
+      // what this validator signs is on disk before it is signed, and it goes on from there
+      // after a restart (consensus/journal.js); next to the wallet, outside the chain data
+      journalDir: path.join(this.dir, 'consensus'),
+      // (While blocks it fetched are being checked and applied, a validator votes on nothing.
+      // For a minute at most: a check that never came back must not silence it for good.)
+      catchingUp: () => !!this.syncBusy && Date.now() - (this.syncBusyAt || 0) < 60_000,
     });
     this.consensus.on('commit', (block, res) => this._onCommitted(block, 'consensus', res));
     this.consensus.on('log', (t) => this._log('chain', t));
@@ -669,6 +675,10 @@ class UmbraEngine extends EventEmitter {
     this.p2p.on('peer', (p) => {
       this._log('net', `Connected to peer ${p.id.slice(0, 14)}... at ${p.remoteHost} (post-quantum handshake ok)`);
       p.send('status', { height: this.chain.height });
+      // a validator's node is back: this node's last proposal and votes go to it now, not
+      // after the half minute the waits may have grown to while the chain stood still
+      if (p.wallet && this.consensus.vals && this.consensus.vals.has(p.wallet))
+        this.consensus.again((msg) => this.p2p.gossip('cons', this._compact(msg), (q) => q === p));
     });
     this.p2p.on('peer-gone', (p, why) => this._log('net', `Peer ${p.id.slice(0, 14)}... disconnected (${why})`));
     this.p2p.on('gossip', (kind, body, from) => {
@@ -1648,6 +1658,7 @@ class UmbraEngine extends EventEmitter {
       .then(async () => {
         let added = 0;
         this.syncBusy = true;
+        this.syncBusyAt = Date.now();
         try {
           for (const b of blocks) {
             if (!b || b.height !== this.chain.height + 1) continue;
@@ -1689,7 +1700,9 @@ class UmbraEngine extends EventEmitter {
         }
         if (added) {
           this._log('chain', `Synced ${added} block(s), now at #${this.chain.height}`);
-          this.consensus.onExternalCommit();
+          // (still behind: this validator does not vote at heights the network has left - consensus/tendermint.js)
+          const more = !last || (!!peer && (peer.height || 0) > this.chain.height);
+          this.consensus.onExternalCommit(more);
         }
         if (last && added && peer && (peer.height || 0) > this.chain.height) this._askSync(true);
       })
