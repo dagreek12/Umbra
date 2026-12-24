@@ -257,6 +257,11 @@ app.whenReady().then(async () => {
     console.error('SMOKE RESULT: failed');
   }
   clearTimeout(guard);
-  fs.rmSync(tmp, { recursive: true, force: true });
+  try {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  } catch (_) {
+    // Windows keeps the app's own folder locked until the app has ended. Left to the system's
+    // temp folder: an error here used to keep the test from ending at all.
+  }
   app.exit(code);
 });
