@@ -44,6 +44,11 @@
  *   records      a light wallet taking a node's answers about private payments: true
  *                answers, changed. It must never throw, and whatever it keeps must be true
  *                of the chain (its running hash one the chain had, its notes real ones)
+ *   cells        cells of the private route (network/onion.js, route.js): a cell changed
+ *                anywhere in what its webhost reads must be refused, one changed only in its
+ *                padding (or not at all) must open to exactly what went in; and a webhost
+ *                handed arbitrary frames and messages must not throw, keep more than its
+ *                limits allow, or pass anything on that it could not open
  *
  * Exit code 1 with the failing input (hex) if any invariant breaks. "Unexpected" errors
  * (TypeError, RangeError) are counted and listed: they are refusals too, but worth a look.
@@ -1374,6 +1379,151 @@ function timed(target, fn, input, limit = SLOW_MS) {
         if (!trueCm.has(x.cm)) fail('records', 'a light wallet credited a note that is not on the chain', input);
       if (m.count > st.zk.count) fail('records', 'a light wallet counted more notes than exist', input);
       tally('records', m.count ? 'ok' : 'refused');
+    };
+  }
+
+  {
+    // cells of the private route: the format, and a webhost that is handed anything at all
+    const ONION = require('../src/network/onion');
+    const { PrivateRoute, CELL_IN, CELL_HOP } = require('../src/network/route');
+    const FUZZ_CHAIN = 'umbra-fuzz';
+    const hosts = [0, 1, 2].map((i) => {
+      const k = C.provider().kem.keygen();
+      return {
+        address: 'umb1' + String(i).repeat(40),
+        kemPub: k.publicKey,
+        keys: { kemSecret: k.secretKey, kemPub: k.publicKey, chainId: FUZZ_CHAIN },
+        kemSecretKey: k.secretKey,
+        kemPublicKey: k.publicKey,
+      };
+    });
+    // webhost 0, with a customer (and its tunnel) and webhost 1 linked to it
+    const p2p = new EventEmitter();
+    const sentCells = [];
+    const peerOf = (id, wallet, caps) => ({
+      id,
+      wallet,
+      ready: true,
+      caps: new Set(caps),
+      send() {},
+      sendCell: (b) => sentCells.push(b),
+      heavyOk: () => true,
+    });
+    const customer = peerOf('umb1' + 'c'.repeat(40), 'umb1' + 'd'.repeat(40), ['light']);
+    const other = peerOf('umb1' + 'e'.repeat(40), hosts[1].address, ['mix1']);
+    Object.assign(p2p, { peers: new Map([customer, other].map((x) => [x.id, x])), book: new Set(), dial() {} });
+    const sid = '5'.repeat(32);
+    const mesh = {
+      plain: false,
+      refuseTunnels: false,
+      tunnel: null,
+      hosting: new Map([[sid, { peerId: customer.id }]]),
+    };
+    const webhosts = new Map(
+      hosts.map((h) => [h.address, { kemPub: C.toHex(h.kemPub), endpoint: `${h.address}.example:7447` }]),
+    );
+    let handed = 0;
+    const node = new PrivateRoute({
+      p2p,
+      mesh,
+      wallet: hosts[0],
+      chainId: FUZZ_CHAIN,
+      getWebhosts: () => webhosts,
+      getHeight: () => 1000,
+      deliver: () => {
+        handed++;
+        return true;
+      },
+      relay: true,
+      coverMs: 0,
+      delayMs: 0,
+    });
+    targets.cells = () => {
+      const hops = 1 + ri(3);
+      const cls = pick([0, 0, 0, 0, 1, 2]);
+      const payload = rnd() < 0.2 ? null : bytes(1 + ri(rnd() < 0.95 ? 3000 : ONION.ROOMS[cls]));
+      const cell = ONION.build({
+        hops: hosts.slice(0, hops),
+        chainId: FUZZ_CHAIN,
+        payload,
+        cls,
+        expiry: 1000 + ri(1024),
+        delays: [0, 0, 0],
+      });
+      // what webhost 0 reads of it: its layer, and all that is inside
+      const own = ONION.LAYER * hops + 4 + ONION.ROOMS[cls];
+      const how = ri(6);
+      let input = cell;
+      if (how === 1) {
+        input = Buffer.from(cell);
+        input[ri(own)] ^= 1 << ri(8);
+      } else if (how === 2 && own < cell.length) {
+        input = Buffer.from(cell);
+        input[own + ri(cell.length - own)] ^= 1 << ri(8);
+      } else if (how === 3) input = mutate(cell);
+      else if (how === 4) input = bytes(pick([0, 1, 17, 1186, ONION.SIZES[0]]));
+      const whole = input.length === cell.length && input.subarray(0, own).equals(cell.subarray(0, own));
+      let o = null;
+      let err = null;
+      try {
+        o = timed('cells', () => ONION.open(input, hosts[0].keys), input.subarray(0, 2000));
+      } catch (e) {
+        err = e;
+      }
+      tally('cells', o ? 'ok' : 'refused', err);
+      if (o && !whole) fail('cells', 'a cell that was changed opened', input.subarray(0, 2000));
+      if (!o && whole) fail('cells', `a whole cell was refused: ${err && err.message}`, input.subarray(0, 2000));
+      if (o) {
+        const kind = hops > 1 ? ONION.KIND.FORWARD : payload ? ONION.KIND.EXIT : ONION.KIND.DROP;
+        if (o.kind !== kind || o.left !== hops - 1 || o.cls !== cls)
+          fail('cells', 'a cell opened to something else', input.subarray(0, 2000));
+        if (hops === 1 && payload && !o.body.equals(payload))
+          fail('cells', 'another payment came out than went in', payload);
+        if (hops > 1 && o.next !== hosts[1].address)
+          fail('cells', 'another webhost is named than was chosen', input.subarray(0, 2000));
+      }
+      // the same bytes at a webhost, as a customer's cell and as another webhost's; then anything at all
+      const before = { sent: sentCells.length, handed, taken: node.stats.taken };
+      node.buckets = new WeakMap();
+      node.seen.clear();
+      node.exits = [];
+      const frames = [
+        [customer, Buffer.concat([Buffer.from([CELL_IN]), Buffer.from(sid, 'hex'), bytes(4), input])],
+        [other, Buffer.concat([Buffer.from([CELL_HOP]), input])],
+        [
+          pick([customer, other]),
+          mutate(Buffer.concat([Buffer.from([pick([CELL_IN, CELL_HOP, 0, 9])]), input.subarray(0, 600)])),
+        ],
+      ];
+      try {
+        for (const [from, frame] of frames)
+          timed('cells', () => p2p.emit('cell', from, frame), frame.subarray(0, 2000));
+        for (const t of ['getrelays', 'relays', 'mix-ack'])
+          p2p.emit(
+            'direct',
+            t,
+            mutateValue({ v: 1, list: [hosts[1].address], tag: 'abcd0123', ok: false, why: 'next' }),
+            pick([customer, other]),
+          );
+        node._release(); // (what it took is due at once: the cells asked for no delay)
+        node.tick();
+      } catch (e) {
+        fail('cells', `a webhost threw on what a peer sent: ${e && e.stack}`, input.subarray(0, 2000));
+      }
+      // it took the cell at most once (the second copy is a replay), and passed on or handed
+      // over only what it took
+      const took = node.stats.taken - before.taken;
+      if (took > (whole ? 1 : 0)) fail('cells', `a webhost took a cell ${took} times`, input.subarray(0, 2000));
+      const out = sentCells.length - before.sent + (handed - before.handed);
+      if (out > took) fail('cells', 'a webhost passed on more than it took', input.subarray(0, 2000));
+      if (node.heldBytes < 0 || node.heldBytes > 64 * 1024 * 1024)
+        fail('cells', 'a webhost lost count of what it holds', input.subarray(0, 64));
+      // (and of whose it holds: nothing waits here now, so no webhost has a share of the room)
+      if (!node.held.length && node.heldBy.size)
+        fail('cells', "a webhost lost count of one webhost's share of what it holds", input.subarray(0, 64));
+      for (const c of sentCells.splice(0))
+        if (c.length !== 1 + ONION.SIZES[cls])
+          fail('cells', 'a cell left a webhost at another size than its class', c.subarray(0, 64));
     };
   }
 

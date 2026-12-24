@@ -8,7 +8,10 @@
  * with --region). Nodes that set no region are counted but not placed on the map.
  *
  * Privacy: wallets never report, so customers never appear. Regions are
- * self-declared and country-level. Reports carry no IP addresses.
+ * self-declared and country-level. Reports carry no IP addresses. Cells of the private
+ * route (network/route.js) are left out of every figure: a report is public and by the
+ * minute, and a cell is large enough to show in it, so with them counted anyone could read
+ * off the reports which webhost passed a cell to which, and when.
  *
  * Version 2 reports add the node's cover traffic: decoy website visits (`cover`) and the
  * padding and chaff on its disguised links (`chaff`), so the website can show how much of
@@ -99,9 +102,14 @@ class Reporter {
     for (const p of this.p2p.peers.values()) {
       const was = this.prev.get(p.id) || { i: 0, o: 0, ti: 0, to: 0, co: 0, sock: p };
       const fresh = was.sock !== p; // reconnected: counters restarted
+      // (without the cells of the private route: see the top of this file)
+      const bytesIn = p.bytesIn - (p.cellIn || 0);
+      const bytesOut = p.bytesOut - (p.cellOut || 0);
       const d = {
-        i: p.bytesIn - (fresh ? 0 : was.i),
-        o: p.bytesOut - (fresh ? 0 : was.o),
+        // (never below zero: a cell that was still arriving when the last report was made is
+        // taken off in full once it is in)
+        i: Math.max(0, bytesIn - (fresh ? 0 : was.i)),
+        o: Math.max(0, bytesOut - (fresh ? 0 : was.o)),
         ti: p.tunnelIn - (fresh ? 0 : was.ti),
         to: p.tunnelOut - (fresh ? 0 : was.to),
         co: (p.coverOut || 0) - (fresh ? 0 : was.co || 0),
@@ -115,7 +123,7 @@ class Reporter {
       else if (p.wallet && NODE_RE.test(p.id || '') && p.id !== this.p2p.id && this.isOperator(p.wallet))
         via[p.id] = (via[p.id] || 0) + d.o;
       else links['??'] = (links['??'] || 0) + d.o;
-      seen.set(p.id, { i: p.bytesIn, o: p.bytesOut, ti: p.tunnelIn, to: p.tunnelOut, co: p.coverOut || 0, sock: p });
+      seen.set(p.id, { i: bytesIn, o: bytesOut, ti: p.tunnelIn, to: p.tunnelOut, co: p.coverOut || 0, sock: p });
     }
     this.prev = seen;
     // at most MAX_VIA peers by name: the busiest; the rest count as unplaced

@@ -950,10 +950,12 @@ class WalletRpc {
           const txid = this.requests.get(rid);
           const p = this.pending.get(txid);
           const known = this.htlcByTx.get(txid);
+          // (once the lock is in a block it is no longer waiting here: the lock itself says until when)
+          const made = known ? this.htlcs.get(known) : null;
           return {
             txid,
             id: known || (p ? HL.lockId(p.tx.from, p.tx.nonce) : null),
-            until: p ? p.tx.data.until : null,
+            until: p ? p.tx.data.until : made ? made.until : null,
           };
         }
         this._canSend();

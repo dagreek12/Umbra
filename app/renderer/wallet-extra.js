@@ -628,6 +628,20 @@ $('#backup-restore').addEventListener('click', async () => {
 
 /* ---------- private payments ---------- */
 let privateBusy = false;
+/** How payments between notes leave this wallet right now (the private route). */
+function routeLine(rt) {
+  const via = `${Math.min(rt.hops, rt.relays)} webhosts, none of which sees both this wallet and the payment (${rt.relays} webhosts pass payments on right now)`;
+  if (rt.mode === 'off')
+    return 'Private route: off. A payment between notes goes to the nodes this wallet is linked to, which see that it comes from this wallet (not what it pays or to whom).';
+  if (!rt.ready)
+    return `Private route: none right now (${rt.why}). ${rt.mode === 'prefer' ? 'A payment between notes would go the usual way: the nodes this wallet is linked to see that it comes from this wallet.' : 'Payments between notes are not sent until there is one.'}`;
+  if (rt.mode === 'quiet') {
+    const m = Math.max(1, Math.round(rt.coverMinutes));
+    const hold = Math.max(1, Math.round(rt.holdSeconds / 60));
+    return `Private route: quiet. A payment between notes leaves only in the place of one of this wallet's cover cells, so what this wallet sends is the same whether you pay or not. It is then passed on by ${via}, and held about ${hold} minute${hold === 1 ? '' : 's'} on the way. A payment waits about ${m} minute${m === 1 ? '' : 's'} on average before it leaves; keep the app open until it has.`;
+  }
+  return `Private route: ready. A payment between notes leaves through a chance tunnel and is passed on by ${via}. It reaches a block within a minute or so: it waits for a tunnel, and is held for a random time on the way.`;
+}
 async function renderPrivate() {
   let v;
   try {
@@ -668,6 +682,13 @@ async function renderPrivate() {
   $('#p-pool').textContent = umb(v.pool.coins);
   $('#p-pool-notes').textContent = `${nf0.format(v.pool.notes)} notes made so far`;
   if ($('#p-address').value !== v.address) $('#p-address').value = v.address;
+  // how payments between notes leave this wallet (the private route; none in a preview network)
+  const rt = v.route;
+  $('#p-route').hidden = !rt;
+  if (rt) $('#p-route').textContent = routeLine(rt);
+  // the choice of how payments leave: shown as the wallet has it, unless it is being changed right now
+  $('#p-route-pick').hidden = !rt;
+  if (rt && document.activeElement !== $('#p-route-mode')) $('#p-route-mode').value = rt.mode;
   const list = (xs) => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}` : xs.join(''));
   $('#p-fee').textContent =
     `Moving coins into private notes costs ${v.fees[0].fee} UMB. A private payment costs ${list(v.fees.slice(1).map((f, i) => (f.notes === 1 ? `${f.fee} UMB when one of your notes covers it` : `${f.fee} UMB${i > 1 ? '' : ' when it spends'} up to ${f.notes}`)))}. The proofs are ${list(v.fees.map((f) => nf0.format(Math.round(f.proofBytes / 1000))))} KB and take validators far longer to check than a signature, so a block has room for ${v.perBlock} two-note payments (more of the smaller ones), beside its ordinary payments. A payment that needs more than ${v.maxNotes} notes combines them first, by itself, a block at a time. Making a proof takes this computer about a second, often less. Moving coins in or out of private notes is visible on the ledger with its amount; what happens between notes is not, apart from how many notes a payment could spend.` +
@@ -699,11 +720,44 @@ async function renderPrivate() {
         }),
         el('p', {
           cls: 'muted',
-          text: `${new Date(h.t).toLocaleString()} · ${h.height ? 'in block ' + nf0.format(h.height) : h.lost ? 'not included; nothing was spent' : 'waiting for a block'}${h.memo ? ' · "' + h.memo + '"' : ''}`,
+          text: `${new Date(h.t).toLocaleString()} · ${historyState(h)}${h.hops && !h.queued && !h.back ? ` · passed on by ${h.hops} webhosts` : ''}${h.memo ? ' · "' + h.memo + '"' : ''}`,
         }),
+        // quiet sending: a payment that has not left this wallet can still be taken back
+        h.takeable
+          ? el('button', {
+              cls: 'btn-link',
+              type: 'button',
+              text: 'Take it back',
+              title: 'Nothing of this payment has left your wallet yet. Taking it back frees its notes at once.',
+              onclick: () => takeBack(h.tx),
+            })
+          : null,
       ]),
     ),
   );
+}
+/** Where a private payment of this wallet stands, in a few words. */
+function historyState(h) {
+  if (h.height) return 'in block ' + nf0.format(h.height);
+  if (h.back) return 'taken back before it left; nothing was spent';
+  if (h.lost) return 'not included; nothing was spent';
+  if (h.stuck)
+    return 'has not arrived by the private route and was not sent another way; its notes are held for up to a quarter of an hour in case it still arrives';
+  if (h.queued)
+    return h.takeable
+      ? "has not left yet: it waits to leave in the place of one of this wallet's cover cells (keep the app open)"
+      : "not in a block yet: it goes again in the place of this wallet's next cover cell";
+  return 'waiting for a block';
+}
+async function takeBack(id) {
+  const msg = $('#p-msg');
+  try {
+    await api('cancelShielded', { id });
+    say(msg, 'Taken back: that payment never left your wallet, and its notes are free again.', 'ok');
+  } catch (e) {
+    say(msg, sentence(e.message), 'err');
+  }
+  renderPrivate();
 }
 /** Run one private payment: the proof takes a moment, so say so and keep the buttons still. */
 async function privatePay(method, args, done) {
@@ -716,7 +770,14 @@ async function privatePay(method, args, done) {
   const watch = setInterval(async () => {
     try {
       const v = await api('shieldedOverview');
-      if (privateBusy && v.busy) say(msg, `${sentence(v.busy)} Then the payment itself.`);
+      if (!privateBusy) return;
+      // the proof is made and the payment waits for a chance tunnel to leave through
+      if (v.route && v.route.waiting)
+        say(
+          msg,
+          'The proof is made. The payment leaves through the next chance tunnel with a webhost: usually within seconds, a minute at most…',
+        );
+      else if (v.busy) say(msg, `${sentence(v.busy)} Then the payment itself.`);
     } catch (_) {
       /* the next tick will do */
     }
@@ -736,6 +797,13 @@ async function privatePay(method, args, done) {
   }
 }
 const proofTime = (r) => `proof made in ${(r.proveMs / 1000).toFixed(1)} s`;
+/** How a payment between notes left this wallet. */
+const leftBy = (r) =>
+  r.quiet
+    ? ` It leaves in the place of one of this wallet's cover cells, in about ${Math.max(1, Math.round(r.coverMinutes))} minutes on average, and is then passed on by webhosts. Keep the app open until then.`
+    : r.via === 'route'
+      ? ` It left through a chance tunnel and is passed on by ${r.hops} webhosts, which hold it for a random time on the way: expect it in a block within a minute or so.`
+      : ' It was sent the usual way: the nodes this wallet is linked to saw it come from this wallet.';
 $('#p-shield').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const f = new FormData(ev.target);
@@ -757,7 +825,8 @@ $('#p-send').addEventListener('submit', async (ev) => {
   const sent = await privatePay(
     'sendShielded',
     { to: String(f.get('to')).replace(/\s+/g, ''), amount, memo: f.get('memo') || undefined },
-    (r) => `Sent ${umb(+amount)} privately (${proofTime(r)}). On the ledger it shows no sender, recipient or amount.`,
+    (r) =>
+      `Sent ${umb(+amount)} privately (${proofTime(r)}). On the ledger it shows no sender, recipient or amount.${leftBy(r)}`,
   );
   if (sent) ev.target.reset();
 });
@@ -770,10 +839,37 @@ $('#p-unshield').addEventListener('submit', async (ev) => {
     await privatePay(
       'unshield',
       { amount, to },
-      (r) => `${umb(+amount)} is on its way to ${to ? short(to, 14) : 'your public balance'} (${proofTime(r)}).`,
+      (r) =>
+        `${umb(+amount)} is on its way to ${to ? short(to, 14) : 'your public balance'} (${proofTime(r)}).${leftBy(r)}`,
     )
   )
     ev.target.reset();
+});
+// How payments between notes leave: kept with the wallet. Refused while one is still on its way.
+$('#p-route-mode').addEventListener('change', async (ev) => {
+  const msg = $('#p-msg');
+  const mode = ev.target.value;
+  ev.target.disabled = true;
+  try {
+    await api('setPrivateRoute', { mode });
+    say(
+      msg,
+      mode === 'quiet'
+        ? "Quiet sending is on. A payment between notes now waits for one of this wallet's cover cells and leaves in its place: keep the app open until it has left."
+        : mode === 'off'
+          ? 'The private route is off: payments between notes go to the nodes this wallet is linked to, which see that they come from this wallet.'
+          : mode === 'require'
+            ? 'Payments between notes now leave by the private route only. When there is no route, a payment is not sent.'
+            : 'Payments between notes leave by the private route when there is one, and the usual way when there is none.',
+      'ok',
+    );
+  } catch (e) {
+    say(msg, sentence(e.message), 'err');
+  } finally {
+    ev.target.disabled = false;
+    ev.target.blur(); // (so that the next reading of the wallet shows what it has now)
+    renderPrivate();
+  }
 });
 $('#p-combine').addEventListener('click', () =>
   privatePay('combineShielded', {}, (r) => `${r.notes} of your notes are being combined into one (${proofTime(r)}).`),

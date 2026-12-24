@@ -36,6 +36,7 @@ const fs = require('fs');
 const path = require('path');
 const C = require('../core/crypto');
 const SH = require('../core/shielded');
+const { showsSender } = require('../vpn/outside');
 const { IDX, ENC, ENC_ONE, unpackIdx } = require('../storage/notelog');
 
 const REQ_TIMEOUT = 12_000; // ask again (another node, if there is one) after this long without an answer
@@ -598,11 +599,31 @@ const methods = {
   },
   async _shxSubmit(tx) {
     if (!this.p2p.peers.size) throw new Error('not connected to the network yet');
+    // A payment that shows no address leaves through a chance tunnel and is passed on by
+    // webhosts (network/route.js): the nodes this wallet is linked to then never see this
+    // wallet hand over a private payment.
+    if (this.route && !showsSender(tx)) {
+      const r = await this.route.send(tx); // (this can take a while: it waits for a chance tunnel)
+      if (!this.running) throw new Error('wallet locked');
+      // (nothing is asked of any node on account of it: the wallet reads its payment's block
+      // when it reads everyone's, so that a node cannot tell a payment from a cover cell by
+      // what the wallet asks next)
+      if (r.via === 'route') return r;
+      if (this.route.mode !== 'off')
+        this._log('tx', `Private payment ${tx.id.slice(0, 10)}... is sent the usual way: ${r.why}`);
+    }
+    this._shDirect(tx);
+    return { via: 'direct' };
+  },
+  /** Hand a payment to the nodes this wallet is linked to. */
+  _shDirect(tx) {
     this._sendTx(tx); // (coins moved in show the wallet's address: those stay off links inside the VPN)
     if (tx.from === this.wallet.address) this.pendingTx.set(tx.id, { nonce: tx.nonce, t: Date.now(), from: tx.from });
     this._lsKick();
   },
   _shxPending(id) {
+    // (one that webhosts are passing on counts as waiting until it has arrived or been given up)
+    if (this.route && this.route.tracking(id)) return true;
     return this.pendingTx.has(id) ? true : null; // a light wallet can't see what nodes hold
   },
   _shxSpent() {

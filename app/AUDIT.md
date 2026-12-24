@@ -63,6 +63,7 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 | `src/core/hd.js`, `phrase.js`, `memo.js` | ~250 | Key derivation (HKDF-SHA256), BIP-39 recovery phrase, private notes (ML-KEM + GCM) |
 | `src/p2p/node.js` | 767 | Link handshake (ML-KEM + ML-DSA), per-direction AES-GCM keys, counters, framing, rate limits |
 | `src/network/mesh.js`, `net-mesh.js` | 769 | Tunnel key exchange and the derived WireGuard pre-shared key |
+| `src/network/onion.js`, `route.js` | 1,300 | The private route (1.7.0): a payment wrapped once per webhost (ML-KEM-768, HKDF-SHA256, AES-256-GCM, one-message keys), and what webhosts and wallets do with such cells. The format is this project's own composition and has no proof of its own (PRIVACY-DESIGN.md 9.6). Things to try: a cell that two webhosts can recognise as the same one (anything a layer shows besides its class, its expiry rounded to 64 blocks and its own delay); a cell taken twice; a way for a peer to choose which webhosts a wallet uses, beyond leaving some out; anything the node that sends its own payment does with it before it comes back from the network; a cell that makes a webhost do unbounded work or hold unbounded bytes, or one webhost that fills another's room for waiting cells; with quiet sending (a payment leaves in the place of a cover cell), anything a wallet does or sends that differs between a moment when it has a payment waiting and one when it has none, the size of the cell apart |
 | `src/zk/proof.js` | 860 | The proof system in two forms: GGM tree commitments (16 trees of 256 leaves, or 17 of 256 and 128 with grinding), the stream generator (SHAKE128, or AES-128-CTR for strings of 4 KB and more in the second form), the consistency check, the QuickSilver check, the Fiat-Shamir transcript |
 | `src/zk/transfer.js` | 632 | The statement of a private payment as constraints, for 0, 1, 2, 4 or 8 notes spent: 2 to 26 SHA3-256 calls, ring membership, amounts |
 | `src/vpn/controller.js`, `outside.js` | 414 | Which addresses a tunnel's routes leave outside it, and the rule that Umbra's own links and the payments that show a wallet's address never go through the system-wide VPN |
@@ -595,6 +596,19 @@ The same tool tries the way back (`quiet`, `back`, `forth`: this release without
 0.6.2 on the same folder again, then this release once more), a 0.6.2 node starting from a
 checkpoint this release serves (`serve`), and a network of one validator of each release
 (`mixed`); its first lines say how.
+
+The wallet RPC has a tool of its own, `tools/rpc-upgrade.js`: an exchange node (`--plain`,
+wallet RPC) is run by the older release's code and left with deposits, sweeps, a withdrawal
+in a block and one that was signed but is in no block; this release then opens the same
+folders and must list the same transactions field for field, answer each `request_id` with
+the transaction it had, send the stored withdrawal exactly once, credit new deposits, and
+find nothing new on a rescan.
+
+```sh
+mkdir /tmp/umbra-149 && git archive v1.4.9 app | tar -x -C /tmp/umbra-149
+node tools/rpc-upgrade.js old /tmp/umbra-149/app /tmp/rpc-upgrade
+node tools/rpc-upgrade.js new . /tmp/rpc-upgrade
+```
 
 `UMBRA_TEST_CRYPTO=1` lets the tests run with classical stand-in crypto where no
 post-quantum library is installed. Never use it for a real network.

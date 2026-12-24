@@ -81,6 +81,22 @@ jobs:
           sudo env "PATH=$PATH" UMBRA_GUARD_REQUIRED=1 node scripts/guardtest.js
       - name: Wallet RPC test (exchange node with --plain, deposits, sweeps, withdrawals, restarts)
         run: node scripts/rpctest.js
+      # An exchange keeps its node's folder from one release to the next. The older release's own
+      # code (from its tag) leaves a folder behind, and this one must list the same transactions
+      # and pay no withdrawal twice. OLDER: the release that was current before this one.
+      - name: Wallet RPC after an upgrade (an exchange node's folder as the last release left it)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          OLDER: v1.4.9
+        run: |
+          git -C .. fetch -q --depth 1 "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${OLDER}:refs/tags/${OLDER}"
+          mkdir -p /tmp/umbra-older && git -C .. archive "${OLDER}" app | tar -x -C /tmp/umbra-older
+          (cd /tmp/umbra-older/app && npm install --omit=dev --no-audit --no-fund)
+          node tools/rpc-upgrade.js old /tmp/umbra-older/app /tmp/rpc-upgrade
+          node tools/rpc-upgrade.js new . /tmp/rpc-upgrade
+      - name: The private route (cells, what a webhost takes and refuses, six webhosts with a light wallet and the command-line wallet)
+        run: node scripts/routetest.js
       - name: Traffic reports for the website map
         run: node scripts/traffictest.js
       - name: Build the download packages

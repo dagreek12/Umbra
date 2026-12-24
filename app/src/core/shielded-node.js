@@ -230,6 +230,22 @@ const methods = {
     return s.bal(this.wallet.address) - s.locked(this.wallet.address, this.chain.height + 1);
   },
   async _shxSubmit(tx) {
+    // A payment that shows no address leaves through a chance tunnel and is passed on by
+    // webhosts (network/route.js). Until it comes back from the network this node does
+    // nothing with it that a node which never saw it would not do: it is not put in this
+    // node's own mempool, not announced, and its proof is not noted as checked.
+    if (this.route && this.mode === 'network' && !showsSender(tx)) {
+      const r = await this.route.send(tx); // (this can take a while: it waits for a chance tunnel)
+      if (!this.running) throw new Error('wallet locked');
+      if (r.via === 'route') return r;
+      if (this.route.mode !== 'off')
+        this._log('tx', `Private payment ${tx.id.slice(0, 10)}... is sent the usual way: ${r.why}`);
+    }
+    await this._shDirect(tx);
+    return { via: 'direct' };
+  },
+  /** Hand a payment this wallet made to this node's mempool and to its peers. */
+  async _shDirect(tx) {
     // the proof was made here a moment ago; having a worker check it now spares the chain
     // (and the block being built) the 0.08 s or more
     const check = this._proofCheck(tx, true); // (records the answer with the chain)
@@ -243,7 +259,8 @@ const methods = {
       this.p2p.gossip('tx', tx, showsSender(tx) ? (p) => !this.outsideVpn.viaVpn(p) : undefined);
   },
   _shxPending(id) {
-    return this.chain.mempool.has(id);
+    // (one that webhosts are passing on counts as waiting until it has arrived or been given up)
+    return (!!this.route && this.route.tracking(id)) || this.chain.mempool.has(id);
   },
   _shxSpent(nf) {
     return this.chain.state.nullifiers.has(nf);

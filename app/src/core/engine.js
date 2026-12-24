@@ -50,11 +50,13 @@ const { BlockStore } = require('../storage/blockstore');
 const { decodeBlock } = require('../storage/blockcodec');
 const { Mesh } = require('../network/mesh');
 const { NetMesh } = require('../network/net-mesh');
+const { PrivateRoute, routeOptions, ttlFor, CAP: ROUTE_CAP } = require('../network/route');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
 const { linkLook } = require('../p2p/ws');
 const { ispView } = require('../network/isp-view');
 const { Tendermint, proposalBytes } = require('../consensus/tendermint');
-const { P2PNode } = require('../p2p/node');
+const { P2PNode, DEFAULT_CAPS } = require('../p2p/node');
+const { decodeTx } = require('./txcodec');
 const { VpnController, ownerOf } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
 const { leakCheck } = require('../vpn/leakcheck');
@@ -508,10 +510,17 @@ class UmbraEngine extends EventEmitter {
       throw new Error(
         '--plain leaves out disguised links, the VPN server and cover traffic: drop --ws-path, --vpn-server and --cover',
       );
+    // private payments are passed on by webhosts (network/route.js): a full node says it takes
+    // part unless it is plain or was told not to ("routeRelay": false)
+    // (how payments leave: the command line's --route, else what was chosen in the app, else network.json)
+    const routeSet = routeOptions(this._routeNet(n));
+    if (routeSet.ttlBlocks === undefined) routeSet.ttlBlocks = ttlFor(n.blockMs ?? this.opts.blockMs);
+    const passesOn = !this.plain && n.routeRelay !== false;
     this.p2p = new P2PNode({
       chainId: this.chainId,
       genesisHash: this.genesis.hash,
       identity: this._nodeKey(),
+      caps: passesOn ? [...DEFAULT_CAPS, ROUTE_CAP] : DEFAULT_CAPS,
       wallet: this.plain ? null : this.wallet,
       port: n.port ?? 7447,
       host: n.host || '0.0.0.0',
@@ -570,8 +579,12 @@ class UmbraEngine extends EventEmitter {
     this.p2p.on('txbatch', (peer, buf) => this.relay.onBatch(peer, buf));
     // (a payment of this node's own that shows its address is not announced on a link that
     // runs through the VPN: see vpn/outside.js)
-    this.chain.onAccept = (tx) =>
+    this.chain.onAccept = (tx) => {
+      // (a payment this node took off the private route is offered again like one of its own:
+      // nobody else would, _offerAgain)
+      if (this.routeOut && this.routeOut.delete(tx.id)) this.ownSent.set(tx.id, { at: this.chain.height, n: 0 });
       this.relay.announce(tx.id, null, this.ownPublic.has(tx.id) ? (p) => this.outsideVpn.viaVpn(p) : null);
+    };
     this.consensus = new Tendermint({
       chain: this.chain,
       signer: this.wallet,
@@ -621,6 +634,7 @@ class UmbraEngine extends EventEmitter {
       vpn: this.vpn,
       vpnServer: this.vpnServer,
       tickMs: n.meshTickMs || 2500,
+      lifeMs: n.meshLifeMs,
       receiptInfo: () => ({ chainId: this.chainId, epoch: epochOf(this.chain.height + 1, this.chain.params) }),
       plain: !!n.plain,
       // (after the peers themselves: the seeds, then the webhosts it may turn to next)
@@ -631,6 +645,26 @@ class UmbraEngine extends EventEmitter {
     });
     this._loadReceipts();
     this.mesh.on('receipt', (r) => this._onReceipt(r));
+    // Private payments leave through a chance tunnel and are passed on by webhosts; when
+    // this node is a registered webhost it passes other wallets' on (network/route.js).
+    this.routeOut = new Set(); // payments this node took off the route, until its mempool has them
+    this.route = new PrivateRoute({
+      p2p: this.p2p,
+      mesh: this.mesh,
+      wallet: this.wallet,
+      chainId: this.chainId,
+      getWebhosts: () => this.chain.state.webhosts,
+      getHeight: () => this.chain.height,
+      // (back from the network: in this node's mempool because a peer sent it, or in a block)
+      isDone: (id) => this.chain.mempool.has(id) || this._shLanded(id),
+      deliver: (buf) => this._routeDeliver(buf),
+      relay: passesOn,
+      sparing: () => !!this.p2p.quiet, // (near the day's bandwidth limit: no cover cells)
+      log: (k, t) => this._log(k, t),
+      ...routeSet,
+      ...(this.plain ? { mode: 'off' } : {}),
+    });
+    this.p2p.extra = (p) => this.route.wantsLink(p);
 
     this.p2p.on('peer', (p) => {
       this._log('net', `Connected to peer ${p.id.slice(0, 14)}... at ${p.remoteHost} (post-quantum handshake ok)`);
@@ -701,6 +735,7 @@ class UmbraEngine extends EventEmitter {
     }, 2000);
     this.pruneTimer.unref?.();
     this.mesh.start();
+    if (this.route) this.route.start();
     if (this.mode === 'devnet') {
       this.blockTimer = setInterval(() => this.tryProduce(), this.opts.blockMs);
       return;
@@ -874,6 +909,7 @@ class UmbraEngine extends EventEmitter {
     clearInterval(this.blockTimer);
     clearInterval(this.statusTimer);
     if (this.mesh) this.mesh.stop();
+    if (this.route) this.route.stop();
     if (this.cover) this.cover.setEnabled(false);
     if (this.consensus) this.consensus.stop();
     if (this.p2p) this.p2p.stop();
@@ -1382,6 +1418,27 @@ class UmbraEngine extends EventEmitter {
     if (!tx || typeof tx !== 'object' || !txFieldsOk(tx) || SH.proofRemoved(tx)) return;
     this._remember([tx]);
     this._admit(tx, peer);
+  }
+  /**
+   * A payment that leaves the private route at this node (network/route.js): from here on it
+   * is a transaction like any that a peer sends, checked and announced the same way. Only
+   * payments that show no address travel that way; anything else is refused.
+   */
+  _routeDeliver(buf) {
+    let tx;
+    try {
+      tx = decodeTx(buf, this.chainId, { remember: true });
+      tx.id = txId(tx);
+    } catch (_) {
+      return false;
+    }
+    if (!tx || tx.type !== 'shielded' || showsSender(tx) || !txFieldsOk(tx) || SH.proofRemoved(tx)) return false;
+    if (!this._findTx(tx.id)) {
+      this.routeOut.add(tx.id);
+      if (this.routeOut.size > 1024) this.routeOut.delete(this.routeOut.values().next().value);
+    }
+    this._intake(tx, null);
+    return true;
   }
   /** Drop this copy of a transaction from what is remembered (it turned out to be no good). */
   _forget(tx) {

@@ -95,6 +95,16 @@
  *                                  Fees: 0.025 UMB to move coins in, 0.0625 for a payment that one of
  *                                  your notes covers, 0.1 up to 2 notes, 0.175 up to 4, 0.325 up to 8.
  *                                  Making the proof takes this computer from 0.2 to 4 seconds
+ *   --route prefer|require|off     how send-private, unshield and combine leave this wallet (1.7.0).
+ *                                  By the private route they go into a chance tunnel and are passed on
+ *                                  by webhosts, so that the nodes this wallet is linked to do not see
+ *                                  it hand over a private payment (PRIVACY-DESIGN.md, section 9).
+ *                                  prefer (default): by the route when there is one, else the usual
+ *                                  way. require: by the route or not at all. off: the usual way.
+ *                                  The default can be set as "privateRoute" in network.json. ("quiet",
+ *                                  there or chosen in the app, is for a wallet that stays open: a
+ *                                  command that pays and ends counts it as require.)
+ *                                  Waiting for a chance tunnel can take up to a minute
  *
  * Address book (stored encrypted with the wallet)
  *   contacts                       list contacts
@@ -539,6 +549,8 @@ async function waitFor(fn, ms, what) {
   ];
   const PRIVATE = ['private', 'shield', 'send-private', 'unshield', 'combine'];
   if (!known.includes(cmd)) die(`unknown command "${cmd}". Run: node scripts/wallet.js help`);
+  if (a.route !== undefined && !['prefer', 'require', 'off'].includes(a.route))
+    die('--route takes one of: prefer, require, off');
   if (need[cmd] && !need[cmd]()) die('usage: node scripts/wallet.js ' + usage[cmd]);
   {
     // a private address has a check built in: catch a typing mistake before connecting
@@ -554,6 +566,11 @@ async function waitFor(fn, ms, what) {
     network: { ...net, lightPollMs: 700, ...(typeof a.checkpoint === 'string' ? { checkpoint: a.checkpoint } : {}) },
     ephemeralNodeKey: true,
     extraSeeds,
+    privateRoute: a.route,
+    // (the app or network.json may ask for "quiet" sending, where a payment waits for one of
+    // the wallet's cover cells: that takes a wallet that stays open. A command that pays and
+    // ends sends by the route at once instead, and never the usual way.)
+    routeOneShot: true,
     via: cmd === 'vpn' ? a.via : undefined,
     // ("vpn on" clears away what an earlier "vpn on" in this folder left behind when it was killed)
     ...(cmd === 'vpn' && a._[1] === 'on' ? { vpnTidy: 'cli' } : {}),
@@ -562,8 +579,15 @@ async function waitFor(fn, ms, what) {
   const verbose = cmd === 'watch' || cmd === 'vpn';
   engine.on('event', (e) => {
     if (verbose && e.kind !== 'cover') console.log(`${new Date(e.t).toTimeString().slice(0, 8)}  ${e.text}`);
-    // a private payment can take a few steps (combining notes first): say what is happening
-    else if (!json && PRIVATE.includes(cmd) && /^This private payment needs|^Looking through/.test(e.text))
+    // a private payment can take a few steps (combining notes first, waiting for a chance tunnel,
+    // going again by other webhosts): say what is happening
+    else if (
+      !json &&
+      PRIVATE.includes(cmd) &&
+      /^This private payment needs|^Looking through|^Private payment \S+ (waits for a chance tunnel|went into the chance tunnel|is sent the usual way|is not in a block yet|was not taken|reached the network by the private route after all)/.test(
+        e.text,
+      )
+    )
       process.stderr.write(`\n${e.text}\n`);
   });
   try {
@@ -695,6 +719,11 @@ async function waitFor(fn, ms, what) {
       return engine.shieldedOverview();
     };
     /** A private payment: catch up, make it (the proof takes a few seconds), wait for its block. */
+    /** How a payment left this wallet, for the line that reports it. */
+    const leftBy = (r) =>
+      r.via === 'route'
+        ? ` It left through a chance tunnel and was passed on by ${r.hops} webhosts: none of them saw both this wallet and the payment.`
+        : '';
     const privTx = async (fn, done) => {
       await privSync();
       if (!json) process.stderr.write('Making the proof…');
@@ -702,14 +731,28 @@ async function waitFor(fn, ms, what) {
       const made = `${(r.proveMs / 1000).toFixed(1)} s`;
       if (a['no-wait']) {
         if (!json) process.stderr.write('\n');
-        return out(`Submitted ${r.id} (proof made in ${made}).`, { ...r, status: 'submitted' });
+        // (by the route, a payment that gets lost is sent again only while this wallet runs)
+        return out(
+          `Submitted ${r.id} (proof made in ${made}).${r.via === 'route' ? ' It went into a chance tunnel; without waiting, it is not sent again should it get lost on the way.' : ''}`,
+          { ...r, status: 'submitted' },
+        );
       }
-      if (!json) process.stderr.write(` ${made}. Submitted ${r.id.slice(0, 16)}… waiting for a block`);
+      if (!json)
+        process.stderr.write(
+          ` ${made}. Submitted ${r.id.slice(0, 16)}… waiting for a block${r.via === 'route' ? ' (webhosts hold it for a random time on its way: a minute or so at most)' : ''}`,
+        );
       await waitFor(
         () => {
-          engine._lsKick();
+          // (a payment that webhosts pass on is looked for when the wallet next reads the chain,
+          // as it does every few seconds anyway: asking for it now would tell the nodes this
+          // wallet is linked to that the cell it just sent was no cover cell)
+          if (r.via !== 'route') engine._lsKick();
           const h = engine.shieldedOverview().history.find((x) => x.tx === r.id);
           if (h && h.lost) throw new Error('the network did not include this payment; nothing was spent');
+          if (h && h.stuck)
+            throw new Error(
+              'this payment went into the private route and has not arrived. It was not sent another way (a webhost that drops payments would otherwise learn who sends them). Its notes are held for up to a quarter of an hour in case it still arrives; if it does not, nothing was spent. Look with "private" in a while, then send it again',
+            );
           return !!(h && h.height);
         },
         240_000,
@@ -717,7 +760,7 @@ async function waitFor(fn, ms, what) {
       );
       const v = await engine.shieldedSync({ timeoutMs: 30_000 }).catch(() => engine.shieldedOverview());
       if (!json) process.stderr.write('\n');
-      out(done(r, v), {
+      out(done(r, v) + leftBy(r), {
         ...r,
         status: 'included',
         height: v.history.find((x) => x.tx === r.id).height,
@@ -751,6 +794,17 @@ async function waitFor(fn, ms, what) {
                 `    ${nf(x.value).padStart(14)} UMB   block ${x.height}   ${x.pending ? 'being spent' : hidden(x)}${x.memo ? `   "${x.memo}"` : ''}`,
             ),
             `Network          ${nf(v.pool.notes)} private notes in all, holding ${nf(v.pool.coins)} UMB; this wallet has read every payment since number ${nf(v.since + 1)}`,
+            ...(v.route
+              ? [
+                  `Private route    ${
+                    v.route.mode === 'off'
+                      ? 'off: payments between notes go the usual way (the nodes this wallet is linked to see it hand them over)'
+                      : v.route.ready
+                        ? `ready: payments between notes leave through a chance tunnel and ${Math.min(v.route.hops, v.route.relays)} webhosts (${v.route.relays} pass payments on)`
+                        : `no route right now (${v.route.why}); payments between notes ${v.route.mode === 'require' ? 'are not sent until there is one ("require")' : 'go the usual way'}`
+                  }`,
+                ]
+              : []),
             `Fees             ${v.fees.map((f) => (f.notes === 0 ? `${f.fee} UMB to move coins in` : f.notes === 1 ? `${f.fee} UMB when one note covers a payment` : `${f.fee} UMB up to ${f.notes} notes`)).join(', ')}`,
             ...(v.history.length
               ? [
@@ -759,7 +813,7 @@ async function waitFor(fn, ms, what) {
                     .slice(0, 10)
                     .map(
                       (h) =>
-                        `    ${h.kind.padEnd(16)} ${nf(h.amount).padStart(12)} UMB   ${h.height ? 'block ' + h.height : h.lost ? 'not included' : 'waiting for a block'}${h.to ? '   to ' + (h.to.length > 30 ? h.to.slice(0, 24) + '…' : h.to) : ''}`,
+                        `    ${h.kind.padEnd(16)} ${nf(h.amount).padStart(12)} UMB   ${h.height ? 'block ' + h.height : h.lost ? 'not included' : h.stuck ? 'not arrived (notes held)' : 'waiting for a block'}${h.to ? '   to ' + (h.to.length > 30 ? h.to.slice(0, 24) + '…' : h.to) : ''}`,
                     ),
                 ]
               : []),

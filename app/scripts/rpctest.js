@@ -123,13 +123,31 @@ async function rejects(p, code, what) {
     assert.ok(o.mesh.stats.dials > 0, 'an ordinary node does make them');
     assert.ok(x.p2p.quiet && x.mesh.refuseTunnels, 'no chaff, no tunnels hosted');
     assert.throws(() => x.setLiveCover({ enabled: true, intensity: 'low' }), /--plain/);
+    // the private route (1.7.0, network/route.js): a --plain node takes no part in it. It does
+    // not offer to pass cells on, passes none on, sends none (no cover cells either), and the
+    // choice cannot be switched on for it
+    assert.ok(!x.p2p.caps.includes('mix1'), 'it does not offer to pass cells on');
+    assert.ok(o.p2p.caps.includes('mix1'), 'an ordinary node does');
+    const peerX = [...v.p2p.peers.values()].find((p) => p.id === x.p2p.id);
+    assert.ok(peerX && !peerX.caps.has('mix1'), 'and its peers hear nothing of it');
+    const route = x.route.status();
+    assert.deepStrictEqual(
+      [route.mode, route.ready, route.relaying, route.coverSent, route.sent],
+      ['off', false, false, 0, 0],
+      'the route is off',
+    );
+    assert.ok(
+      [...x.p2p.peers.values()].every((p) => p.cellIn === 0 && p.cellOut === 0),
+      'no cell came or went',
+    );
+    assert.throws(() => x.setPrivateRoute({ mode: 'prefer' }), /--plain/);
     await assert.rejects(
       start(mk('bad'), 3, { plain: true, cover: 'low' }),
       /--plain leaves out/,
       'cover with --plain is refused',
     );
     ok(
-      '--plain: peers are not told its wallet; no chance contacts, tunnels, chaff or cover (an ordinary node makes them)',
+      '--plain: peers are not told its wallet; no chance contacts, tunnels, chaff or cover (an ordinary node makes them); no part in the private route: it offers to pass no cells on and sends none',
     );
   }
 
@@ -538,6 +556,12 @@ async function rejects(p, code, what) {
     assert.ok(h.confirmations >= 1 && h.blocks_left > 0 && h.mine === true && /^[0-9a-f]{64}$/.test(h.blockhash));
     assert.strictEqual((await O1.call('gethtlc', l.id)).txid, l.txid, 'by the lock id too');
     assert.strictEqual(v.chain.state.bal(l.id), 5_000_000, 'the coins sit on the lock');
+    // (asked again once the lock is in a block, where it no longer waits at this node: the same answer still)
+    assert.deepStrictEqual(
+      await V1.call('htlclock', R, '5', hash, until, 'swap-1'),
+      l,
+      'the same request_id after its block: the same lock',
+    );
     const sent = (await V1.call('gettransaction', l.txid)).details || [];
     assert.ok(
       sent.some((d) => d.category === 'send'),

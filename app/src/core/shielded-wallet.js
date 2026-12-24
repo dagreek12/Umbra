@@ -39,7 +39,8 @@
  *   _shxRing(k, n)        -> ring k with its first n notes (a promise of RING * 32 bytes)
  *   _shxWalletSender()    -> { signer, nonce, withPubKey } for a payment the wallet's own account signs
  *   _shxPublicFree()      micro-UMB the wallet can move in from its public balance
- *   _shxSubmit(tx)        hand a finished payment to the network (a promise)
+ *   _shxSubmit(tx)        hand a finished payment to the network (a promise; it may give
+ *                         { via: 'route', hops } when webhosts pass it on, network/route.js)
  *   _shxPending(id)       true/false if the engine knows whether a payment still waits, else null
  *   _shxSpent(nullifier)  true/false if the engine can see whether a note was spent, else null
  * and, if it has them:
@@ -56,11 +57,27 @@ const { newKeypair } = require('./wallet');
 const { toMicro, fmt } = require('./amount');
 
 const PREFIX = 'uz1';
+/*
+ * A payment between notes says on which day it was made, and no more. The time is part of
+ * every transaction and stays on the chain; to the millisecond it would tell whoever
+ * passed the payment on how long it had been on its way (seconds as a rule, an hour when
+ * it waited for a cover cell: network/route.js), and with that help tie it to the wallet
+ * that handed something over at just that moment.
+ */
+const STAMP_STEP = 24 * 3600_000;
 const SALT = C.utf8('umbra/zk1/note');
 const MEMO_MAX = SH.NOTE_BODY - 41; // after the value (8), the blinding (32) and a length byte
 const LOG_MAX = 500;
 const KEEP_SPENT = 1000; // spent notes the wallet remembers (the oldest go first)
 const MAX_IN = SH.SHAPES[SH.SHAPES.length - 1]; // notes one transaction can spend
+// how payments between notes leave a wallet (network/route.js), and what the log says of each
+const ROUTE_MODES = {
+  prefer: 'by the private route when there is one, and the usual way when there is none',
+  require: 'by the private route only',
+  quiet:
+    "only in the place of this wallet's cover cells, so that its first webhost sees the same whether it pays or not",
+  off: 'the usual way: the nodes this wallet is linked to see it hand them over',
+};
 
 /* ---------- addresses ---------- */
 const checksum = (owner, kemPub) =>
@@ -212,6 +229,13 @@ const methods = {
       );
     }
     return this._shOpen;
+  },
+  /** Is this payment of ours in a block (as far as the wallet has read)? */
+  _shLanded(id) {
+    if (!this.meta || !this.meta.shielded) return false;
+    const log = this._shMeta().log;
+    for (let i = log.length - 1; i >= 0; i--) if (log[i].tx === id) return log[i].h !== undefined;
+    return false;
   },
   _shSave() {
     this._shDirty = false;
@@ -391,12 +415,29 @@ const methods = {
       history: m.log
         .slice(-100)
         .reverse()
-        .map(({ at, h, ...l }) => ({ ...l, height: h, waiting: at !== undefined && h === undefined && !l.lost })),
+        .map(({ at, h, ...l }) => {
+          const view = { ...l, height: h, waiting: at !== undefined && h === undefined && !l.lost };
+          if (view.waiting && this.route) {
+            const st = this.route.stateOf(l.tx);
+            // went into the private route and has not arrived: not sent another way, its notes held
+            // until its last cell has expired (network/route.js)
+            if (st === 'lost') view.stuck = true;
+            // quiet sending: it has not left (or goes again) and waits for a cover cell to take the
+            // place of; one that has never left can still be taken back
+            else if (st === 'waiting' && l.quiet) {
+              view.queued = true;
+              view.takeable = this.route.takeable(l.tx);
+            }
+          }
+          return view;
+        }),
       scanned: m.count,
       height: view.height,
       catchingUp: on && m.count < view.notes,
       busy: this._shStep || null,
       gap: m.gap || null,
+      // how payments between notes leave this wallet: passed on by webhosts, or the usual way (network/route.js)
+      route: this.route ? this.route.status() : null,
     };
   },
 
@@ -487,13 +528,17 @@ const methods = {
       const notes = free.slice(0, MAX_IN);
       this._shStep = `combining ${notes.length} of your ${free.length} notes first (step ${round} of ${Math.max(round, plan.steps)})`;
       this._log('tx', `This private payment needs more than ${MAX_IN} notes: ${this._shStep}`);
-      await this._shPay({
+      const step = await this._shPay({
         notes,
         nIn: MAX_IN,
         fee,
         outputs: [this._shChange(notes, fee)],
         entry: { kind: 'combined notes', amount: (sumOf(notes, (x) => x.v) - fee) / DECIMALS },
       });
+      if (step.quiet)
+        throw new Error(
+          `this payment needs more than ${MAX_IN} notes, so ${notes.length} of them are being combined first, in a payment of its own. With quiet sending that one leaves at one of this wallet's cover times: send this payment again once it is in a block`,
+        );
       const done = () => {
         if (!notes.every((x) => x.spent)) return false;
         try {
@@ -599,7 +644,10 @@ const methods = {
         ),
       };
       if (publicOut) data.out = publicOut;
-      const fields = { type: 'shielded', fee, nonce: sender.nonce, timestamp: Date.now(), data };
+      const now = Date.now();
+      // (coins moved in show the wallet's address anyway: those keep the exact time, like every public payment)
+      const timestamp = publicIn > 0 ? now : now - (now % STAMP_STEP);
+      const fields = { type: 'shielded', fee, nonce: sender.nonce, timestamp, data };
       if (publicIn) fields.amount = publicIn;
       if (publicOut) fields.to = to;
       const message = SH.bindingOf({ ...fields, from: sender.signer.address }, this.chainId);
@@ -613,13 +661,16 @@ const methods = {
       const proveMs = Date.now() - t0;
       data.proof = proof.toString('base64');
       const tx = signTx(fields, sender.signer, this.chainId, { withPubKey: sender.withPubKey });
-      await this._shxSubmit(tx);
+      const how = (await this._shxSubmit(tx)) || {};
+      const routed = how.via === 'route';
       const height = this._shxView().height;
       for (const x of notes) {
         x.pend = tx.id;
         x.pendAt = height;
       }
       const logged = { t: Date.now(), tx: tx.id, fee: fee / DECIMALS, at: height, ...entry };
+      if (routed) logged.hops = how.hops; // (passed on by this many webhosts: none saw both this wallet and the payment)
+      if (how.quiet) logged.quiet = true; // (it leaves in the place of one of this wallet's cover cells)
       m.log.push(logged);
       if (m.log.length > LOG_MAX) m.log.splice(0, m.log.length - LOG_MAX);
       this._shWaiting().set(tx.id, logged);
@@ -634,6 +685,11 @@ const methods = {
         notes: notes.length,
         places: nIn,
         proveMs,
+        via: routed ? 'route' : 'direct',
+        hops: routed ? how.hops : 0,
+        // quiet sending: it has not left yet; it does in about this many minutes on average
+        quiet: !!how.quiet,
+        coverMinutes: how.quiet ? how.coverMs / 60_000 : 0,
         hiddenAmong: real.length ? real.map((r) => r[1]) : ringRefs.slice(0, 1).map((r) => r[1]),
       };
     } finally {
@@ -669,7 +725,7 @@ const methods = {
       throw new Error(
         `not enough public balance: ${fmt(value)} UMB plus the ${fmt(fee)} UMB fee is needed, ${fmt(Math.max(0, free))} UMB is free`,
       );
-    return this._shRun(() =>
+    const pay = () =>
       this._shPay({
         nIn: 0,
         outputs: [{ ...dest, value, memo: clean(memo, 200) }],
@@ -681,8 +737,20 @@ const methods = {
           to: to ? String(to).trim() : undefined,
           memo: clean(memo, 200) || undefined,
         },
-      }),
-    );
+      });
+    return this._shRun(async () => {
+      // The proof binds this wallet's transaction number, and making it takes a moment. A
+      // transaction the wallet sends meanwhile takes that number (a webhost's node claims its
+      // receipts by itself, whenever a block says so), and the node then refuses this one
+      // before anything of it has gone out. It is made again, with the next number.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await pay();
+        } catch (e) {
+          if (attempt >= 4 || !/^bad nonce/.test(e.message)) throw e;
+        }
+      }
+    });
   },
 
   /** Pay a private address from the private balance. */
@@ -725,6 +793,76 @@ const methods = {
         entry: { kind: 'made public', amount: value / DECIMALS, to: dest },
       });
     });
+  },
+
+  /**
+   * The route's settings for this run, as network/route.js reads them: the command line's
+   * --route (opts.privateRoute), else what was chosen in the app (kept with the wallet's
+   * records), else network.json.
+   */
+  _routeNet(net = {}) {
+    const saved = this.meta && Object.hasOwn(ROUTE_MODES, this.meta.privateRoute) ? this.meta.privateRoute : undefined;
+    let mode = this.opts.privateRoute || saved || net.privateRoute;
+    if (mode === 'quiet' && !this.opts.privateRoute && saved && net.routeCover === false) {
+      // (chosen in the app; network.json has since switched cover cells off)
+      this._log(
+        'error',
+        'Quiet sending was chosen for private payments, but network.json switches cover cells off ("routeCover": false): payments are sent by the private route only until that is changed',
+      );
+      mode = 'require';
+    }
+    // a command that pays and ends cannot wait for a cover cell: by the route at once, never the usual way
+    if (mode === 'quiet' && this.opts.routeOneShot) mode = 'require';
+    return mode === undefined ? net : { ...net, privateRoute: mode };
+  },
+
+  /**
+   * How payments between notes leave this wallet from now on: "prefer", "require", "quiet" or
+   * "off" (network/route.js). Kept with the wallet's records, so it holds after a restart.
+   */
+  setPrivateRoute({ mode } = {}) {
+    if (!this.running) throw new Error('wallet locked');
+    if (!this.route) throw new Error('this wallet is not on a network: there is no private route to set');
+    if (this.plain) throw new Error('this node runs with --plain: it opens no tunnels, so it has no private route');
+    if (!Object.hasOwn(ROUTE_MODES, mode)) throw new Error('choose one of: prefer, require, quiet, off');
+    const was = this.route.mode;
+    this.route.setMode(mode); // (refused while a payment is still with the route)
+    this.meta.privateRoute = mode;
+    let kept = true;
+    try {
+      this._wtSaveMeta();
+    } catch (e) {
+      kept = false;
+      this._log(
+        'error',
+        `Could not save how private payments leave (${e.message}): it holds until the wallet is closed`,
+      );
+    }
+    if (was !== mode) this._log('tx', `Payments between private notes now leave ${ROUTE_MODES[mode]}`);
+    return { mode: this.route.mode, kept };
+  },
+
+  /**
+   * Take back a payment that waits to leave in the place of a cover cell (quiet sending) and
+   * has not left this wallet: nothing of it can arrive, and its notes are free again at once.
+   */
+  cancelShielded({ id } = {}) {
+    this._shNeed();
+    if (!this.route || !this.route.cancel(String(id)))
+      throw new Error('this payment cannot be taken back: it has left this wallet, or it was not waiting to');
+    const m = this._shMeta();
+    for (const x of m.notes) {
+      if (x.pend !== id) continue;
+      delete x.pend;
+      delete x.pendAt;
+    }
+    const l = this._shWaiting().get(id);
+    if (l) {
+      l.lost = true; // (not included, and it never will be: nothing of it left)
+      l.back = true;
+    }
+    this._shSave();
+    return { ok: true, id };
   },
 
   /**

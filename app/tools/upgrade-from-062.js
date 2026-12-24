@@ -444,6 +444,13 @@ const tipInfo = (e, h) => {
     assert.deepEqual(st().payHosts(3, custs[0].address), []);
     assert.equal(st().totalSupply(), PARAMS.TOTAL_SUPPLY);
     const snapDir = findSnapDir(dir);
+    // (a snapshot is written off the main thread, and the oldest one goes when the newest is
+    // whole: on a slow disk the one for block 80 can still be on its way at block 84)
+    await waitFor(
+      () => !fs.readdirSync(snapDir).some((x) => x.endsWith('.tmp')),
+      30000,
+      'the newest snapshot to be on disk',
+    );
     const snaps = fs.readdirSync(snapDir).sort();
     assert.ok(
       snaps.includes('keys.bin') && snaps.some((x) => x.endsWith('.jsonl')),
