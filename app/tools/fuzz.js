@@ -49,6 +49,11 @@
  *                padding (or not at all) must open to exactly what went in; and a webhost
  *                handed arbitrary frames and messages must not throw, keep more than its
  *                limits allow, or pass anything on that it could not open
+ *   journal      what a validator keeps for a restart (consensus/journal.js): the file with
+ *                the block of its lock and the prevotes for it, changed anywhere, is either
+ *                refused or read as a block of that hash and height with votes for it (which
+ *                consensus then checks like any that arrive); a line of its record of
+ *                signatures, changed, is taken or not, and never taken as another slot's
  *
  * Exit code 1 with the failing input (hex) if any invariant breaks. "Unexpected" errors
  * (TypeError, RangeError) are counted and listed: they are refusals too, but worth a look.
@@ -175,7 +180,7 @@ function timed(target, fn, input, limit = SLOW_MS) {
 (async () => {
   await C.init();
   const chainMod = require('../src/core/chain');
-  const { Chain, signTx, signVote, PARAMS, DECIMALS, __applyTx: applyTx, txId } = chainMod;
+  const { Chain, signTx, signVote, PARAMS, DECIMALS, __applyTx: applyTx, txId, canonical } = chainMod;
   const { encodeTx, decodeTx, encodeBatch, decodeBatch, compactClaims } = require('../src/core/txcodec');
   const { encodeBlock, decodeBlock, decodeHeader } = require('../src/storage/blockcodec');
   const { newKeypair } = require('../src/core/wallet');
@@ -433,6 +438,9 @@ function timed(target, fn, input, limit = SLOW_MS) {
     }
     return who.a;
   };
+
+  const { Journal, readValid, validRecord } = require('../src/consensus/journal');
+  const jrn = new Map(); // a sample block -> the file a validator would keep for it
 
   const targets = {
     rotation() {
@@ -966,6 +974,86 @@ function timed(target, fn, input, limit = SLOW_MS) {
       } catch (e) {
         tally('batch', 'refused', e);
       }
+    },
+    journal() {
+      const b = pick(blocks);
+      if (!jrn.has(b)) {
+        const round = ri(4);
+        const votes = ks.map((k) => signVote(k, g.chainId, b.height, round, 'prevote', b.hash));
+        const prop = {
+          round,
+          validRound: round ? ri(round) : -1,
+          proposer: b.proposer,
+          sig: 'ab'.repeat(30),
+          block: b,
+        };
+        jrn.set(b, { round, whole: Buffer.concat(validRecord(g.chainId, ks[0].address, b.height, prop, votes)) });
+      }
+      const { round, whole } = jrn.get(b);
+      const same = rnd() < 0.05;
+      const input = same ? whole : rnd() < 0.1 ? bytes(ri(600)) : mutate(whole);
+      try {
+        const r = timed(
+          'journal',
+          () => readValid(input, { chainId: g.chainId, address: ks[0].address, height: b.height, txId, maxTxs: 1000 }),
+          input,
+        );
+        const p = r.proposal;
+        if (
+          p.kind !== 'proposal' ||
+          p.height !== b.height ||
+          p.block.height !== b.height ||
+          !Number.isSafeInteger(p.round)
+        )
+          fail('journal', 'a kept block was read for another height or round than its own', input);
+        if (typeof p.block.hash !== 'string' || r.prevotes.some((v) => v.hash !== p.block.hash || v.round !== p.round))
+          fail('journal', 'a kept block was read with votes that are not for it', input);
+        if (r.prevotes.some((v) => v.type !== 'prevote' || v.height !== b.height || !/^([0-9a-f]{2})*$/.test(v.sig)))
+          fail('journal', 'a kept vote was read as something else than a prevote of that height', input);
+        if (same && (p.round !== round || canonical(p.block) !== canonical(b) || r.prevotes.length !== ks.length))
+          fail('journal', 'an unchanged file did not give back what went in', input);
+        tally('journal', 'ok');
+      } catch (e) {
+        if (same) fail('journal', `an unchanged file was refused: ${e.message}`, input);
+        tally('journal', 'refused', e);
+      }
+      // a line of the record of signatures
+      const slot = {
+        h: ri(50),
+        r: ri(4),
+        t: pick(['proposal', 'prevote', 'precommit']),
+        x: pick([null, b.hash, 'aa']),
+      };
+      if (slot.t === 'proposal') Object.assign(slot, { x: b.hash, vr: ri(3) - 1 });
+      const line = rnd() < 0.3 ? JSON.stringify(slot) : mutate(Buffer.from(JSON.stringify(slot))).toString('utf8');
+      const j = new Journal(os.tmpdir(), 'fuzz', 'nobody'); // (never opened: lines are taken into memory only)
+      let took;
+      try {
+        took = timed('journal', () => j._take(line), Buffer.from(line));
+      } catch (e) {
+        fail('journal', `a line of the record threw: ${e.message}`, Buffer.from(line));
+      }
+      if (took) {
+        // what was taken is one slot, and the last thing signed at that height is that slot
+        const hs = [...j.heights.entries()].filter(([, m]) => m.size);
+        const last = hs.length === 1 ? j.last(hs[0][0]) : null;
+        const [key, rec] = hs.length === 1 ? [...hs[0][1]][0] : [];
+        const okKey = key && /^\d+:(proposal|prevote|precommit)$/.test(key);
+        if (
+          hs.length !== 1 ||
+          hs[0][1].size !== 1 ||
+          !okKey ||
+          !last ||
+          `${last.round}:` !== key.slice(0, key.indexOf(':') + 1)
+        )
+          fail('journal', 'a line was taken as something else than one slot', Buffer.from(line));
+        if (
+          !(rec.x === null || typeof rec.x === 'string') ||
+          (key.endsWith(':proposal') && !Number.isSafeInteger(rec.vr))
+        )
+          fail('journal', 'a line was taken with a content no signature has', Buffer.from(line));
+      }
+      tally('journal', took ? 'ok' : 'refused');
     },
     blockcodec() {
       const rec = encodeBlock(pick(blocks));

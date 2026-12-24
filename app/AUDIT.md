@@ -44,7 +44,8 @@ Line counts are for 1.0.0. Paths are relative to the app folder.
 | `src/core/upgrades.js` | 298 | Feature signalling, lock-in and activation (new in 0.6.0) |
 | `src/core/shared.js` | 186 | Shared (m-of-n) accounts (new in 0.6.0) |
 | `src/core/shielded.js` | 598 | Private payments: the rules around the proof (the three payment sizes and the block room each takes, rings, nullifiers, the pool's turnstile, what the proof is bound to), the running hash over payment records that light wallets check against, and the ID that covers a proof by its hash so that old proofs can be removed. New in 0.6.0 and experimental |
-| `src/consensus/tendermint.js` | 416 | Rounds, votes, locking, timeouts |
+| `src/consensus/tendermint.js` | 827 | Rounds, votes, locking, timeouts; since 1.7.1 what a validator does after a restart (`_slot`, `_resume`), when it holds a vote back and how it makes it afterwards (`_held`, `_payOwed`), and the prevotes that go out with a block proposed again (`_sendProof`) |
+| `src/consensus/journal.js` | 427 | New in 1.7.1: what a validator signed, on disk before it signs, and the block it is locked on with the prevotes that prove the lock |
 | `src/core/state-tree.js`, `merkle.js`, `layer-map.js` | 967 | State Merkle tree (rewritten in 1.0.0: hashes as bytes, a number of buckets the genesis sets), proofs, copy-on-write state layers, and the map that keeps public keys as bytes (on disk, in the key log, for a node) |
 
 ### 2. Cryptography use
@@ -318,6 +319,40 @@ Umbra where a specialist's time is best spent, and it is switched off by default
     (equal stakes: the lower address). A state read back from JSON or a snapshot applies the
     same rules before its validator hash is compared (`setValidatorRules`).
 
+23. A validator signs one thing for a height, round and step (proposal, prevote,
+    precommit), and nothing for a step it has left: a round before the round of its last
+    signature, or an earlier step of that round. This holds across restarts and crashes
+    of the node, at any moment, since 1.7.1: the line that says what will be signed is
+    flushed to the disk before the signature is made (`journal.js`, `record`; consensus
+    asks through `_slot` and nowhere else), and a validator that starts again in a height
+    it has signed at goes on in the round and step of its last signature (`_resume`). It
+    is locked as it was: the lock is the block of its last precommit that was not for nil
+    (rule L36 is the only place such a precommit is made), and that block is on disk with
+    the proposer's signature and the 2/3 of prevotes before the precommit is recorded.
+    What is read back from the two files is checked like input from the network (the
+    proposer's signature, the block, each vote); a file that was changed can make a
+    validator sign less, never more. The claims to test: no interleaving of stops and
+    starts makes one key sign two different things for a slot or go back a step
+    (`scripts/restarttest.js` checks both over every signature of every life of every
+    validator, also in runs where the stops are random); a validator whose record
+    cannot be opened or written signs nothing; and without the `consensus` folder (the
+    first start of 1.7.1, a folder made anew) it signs nothing for ten seconds, and
+    nothing while it knows it is behind (`_behind`: a height the chain already has, or
+    fetched blocks being applied) or for half a block's time after a batch of fetched
+    blocks when the peer has more (`onExternalCommit(more)`; the bound is what keeps a
+    peer from silencing a validator with that claim). Holding a vote back must not turn
+    into never casting it: while it waits, a validator takes no step in the block
+    (`_begin`), and a vote or proposal that `_slot` could not let through for the moment
+    is owed and made once it can be (`_cast`, `_payOwed`). With exactly 2/3 of the stake
+    online, one vote that is never cast leaves every validator waiting in its step.
+24. A block that a validator proposes again in a later round (its valid value) goes out
+    with the prevotes of the round it became valid in (`_sendProof`), and those reach
+    every validator: rule L28 lets a validator prevote such a block only once it holds
+    2/3 of them. Before 1.7.1 they were never sent again, so validators that had been
+    away could not follow the validators that were locked (LAUNCH.md, "Validators that
+    are stopped and started again"). A vote passed on by another node is checked by its
+    signature like any vote, and one a node already holds costs it a comparison.
+
 ## Where the risk is concentrated
 
 - **`applyTx` (chain.js).** All money movement. Content-only checks are cached per
@@ -427,6 +462,22 @@ Umbra where a specialist's time is best spent, and it is switched off by default
   (a wallet that begins too late misses notes; the rule is in `_lsStart`).
 
 ## Known limitations
+
+- **What a restarted validator still does not know (1.7.1).** Its own votes and the block
+  of its lock with its proof are on disk; the votes it received from others are not, apart
+  from that proof. Three consequences. (1) A block with more than 1,000 payments is written
+  a quarter of a second after the lock and only if it is still undecided then
+  (`journal.js`, `putValidLater`): a validator that is killed in that quarter second, not
+  stopped, knows the hash of its lock and not the block, and waits for another validator to
+  propose it; if a third of the stake is in that state and nobody else holds the block, the
+  chain waits until those validators' `.signed` files are removed, which puts them where
+  every release before 1.7.1 was after any restart. (2) In a block that has taken several
+  rounds, validators that are lost for good at the moment the others restart take with them
+  votes only they and the others' memory held, and the others can wait in different rounds.
+  (3) Two nodes running one validator key at the same time are outside what any local
+  record can prevent. The first start of 1.7.1 on a validator has no record of what the
+  older release signed: for that restart the old risk stands (two different votes if the
+  chain stood still at the block it had voted on), less the ten seconds it waits.
 
 - **Two forms of proof, and a second primitive in one of them.** Since 1.1.0 a private
   payment's proof may take FAEST version 3's layout (17 trees, grinding) and, for payments
@@ -559,6 +610,7 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 |---|---|
 | Unit and integration tests | `scripts/selftest.js` (25 checks), `scripts/featuretest.js` (27; the proposer rotation among them: exact shares, the old rule steered by a timestamp and the new one not, validators joining, snapshots; and a light wallet's one-step catch-up: the same trusted state as header by header, every changed part refused, a made-up chain with a full commit by unknown keys refused, the fall-back when validators have left; and the `strict-blocks` rules beside the old ones; and `unstake-wait`: release at the block and not one earlier, the limit of 8, a validator that signs twice and unstakes in the same block losing 5% of the coins that left, once, coins that left before the offence untouched, proof taken in the last block of the window and refused in the next, the old rule unchanged beside it, and the switch on a running chain; and `key-leaves`: both leaves proving against the root, the tree kept from block to block equal to one rebuilt from a saved state under either rule, and a node stopped before the switch reaching the same root), `scripts/nettest.js` (27: four networked validators taking turns by the rotation, a pending payment sent ahead with a broken signature, private payments between them, a light wallet that makes and receives private payments and is lied to by nodes, a light wallet that joins 60 blocks late and catches up in one step, a full node that catches up on those blocks with its worker threads, another that catches up from a node which has removed old proofs, six payments made one right after another by one account all reaching a block, a light wallet that stakes, unstakes and sees its waiting coins and their return by proof, a double signature that costs a validator 5% and puts the rest of its stake in line, the command-line wallet, a disguised entrance, the VPN with a payment sent while it is up), `scripts/vpntest.js` (13: among them what a tunnel's routes leave outside it, on stand-ins and on a running wallet, that a failed change of routes leaves only what is certain, and on real sockets that a link sends nothing before it has been asked about), `scripts/traffictest.js`. New in `featuretest.js` with the second round of 1.0.0: the pay ledger under both rules side by side over three periods, and the switch between them on a running chain; a webhost's node and its receipts; snapshots in two files, with damage of every kind; a claim's two encodings; a network with a million buckets end to end, and a forged proof of absence that only the genesis's number refuses. With the third: fees by size (the largest ordinary transactions still pay the least fee, a claim pays for its size and is refused with less); public keys on disk (the same state roots as with keys in memory, the log cut back and written again on a restart, after a crash that left half a record, and when a second chain takes the log over); the one-text snapshot for older releases. All run in CI on Node 24 (native crypto) and Node 22 (JavaScript crypto). Not in CI, run by hand for 1.0.0 on both: `tools/upgrade-from-062.js`, with the code of 0.6.2 beside this release's: a data folder left by a 0.6.2 node is taken over (and given back), a 0.6.2 node starts from a checkpoint this release serves (and is told there is none once the new rules are in force), and a network of a 0.6.2 validator and a 1.0.0 validator makes blocks ("How to run everything") |
 | Private payments | `scripts/zktest.js` (34 checks; the second form of proof among them: its layout, both paths byte for byte, every field changed, another grinding counter, cheating provers, every size, neither form passing for the other, a known answer, and the rule and room on a chain): field arithmetic against a bit-by-bit reference; Keccak in three forms against OpenSSL; the tag correlation; honest proofs verify; a prover that skips its own check and breaks any single rule is refused (coins from nothing, a note outside the ring, a note without its key, single changed wires); no committed wire is unconstrained (any one flipped bit breaks a rule); every field of a proof and of its public input is bound; a known-answer proof pins the format across platforms and hashing back ends; the same for the four-note and eight-note sizes; the one-note and no-note sizes with their own forgeries (among them totals that wrap around by 2^53, shown to break exactly one rule), every wire constrained, and their own known answers; the WebAssembly kernels against the JavaScript (each step, whole proofs byte for byte, the same verdict on changed proofs); the chain rules (double spends, replays, rings, the turnstile, fees, the separate block room of private and ordinary payments, snapshots, replay from genesis; for a payment without nullifiers that its notes are numbered from its sender and transaction number, that it is refused from a sender that pays nothing in, and that its proof serves no other sender or number); the ID that covers a proof by its hash, the form without the proof refused as a new payment and in a proposal and accepted in a final block with nothing else changeable, the block store removing old proofs and a node catching up from it; proofs of a block checked on worker threads before the chain looks at it, and only for a block whose signed hash matches its body; the wallet (choosing notes, combining more than eight by itself); the node's store of records (rebuilt when lost, cut short, damaged or interrupted); and a light wallet on a made-up pool of 8,492 payments: what it reads, and that it refuses a changed, missing or reordered record, a false encrypted note, an unproven pool size, and drops the node that sent it |
+| Validators that restart | `scripts/restarttest.js` (14 checks): consensus instances on a network the test controls, stopped at exact points (after a proposal, a prevote, a precommit, between writing the locked block and recording the precommit) and at random, with every signature of every validator in every life checked for a second, different one and for a step backwards; the fault of the releases up to 1.7.0 shown with 1.4.9's own code as a control; four whole nodes stopped in the middle of a block with payments; older and newer validators on one network |
 | Interoperability | `scripts/interoptest.js`: native and JavaScript implementations verify and decrypt each other's output, both parameter sets |
 | Fuzzing | `tools/fuzz.js` (30 s in CI): mutated input to the transaction and block codecs, `applyTx` (all types), the link before and after the handshake, WebSocket framing, a node's request handlers, payment requests, recovery phrases, notes and upgrade signals, private payments with real proofs, private addresses and encrypted notes, and the answers a light wallet is sent about private payments (it must never throw, and never keep anything that isn't true of the chain); the memo check for `tx.data` (a changed value must never pass for the unchanged one); the proposer rotation under validators joining, leaving and changing stake at random, against a second implementation written out plainly; and the coins waiting after an unstake (per-address lists and a queue per height) against a plain model over runs of blocks that are committed or thrown away, with penalties at random, where the tree kept from block to block must have the root of one built from scratch, also across the block that switches `key-leaves` on; and the state tree itself (`tree`): leaves set, changed and removed in crowded buckets over trees made one from another, against a second implementation that builds from scratch (twelve mistakes planted in that code one at a time were each caught). Since the second round of 1.0.0: the tree with every number of buckets a genesis may set, with proofs of absence held to that number and trees made earlier checked for not having changed; the webhost pay ledger in leaves of its own against a plain model (who counts for whom, the order of the queue, the head counts, clearing, the older ledger taken over), over blocks that are committed or thrown away; and a claim in both of its encodings. Fifty-three mistakes were planted one at a time in the ledger, the tree, the key map, the snapshot files, the claim codec and a webhost's handling of receipts: every one that changes a result was caught by a test or a fuzz target (one only costs time). Invariants: refusals leave state untouched, accepted transactions move only their fee, decoded data re-encodes exactly, no input takes over a second, nothing throws past the link. Run it longer with `node tools/fuzz.js --seconds 3600`; replay a failure with `--seed` |
 | QR codes | `tools/qr-check.py`: every version (1-40) and error-correction level decoded exactly by an independent reader (ZXing via OpenCV) |
@@ -571,6 +623,7 @@ npm install
 node scripts/selftest.js && node scripts/featuretest.js
 node scripts/zktest.js             # private payments; --full also changes every byte of a proof
 node scripts/nettest.js && node scripts/vpntest.js && node scripts/traffictest.js
+node scripts/restarttest.js        # validators stopped and started in the middle of a block; --old <app folder> adds an older release as control and partner
 node scripts/linktest.js           # disguised links through the Chrome or Chromium on this machine
 sudo node scripts/guardtest.js     # the helper's firewall, with real packets between network namespaces (Linux)
 node scripts/interoptest.js        # needs Node 24+ and the noble packages
