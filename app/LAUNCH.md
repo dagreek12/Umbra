@@ -319,6 +319,11 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### A node that started from a checkpoint (1.7.2)
+
+- **Its status no longer stops with "Cannot read properties of null (reading 'height')".** A node that joined by state sync has no blocks below its checkpoint, and `recentHeaders` (`src/core/chain.js`) gave an empty place for each of them. The node's status (`engine.js`, the block times) read a height from the first such place. The list now ends at the first block the node doesn't have; the public status (`/api/status`, its average block time) and the list of recent blocks used it the same way.
+- Found by an operator right after a state sync at block 129,000. Checked by a new feature check: the headers a synced node has, newest first, and no empty places. With 1.7.1's code that check fails with the same error.
+
 ### Validators that are stopped and started again (1.7.1)
 
 **What was wrong, in every release up to 1.7.0.** A validator kept in memory what it had signed for the block being decided, and the block it was locked on. Started again, it knew neither. That did little harm while the chain ran: the network had decided that block by the time the validator was back, and nodes take no votes for a block that is decided (the validator could still sign a second vote for it, which only a node that had kept the first one on purpose could have used). It did harm when the chain stood still meanwhile (validators with a third of the stake or more stopped at the same moment), because then the validator came back into the block it had left:
