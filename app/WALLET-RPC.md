@@ -260,6 +260,18 @@ whether it is on (`hash_locks`), and how long a block takes (`block_seconds`).
   node that keeps every block (no `--prune-bodies`); the index is in `htlc.jsonl`.
 - A lock shows in `listtransactions` as a payment out (to the lock's id), and a claim or
   refund as a payment in to whichever of your addresses it paid.
+- **In the explorer.** The public API and the app's Ledger tab show hash locks too, without
+  the wallet RPC. A lock's transaction carries `data: {lock, hash, until}`; a claim or refund
+  carries `data: {lock}` (a claim also `secret`) and, when the node's index reaches back to
+  the lock, `to` and `amount` say whom it paid and how much, with `lockedBy`, `lockedFor`,
+  `hash` and `until` in `data`. `/api/address/<the lock's id>` answers with `hashLock`:
+  `{state, from, to, amount, hash, until}`, `refundable` while open, and `secret` and
+  `closedBy` once claimed. An ordinary address's page lists the open locks it is part of
+  under `hashLocks`, and a claim or refund of a lock appears on the pages of the lock's
+  sender and recipient, whoever sent it. There its `direction` is `in` for the address it
+  paid, `out` on the lock's own page, `fee` for a third party that only sent it, and `none`
+  for the other side. The index covers recent blocks (100,000 by default); for older locks
+  use `gethtlc`.
 - A wrong secret, a claim after the end, a refund before it and a closed lock are refused
   with -26. An unknown id is -5.
 

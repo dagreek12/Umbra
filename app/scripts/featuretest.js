@@ -1899,6 +1899,171 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     const snap = JSON.parse(JSON.stringify(ch.snapshot()));
     assert.ok(snap.state.htlcs.length === 1);
     assert.equal(ch.state.totalSupply(), PARAMS.TOTAL_SUPPLY);
+
+    // What the explorer shows of all that (core/explorer.js): a lock under its own id, and a claim
+    // or refund with whom it pays, also on the pages of the lock's sender and recipient.
+    {
+      const { UmbraEngine } = require('../src/core/engine');
+      const { fmt } = require('../src/core/amount');
+      const engineOn = () =>
+        Object.assign(Object.create(UmbraEngine.prototype), { chain: ch, chainId: ch.chainId, running: true });
+      const sent = (type, id) => {
+        for (let h = ch.height; h > 0; h--)
+          for (const t of ch.getBlock(h).txs)
+            if (t.type === type && (type === 'htlc_lock' ? HL.lockId(t.from, t.nonce) : t.data.id) === id) return t;
+        throw new Error(`no ${type} for ${id}`);
+      };
+      // (coins someone sends to an open lock's address are not the lock's business)
+      step([tx(other, { type: 'transfer', to: HL.lockId(a.address, l5.nonce), amount: UMB(1) })]);
+      const e = engineOn(); // its index is built by scanning back from the tip
+      const c1 = sent('htlc_claim', id1);
+      const c2 = sent('htlc_claim', id2);
+      const r3 = sent('htlc_refund', id3);
+      const id5 = HL.lockId(a.address, l5.nonce);
+      try {
+        // the lock: its id, the hash and until when
+        let v = e.publicTx(l1.id);
+        assert.equal(v.type, 'htlc_lock');
+        assert.deepEqual([v.from, v.to, v.amount], [a.address, poor.address, 100]);
+        assert.deepEqual(v.data, { lock: id1, hash, until: until1 });
+        // its claim: the secret, and whom the lock's terms pay
+        v = e.publicTx(c1.id);
+        assert.deepEqual([v.type, v.from, v.to, v.amount], ['htlc_claim', poor.address, poor.address, 100]);
+        assert.deepEqual(v.data, {
+          lock: id1,
+          secret,
+          lockedBy: a.address,
+          lockedFor: poor.address,
+          hash,
+          until: until1,
+        });
+        v = e.publicTx(c2.id); // sent by someone else: it still pays the recipient
+        assert.deepEqual([v.from, v.to, v.amount], [other.address, b.address, 50]);
+        v = e.publicTx(r3.id); // a refund pays the sender back
+        assert.deepEqual(
+          [v.type, v.from, v.to, v.amount, v.data.secret],
+          ['htlc_refund', other.address, a.address, 70, undefined],
+        );
+        assert.equal(e.block({ height: ch.height - 1 }).txs[0].data.lock, id5, 'block pages use the same view');
+
+        // a lock's own page
+        let p = e.publicAddress(id1);
+        assert.deepEqual(p.hashLock, {
+          state: 'claimed',
+          from: a.address,
+          to: poor.address,
+          amount: 100,
+          hash,
+          until: until1,
+          secret,
+          closedBy: c1.id,
+        });
+        assert.equal(p.known, true);
+        assert.deepEqual(
+          p.txs.map((t) => [t.type, t.direction]),
+          [
+            ['htlc_claim', 'out'],
+            ['htlc_lock', 'in'],
+          ],
+        );
+        assert.deepEqual(
+          [e.publicAddress(id3).hashLock.state, e.publicAddress(id3).hashLock.closedBy],
+          ['refunded', r3.id],
+        );
+        p = e.publicAddress(id5);
+        assert.deepEqual(p.hashLock, {
+          state: 'open',
+          from: a.address,
+          to: b.address,
+          amount: 3,
+          hash,
+          until: l5.data.until,
+          refundable: false,
+        });
+        assert.equal(p.balance, 4, 'the coins sit on the lock while it is open, beside what someone else sent there');
+        assert.deepEqual(
+          p.txs.map((t) => t.type),
+          ['transfer', 'htlc_lock'],
+        );
+        for (const who of [a.address, b.address])
+          assert.ok(
+            !e.publicAddress(who).txs.some((t) => t.type === 'transfer' && t.to === id5),
+            'that payment is not on the pages of the lock’s sender or recipient',
+          );
+        assert.equal(e.publicAddress(newKeypair().address).hashLock, null);
+        assert.deepEqual(e.publicSearch(id1), { kind: 'address', address: id1 });
+
+        // the pages of the people involved
+        const of = (addr) =>
+          e
+            .publicAddress(addr)
+            .txs.filter((t) => t.type.startsWith('htlc_'))
+            .map((t) => `${t.type} ${t.data.lock.slice(0, 12)} ${t.direction}`);
+        const lk = (id) => id.slice(0, 12);
+        assert.deepEqual(of(poor.address), [`htlc_claim ${lk(id1)} in`, `htlc_lock ${lk(id1)} in`]);
+        // b never sent a claim for the second lock, and the refund of the third wasn't b's either
+        assert.deepEqual(of(b.address), [
+          `htlc_lock ${lk(id5)} in`,
+          `htlc_claim ${lk(id4)} in`,
+          `htlc_lock ${lk(id4)} in`,
+          `htlc_refund ${lk(id3)} none`,
+          `htlc_lock ${lk(id3)} in`,
+          `htlc_claim ${lk(id2)} in`,
+          `htlc_lock ${lk(id2)} in`,
+        ]);
+        assert.deepEqual(of(a.address), [
+          `htlc_lock ${lk(id5)} out`,
+          `htlc_claim ${lk(id4)} none`,
+          `htlc_lock ${lk(id4)} out`,
+          `htlc_refund ${lk(id3)} in`,
+          `htlc_lock ${lk(id3)} out`,
+          `htlc_claim ${lk(id2)} none`,
+          `htlc_lock ${lk(id2)} out`,
+          `htlc_claim ${lk(id1)} none`,
+          `htlc_lock ${lk(id1)} out`,
+        ]);
+        assert.deepEqual(of(other.address), [`htlc_refund ${lk(id3)} fee`, `htlc_claim ${lk(id2)} fee`]);
+        // open locks an address is part of
+        assert.deepEqual(e.publicAddress(a.address).hashLocks, [
+          { id: id5, role: 'sender', with: b.address, amount: 3, hash, until: l5.data.until },
+        ]);
+        assert.deepEqual(
+          e.publicAddress(b.address).hashLocks.map((x) => [x.id, x.role, x.with]),
+          [[id5, 'recipient', a.address]],
+        );
+        assert.deepEqual(e.publicAddress(poor.address).hashLocks, []);
+
+        // an index kept up to date block by block (as a running node's is) lists the same
+        const live = engineOn();
+        live._ex = {
+          tx: new Map(),
+          hash: new Map(),
+          addr: new Map(),
+          locks: new Map(),
+          counts: new Map(),
+          low: 0,
+          building: false,
+        };
+        for (let h = 0; h <= ch.height; h++) live._indexBlock(ch.getBlock(h));
+        for (const addr of [a.address, b.address, poor.address, other.address, id1, id2, id3, id4, id5])
+          assert.deepEqual(
+            live.publicAddress(addr).txs.map((t) => [t.id, t.direction]),
+            e.publicAddress(addr).txs.map((t) => [t.id, t.direction]),
+            addr,
+          );
+        assert.equal(fmt(c1.fee), e.publicTx(c1.id).fee);
+
+        // a light wallet's block page uses the same view, and knows a lock made in the same block
+        const lv = HL.viewOf(c1, fmt, null);
+        assert.deepEqual(
+          [lv.to, lv.amount, lv.data],
+          [null, 0, { lock: id1, secret }],
+          'without the lock, a claim shows its id and secret only',
+        );
+      } finally {
+        clearTimeout(e._exTimer);
+      }
+    }
     ok(
       'hash locks: off unless switched on; the recipient claims with the secret (an empty wallet pays the fee from the claim), anyone may send a claim or refund but the coins go only to the recipient or back to the sender; no claim after the end, no refund before it; wrong secrets, bad limits and over-spends are refused; nothing is left when a lock closes',
     );

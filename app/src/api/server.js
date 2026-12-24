@@ -8,8 +8,9 @@
  *   GET /api/validators
  *   GET /api/checkpoint          newest height:hash other nodes can start from (state sync)
  *   GET /api/traffic             bandwidth by country and between countries, from node reports (for the map)
- *   GET /api/address/<umb1...>   balance, stake, vesting, roles, recent transactions
- *   GET /api/tx/<id>
+ *   GET /api/address/<umb1...>   balance, stake, vesting, roles, recent transactions; for a hash
+ *                                lock's id, the lock's terms and state; open hash locks of an address
+ *   GET /api/tx/<id>             (a hash lock, its claim or refund: the lock's id, and whom it paid)
  *   GET /api/search?q=<height | block hash | tx id | address>
  *
  * No wallet data, no writes, no secrets. Put it behind HTTPS (deploy/Caddyfile)

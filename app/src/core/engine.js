@@ -147,6 +147,7 @@ const { addWalletTools } = require('./wallet-tools');
 const { addShieldedWallet } = require('./shielded-wallet');
 const { addShieldedNode } = require('./shielded-node');
 const SH = require('./shielded');
+const HL = require('./htlc');
 const { ZkPool } = require('../zk/pool');
 const U = require('./upgrades');
 const { fromPhrase, chooseAlg } = require('./phrase');
@@ -2611,6 +2612,8 @@ class UmbraEngine extends EventEmitter {
     }
     // what the chain shows of a private payment: coins entering or leaving publicly, the fee, the size
     if (t.type === 'shielded') return SH.viewOf(t, fmt);
+    // a hash lock, its claim or its refund: the lock's terms, and whom a claim or refund pays
+    if (HL.HTLC_TYPES.has(t.type)) return HL.viewOf(t, fmt, (id) => this._lockOf(id));
     return {
       id: t.id,
       type: t.type,
