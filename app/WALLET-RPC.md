@@ -20,7 +20,8 @@ exchange code that talks to `bitcoind` needs only the differences listed below.
   same transaction; it is never paid twice, also across a crash or restart.
 - **Plain node.** `--plain` turns off everything that isn't blocks and transactions: no cover
   traffic, no chance tunnels to webhosts, no chaff, no VPN, and the node doesn't tell its peers
-  which wallet runs it.
+  which wallet runs it. From 1.7.0 it also keeps the node out of the private route: it passes
+  no cells on for others and sends none.
 
 ## Setting it up
 
@@ -280,6 +281,37 @@ Bitcoin Core's codes where one fits:
 HTTP 401 for a wrong password, 429 while an address is locked out, 413 over 1 MB, 405 for
 anything but POST. JSON-RPC 1.0 calls get `{result, error, id}`; 2.0 calls get 2.0 answers.
 Batches of up to 100 calls are answered in order.
+
+## Upgrading the node
+
+Stop the node, replace the node package, start it with the same options. The folder is taken
+over as it is: the chain, the keystore and `<data>/walletd/`.
+
+- **1.7.0 changes nothing in the RPC.** The calls, their answers and the files are the same.
+  1.7.0 is about how payments between private notes leave a wallet (LAUNCH.md, "Private
+  payments leave through chance tunnels"); the RPC sends and lists public payments only, and
+  the times in its answers are block times. A node that comes from 1.4.9 also gains what 1.5.0
+  and 1.6.0 added: hash locks and `backupwallet`, both described above.
+- **`--plain` keeps the node out of the private route.** It does not offer to pass cells on,
+  passes none on and sends none. A node without `--plain` sends cover cells from 1.7.0 (about
+  13 MB a day): one more reason to run an exchange node plain.
+- **A private payment to one of your addresses** (coins leaving the private pool) reaches its
+  block about 15 seconds later than before, because a webhost holds it on its way. It is still
+  not listed as a deposit (see below).
+- **Fixed in 1.7.0.** `htlclock` asked again with the same `request_id` after its lock was in
+  a block answered `"until": null`. It now answers the lock's `until`, as the first call did.
+- **Checked** by `tools/rpc-upgrade.js`, which runs the older release's own code and then this
+  one on the same folders. An exchange node as 1.4.9 left it (three deposits, their sweeps, a
+  withdrawal in a block, and one that was signed but in no block yet) lists the same
+  transactions under 1.7.0, field for field; answers each `request_id` with the transaction
+  it had; sends the stored withdrawal once; credits new deposits to an old address and to a
+  new one; and finds nothing new when it reads every block again.
+
+```sh
+mkdir /tmp/umbra-149 && git archive v1.4.9 app | tar -x -C /tmp/umbra-149
+node tools/rpc-upgrade.js old /tmp/umbra-149/app /tmp/rpc-upgrade
+node tools/rpc-upgrade.js new . /tmp/rpc-upgrade
+```
 
 ## What it doesn't list
 

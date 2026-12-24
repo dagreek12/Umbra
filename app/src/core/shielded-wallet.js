@@ -725,7 +725,7 @@ const methods = {
       throw new Error(
         `not enough public balance: ${fmt(value)} UMB plus the ${fmt(fee)} UMB fee is needed, ${fmt(Math.max(0, free))} UMB is free`,
       );
-    return this._shRun(() =>
+    const pay = () =>
       this._shPay({
         nIn: 0,
         outputs: [{ ...dest, value, memo: clean(memo, 200) }],
@@ -737,8 +737,20 @@ const methods = {
           to: to ? String(to).trim() : undefined,
           memo: clean(memo, 200) || undefined,
         },
-      }),
-    );
+      });
+    return this._shRun(async () => {
+      // The proof binds this wallet's transaction number, and making it takes a moment. A
+      // transaction the wallet sends meanwhile takes that number (a webhost's node claims its
+      // receipts by itself, whenever a block says so), and the node then refuses this one
+      // before anything of it has gone out. It is made again, with the next number.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          return await pay();
+        } catch (e) {
+          if (attempt >= 4 || !/^bad nonce/.test(e.message)) throw e;
+        }
+      }
+    });
   },
 
   /** Pay a private address from the private balance. */

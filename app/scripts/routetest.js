@@ -1980,7 +1980,18 @@ const cellTo = (hops, payload, more = {}) =>
       nodes[0].send({ to: me1.wallet.address, amount: 100 });
       // (at least: a validator's balance also grows with every block it is paid for)
       await waitFor(() => me1.chain.state.bal(me1.wallet.address) >= had + 100 * DECIMALS, 30000, 'coins for the node');
-      await me1.shield({ amount: 50 });
+      // (The proof of coins moved in binds the wallet's transaction number. A transaction the
+      // node sends while that proof is being made takes the number: a webhost's node claims
+      // its receipts by itself. The payment is then made again with the next one.)
+      const direct = me1._shDirect.bind(me1);
+      let handed = 0;
+      me1._shDirect = async (tx) => {
+        if (!handed++) me1.send({ to: 'umb1' + '7c'.repeat(20), amount: 1 });
+        return direct(tx);
+      };
+      const moved = await me1.shield({ amount: 50 });
+      me1._shDirect = direct;
+      assert.ok(handed >= 2 && moved.via === 'direct', 'made again with the next number, and sent');
       await waitFor(() => me1.shieldedOverview().balance === 50, 30000, "the node's own note");
       await waitFor(() => me1.shieldedOverview().route.ready, 20000, 'a route for the full node');
       got.length = 0;
@@ -2025,7 +2036,7 @@ const cellTo = (hops, payload, more = {}) =>
       assert.equal(me1.route.stats.delivered, 1);
       me1.relay.announce = announce;
       ok(
-        "a full node that is a webhost itself sends its own payment by other webhosts: until it comes back from the network it is not in that node's mempool, not announced by it, and its proof is not noted as checked there",
+        "a full node that is a webhost itself sends its own payment by other webhosts: until it comes back from the network it is not in that node's mempool, not announced by it, and its proof is not noted as checked there (and coins it moves in are made again with the next transaction number when another of its transactions took the first)",
       );
     }
 

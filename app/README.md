@@ -140,7 +140,7 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/rpc/wallet-rpc.js` | The wallet RPC for exchanges (`--wallet-rpc`): reads each block for payments to and from the wallet's addresses, sweeps deposits to the main account, and keeps each signed withdrawal on disk before sending it. [WALLET-RPC.md](WALLET-RPC.md). |
 | `src/api/server.js`, `metrics.js` | Read-only public API for the website (each answer reused for a second within a block); local Prometheus metrics for operators. |
 | `scripts/` | `node.js`, `wallet.js`, key, genesis and release tools, state sync (`lib/state-sync.js`), the VPN helper and the test suites. |
-| `tools/` | `loadtest.js` (local or `--remote` network, real crypto), `loadtest-private.js` (the same for private payments), `zk-bench.js` (making and checking a proof, both forms, every size), `fuzz.js`, `bench.js`, the QR check, and `upgrade-from-062.js` (a data folder left by 0.6.2 taken over by this release, a 0.6.2 node starting from this release's checkpoint, and validators of both releases on one network). |
+| `tools/` | `loadtest.js` (local or `--remote` network, real crypto), `loadtest-private.js` (the same for private payments), `zk-bench.js` (making and checking a proof, both forms, every size), `fuzz.js`, `bench.js`, the QR check, `upgrade-from-062.js` (a data folder left by 0.6.2 taken over by this release, a 0.6.2 node starting from this release's checkpoint, and validators of both releases on one network), and `rpc-upgrade.js` (an exchange node's folder left by an older release, 1.4.9 say, taken over by this one: the wallet RPC lists the same transactions and pays no withdrawal twice). |
 
 ## Data formats
 

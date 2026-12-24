@@ -597,6 +597,19 @@ The same tool tries the way back (`quiet`, `back`, `forth`: this release without
 checkpoint this release serves (`serve`), and a network of one validator of each release
 (`mixed`); its first lines say how.
 
+The wallet RPC has a tool of its own, `tools/rpc-upgrade.js`: an exchange node (`--plain`,
+wallet RPC) is run by the older release's code and left with deposits, sweeps, a withdrawal
+in a block and one that was signed but is in no block; this release then opens the same
+folders and must list the same transactions field for field, answer each `request_id` with
+the transaction it had, send the stored withdrawal exactly once, credit new deposits, and
+find nothing new on a rescan.
+
+```sh
+mkdir /tmp/umbra-149 && git archive v1.4.9 app | tar -x -C /tmp/umbra-149
+node tools/rpc-upgrade.js old /tmp/umbra-149/app /tmp/rpc-upgrade
+node tools/rpc-upgrade.js new . /tmp/rpc-upgrade
+```
+
 `UMBRA_TEST_CRYPTO=1` lets the tests run with classical stand-in crypto where no
 post-quantum library is installed. Never use it for a real network.
 
