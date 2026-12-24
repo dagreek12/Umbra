@@ -1060,12 +1060,27 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
   ok(
     'WireGuard UDP packets travelled client -> encrypted link -> webhost -> its WireGuard port and back (no UDP on the wire)',
   );
-  cust.mesh.tunnel.expires = 0;
-  cust.mesh.tick();
-  await sleep(200);
-  assert.ok(
-    helperCalls.some((c) => c.cmd === 'wg' && c.args.includes('remove')) && cust.vpn.info().state === 'blocked',
-  );
+  // (The end of a tunnel reaches the helper through steps that take turns with everything else
+  // this process is doing: four validators and all their signatures. On a slow machine that
+  // took longer than the fifth of a second this step used to allow, so it now waits for the
+  // result. "Blocked" is taken from the VPN's own reports, so that a tunnel which opens
+  // right afterwards cannot hide it, and the peer's removal must come after the expiry.)
+  {
+    const callsBefore = helperCalls.length;
+    let sawBlocked = false;
+    const noteBlocked = (i) => {
+      if (i.state === 'blocked') sawBlocked = true;
+    };
+    cust.vpn.on('status', noteBlocked);
+    cust.mesh.tunnel.expires = 0;
+    cust.mesh.tick();
+    await waitFor(
+      () => sawBlocked && helperCalls.slice(callsBefore).some((c) => c.cmd === 'wg' && c.args.includes('remove')),
+      15000,
+      'the peer removed and traffic blocked after the tunnel expired',
+    );
+    cust.vpn.off('status', noteBlocked);
+  }
   ok('tunnel expiry with the kill switch on removed the peer and blocked traffic until the next tunnel');
 
   // webhost pool: the receipt the customer signed at tunnel close gets claimed and paid
