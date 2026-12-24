@@ -1343,9 +1343,17 @@ class Chain {
     for (let h = this.height; h >= 0 && out.length < n; h--) out.push(this.getBlock(h));
     return out;
   }
+  /**
+   * The newest n headers, newest first. Fewer where the node doesn't have the blocks: one that
+   * started from a checkpoint (state sync) has none below it, so the list stops at the first gap.
+   */
   recentHeaders(n) {
     const out = [];
-    for (let h = this.height; h >= 0 && out.length < n; h--) out.push(this.getHeader(h));
+    for (let h = this.height; h >= 0 && out.length < n; h--) {
+      const x = this.getHeader(h);
+      if (!x) break;
+      out.push(x);
+    }
     return out;
   }
   expectedProposer(round = 0) {

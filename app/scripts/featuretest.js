@@ -3770,6 +3770,18 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
   }
 
   {
+    // A node that started from a checkpoint (state sync) has no blocks below it. recentHeaders gave
+    // null for those, and the node's status (engine.status, line "b.height") stopped on the first one.
+    const synced = Object.create(Chain.prototype);
+    const have = new Map([129000, 129001, 129002].map((h) => [h, { height: h, timestamp: h * 4000 }]));
+    Object.defineProperty(synced, 'height', { value: 129002 });
+    synced.getHeader = (h) => have.get(h) || null;
+    const r = synced.recentHeaders(60);
+    assert.deepEqual(r.map((b) => b.height), [129002, 129001, 129000]);
+    assert.ok(r.every(Boolean));
+    ok('recent headers after a state sync: the ones the node has, newest first, and no empty places for the blocks below its checkpoint');
+  }
+  {
     // Who a node lets in (1.4.8, p2p/node.js). Connections from the same machine always (a full
     // node used to turn away even the wallet on its own server); every other node only while it has
     // fewer than maxPeers, unless it serves the API, which lets in all. The disguised (WebSocket)
