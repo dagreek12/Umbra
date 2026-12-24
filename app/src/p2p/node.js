@@ -13,7 +13,8 @@
  * After that every frame is AES-256-GCM with a per-direction counter nonce, so
  * replayed, reordered or altered frames are rejected.
  *
- * On top: flood gossip with a seen-cache, peer exchange, and direct messages.
+ * On top: gossip with a seen-cache (flooded, or passed on by telling who has it: see
+ * "Passing gossip on by telling" below), peer exchange, and direct messages.
  */
 const { random } = require('../core/rand');
 const net = require('net');
@@ -34,9 +35,32 @@ const PROTOCOL = 1;
 // absent1: proves missing state; notes1: serves the records of private payments to light wallets (both 0.6.0)
 // tip1: answers 'gettip', the newest block with what a light wallet needs to check it without the headers before it (0.6.2)
 // mix1: passes private payments on as cells when it is a registered webhost, and says which webhosts it is linked to do (1.7.0, network/route.js)
-const CAPS = ['txrelay2', 'light', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1', 'lightcp1', 'mix1'];
+// lazy1: is told which votes, proposals and blocks a peer has and asks for the ones it lacks, instead of being sent them all (1.8.0, "Passing gossip on by telling" below)
+const CAPS = [
+  'txrelay2',
+  'light',
+  'blocks2',
+  'shape1',
+  'txin2',
+  'absent1',
+  'notes1',
+  'tip1',
+  'lightcp1',
+  'mix1',
+  'lazy1',
+];
 /** What a full node announces unless told otherwise. */
-const DEFAULT_CAPS = Object.freeze(['txrelay2', 'blocks2', 'shape1', 'txin2', 'absent1', 'notes1', 'tip1', 'lightcp1']);
+const DEFAULT_CAPS = Object.freeze([
+  'txrelay2',
+  'blocks2',
+  'shape1',
+  'txin2',
+  'absent1',
+  'notes1',
+  'tip1',
+  'lightcp1',
+  'lazy1',
+]);
 // Links beyond maxPeers that node.extra may let in (the engine: between webhosts that pass cells
 // on to each other, so that a cell's next webhost can be reached when both are full).
 const EXTRA_LINKS = 8;
@@ -103,6 +127,73 @@ const gidOf =
     ? (buf) => nodeCrypto.hash('sha256', buf, 'base64')
     : (buf) => nodeCrypto.createHash('sha256').update(buf).digest('base64');
 
+/*
+ * Passing gossip on by telling (lazy1).
+ *
+ * A flood sends every message over every link, usually in both directions. With V validators
+ * whose nodes each link to P others, a node sends each of a block's 2V votes P times and the
+ * block's proposal as often: on the main network at the end of 2026 (30 validators, about 25
+ * links each) some 17 MB for every block, 390 GB a day for every node, 99% of all traffic.
+ *
+ * For the kinds of gossip the engine names (node.lazy), a node now tells its peers the ID
+ * of a message it has ('gh') instead of sending them the message. A peer that lacks it asks
+ * for it ('gw') and gets it as the same gossip frame as before. What a node makes itself it
+ * still sends whole to every peer where the kind says so (`push`: votes and proposals, which
+ * everyone needs and at once). So on a well-connected network a vote reaches each node once,
+ * from its maker, and the telling costs some 25 bytes a link.
+ *
+ * A node that is told of a message waits a moment before it asks (LAZY_GRACE_MS): the
+ * message is usually on its way from its maker. Then it asks one of the peers that told it,
+ * and when nothing has come after LAZY_RETRY_MS, another. A peer that tells and does not
+ * send when asked has broken its word: that is counted against it (Peer.lazyMiss, halved
+ * every minute, taken back as it sends what it is asked for), and a peer with fewer such
+ * misses is always asked before it. Between peers that are equal in this the engine's
+ * choice decides (node.lazyPrefer: validators' nodes), then chance. So a peer that tells and
+ * never sends costs a node a wait or two, not the message, and stake buys no place in front
+ * of peers that keep their word. (As the broken promises that libp2p's gossipsub 1.1 counts
+ * against a peer.)
+ *
+ * Of a large message (LAZY_BIG and up) a node also says how many bytes it has. A proposal is
+ * hundreds of kilobytes and takes a far peer a second to receive from its maker, by which
+ * time nearer peers have told of it. So a node that is told of a large message looks first whether a
+ * frame of that size is arriving from some peer and is at least half here, and if so waits
+ * for it instead of fetching a second copy (twice at most, LAZY_RETRY_MS each: a peer that
+ * wants to hold a node up this way has to send half the message to gain under a second).
+ *
+ * A message is asked for by ID and judged when it arrives exactly as a flooded one is, so
+ * nothing is taken on a peer's word. And a validator still sends its own votes again when a
+ * block takes long (consensus/tendermint.js): the copy has the vote's ID, and a node that
+ * has the vote tells it once more to the peers that have not shown they have it. A node
+ * that missed a vote the first time is therefore offered it again, as a flood would have
+ * brought it again.
+ *
+ * A decided block is told of by its height and hash, and every validator's copy of it differs
+ * (its own set of the signatures). Whether a copy is the block only the chain can say. So a
+ * node tells of a block, and keeps a copy for those that ask, only once its own chain has
+ * taken the block, and the copy is its own (gossip, offer): a copy that is passing through
+ * is neither kept nor told of, and nobody can make a node hand out a bad copy under a good
+ * block's name.
+ *
+ * Peers without lazy1 are sent everything whole as before, and what they flood is taken as
+ * before: a network may be part old, part new. (This is lazy push as in epidemic broadcast
+ * trees, Leitao, Pereira and Rodrigues 2007, and as IHAVE/IWANT in libp2p's gossipsub.)
+ */
+const LAZY_ID_RE = /^[A-Za-z0-9+/:=_-]{8,100}$/;
+const LAZY_BATCH_MS = 15; // IDs for a peer are collected this long and sent in one frame
+const LAZY_GRACE_MS = 80; // told of a message: wait this long (and up to half as long again) for it to come by itself
+const LAZY_RETRY_MS = 400; // asked and nothing came: ask the next peer that has it
+const LAZY_TRIES = 5;
+const LAZY_IDS_PER_FRAME = 400;
+const LAZY_KEEP_MS = 120_000; // how long a message stays ready for peers that ask for it
+const LAZY_KEEP_BYTES = 96 * 1024 * 1024;
+const LAZY_WANTS_MAX = 8192; // messages a node may be waiting for at once
+const LAZY_KNOWN_MAX = 8192; // IDs remembered for one link
+const LAZY_MISS = 2; // counted against a peer that told of a message and did not send it when asked
+const LAZY_MISS_MAX = 64;
+const LAZY_MISS_HALF_MS = 60_000;
+const LAZY_SLOW_WAITS = 2; // a frame that may be the message is arriving and half here: wait this often more for it
+const LAZY_BIG = 32 * 1024; // from this size a message is looked for among the frames that are arriving
+
 const dnsCache = require('./dns-cache');
 const REGION_RE = /^[A-Z]{2}$/; // ISO 3166 country code
 const cleanHost = (h) => String(h || '').replace(/^::ffff:/, '');
@@ -132,6 +223,13 @@ class Peer extends EventEmitter {
     this.coverIn = 0;
     this.lastReal = 0;
     this.chaffTimer = null; // link shaping
+    this.lazyKnows = new Set(); // IDs of messages the node at the other end has (lazy1)
+    this.lazyTold = new Set(); // IDs it was told of by this node, and has not shown it has
+    this.lazySent = new Set(); // IDs it asked for and was sent
+    this.lazyMiss = 0; // it told of messages and did not send them when asked (halves every minute)
+    this.lazyMissAt = 0;
+    this.lazyOut = null; // kind -> IDs waiting to be told
+    this.lazyTimer = null;
     this.ready = false;
     this.closed = false;
     this.sendCtr = 0n;
@@ -413,8 +511,8 @@ class Peer extends EventEmitter {
     const mean = this.node.chaffMs;
     const gap = Math.min(mean * 5, -Math.log(1 - random()) * mean); // exponential: no rhythm to spot
     this.chaffTimer = setTimeout(() => {
-      // (quiet: over 85% of the day's bandwidth limit, network/bandwidth.js)
-      if (!this.node.quiet && Date.now() - this.lastReal >= mean)
+      // (quiet: over 85% of the day's bandwidth limit; spare: room under --rate-limit; network/bandwidth.js)
+      if (!this.node.quiet && (!this.node.spare || this.node.spare()) && Date.now() - this.lastReal >= mean)
         this._sendChaff(CHAFF_SIZES[(random() * CHAFF_SIZES.length) | 0]);
       this._chaffLater();
     }, gap);
@@ -431,6 +529,7 @@ class Peer extends EventEmitter {
     if (fin.length) parts.push(fin);
     parts.push(c.getAuthTag());
     this.coverOut += size + 20;
+    this.node.chaffOut += size + 24; // (as it is on the wire: network/bandwidth.js)
     this._writeFrame(parts);
   }
 
@@ -491,10 +590,68 @@ class Peer extends EventEmitter {
     this._sendEncrypted(null, pt);
   }
 
+  /** The node at the other end has the message with this ID (lazy1). */
+  _knows(id) {
+    if (this.lazyKnows.size >= LAZY_KNOWN_MAX) this.lazyKnows.clear(); // (it is then told of some again: harmless)
+    this.lazyKnows.add(id);
+  }
+
+  /**
+   * Tell the other end that this node has a message (of `size` bytes); IDs go out together a
+   * moment later.
+   */
+  _tell(kind, id, size = 0) {
+    if (this.lazyTold.size >= LAZY_KNOWN_MAX) this.lazyTold.clear();
+    this.lazyTold.add(id);
+    const q = this.lazyOut || (this.lazyOut = new Map());
+    let ids = q.get(kind);
+    if (!ids) q.set(kind, (ids = new Map()));
+    ids.set(id, size);
+    if (!this.lazyTimer) {
+      this.lazyTimer = setTimeout(() => this._tellNow(), LAZY_BATCH_MS);
+      this.lazyTimer.unref?.();
+    }
+  }
+
+  _tellNow() {
+    this.lazyTimer = null;
+    const q = this.lazyOut;
+    this.lazyOut = null;
+    if (!q || this.closed || !this.ready) return;
+    for (const [k, map] of q) {
+      const ids = [...map.keys()];
+      // (sizes only where a message is large: for the rest the list would be a fifth more bytes)
+      const sizes = [...map.values()].map((n) => (n >= LAZY_BIG ? n : 0));
+      for (let i = 0; i < ids.length; i += LAZY_IDS_PER_FRAME) {
+        const d = { k, ids: ids.slice(i, i + LAZY_IDS_PER_FRAME) };
+        const n = sizes.slice(i, i + LAZY_IDS_PER_FRAME);
+        if (n.some((x) => x > 0)) d.n = n;
+        this.send('gh', d);
+      }
+    }
+  }
+
+  /** How much counts against this peer for telling and not sending (lazy1), as of now. */
+  _misses(now = Date.now()) {
+    if (this.lazyMiss > 0 && now - this.lazyMissAt >= 1000) {
+      this.lazyMiss *= Math.pow(0.5, (now - this.lazyMissAt) / LAZY_MISS_HALF_MS);
+      this.lazyMissAt = now;
+      if (this.lazyMiss < 0.5) this.lazyMiss = 0;
+    }
+    return this.lazyMiss;
+  }
+
+  /** It did not send what it was asked for (n > 0), or it did (n < 0). */
+  _missed(n, now = Date.now()) {
+    this.lazyMiss = Math.max(0, Math.min(LAZY_MISS_MAX, this._misses(now) + n));
+    this.lazyMissAt = now;
+  }
+
   close(reason) {
     if (this.closed) return;
     this.closed = true;
     clearTimeout(this.chaffTimer);
+    clearTimeout(this.lazyTimer);
     if (this.big) {
       this.node.inflight -= this.big;
       this.big = 0;
@@ -559,6 +716,21 @@ class P2PNode extends EventEmitter {
     this.id = identity.address;
     this.peers = new Map(); // nodeId -> Peer
     this.noFlood = new Set(); // gossip kinds relayed by announcement instead (set by the engine)
+    // Gossip kinds passed on by telling who has them (lazy1; set by the engine):
+    //   kind -> { push, id, has }
+    //   push: what this node makes itself goes whole to every peer (otherwise it is told too)
+    //   id(body, bytes, gid): the message's ID; messages with one ID must be the same to
+    //     whoever gets them (default: the first 22 characters of the frame's SHA-256)
+    //   has(id): whether this node has it (default: a frame with that ID has arrived or left)
+    this.lazy = new Map();
+    this.lazyPrefer = null; // (peer) -> true: asked first for a message several peers have
+    this.lazyStore = new Map(); // ID -> { kind, pt, at }: frames ready for peers that ask, oldest first
+    this.lazyBytes = 0;
+    this.lazyHave = new Map(); // IDs of the kinds without a `has` of their own
+    this.lazyWant = new Map(); // ID -> { kind, from, asked, last, tries, timer }: told of, not here yet
+    this.lazyStats = { told: 0, asked: 0, served: 0, again: 0, missed: 0, retold: 0 };
+    this.dupIn = 0; // gossip frames that arrived a second time, and their bytes
+    this.dupBytes = 0;
     // What light wallets get of each gossip kind: null = nothing, a function = a slimmer
     // copy (e.g. block headers without their transaction lists). Set by the engine.
     this.lightViews = new Map();
@@ -567,9 +739,12 @@ class P2PNode extends EventEmitter {
     this.chaffMs = chaffMs; // mean gap between chaff frames on disguised links (lower = more cover)
     this.netIn = 0; // bytes on all links since the start (network/bandwidth.js)
     this.netOut = 0;
+    this.chaffOut = 0; // of those sent, the chaff frames
     this.quiet = false; // no chaff for now (near the day's bandwidth limit)
+    this.spare = null; // () -> false: no chaff at this moment (--rate-limit; set by the engine)
     this.inflight = 0; // bytes of large frames half-received from all peers
     this.caps = caps.filter((x) => CAPS.includes(x));
+    this.lazyOn = this.caps.includes('lazy1');
     this.closedIn = 0;
     this.closedOut = 0; // bytes on links that have since closed
     this.pending = new Set();
@@ -656,6 +831,8 @@ class P2PNode extends EventEmitter {
     if (this.server) this.server.close();
     if (this.wsServer) this.wsServer.close();
     for (const p of [...this.peers.values(), ...this.pending]) p.close('shutdown');
+    for (const w of this.lazyWant.values()) clearTimeout(w.timer);
+    this.lazyWant.clear();
   }
 
   _track(p) {
@@ -767,20 +944,33 @@ class P2PNode extends EventEmitter {
             this.book.add(a);
       return;
     }
+    if (msg.t === 'gh') return this._onHave(p, msg.d);
+    if (msg.t === 'gw') return this._onWant(p, msg.d);
     if (msg.t === 'gossip') {
       const d = msg.d && typeof msg.d === 'object' ? msg.d : {};
-      if (this._seen(gidOf(pt || Buffer.from(JSON.stringify(msg))))) return;
+      if (!pt) pt = Buffer.from(JSON.stringify(msg));
+      const gid = gidOf(pt);
+      // (lazy1) the peer has this message, and a wait for it may be over
+      const id = this._lazyId(d.kind, d.body, pt, gid);
+      // a message this node has, in other bytes: its maker sent it again (only where the ID
+      // is the message's own bytes, so that nothing but a true copy can have it)
+      let again = false;
+      if (id) {
+        again = !this.lazy.get(d.kind).has && this.lazyHave.has(id);
+        p._knows(id);
+        this._lazyCame(d.kind, id, p);
+      }
+      if (this._seen(gid)) {
+        this.dupIn++;
+        this.dupBytes += pt.length;
+        return;
+      }
       const rf = this.relayFilter ? this.relayFilter(d.kind, d.body) : true;
       if (this.relayEnabled && rf !== false) {
         // the same bytes go on to the other peers: serialized once, deduplicated the same way everywhere
         const flood = this.noFlood.has(d.kind) ? floodsTo : null;
         const some = typeof rf === 'function' ? rf : null;
-        this._relayPlain(
-          pt || Buffer.from(JSON.stringify({ t: 'gossip', d })),
-          d,
-          p,
-          flood && some ? (x) => flood(x) && some(x) : flood || some,
-        );
+        this._relayPlain(pt, d, p, flood && some ? (x) => flood(x) && some(x) : flood || some, id, false, again);
       }
       return this.emit('gossip', d.kind, d.body, p);
     }
@@ -797,8 +987,16 @@ class P2PNode extends EventEmitter {
   /**
    * Pass a serialized gossip message to peers. Light wallets get the slimmer view of it
    * (or nothing) as the engine defined; that copy is made once, not per wallet.
+   * id: the message's ID if its kind is passed on by telling (lazy1): peers that understand
+   * that are told the ID, unless `whole` (a message of this node's own, of a kind it pushes).
+   * again: the message has come round a second time: peers that were told of it and have not
+   * shown they have it are told once more.
    */
-  _relayPlain(pt, d, except, only = null) {
+  _relayPlain(pt, d, except, only = null, id = null, whole = false, again = false) {
+    // (a kind the engine judges, a decided block, that came from a peer: passing through.
+    // This node vouches for it when it has it, with its own copy: offer)
+    const passing = !!(id && except && this.lazy.get(d.kind).has);
+    if (id && !passing) this._lazyKeep(d.kind, id, pt);
     let lightPt; // undefined = not made yet, null = light wallets get nothing
     for (const p of this.peers.values()) {
       if (p === except || (only && !only(p))) continue;
@@ -810,20 +1008,232 @@ class P2PNode extends EventEmitter {
         if (lightPt) p.sendPlain(lightPt);
         continue;
       }
+      if (id && p.caps.has('lazy1')) {
+        if (passing) continue;
+        if (whole) p._knows(id);
+        else {
+          if (!p.lazyKnows.has(id) && (again || !p.lazyTold.has(id))) {
+            if (p.lazyTold.has(id)) this.lazyStats.retold++;
+            p._tell(d.kind, id, pt.length);
+            this.lazyStats.told++;
+          }
+          continue;
+        }
+      }
       p.sendPlain(pt);
     }
   }
 
   /**
-   * Flood a message to the whole network (deduplicated by its exact bytes). only(peer): an
+   * Send a message to the whole network (deduplicated by its exact bytes). only(peer): an
    * extra filter for who gets it from this node.
    */
   gossip(kind, body, only = null) {
     const d = { kind, body };
     const pt = Buffer.from(JSON.stringify({ t: 'gossip', d }));
-    this._seen(gidOf(pt));
+    const gid = gidOf(pt);
+    this._seen(gid);
     const flood = this.noFlood.has(kind) ? floodsTo : null;
-    this._relayPlain(pt, d, null, only && flood ? (p) => flood(p) && only(p) : only || flood);
+    const id = this._lazyId(kind, body, pt, gid);
+    this._relayPlain(
+      pt,
+      d,
+      null,
+      only && flood ? (p) => flood(p) && only(p) : only || flood,
+      id,
+      !!(id && this.lazy.get(kind).push),
+    );
+  }
+
+  /**
+   * Offer a message this node has to the peers that are told of messages (lazy1): each asks
+   * for it if it lacks it. Nothing goes to the other peers (what reached this node whole
+   * went on to them when it came). For a block this node took from a peer's copy: from now
+   * on it has the block, and its own copy to hand out.
+   */
+  offer(kind, body, only = null) {
+    const d = { kind, body };
+    const pt = Buffer.from(JSON.stringify({ t: 'gossip', d }));
+    const gid = gidOf(pt);
+    const id = this._lazyId(kind, body, pt, gid);
+    if (!id) return; // (this node floods, or the kind is not one that is told of)
+    this._seen(gid);
+    this._lazyKeep(kind, id, pt);
+    for (const p of this.peers.values()) {
+      if (!p.caps || !p.caps.has('lazy1') || (only && !only(p))) continue;
+      if (p.caps.has('light') && this.lightViews.has(kind)) continue;
+      if (p.lazyKnows.has(id) || p.lazyTold.has(id)) continue;
+      p._tell(kind, id, pt.length);
+      this.lazyStats.told++;
+    }
+  }
+
+  /** The ID of a message whose kind is passed on by telling (lazy1), or null. */
+  _lazyId(kind, body, pt, gid) {
+    const lz = this.lazyOn ? this.lazy.get(kind) : null;
+    if (!lz) return null;
+    let id = null;
+    try {
+      id = lz.id ? lz.id(body, pt, gid) : gid.slice(0, 22);
+    } catch (_) {
+      id = null;
+    }
+    return typeof id === 'string' && LAZY_ID_RE.test(id) ? id : null;
+  }
+
+  _lazyHas(kind, id) {
+    const lz = this.lazy.get(kind);
+    return lz.has ? !!lz.has(id) : this.lazyHave.has(id);
+  }
+
+  _lazyMark(kind, id) {
+    if (this.lazy.get(kind).has) return;
+    this.lazyHave.set(id, 1);
+    if (this.lazyHave.size > SEEN_MAX) this.lazyHave.delete(this.lazyHave.keys().next().value);
+  }
+
+  /** Keep a frame ready for peers that ask for it, for a while and within a size. */
+  _lazyKeep(kind, id, pt) {
+    this._lazyMark(kind, id);
+    if (this.lazyStore.has(id)) return;
+    const now = Date.now();
+    this.lazyStore.set(id, { kind, pt, at: now });
+    this.lazyBytes += pt.length;
+    for (const [k, e] of this.lazyStore) {
+      if (this.lazyBytes <= LAZY_KEEP_BYTES && now - e.at <= LAZY_KEEP_MS) break;
+      this.lazyStore.delete(k);
+      this.lazyBytes -= e.pt.length;
+    }
+  }
+
+  /** A message with this ID has arrived whole, from peer p. */
+  _lazyCame(kind, id, p = null) {
+    this._lazyMark(kind, id);
+    const w = this.lazyWant.get(id);
+    if (!w) return;
+    clearTimeout(w.timer);
+    if (p && w.asked.has(p.id)) p._missed(-1); // it sent what it was asked for
+    w.last = null;
+    if (this._lazyHas(kind, id)) {
+      this.lazyWant.delete(id);
+      return;
+    }
+    // (a kind whose `has` is the engine's: it is still being checked. Look again later, and
+    // ask someone else if what came was no good.)
+    w.timer = setTimeout(() => this._lazyAsk(id), LAZY_RETRY_MS * 2);
+    w.timer.unref?.();
+  }
+
+  /** 'gh': a peer says which messages it has. */
+  _onHave(p, d) {
+    if (!this.lazyOn || !p.caps.has('lazy1') || !d || typeof d.k !== 'string') return;
+    if (!this.lazy.has(d.k) || !Array.isArray(d.ids) || d.ids.length > LAZY_IDS_PER_FRAME) return;
+    const sizes = Array.isArray(d.n) && d.n.length === d.ids.length ? d.n : null;
+    for (let i = 0; i < d.ids.length; i++) {
+      const id = d.ids[i];
+      if (typeof id !== 'string' || !LAZY_ID_RE.test(id)) continue;
+      p._knows(id);
+      if (this._lazyHas(d.k, id)) continue;
+      // (how large the peer says the message is: only ever used to decide how long to wait)
+      const size = sizes && Number.isSafeInteger(sizes[i]) && sizes[i] > 0 && sizes[i] <= MAX_FRAME ? sizes[i] : 0;
+      let w = this.lazyWant.get(id);
+      if (w) {
+        if (w.from.length < 16 && !w.from.includes(p.id)) w.from.push(p.id);
+        if (!w.size) w.size = size;
+        continue;
+      }
+      if (this.lazyWant.size >= LAZY_WANTS_MAX) continue;
+      w = { kind: d.k, from: [p.id], asked: new Set(), last: null, tries: 0, slow: 0, size, timer: null };
+      w.timer = setTimeout(() => this._lazyAsk(id), LAZY_GRACE_MS * (1 + random() / 2));
+      w.timer.unref?.();
+      this.lazyWant.set(id, w);
+    }
+  }
+
+  /** Ask one peer for a message this node was told of and still lacks. */
+  _lazyAsk(id) {
+    const w = this.lazyWant.get(id);
+    if (!w) return;
+    const now = Date.now();
+    if (this._lazyHas(w.kind, id)) {
+      this.lazyWant.delete(id);
+      return;
+    }
+    const wait = () => {
+      w.slow++;
+      w.timer = setTimeout(() => this._lazyAsk(id), LAZY_RETRY_MS);
+      w.timer.unref?.();
+    };
+    if (w.last) {
+      const q = this.peers.get(w.last);
+      // (a frame from it is arriving this moment and is half here: a large message on a slow
+      // link takes longer than one wait, and asking the next peer would bring it twice)
+      if (q && !q.closed && w.slow < LAZY_SLOW_WAITS && this._halfHere(q)) return wait();
+      // the peer asked last said it had the message and has not sent it
+      if (q && !q.closed) q._missed(LAZY_MISS, now);
+      this.lazyStats.missed++;
+      w.last = null;
+    }
+    if (w.tries >= LAZY_TRIES) {
+      this.lazyWant.delete(id);
+      return;
+    }
+    // A large message, and a frame of its size is arriving from some peer and half here:
+    // as often as not it is the message, on its way from its maker over a slower line.
+    if (w.size >= LAZY_BIG && w.slow < LAZY_SLOW_WAITS)
+      for (const x of this.peers.values()) if (!x.closed && this._halfHere(x, w.size)) return wait();
+    const open = w.from.map((x) => this.peers.get(x)).filter((x) => x && !x.closed && !w.asked.has(x.id));
+    if (!open.length) {
+      this.lazyWant.delete(id);
+      return;
+    }
+    // those that have kept their word best; among them a validator's node if there is one
+    let least = Infinity;
+    const miss = open.map((x) => {
+      const m = Math.round(x._misses(now));
+      if (m < least) least = m;
+      return m;
+    });
+    let pool = open.filter((_, i) => miss[i] === least);
+    if (this.lazyPrefer && pool.length > 1) {
+      const preferred = pool.filter((x) => this.lazyPrefer(x));
+      if (preferred.length) pool = preferred;
+    }
+    const p = pool[(random() * pool.length) | 0];
+    w.asked.add(p.id);
+    w.last = p.id;
+    if (w.tries++) this.lazyStats.again++;
+    this.lazyStats.asked++;
+    p.send('gw', { k: w.kind, ids: [id] });
+    w.timer = setTimeout(() => this._lazyAsk(id), LAZY_RETRY_MS);
+    w.timer.unref?.();
+  }
+
+  /**
+   * Is a frame arriving from p at this moment that is at least half here? With `size`: one
+   * that could hold a message of that many bytes (the frame is the message, the tag, and on
+   * a disguised link a header and padding to the next 16 KB).
+   */
+  _halfHere(p, size = 0) {
+    if (!(p.need > 0) || p.have >= 4 + p.need || p.have < p.need / 2) return false;
+    return !size || (p.need >= size + 16 && p.need <= size + 16 + 5 + 16384);
+  }
+
+  /** 'gw': a peer asks for messages. Each is sent to it once, and no faster than other costly replies. */
+  _onWant(p, d) {
+    if (!this.lazyOn || !p.caps.has('lazy1') || !d || typeof d.k !== 'string') return;
+    if (!Array.isArray(d.ids) || d.ids.length > LAZY_IDS_PER_FRAME) return;
+    for (const id of d.ids) {
+      if (typeof id !== 'string') continue;
+      const e = this.lazyStore.get(id);
+      if (!e || e.kind !== d.k || p.lazySent.has(id)) continue;
+      if (!p.heavyOk()) break;
+      if (p.lazySent.size >= LAZY_KNOWN_MAX) p.lazySent.clear();
+      p.lazySent.add(id);
+      p._knows(id);
+      p.sendPlain(e.pt);
+      this.lazyStats.served++;
+    }
   }
 
   sendTo(id, t, d) {

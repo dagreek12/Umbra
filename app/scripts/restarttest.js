@@ -1022,6 +1022,8 @@ async function atRandom(seed, count, ms) {
     let target = 0;
     let lockedOn = null;
     let from = Infinity;
+    let missed = false; // the block chosen cannot go as this step needs it any more
+    const prevoted = new Map(); // node -> the height of its newest prevote in round 0
     const stopping = new Set();
     const stop = (i) => {
       if (!nodes[i].running) return;
@@ -1053,7 +1055,18 @@ async function atRandom(seed, count, ms) {
       c.send = (msg) => {
         send(msg);
         if (msg.resend) return;
-        if (!target && msg.kind === 'proposal' && msg.round === 0 && msg.height >= from && msg.block.txs.length >= 2) {
+        if (msg.kind === 'vote' && msg.type === 'prevote' && msg.round === 0 && msg.validator === ops[i].address)
+          prevoted.set(i, msg.height);
+        // (the block to stop in: one with payments that nobody has voted in yet. On a slow
+        // machine a proposal can go out after the others gave up waiting for it.)
+        if (
+          !target &&
+          msg.kind === 'proposal' &&
+          msg.round === 0 &&
+          msg.height >= from &&
+          msg.block.txs.length >= 2 &&
+          ![0, 1, 2, 3].some((j) => prevoted.get(j) === msg.height)
+        ) {
           target = msg.height;
           lockedOn = msg.block.hash;
         }
@@ -1072,7 +1085,7 @@ async function atRandom(seed, count, ms) {
         } else if (i < 2 && msg.type === 'precommit' && msg.hash) {
           stopping.add(i);
           setTimeout(() => stop(i), 150);
-        }
+        } else if (i < 2 && msg.type === 'precommit') missed = true; // (for nil: it saw no 2/3 of prevotes for the block)
       };
       return e;
     };
@@ -1096,7 +1109,7 @@ async function atRandom(seed, count, ms) {
       // payments, so that the block is not an empty one
       let paid = 0;
       const pump = setInterval(() => {
-        if (target) return clearInterval(pump);
+        if (target || !nodes[0].running) return;
         try {
           nodes[0].send({ to: ops[1].address, amount: 1000 + paid++ });
         } catch (_) {
@@ -1104,11 +1117,32 @@ async function atRandom(seed, count, ms) {
         }
       }, 60);
       from = Math.max(...nodes.map((e) => e.chain.height)) + 3;
-      await waitFor(
-        () => target && nodes.every((e) => !e.running),
-        120000,
-        'all four stopped in the middle of a block with payments',
-      );
+      const allStopped = () => target && nodes.every((e) => !e.running);
+      // the block chosen went by (it was decided although some were to stop in it), or the
+      // two that were to precommit it did not: this block is no use
+      const noUse = () => target && (missed || nodes.some((e) => e.running && e.chain.height >= target));
+      let tries = 0;
+      for (;;) {
+        await waitFor(() => allStopped() || noUse(), 120000, 'all four stopped in the middle of a block with payments');
+        if (allStopped()) break;
+        assert.ok(++tries <= 6, 'no block went as this step needs it, in six tries');
+        // once more at a later block: the nodes that were stopped come back as restarted nodes do
+        // (and no block is chosen before all four are linked and making blocks again)
+        from = Infinity;
+        await sleep(400);
+        for (const i of [...stopping]) {
+          stop(i);
+          await startNode(i, true);
+        }
+        stopping.clear();
+        target = 0;
+        lockedOn = null;
+        missed = false;
+        await waitFor(() => nodes.every((e) => e.running && e.p2p.peers.size >= 3), 120000, 'four nodes linked again');
+        const top = Math.max(...nodes.map((e) => e.chain.height));
+        await waitFor(() => nodes.every((e) => e.chain.height >= top + 2), 120000, 'blocks again');
+        from = Math.max(...nodes.map((e) => e.chain.height)) + 3;
+      }
       clearInterval(pump);
       const H = target;
       assert.ok(Math.max(...nodes.map((e) => e.chain.height)) === H - 1, 'the block was not decided');
@@ -1142,7 +1176,7 @@ async function atRandom(seed, count, ms) {
       }
       assert.deepEqual(reports, [], `reported for signing twice: ${reports.join(', ')}`);
       ok(
-        `four validator nodes on real links, all stopped while block #${H} with ${b.txs.length} payments was being decided (two had precommitted it, two had only prevoted): started again with empty mempools, the block came from the disk of a validator that was locked on it, the others fetched its payments, and it was decided in round ${b.commit.round}, ${(took / 1000).toFixed(1)} s after the first node started; no report of a second vote, and all four are still validators`,
+        `four validator nodes on real links, all stopped while block #${H} with ${b.txs.length} payments was being decided (two had precommitted it, two had only prevoted): started again with empty mempools, the block came from the disk of a validator that was locked on it, the others fetched its payments, and it was decided in round ${b.commit.round}, ${(took / 1000).toFixed(1)} s after the first node started; no report of a second vote, and all four are still validators${tries ? ` (${tries} earlier block${tries > 1 ? 's' : ''} did not go as this step needs and ${tries > 1 ? 'were' : 'was'} given up)` : ''}`,
       );
     } finally {
       for (let i = 0; i < nodes.length; i++) {

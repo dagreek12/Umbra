@@ -319,6 +319,80 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### A thirtieth of the traffic between nodes, and a constant bandwidth limit (1.8.0)
+
+**What was wrong, in every release up to 1.7.2.** A node sent every vote, every proposal and every decided block whole to every node it is linked to, and each of those sent it on to all of theirs. A vote is 6.9 KB on the wire (an ML-DSA-65 signature, written in hexadecimal inside JSON), a block takes two votes from every validator, and a proposal carries the signatures that decided the block before it. So with V validators whose nodes keep P links, each node sent 2 x V x P votes and P proposals for every block, nearly all of them to nodes that had them already. That grows with the validators times the links:
+
+- With the seven launch validators it was about 1 MB a block for each node, 20 GB a day.
+- On 24 December 2026, with 31 validators and each node linked to some 25 others, the main network's nodes each sent 4.9 MB a second and received as much: 39 Mbit/s, about 420 GB a day in each direction (`/api/traffic`, 28 nodes reporting). 96 to 99% of it was the chain's own traffic. The node behind the public API, with 31 links, sent 31.9 GB in about 85 minutes.
+
+Nothing in a node's settings could lower that: `--daily-limit` holds back cover traffic and tunnels, and blocks and votes are never held back.
+
+**What 1.8.0 does** (`src/p2p/node.js`, `src/network/gossip-ids.js`; nothing on the chain changes, every vote and block is the same bytes as before, and a 1.8.0 node works with older ones):
+
+- **A node tells its peers which votes, proposals and blocks it has**, by an ID of 22 characters, instead of sending them. A peer that lacks one asks for it and is sent it, once. What a validator makes itself, its own proposal and its own votes, it still sends whole to all its peers at once. On a well-connected network every vote therefore arrives once, straight from the validator that made it, as fast as before, and the telling costs some 30 bytes a link.
+- **Nothing is taken on a peer's word.** The ID of a vote or proposal is a hash of its bytes, and what arrives is checked exactly as before. A vote that a validator sends again when a block takes long (1.7.1) has the vote's ID, so a node that has the vote does not fetch the copy, and one that missed it does: a node that has it tells it once more to the peers that have not shown they have it.
+- **A decided block goes by its height and hash**, and a node tells of it, and keeps a copy for those that ask, only once its own chain has taken the block; the copy is its own. A copy that is only passing through is neither kept nor told of, so nobody can make a node hand out a bad copy under a good block's name.
+- **A peer that tells and does not send when it is asked** costs a node one wait of 0.4 seconds: the node asks the next peer that has the message, and from then on asks that peer last (what counts against it halves every minute and is taken back as it sends what it is asked for). Between peers that have kept their word a validator's node is asked first, then one at random. Having stake buys no place in front of a peer that keeps its word.
+- **A proposal that is already on its way is not fetched a second time.** A proposal is hundreds of kilobytes, and a far node is still receiving it from the validator that made it when nearer nodes tell of it. Of a large message a node therefore also says how many bytes it has, and a node that is told looks whether a frame of that size is arriving and half here; if so it waits for it, twice 0.4 seconds at most.
+- **Older releases are sent everything whole, as before**, and what they send is taken as before; they are never told or asked anything. A network may be part old and part new for as long as it likes.
+- `--flood-gossip` makes a node send and take everything whole, as every release before did: for finding a fault, should there be one. `--max-peers <n>` sets how many links a node keeps (24, as before).
+- The status line of `scripts/node.js` now shows what the node sent and received since the line before: `net 1.31 out 1.36 in Mbit/s`.
+
+**Measured** (`tools/gossip-cost.js`: validators on one machine, each its own node with real links and real signatures; a block every 4 seconds):
+
+| | 1.7.2 | 1.8.0 |
+|---|---|---|
+| 10 validators, 9 links each: sent by a node for a block | 2,124 KB | 201 KB |
+| 30 validators, 23 to 29 links each: sent by a node for a block | about 20 MB (the main network, measured live) | 671 KB |
+| ... in a day | about 420 GB | 14.8 GB (9 to 24 GB, by how often the node proposed) |
+
+- What is left with 30 validators: the proposal 31%, prevotes 29%, precommits 29%, the telling 6%, the nodes' traffic reports for the website 4%. A node receives what it sends: 670 KB a block, 1.4 Mbit/s each way.
+- **A validator with a large stake sends more**, because it proposes more often, and a proposal goes to every peer at once: 218 KB to each of 26 peers, 5.6 MB. One that proposes 15% of the blocks sends 2.7 Mbit/s (29 GB a day), one that proposes 25% sends 3.9 Mbit/s (42 GB a day). What they receive is the same 1.4 Mbit/s.
+- It now grows with the number of validators, not with validators times links: about 0.045 Mbit/s for each validator in the set.
+- Blocks come as fast as before (seven validators, all linked: a block every 0.50 s in both releases at a block time of half a second). A node that is not linked to a vote's maker gets the vote a moment later: it waits 80 to 120 ms for it to come by itself and then asks. A ring of eight nodes with two links each, where a vote crosses up to four hops by telling and asking, still makes its block every second at a block time of one second.
+
+**Updating to 1.8.0.** One validator at a time, as for 1.7.1: stop it, update, start it, wait until its height follows the others'. The saving comes as the network updates: a 1.8.0 node still sends everything whole to each peer on an older release and gets everything whole from it. Six validators, three of them on 1.7.2's own code: 590 KB a node and block; then 477, 316 and 116 KB as the three were stopped and started on 1.8.0 one after the other, all six signing at every step. Nothing on disk changes, so a node can be put back on 1.7.2 at any time (tested: one of the six, on the folder it had). The same was run with the code of 1.4.9 and of 1.7.0 in place of 1.7.2's: one chain, all six signing at every step.
+
+**A constant bandwidth limit: `--rate-limit <Mbit/s>`** (`src/network/bandwidth.js`). How fast the node sends, and how fast it receives, on average. It counts what the daily limit counts (peer links, tunnels, decoy visits) and also what a webhost's VPN customers send to the internet and get back through it, which the daily limit leaves out.
+
+- **Blocks, votes and transactions are never held back**: a validator held back would be jailed. The limit works on the optional traffic, which gets what the rest leaves: customers' VPN packets are passed on only while there is room and dropped otherwise (their connections slow down as on any slow line), chaff and filler frames wait, decoy visits wait, and when nothing has been left for ten seconds the node takes no new customer tunnels until there is room again.
+- **The limit holds on average over a minute or two, not second by second.** A proposal is megabytes sent at once. The node makes up for it by letting optional traffic run a little slower for the next minutes instead of stopping it: a customer's download slows down, it does not stand still.
+- Where blocks and votes alone take more than the limit, the limit is a target the node steers by and not a cap: it then only switches tunnels and cover traffic off. The status line says what is left: `net 3.92 out 4.10 in Mbit/s (limit 5, 3.7 for tunnels and cover)`, or `(limit 2, no room)`.
+
+What a limit leaves for tunnels and cover traffic, of what the node sends, with 30 validators all on 1.8.0 (each node's recorded traffic run through the limiter itself, beside optional traffic that takes all it is given):
+
+| `--rate-limit` | A validator or webhost with an ordinary stake (blocks and votes: 1.4 Mbit/s) | A validator that proposes 15% of the blocks (2.7) | 25% of the blocks (3.9) |
+|---|---|---|---|
+| 2 | 0.7, with standstills of most of a minute | nothing | nothing |
+| 3 | 1.7, standing still for some seconds when it proposes | 0.3 | nothing |
+| 5 | 3.7 (2.0 in its worst ten seconds) | 2.3 (1.5) | 1.1, with short standstills |
+| 10 | 8.7 (7.1) | 7.3 (6.6) | 6.1 (5.1) |
+| 20 | 18.7 | 17.3 | 16.1 |
+
+- **Lowest sensible setting: 5 Mbit/s for a validator or webhost with an ordinary stake, 10 Mbit/s for a validator that proposes a large share of the blocks.** A webhost whose customers stream video wants 20 or more: a customer gets what is left. Below about 2 (4 for a large validator) the limit does nothing but switch tunnels and cover traffic off.
+- The matching `--daily-limit`, which counts sent and received together: 40 GB or more for an ordinary stake (30 GB are blocks and votes), 70 GB or more for a large validator.
+- These figures are for 30 validators and grow with their number. And they hold once the network runs 1.8.0: while most validators are on an older release, blocks and votes take about 39 Mbit/s, and any limit below that leaves nothing.
+- What reaches a node it cannot refuse. A sender slows down because its packets are dropped, so what a webhost receives for its customers follows the limit with a little delay rather than obeying it.
+
+**For operators**
+
+- No setting is needed for the saving: update, and it is there for each peer that has updated too.
+- A hosting plan with a monthly traffic allowance: 30 validators cost a node about 0.9 TB a month in both directions together on 1.8.0 (1.7 TB for a validator that proposes a quarter of the blocks), where 1.7.2 cost 25 TB.
+- The status line shows the node's own rates; `/api/traffic` shows the whole network's.
+
+**What it does not cover**
+
+- A vote is still 6.9 KB. Written as bytes instead of hexadecimal in JSON it would be half that, and a proposal need not carry the last block's signatures to nodes that have them as votes already (207 KB of a proposal's 218 KB with 30 validators). Both change the messages between nodes and are left for a later release.
+- A validator's own proposal still goes to all its peers in one burst.
+- On a network with few links per node, a vote takes 0.1 to 0.2 seconds longer for every hop that has to ask for it.
+- A node's peers have always known its wallet address (it proves it when a link opens), so that a validator sends its own votes whole and others' by telling shows them nothing they did not know.
+- `--rate-limit` is for servers started with `scripts/node.js`. The desktop app has no such setting.
+
+**Checked by** `scripts/gossiptest.js` (13 checks; real nodes on real links): the IDs; junk and floods of IDs from a peer; a vote that comes round again; a peer that tells and never sends, a validator's node or not; a decided block told of only by nodes that have it, in their own copy; seven validators flooding and telling, side by side (137 KB against 987 KB a node and block, no frame twice against 5,400 in twelve blocks, the same block time); three that flood with four that tell; a ring of eight; a node in the ring that never sends what it is asked for; a node without stake that follows the chain; a chain that stands still, where votes are sent again and nobody fetches one twice; a validator stopped and started; and, with `--old`, validators running 1.7.2's own code beside this release's, updated one after the other and one put back. `scripts/ratetest.js` (3 checks): the limiter on a clock the test moves (optional traffic gets what the chain leaves and both add up to the limit, a burst is made up for without a standstill, what is owed is bounded), and a webhost limited to 4 Mbit/s on a real network of four validators with a customer sending 88 Mbit/s through its VPN: everything the node sent kept to about 4 Mbit/s (3.8 to 4.2 in five runs), chaff and decoy visits waited, new tunnels were refused after ten seconds and taken again afterwards, and its validator signed every block meanwhile (33 of 33). `tools/fuzz.js` has a new target, `gossip`: what a peer tells, asks and sends, random and changed.
+
+**A test that failed on GitHub once.** The restart test's step with four nodes on real links (1.7.1) timed out on the Node 22 machine when 1.7.2 was tagged: it waits for all four validators to stop in the middle of one block, and the block it chose was one whose proposal went out after the others had given up waiting for it, so nobody stopped. It now chooses only a block nobody has voted in yet, and gives up a block that goes by or cannot be decided any more and takes a later one (the validators it had stopped come back as restarted nodes do). Nothing in the app was at fault.
+
 ### A node that started from a checkpoint (1.7.2)
 
 - **Its status no longer stops with "Cannot read properties of null (reading 'height')".** A node that joined by state sync has no blocks below its checkpoint, and `recentHeaders` (`src/core/chain.js`) gave an empty place for each of them. The node's status (`engine.js`, the block times) read a height from the first such place. The list now ends at the first block the node doesn't have; the public status (`/api/status`, its average block time) and the list of recent blocks used it the same way.

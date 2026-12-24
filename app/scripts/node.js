@@ -44,6 +44,13 @@
  *   --region <CC>           this server's country (ISO code, e.g. DE) for the website's traffic map; optional
  *   --daily-limit <GB>      a webhost's bandwidth per UTC day: from 85% its cover traffic stops, at
  *                           100% it takes no new customer tunnels; blocks and votes always go on
+ *   --rate-limit <Mbit/s>   how fast this node sends and receives, each way, on average: customers' VPN
+ *                           traffic and cover traffic get what blocks and votes leave of it, and with
+ *                           nothing left for ten seconds new tunnels are refused; blocks and votes
+ *                           always go on (5 or more for a validator; see "Bandwidth" in LAUNCH.md)
+ *   --max-peers <n>         how many nodes this one keeps links to (default 24, at least 4)
+ *   --flood-gossip          send every vote and block whole on every link, as releases before 1.8.0
+ *                           did, instead of telling peers who has them (for finding a fault)
  *   --geoip <file>          an IP-to-country database (DB-IP's free country CSV, .csv or .csv.gz): places
  *                           nodes and peers that set no --region on the map, by their address; offline
  *   --api-host <ip>         address for the API (default 0.0.0.0; use 127.0.0.1 behind Caddy)
@@ -115,6 +122,13 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   where(a.data, 'data folder');
   if (a['daily-limit'] !== undefined && !(+a['daily-limit'] > 0))
     die('--daily-limit needs a number of gigabytes per day, like 50');
+  if (a['rate-limit'] !== undefined && !(+a['rate-limit'] > 0 && Number.isFinite(+a['rate-limit'])))
+    die('--rate-limit needs a number of megabits per second, like 20');
+  if (
+    a['max-peers'] !== undefined &&
+    !(Number.isInteger(+a['max-peers']) && +a['max-peers'] >= 4 && +a['max-peers'] <= 1000)
+  )
+    die('--max-peers needs a whole number from 4 to 1000, like 12');
   if (a.region !== undefined && !/^[A-Za-z]{2}$/.test(String(a.region)))
     die('--region needs a two-letter country code, like DE or US');
   const seedList = a.seeds
@@ -232,6 +246,9 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
       region: a.region ? String(a.region).toUpperCase() : undefined,
       geoip: a.geoip ? String(a.geoip) : undefined,
       dailyLimitGb: a['daily-limit'] !== undefined ? +a['daily-limit'] : undefined,
+      rateLimitMbit: a['rate-limit'] !== undefined ? +a['rate-limit'] : undefined,
+      maxPeers: a['max-peers'] !== undefined ? +a['max-peers'] : undefined,
+      floodGossip: a['flood-gossip'] ? true : undefined,
       keepSignatures: a['keep-signatures'] !== undefined ? Math.max(1000, +a['keep-signatures'] | 0) : undefined,
       cover: a.cover !== undefined ? coverLevel(a.cover) : undefined,
       archive: !!a.archive,
@@ -323,10 +340,23 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   }
 
   let lastLight = null;
+  // what this node sent and received on its links since the last status line, as a rate
+  let netAt = Date.now();
+  let netWas = engine.p2p ? engine.p2p.byteTotals() : null;
+  const netNow = () => {
+    if (!engine.p2p || !netWas) return '';
+    const b = engine.p2p.byteTotals();
+    const s = Math.max(1, (Date.now() - netAt) / 1000);
+    const mbit = (n) => ((n * 8) / s / 1e6).toFixed(2);
+    const text = ` | net ${mbit(b.bytesOut - netWas.bytesOut)} out ${mbit(b.bytesIn - netWas.bytesIn)} in Mbit/s`;
+    netAt = Date.now();
+    netWas = b;
+    return text;
+  };
   setInterval(() => {
     const x = engine.overview();
     console.log(
-      `${ts()}  status       height #${x.height} | peers ${x.network.peers.length} | round ${x.network.consensus.round} ${x.network.consensus.step} | mempool ${x.mempool} | db ${(x.storage.bytes / 1048576).toFixed(1)} MB${x.founder.jailedUntil ? ' | JAILED until #' + x.founder.jailedUntil : ''}${x.network.vpnServer ? ' | vpn clients ' + x.network.vpnServer.clients : ''}${x.network.bandwidth ? ` | bandwidth ${x.network.bandwidth.usedGB}/${x.network.bandwidth.limitGB} GB today` : ''}`,
+      `${ts()}  status       height #${x.height} | peers ${x.network.peers.length} | round ${x.network.consensus.round} ${x.network.consensus.step} | mempool ${x.mempool} | db ${(x.storage.bytes / 1048576).toFixed(1)} MB${x.founder.jailedUntil ? ' | JAILED until #' + x.founder.jailedUntil : ''}${x.network.vpnServer ? ' | vpn clients ' + x.network.vpnServer.clients : ''}${netNow()}${x.network.rate ? ` (limit ${x.network.rate.limitMbit}, ${x.network.rate.starved ? 'no room' : x.network.rate.leftMbit + ' for tunnels and cover'})` : ''}${x.network.bandwidth ? ` | bandwidth ${x.network.bandwidth.usedGB}/${x.network.bandwidth.limitGB} GB today` : ''}`,
     );
     if (x.network.consensus.notVoting)
       console.log(`${ts()}  validator    NOT VOTING: ${x.network.consensus.notVoting}`);

@@ -126,13 +126,15 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/consensus/journal.js` | What a validator signed, on disk before it signs (1.7.1), and the block it is locked on with the prevotes that prove the lock: started again in the middle of a block, it goes on where it was and never signs a second, different vote. In the data folder's `consensus` folder. |
 | `src/storage/blockstore.js`, `blockcodec.js` | Segmented block database: binary records with the header first, a byte-bounded cache, durability off the main thread, pruning (signatures and the proofs of private payments from old blocks; whole bodies if asked), and starting from a checkpoint. The key log, where a node keeps its committed public keys (`KeyLogHandle`). |
 | `src/storage/snapfile.js` | A snapshot of the state as two files: the public keys in a log that each is written to once, and the rest in lines of a few KB. (One text of everything, as before 1.0.0, could not be written past 138,000 accounts with keys.) |
-| `src/p2p/node.js` | Post-quantum handshake (ML-KEM + ML-DSA), AES-GCM frames, gossip, capabilities, link shaping, rate and memory limits. |
+| `src/p2p/node.js` | Post-quantum handshake (ML-KEM + ML-DSA), AES-GCM frames, gossip, capabilities, link shaping, rate and memory limits. Since 1.8.0 votes, proposals and decided blocks are passed on by telling peers who has them (`lazy1`): a peer asks for what it lacks, and a node sends whole only what it made itself. |
+| `src/network/gossip-ids.js` | The IDs that telling goes by: a vote or proposal by a hash of its bytes (a copy that is sent again has the vote's ID), a decided block by height and hash. |
 | `src/p2p/ws.js` | WebSocket transport for links that hide inside HTTPS behind Apache2. In the desktop app the link is made by the browser engine (below); elsewhere with Node's TLS, in browser order with X25519MLKEM768. |
 | `src/p2p/browser-link.js`, `src/app/link-window.js`, `renderer/link.js` | Disguised links through the app's own browser engine, so their TLS is Chromium's: a hidden sandboxed page opens the WebSocket, and a local relay connects it to exactly the address the wallet chose, one connection per link asked for. `tls-hello.js` reads the greeting that goes out (JA3, JA4) for the leak check and the tests. |
 | `src/network/txrelay.js` | Announce-then-fetch relay: each node downloads each transaction about once. |
 | `src/network/net-mesh.js` | Random contacts, chance tunnels, WireGuard relay, service receipts. |
 | `src/network/route.js`, `onion.js` | The private route (1.7.0): a payment between notes leaves through a chance tunnel as a cell wrapped once for each of three webhosts (ML-KEM-768, HKDF, AES-256-GCM), which pass it on and hand it to the network, so that no node sees both the wallet and the payment. The hold at the second webhost, cover cells, quiet sending (a payment in the place of a cover cell), limits, retries. PRIVACY-DESIGN.md section 9. |
 | `src/network/cover-traffic.js` | Decoy website visits (low to spam), with a per-site hourly cap. |
+| `src/network/bandwidth.js` | A server's bandwidth limits: per day (`--daily-limit`) and as a constant rate (`--rate-limit`). Both work on tunnels and cover traffic alone; blocks and votes are never held back. |
 | `src/network/traffic.js` | Signed per-minute traffic and cover reports behind the website's map and cover meter. |
 | `src/light/` | Light client (headers by commit, balances by Merkle proof; after an absence it goes to the newest block in one step when enough of the validators it trusts signed it; past its trust window, two thirds of the unstaking wait, it needs a `height:hash` checkpoint) and `LightEngine` for customers. |
 | `src/vpn/` | The system-wide VPN: WireGuard keys, the client controller and helper, and the webhost server. `outside.js` keeps Umbra's own links, and the payments that show a wallet's address, out of the tunnel, and keeps the list of those links for the helper's firewall. `leakcheck.js` is "Check for leaks": DNS, IPv6, the address websites see. |
@@ -192,6 +194,7 @@ Measured on a 2-core test machine with real ML-DSA. Each row includes the rows a
 | Copy-on-write state, running supply totals | Fork 0.2 ms instead of 1.24 s at a million accounts; supply check O(1) |
 | Binary block records, durability off the main thread, byte-bounded cache | No 30 MB fsync stalls; bounded memory |
 | Linear frame assembly; gossip serialized once, deduplicated by SHA-256 of bytes | No quadratic copies; no per-peer JSON |
+| Votes, proposals and decided blocks told of by ID, sent whole only by their maker or when asked for (1.8.0) | With 30 validators a node sends 670 KB a block instead of about 20 MB: 15 GB a day instead of 420 |
 | Chunked binary catch-up sync; commit checked first; synced signatures checked on the workers | Blocks of any size sync; junk is rejected cheaply |
 | Batch payments | One signature for up to 500 payments: 107 bytes and 15 µs per payment |
 | Each transaction encoded once per node (remembered until its block is written) | Block writes 2.5x cheaper; peers fetching it reuse the same bytes |
@@ -243,7 +246,7 @@ A two-note proof takes a validator 0.08 s to check and a wallet 0.3 s to make (0
 
 ## Configuration
 
-**Node flags** (`node scripts/node.js --help`): `--data`, `--genesis`, `--port`, `--host`, `--seeds`, `--block-ms`, `--verify-threads`, `--cover off|low|medium|high|spam`, `--keep-signatures`, `--archive`, `--prune-bodies`, `--state-sync`, `--no-signal`, `--metrics-port`, `--region`, `--api-port`, `--api-host`, `--ws-listen`, `--ws-path`, `--public-url`, `--vpn-server`, `--create-wallet`, `--passphrase-file`.
+**Node flags** (`node scripts/node.js --help`): `--data`, `--genesis`, `--port`, `--host`, `--seeds`, `--block-ms`, `--verify-threads`, `--cover off|low|medium|high|spam`, `--keep-signatures`, `--archive`, `--prune-bodies`, `--state-sync`, `--no-signal`, `--metrics-port`, `--region`, `--daily-limit`, `--rate-limit`, `--max-peers`, `--flood-gossip`, `--api-port`, `--api-host`, `--ws-listen`, `--ws-path`, `--public-url`, `--vpn-server`, `--create-wallet`, `--passphrase-file`.
 
 **Genesis parameters** (`genesis.params`). These are network rules, so every validator uses the same values:
 
@@ -290,6 +293,8 @@ sudo node scripts/guardtest.js   # the helper's firewall with real packets betwe
 npx electron scripts/electron-smoke.js   # the same links, and a decoy visit, inside the app's own browser engine
 UMBRA_SMOKE=1 npx electron .  # the app starts, loads its window and ends
 node scripts/traffictest.js   # traffic and cover reports
+node scripts/gossiptest.js    # votes and blocks passed on by telling who has them: IDs, bounds, peers that withhold, old and new nodes mixed (--old <app folder> runs an older release's own code)
+node scripts/ratetest.js      # the constant bandwidth limit (--rate-limit): the limiter by itself, and a limited webhost under a customer's flood
 node scripts/interoptest.js   # native and noble crypto agree (needs npm install)
 UMBRA_TEST_CRYPTO=1 node scripts/selftest.js   # fast stand-in crypto while developing
 ```
