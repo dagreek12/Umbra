@@ -80,6 +80,7 @@ class NetMesh extends EventEmitter {
     this.vpnMs = 0; // time all traffic was inside a tunnel
     this.tunnel = null;
     this.coverBoost = 1; // random contacts per tick and cover frames per tunnel tick (the node's --cover level)
+    this.rate = null; // the node's --rate-limit (network/bandwidth.js), set by the engine
     this.hosting = new Map();
     this.sessions = 0;
     this.stats = {
@@ -196,10 +197,13 @@ class NetMesh extends EventEmitter {
           }
         }
         this.tunnel = null;
-      } else if (t.ok) {
+      } else if (t.ok && (!this.rate || this.rate.room('out'))) {
+        // (filler frames, unless --rate-limit leaves no room for them at this moment)
         const n = (1 + ((random() * 3) | 0)) * Math.max(1, Math.round(this.coverBoost));
+        const before = this.p2p.netOut;
         for (let i = 0; i < n; i++)
           this.p2p.sendTo(t.peerId, 'tun-frame', { sid: t.sid, box: this._seal(t.c2s, t.sid) });
+        if (this.rate) this.rate.usedOnLink(this.p2p.netOut - before);
         t.bytes += n * FRAME_SIZE;
         this.stats.tunnelBytes += n * FRAME_SIZE;
       }
@@ -387,8 +391,10 @@ class NetMesh extends EventEmitter {
       });
     } else if (t === 'tun-frame') {
       const s = this.hosting.get(d.sid);
-      if (s && s.peerId === peer.id && this._openFrame(s.c2s, d.sid, d.box)) {
+      if (s && s.peerId === peer.id && this._openFrame(s.c2s, d.sid, d.box) && (!this.rate || this.rate.room('out'))) {
+        const before = this.p2p.netOut;
         peer.send('tun-back', { sid: d.sid, box: this._seal(s.s2c, d.sid) });
+        if (this.rate) this.rate.usedOnLink(this.p2p.netOut - before);
         this.stats.hostedBytes += 2 * FRAME_SIZE;
       }
     } else if (t === 'tun-back') {
@@ -422,13 +428,28 @@ class NetMesh extends EventEmitter {
     }
     const s = this.hosting.get(sid); // webhost: hand to our WireGuard server
     if (!s || s.peerId !== peer.id || !this.vpnServer || !this.vpnServer.up) return;
+    // Under --rate-limit (network/bandwidth.js) a customer's packets are passed on only while
+    // the limit has room for this node to send them, out to the internet or back to the
+    // customer, and dropped otherwise: the customer's connections slow down to what the
+    // limit leaves, as on any slow line.
+    const rate = this.rate;
     if (!s.udp) {
       s.udp = dgram.createSocket('udp4');
-      s.udp.on('message', (reply) =>
-        peer.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(sid, 'hex'), reply])),
-      );
+      s.udp.on('message', (reply) => {
+        if (rate) {
+          rate.spent('in', reply.length); // (it came from the internet, passed on or not)
+          if (!rate.mayForward()) return;
+        }
+        const before = this.p2p.netOut;
+        peer.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(sid, 'hex'), reply]));
+        if (rate) rate.usedOnLink(this.p2p.netOut - before);
+      });
       s.udp.on('error', () => {});
       s.udp.bind(0, '127.0.0.1');
+    }
+    if (rate) {
+      if (!rate.mayForward()) return;
+      rate.used('out', pkt.length); // (out to the internet: on no link, so counted here)
     }
     s.udp.send(pkt, this.vpnServer.port, '127.0.0.1');
     this.stats.relayHosted = (this.stats.relayHosted || 0) + 1;

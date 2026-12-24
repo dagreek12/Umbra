@@ -54,6 +54,13 @@
  *                refused or read as a block of that hash and height with votes for it (which
  *                consensus then checks like any that arrive); a line of its record of
  *                signatures, changed, is taken or not, and never taken as another slot's
+ *   gossip       votes and blocks passed on by telling who has them (p2p/node.js, lazy1): what a
+ *                peer tells ('gh'), asks ('gw') and sends, random and changed. A node must not
+ *                throw, wait for or remember more than its bounds, tell or ask a peer that
+ *                does not understand telling, or send a peer anything but a kept message of
+ *                the kind it asked for, once. Two votes get one ID only if they are the same
+ *                vote but for the number of one that is sent again; and of a decided block a
+ *                node keeps and hands out its own copy alone, never one that came from a peer
  *
  * Exit code 1 with the failing input (hex) if any invariant breaks. "Unexpected" errors
  * (TypeError, RangeError) are counted and listed: they are refusals too, but worth a look.
@@ -1612,6 +1619,298 @@ function timed(target, fn, input, limit = SLOW_MS) {
       for (const c of sentCells.splice(0))
         if (c.length !== 1 + ONION.SIZES[cls])
           fail('cells', 'a cell left a webhost at another size than its class', c.subarray(0, 64));
+    };
+  }
+
+  {
+    // ---- gossip passed on by telling (p2p/node.js: lazy1) and its IDs (network/gossip-ids.js)
+    const nodeCrypto = require('crypto');
+    const P2P = require('../src/p2p/node');
+    const { consId, blockId, blockHeightOf } = require('../src/network/gossip-ids');
+    const gk = C.provider().dsa.keygen();
+    const ident = { address: C.addressFromPub(gk.publicKey), publicKey: gk.publicKey, secretKey: gk.secretKey };
+    const sha = (b) => nodeCrypto.createHash('sha256').update(b).digest('base64');
+    const ID_RE = /^[A-Za-z0-9+/:=_-]{8,100}$/;
+    const KINDS = ['cons', 'block', 'netstat', 'tx', 'other'];
+    let gnode = null;
+    let gpeers = [];
+    let gruns = 0;
+    const known = []; // IDs that went round lately, to tell and ask with
+    let ownBlocks = new Set(); // IDs of the decided blocks this node made a copy of itself
+    const fresh = () => {
+      if (gnode) gnode.stop();
+      gnode = new P2P.P2PNode({ chainId: 'fuzz', genesisHash: 'g', identity: ident, listen: false });
+      gnode.lazy.set('cons', { push: true, id: consId });
+      gnode.lazy.set('block', { push: false, id: blockId, has: (id) => blockHeightOf(id) <= 5 });
+      gnode.lazy.set('netstat', { push: true });
+      gnode.lazyPrefer = (x) => x === gpeers[0];
+      gpeers = [true, true, true, false].map((lazy) => {
+        const x = {
+          id: 'umb1' + bytes(20).toString('hex'),
+          caps: new Set(lazy ? ['lazy1'] : []),
+          lazy,
+          closed: false,
+          ready: true,
+          have: 0,
+          need: -1,
+          lazyKnows: new Set(),
+          lazyTold: new Set(),
+          lazySent: new Set(),
+          lazyMiss: 0,
+          lazyMissAt: 0,
+          lazyOut: null,
+          lazyTimer: null,
+          got: [],
+          served: new Set(), // frames it was sent because it asked
+          heavyOk: () => true,
+          close() {},
+        };
+        for (const m of ['_knows', '_tell', '_tellNow', '_misses', '_missed']) x[m] = P2P.Peer.prototype[m];
+        x.send = (t, d) => x.got.push([t, d]);
+        x.sendPlain = (pt) => x.got.push(['frame', pt]);
+        gnode.peers.set(x.id, x);
+        return x;
+      });
+      known.length = 0;
+      ownBlocks = new Set();
+    };
+    const vote = () => ({
+      kind: 'vote',
+      type: pick(['prevote', 'precommit']),
+      height: ri(9),
+      round: ri(3),
+      hash: bytes(32).toString('hex'),
+      validator: 'umb1' + bytes(20).toString('hex'),
+      sig: bytes(40 + ri(200)).toString('hex'),
+    });
+    const frameOf = (kind, body) => Buffer.from(JSON.stringify({ t: 'gossip', d: { kind, body } }));
+    // what may stand where a vote's "sent again" number stands, and what may not
+    const TAILS = [
+      () => String(rnd()),
+      () => String(ri(10)),
+      () => '1e999',
+      () => '-0',
+      () => '0.5e-7',
+      () => '9'.repeat(1 + ri(40)),
+      () => '1}}},"resend":2',
+      () => '1},"resend":2',
+      () => '"x"',
+      () => 'null',
+      () => '[1]',
+      () => '{"resend":1}',
+      () => '1,"more":2',
+      () => '1 ',
+    ];
+    const withTail = (pt) =>
+      Buffer.from(pt.toString('latin1').replace(/\}\}\}$/, `,"resend":${pick(TAILS)()}}}}`), 'latin1');
+    /** A frame as it would reach _onMessage: parsed, or null if it is no JSON object. */
+    const parsed = (pt) => {
+      try {
+        const m = JSON.parse(pt.toString('utf8'));
+        return m && typeof m === 'object' && !Array.isArray(m) ? m : null;
+      } catch (_) {
+        return null;
+      }
+    };
+    const sameButResend = (x, y) => {
+      // (a decided block goes by height and hash: its copies differ, and the chain judges them)
+      const blockOf = (m) => (m.d && m.d.kind === 'block' && m.d.body ? `${m.d.body.height}:${m.d.body.hash}` : null);
+      if (blockOf(x) !== null || blockOf(y) !== null) return blockOf(x) === blockOf(y);
+      const strip = (m) => {
+        const d = m.d && typeof m.d === 'object' ? m.d : {};
+        const body = d.body && typeof d.body === 'object' && !Array.isArray(d.body) ? { ...d.body } : d.body;
+        if (body && typeof body === 'object' && !Array.isArray(body)) delete body.resend;
+        return JSON.stringify([d.kind, body]);
+      };
+      return strip(x) === strip(y);
+    };
+    const check = (what, input) => {
+      if (gnode.lazyWant.size > 8192) fail('gossip', `${what}: waits for ${gnode.lazyWant.size} messages`, input);
+      if (gnode.lazyHave.size > 50_001) fail('gossip', `${what}: remembers ${gnode.lazyHave.size} IDs`, input);
+      if (gnode.lazyBytes > 96 * 1024 * 1024 || gnode.lazyBytes < 0)
+        fail('gossip', `${what}: keeps ${gnode.lazyBytes} bytes`, input);
+      for (const [id, e] of gnode.lazyStore)
+        if (e.kind === 'block' && !ownBlocks.has(id))
+          fail('gossip', `${what}: keeps a copy of a block that came from a peer`, input);
+      for (const x of gpeers) {
+        if (x.lazyKnows.size > 8192 || x.lazyTold.size > 8192 || x.lazySent.size > 8192)
+          fail('gossip', `${what}: remembers too much for one link`, input);
+        if (!x.lazy && x.got.some((g) => g[0] === 'gh' || g[0] === 'gw'))
+          fail('gossip', `${what}: told or asked a peer that does not understand it`, input);
+        for (const g of x.got)
+          if (
+            (g[0] === 'gh' || g[0] === 'gw') &&
+            !(g[1] && g[1].ids.every((id) => typeof id === 'string' && ID_RE.test(id)))
+          )
+            fail('gossip', `${what}: sent an ID that is none`, input);
+          else if (
+            g[0] === 'gh' &&
+            g[1].n !== undefined &&
+            !(
+              Array.isArray(g[1].n) &&
+              g[1].n.length === g[1].ids.length &&
+              g[1].n.every((n) => Number.isSafeInteger(n) && (n === 0 || n >= 32 * 1024)) &&
+              g[1].n.some((n) => n > 0)
+            )
+          )
+            fail('gossip', `${what}: told of sizes that are none`, input);
+      }
+    };
+    targets.gossip = () => {
+      if (!gnode || ++gruns % 3000 === 0) fresh();
+      const p = pick(gpeers);
+      const how = ri(9);
+      let changed = false;
+      if (how === 8) {
+        // ---- its own: a vote it sends, a block its chain decided or took
+        const kind = pick(['cons', 'block', 'block']);
+        const body = kind === 'block' ? { height: ri(12), hash: bytes(32).toString('hex'), txIds: [] } : vote();
+        const before = gnode.lazyStore.size;
+        if (kind === 'block') ownBlocks.add(`${body.height}:${body.hash}`);
+        try {
+          if (kind === 'block' && rnd() < 0.5) gnode.offer(kind, body);
+          else gnode.gossip(kind, body);
+        } catch (e) {
+          fail('gossip', `sending its own threw: ${e && e.stack}`, body);
+        }
+        if (gnode.lazyStore.size !== before) changed = true;
+        if (kind === 'block' && known.length < 400) known.push(['block', `${body.height}:${body.hash}`]);
+        check('its own', body);
+      } else if (how <= 2) {
+        // ---- frames: a vote, a block, a report; whole, sent again, changed
+        const kind = pick(KINDS);
+        const body = kind === 'block' ? { height: ri(12), hash: bytes(32).toString('hex'), txCount: 0 } : vote();
+        const base = frameOf(kind, body);
+        const variants = [base, withTail(base), withTail(base), mutate(base)];
+        if (rnd() < 0.3) variants.push(withTail(withTail(base)));
+        const ids = [];
+        for (const pt of variants) {
+          const m = parsed(pt);
+          if (!m) continue;
+          const d = m.d && typeof m.d === 'object' ? m.d : {};
+          let id;
+          try {
+            id = timed('gossip', () => gnode._lazyId(d.kind, d.body, pt, sha(pt)), pt.subarray(0, 2000));
+          } catch (e) {
+            fail('gossip', `an ID threw: ${e && e.stack}`, pt.subarray(0, 2000));
+          }
+          if (id !== null && !(typeof id === 'string' && ID_RE.test(id)))
+            fail('gossip', 'an ID that is none', pt.subarray(0, 2000));
+          if (id !== null) {
+            for (const [otherId, other, otherPt] of ids)
+              if (otherId === id && !otherPt.equals(pt) && !sameButResend(m, other))
+                fail(
+                  'gossip',
+                  'two different messages got one ID',
+                  Buffer.concat([pt.subarray(0, 1500), otherPt.subarray(0, 1500)]),
+                );
+            ids.push([id, m, pt]);
+            if (known.length < 400) known.push([d.kind, id]);
+            else known[ri(400)] = [d.kind, id];
+          }
+          if (m.t !== 'gossip') continue;
+          const before = gnode.lazyStore.size + gnode.lazyHave.size;
+          try {
+            timed('gossip', () => gnode._onMessage(p, m, pt), pt.subarray(0, 2000));
+          } catch (e) {
+            fail('gossip', `a frame of gossip threw: ${e && e.stack}`, pt.subarray(0, 2000));
+          }
+          if (gnode.lazyStore.size + gnode.lazyHave.size !== before) changed = true;
+          check('a frame', pt.subarray(0, 2000));
+        }
+      } else if (how <= 4) {
+        // ---- told: IDs that went round, IDs that never did, junk
+        const some = Array.from({ length: ri(6) }, () =>
+          known.length && rnd() < 0.7 ? pick(known) : ['cons', sha(bytes(8)).slice(0, 22)],
+        );
+        const d = { k: some.length ? some[0][0] : pick(KINDS), ids: some.map((x) => x[1]) };
+        if (rnd() < 0.7) d.n = some.map(() => pick([0, 1, 6876, 218291, 2 ** 31, -1, 1.5, 'x', null]));
+        const input = rnd() < 0.5 ? d : mutateValue(d);
+        // (a frame is arriving from some peer, of any length, any part of it here)
+        const busy = pick(gpeers);
+        busy.need = pick([-1, 0, 1, 6892, 218307, 234000, 2 ** 31]);
+        busy.have = ri(300000);
+        const before = gnode.lazyWant.size;
+        try {
+          timed('gossip', () => gnode._onHave(p, input), input);
+        } catch (e) {
+          fail('gossip', `being told threw: ${e && e.stack}`, input);
+        }
+        if (gnode.lazyWant.size !== before) {
+          changed = true;
+          if (!p.lazy) fail('gossip', 'a peer that does not understand telling was believed', input);
+        }
+        for (const [id, w] of gnode.lazyWant) {
+          if (!ID_RE.test(id) || !gnode.lazy.has(w.kind))
+            fail('gossip', 'a wait for something that is no message of a told kind', input);
+          if (!Number.isSafeInteger(w.size) || w.size < 0 || w.size > 32 * 1024 * 1024)
+            fail('gossip', 'a size that is none was believed', input);
+          if (!(w.slow >= 0 && w.slow <= 2))
+            fail('gossip', 'waited more often than its bound for a frame that is arriving', input);
+        }
+        check('told', input);
+      } else if (how <= 6) {
+        // ---- asked: for what it keeps, for what it does not, of the right kind and the wrong
+        const stored = [...gnode.lazyStore.keys()];
+        const some = Array.from({ length: ri(6) }, () =>
+          stored.length && rnd() < 0.7 ? pick(stored) : sha(bytes(8)).slice(0, 22),
+        );
+        const d = { k: pick(KINDS), ids: some };
+        const input = rnd() < 0.5 ? d : mutateValue(d);
+        const sentBefore = p.got.length;
+        try {
+          timed('gossip', () => gnode._onWant(p, input), input);
+        } catch (e) {
+          fail('gossip', `being asked threw: ${e && e.stack}`, input);
+        }
+        const frames = p.got.slice(sentBefore).filter((g) => g[0] === 'frame');
+        if (p.got.length - sentBefore !== frames.length)
+          fail('gossip', 'asked, it sent something that is no message', input);
+        if (frames.length && !p.lazy) fail('gossip', 'a peer that cannot have been told was sent a message', input);
+        for (const [, pt] of frames) {
+          const e = [...gnode.lazyStore.values()].find((x) => x.pt === pt);
+          if (!e) fail('gossip', 'asked, it sent something it does not keep', input);
+          if (!input || e.kind !== input.k) fail('gossip', 'asked for one kind, it sent another', input);
+          if (p.served.has(pt)) fail('gossip', 'one message twice to a peer that asked', input);
+          p.served.add(pt);
+          changed = true;
+        }
+        check('asked', input);
+      } else {
+        // ---- the node asks for what it waits for; and what it tells goes out
+        const waits = [...gnode.lazyWant.keys()];
+        if (waits.length) {
+          const id = pick(waits);
+          const w = gnode.lazyWant.get(id);
+          const from = new Set(w.from);
+          const asked = new Set(w.asked);
+          const marks = gpeers.map((x) => x.got.length);
+          try {
+            gnode._lazyAsk(id);
+          } catch (e) {
+            fail('gossip', `asking threw: ${e && e.stack}`, Buffer.from(id));
+          }
+          gpeers.forEach((x, i) => {
+            for (const g of x.got.slice(marks[i])) {
+              if (g[0] !== 'gw') continue;
+              changed = true;
+              if (!from.has(x.id)) fail('gossip', 'asked a peer that never said it has the message', Buffer.from(id));
+              if (asked.has(x.id)) fail('gossip', 'asked the same peer twice for one message', Buffer.from(id));
+            }
+          });
+        }
+        for (const x of gpeers) {
+          clearTimeout(x.lazyTimer);
+          try {
+            x._tellNow();
+          } catch (e) {
+            fail('gossip', `telling threw: ${e && e.stack}`, Buffer.alloc(0));
+          }
+        }
+        check('asking', Buffer.alloc(0));
+        for (const x of gpeers) if (x.got.length > 2000) x.got.length = 0;
+      }
+      tally('gossip', changed ? 'ok' : 'refused', null);
     };
   }
 

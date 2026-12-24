@@ -193,6 +193,8 @@ class CoverTraffic extends EventEmitter {
   }
 
   async _visit() {
+    // (gate: set by the engine under --rate-limit; no room at this moment, so not this visit)
+    if (this.gate && !this.gate()) return;
     const sites = this.getSites().filter((u) => /^https?:\/\//.test(u));
     if (!sites.length) return;
     const url = this._pick(sites);

@@ -11,6 +11,7 @@ const SWITCHES = new Set([
   'kill-switch',
   'light-terminal',
   'archive',
+  'flood-gossip',
   'no-listen',
   'create-wallet',
   'find',

@@ -43,7 +43,7 @@ const { createVerifier } = require('./verify-pool');
 const { TxRelay } = require('../network/txrelay');
 const { Reporter, checkReport, TrafficBook, REPORT_EVERY_MS } = require('../network/traffic');
 const { GeoIP } = require('../network/geoip');
-const { DailyBudget } = require('../network/bandwidth');
+const { DailyBudget, RateBudget } = require('../network/bandwidth');
 const { hostOf } = require('../p2p/dns-cache');
 const { Keystore, newKeypair, serializePlain, deserializePlain, loadNodeKey, writeDurably } = require('./wallet');
 const { BlockStore } = require('../storage/blockstore');
@@ -56,6 +56,7 @@ const { linkLook } = require('../p2p/ws');
 const { ispView } = require('../network/isp-view');
 const { Tendermint, proposalBytes } = require('../consensus/tendermint');
 const { P2PNode, DEFAULT_CAPS } = require('../p2p/node');
+const { consId, blockId, blockHeightOf } = require('../network/gossip-ids');
 const { decodeTx } = require('./txcodec');
 const { VpnController, ownerOf } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
@@ -516,11 +517,14 @@ class UmbraEngine extends EventEmitter {
     const routeSet = routeOptions(this._routeNet(n));
     if (routeSet.ttlBlocks === undefined) routeSet.ttlBlocks = ttlFor(n.blockMs ?? this.opts.blockMs);
     const passesOn = !this.plain && n.routeRelay !== false;
+    // ("floodGossip": true, --flood-gossip: this node sends and is sent every vote and block
+    // whole on every link, as every release before 1.8.0 did; for finding a fault)
+    const caps = n.floodGossip ? DEFAULT_CAPS.filter((c) => c !== 'lazy1') : DEFAULT_CAPS;
     this.p2p = new P2PNode({
       chainId: this.chainId,
       genesisHash: this.genesis.hash,
       identity: this._nodeKey(),
-      caps: passesOn ? [...DEFAULT_CAPS, ROUTE_CAP] : DEFAULT_CAPS,
+      caps: passesOn ? [...caps, ROUTE_CAP] : caps,
       wallet: this.plain ? null : this.wallet,
       port: n.port ?? 7447,
       host: n.host || '0.0.0.0',
@@ -548,6 +552,18 @@ class UmbraEngine extends EventEmitter {
     }
     // transactions spread by announce-then-fetch, not floods (older peers still get floods)
     this.p2p.noFlood.add('tx');
+    // Votes, proposals, decided blocks and traffic reports are passed on by telling peers who
+    // has them (lazy1, p2p/node.js): a node gets each once instead of once from every peer.
+    // Its own votes and proposals a validator still sends whole to all its peers, at once.
+    // A decided block it only tells of: its peers were deciding it themselves, and those that
+    // did not ask. (Peers without lazy1 are sent everything whole, as before.)
+    this.p2p.lazy.set('cons', { push: true, id: consId });
+    this.p2p.lazy.set('block', { push: false, id: blockId, has: (id) => this.chain.height >= blockHeightOf(id) });
+    this.p2p.lazy.set('netstat', { push: true });
+    // (asked first for a message several peers have: validators' nodes, which have staked for
+    // their place; a node that tells and does not send then delays nobody who has such a peer)
+    this.p2p.lazyPrefer = (p) =>
+      !!(p.wallet && this.consensus && this.consensus.vals && this.consensus.vals.has(p.wallet));
     // light wallets follow headers only: no consensus votes, traffic reports or faucet
     // requests, and blocks without their transaction lists (600 KB per block at full load)
     for (const k of ['cons', 'netstat', 'faucet']) this.p2p.lightViews.set(k, null);
@@ -665,7 +681,8 @@ class UmbraEngine extends EventEmitter {
       isDone: (id) => this.chain.mempool.has(id) || this._shLanded(id),
       deliver: (buf) => this._routeDeliver(buf),
       relay: passesOn,
-      sparing: () => !!this.p2p.quiet, // (near the day's bandwidth limit: no cover cells)
+      // (near the day's bandwidth limit, or no room under --rate-limit: no cover cells)
+      sparing: () => !!this.p2p.quiet || !!(this.rate && !this.rate.room('out')),
       log: (k, t) => this._log(k, t),
       ...routeSet,
       ...(this.plain ? { mode: 'off' } : {}),
@@ -771,6 +788,7 @@ class UmbraEngine extends EventEmitter {
         }, 8000);
         this._startTrafficReports(n);
         this._startBandwidthLimit(n);
+        this._startRateLimit(n);
         if (this.vpnServer) {
           try {
             await this.vpnServer.start();
@@ -856,7 +874,7 @@ class UmbraEngine extends EventEmitter {
         this._applyCoverLevel(was);
       }
       this.p2p.quiet = quiet || this.plain;
-      if (this.mesh) this.mesh.refuseTunnels = level === 'over' || this.plain;
+      if (this.mesh) this.mesh.refuseTunnels = level === 'over' || this.plain || !!this.rateStarved;
     };
     const st0 = this.budget.status();
     this._log('network', `Daily bandwidth limit ${st0.limitGB} GB (UTC day ${st0.day}: ${st0.usedGB} GB used so far)`);
@@ -885,6 +903,56 @@ class UmbraEngine extends EventEmitter {
     this.bwTimer.unref?.();
   }
 
+  /**
+   * --rate-limit <Mbit/s> (network/bandwidth.js): how fast this node sends and receives, held
+   * to the limit by its optional traffic: customers' VPN packets are dropped while there is
+   * no room, chaff, decoy visits and filler frames wait, and new tunnels are refused when
+   * there has been none for ten seconds. Blocks and votes are never held back.
+   */
+  _startRateLimit(n) {
+    const mbit = +n.rateLimitMbit;
+    if (!(mbit > 0)) return;
+    const rate = (this.rate = new RateBudget(mbit));
+    this.rateStarved = false;
+    this.p2p.spare = () => rate.room('out');
+    if (this.cover) this.cover.gate = () => rate.room('in');
+    if (this.mesh) this.mesh.rate = rate;
+    const read = () => ({
+      in: this.p2p.netIn,
+      out: this.p2p.netOut,
+      chaff: this.p2p.chaffOut,
+      decoy: this.cover ? this.cover.stats.bytes : 0,
+    });
+    let last = read();
+    this._log(
+      'network',
+      `Bandwidth limit ${mbit} Mbit/s each way: tunnels and cover traffic keep under it; blocks and votes are never held back`,
+    );
+    this.rateTimer = setInterval(() => {
+      const now = read();
+      // optional traffic: chaff on the links, decoy visits (mostly what comes back), and
+      // what the tunnels counted themselves as it left (takeOnLink). The rest had to go.
+      const chaff = now.chaff - last.chaff;
+      rate.used('out', chaff);
+      rate.used('in', now.decoy - last.decoy);
+      rate.spent('out', Math.max(0, now.out - last.out - chaff - rate.takeOnLink()));
+      rate.spent('in', now.in - last.in);
+      last = now;
+      const starved = rate.starved();
+      if (starved === this.rateStarved) return;
+      this.rateStarved = starved;
+      if (this.mesh) this.mesh.refuseTunnels = starved || this.plain || !!(this.budget && this.budget.level === 'over');
+      const s = rate.status();
+      this._log(
+        'network',
+        starved
+          ? `No room under the bandwidth limit for 10 s (${s.outMbit} Mbit/s out, ${s.inMbit} in, limit ${mbit}, ${s.leftMbit} of it left by blocks and votes): no new customer tunnels for now; blocks and votes go on`
+          : `Room under the bandwidth limit again (${s.outMbit} Mbit/s out, ${s.inMbit} in, limit ${mbit}): new customer tunnels are taken`,
+      );
+    }, 100);
+    this.rateTimer.unref?.();
+  }
+
   publicTraffic() {
     if (!this.traffic) return null;
     if (!this.geoip) return this.traffic.snapshot();
@@ -901,6 +969,7 @@ class UmbraEngine extends EventEmitter {
     clearInterval(this.pruneTimer);
     clearInterval(this.trafficTimer);
     clearInterval(this.bwTimer);
+    clearInterval(this.rateTimer);
     if (this.budget) this.budget.save();
     if (this.relay) this.relay.stop();
     if (this.verifyPool) {
@@ -1122,6 +1191,10 @@ class UmbraEngine extends EventEmitter {
     this.mesh.syncWebhosts();
     if (this.mode === 'network' && via === 'consensus')
       this.p2p.gossip('block', this._compactBlock(block), this._notSigners(block));
+    // (a block taken from a peer's copy: now that this chain has it, the peers that are told
+    // of blocks hear of it, and get this node's own copy if they ask. p2p/node.js, lazy1)
+    else if (this.mode === 'network' && via === 'gossip')
+      this.p2p.offer('block', this._compactBlock(block), this._notSigners(block));
     this._offerAgain(block.height);
     const mine = block.proposer === this.wallet.address;
     if (block.txs.length || mine)
@@ -2502,6 +2575,7 @@ class UmbraEngine extends EventEmitter {
               vpn: this.vpn ? this.vpn.info() : null,
               vpnServer: this.vpnServer ? this.vpnServer.info() : null,
               bandwidth: this.budget ? this.budget.status() : null,
+              rate: this.rate ? this.rate.status() : null,
             }
           : null,
       params: {
