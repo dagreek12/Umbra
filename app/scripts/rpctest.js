@@ -250,7 +250,10 @@ async function rejects(p, code, what) {
   {
     const b = await X1.call('getbalances');
     const sweeps = (await X1.call('listtransactions', '*', 100, 0, true)).filter((t) => t.category === 'internal');
-    assert.strictEqual(sweeps.length, 3, 'one sweep per deposit address');
+    // (an address is swept after each block that paid it. Two of the three were paid twice, by
+    // a payment of their own and by the batch: one sweep each when both landed in one block,
+    // two when they did not. Which it is depends on the machine's speed, not on the wallet.)
+    assert.ok(sweeps.length >= 3 && sweeps.length <= 5, `a sweep per deposit address and block: ${sweeps.length}`);
     const fees = sweeps.reduce((t, s) => t + -(s.fee || 0), 0);
     assert.strictEqual(Math.round((b.main + fees) * 1e6), Math.round(3136.25 * 1e6), 'deposits less sweep fees');
     assert.strictEqual(b.total, b.main);
@@ -258,7 +261,9 @@ async function rejects(p, code, what) {
     const visible = await X1.call('listtransactions', '*', 100);
     assert.ok(!visible.some((t) => t.category === 'internal'), 'sweeps are hidden by default');
     assert.strictEqual(visible.filter((t) => t.category === 'receive').length, 5, 'and never count as deposits');
-    ok(`deposits are swept to the main account (3 sweeps, ${fees} UMB in fees), listed only with include_internal`);
+    ok(
+      `deposits are swept to the main account (${sweeps.length} sweeps, ${fees} UMB in fees), listed only with include_internal`,
+    );
   }
 
   // withdrawals
@@ -416,6 +421,56 @@ async function rejects(p, code, what) {
     wr.stop();
     xr4.stop();
     ok('watch-only: the same deposits from the address list alone; it cannot send or make addresses');
+  }
+
+  // backupwallet: a backup of the wallet as one file, into the service's own folder
+  {
+    const B = require('../src/core/backup');
+    const bdir = path.join(root, 'rpc-backups');
+    const br = new WalletRpc(x, { dir: path.join(X.dir, 'walletd'), port: 0, password: RPC_PASS, backupDir: bdir });
+    await br.start();
+    const K = client(br.port);
+    assert.ok((await K.call('help')).includes('backupwallet'));
+    const b1 = await K.call('backupwallet');
+    const b2 = await K.call('backupwallet', 'nightly');
+    const b3 = await K.call('backupwallet', 'nightly');
+    assert.ok(b1.verified && b1.address === x.wallet.address && b1.files.includes('founder.keystore.json'));
+    assert.ok(b1.files.includes('wallet-meta.json'), 'the deposit addresses handed out are in it');
+    assert.ok(b1.files.includes('walletd/requests.jsonl'), 'and the requests already paid');
+    assert.equal(new Set([b1.file, b2.file, b3.file]).size, 3, 'never over a file that is there');
+    for (const b of [b1, b2, b3]) assert.equal(path.dirname(b.file), bdir, 'only into its own folder');
+    assert.match(path.basename(b2.file), /^umbra-backup-umb1[0-9a-f]{8}-\d{8}-\d{6}-nightly\.umbrabackup$/);
+    if (process.platform !== 'win32') assert.equal(fs.statSync(b1.file).mode & 0o777, 0o600);
+    // what was saved restores: the same wallet, opened by its passphrase, with its deposit addresses
+    const back = B.readBackup(b1.file, { passphrase: PASS });
+    assert.ok(back.opens === true && back.address === x.wallet.address && back.chainId === x.chainId);
+    const fresh = path.join(root, 'rpc-restored');
+    B.restoreBackup(fresh, b1.file, { passphrase: PASS });
+    assert.deepEqual(
+      fs.readFileSync(path.join(fresh, 'wallet-meta.json')),
+      fs.readFileSync(path.join(X.dir, 'wallet-meta.json')),
+    );
+    assert.deepEqual(
+      fs.readFileSync(path.join(fresh, 'walletd', 'requests.jsonl')),
+      fs.readFileSync(path.join(X.dir, 'walletd', 'requests.jsonl')),
+    );
+    // a caller chooses a label, never a path
+    for (const bad of ['../x', '/tmp/x', 'a b', 'x'.repeat(41), '', 7])
+      await rejects(K.call('backupwallet', bad), -32602, `label ${JSON.stringify(bad)}`);
+    assert.equal(fs.readdirSync(bdir).length, 3);
+    br.stop();
+    // (without --rpc-backup-dir: <data>/backups; a watch-only service has no keys to back up)
+    assert.equal(
+      new WalletRpc(x, { dir: path.join(X.dir, 'walletd'), port: 0, password: RPC_PASS }).backupDir,
+      path.join(X.dir, 'backups'),
+    );
+    const wo = new WalletRpc(x, { dir: path.join(root, 'watch'), port: 0, password: RPC_PASS, watch: [payee] });
+    await wo.start();
+    await rejects(client(wo.port).call('backupwallet'), -13, 'watch-only: no keys to back up');
+    wo.stop();
+    ok(
+      'backupwallet saves the wallet as one file in its own folder (a label, never a path; never over another file), and that file restores the wallet with its deposit addresses and paid requests',
+    );
   }
 
   // a node catching up does not send (its nonce and balance would be out of date)

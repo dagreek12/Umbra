@@ -557,6 +557,75 @@ async function renderWalletFile() {
 }
 $('#walletfile-choose').addEventListener('click', () => switchTo('chooseWalletFile'));
 
+/* ---------- backup (Security): one file, saved where the person chooses ---------- */
+const backupWhen = (iso) =>
+  iso ? new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : 'an unknown time';
+const backupParts = (files) => {
+  const has = (n) => files.some((f) => f.name === n);
+  return [
+    'the sealed keys',
+    has('wallet-meta.json') ? 'receive addresses, labels and contacts' : '',
+    has('service-receipts.log') || has('service-receipts.json') ? 'unclaimed webhost receipts' : '',
+  ]
+    .filter(Boolean)
+    .join(', ');
+};
+$('#backup-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const msg = $('#backup-msg');
+  const form = ev.currentTarget;
+  say(msg, 'Checking your passphrase…');
+  try {
+    const r = await api('backupWallet', { password: new FormData(form).get('password') });
+    if (r.cancelled) return say(msg, '');
+    form.reset();
+    say(
+      msg,
+      `Saved ${r.name} in ${r.folder} and read it back: it holds ${backupParts(r.files)}, and your passphrase opens it.${r.skipped && r.skipped.length ? ` Left out because of its size: ${r.skipped.map((f) => f.name).join(', ')}.` : ''} Copy it somewhere that is not this computer.`,
+      'ok',
+    );
+  } catch (e) {
+    say(msg, e.message === 'wrong passphrase' ? "That is not this wallet's passphrase." : sentence(e.message), 'err');
+  }
+});
+$('#backup-check').addEventListener('click', async () => {
+  const msg = $('#backup-msg');
+  const password = new FormData($('#backup-form')).get('password');
+  try {
+    const r = await api('checkBackup', password ? { password } : {});
+    if (r.cancelled) return;
+    const opens =
+      r.opens === true
+        ? ' The passphrase you typed opens it.'
+        : r.opens === false
+          ? ' The passphrase you typed does NOT open it.'
+          : ' Type a passphrase above and check again to see whether it opens.';
+    say(
+      msg,
+      `${r.name} is a whole backup of wallet ${short(r.address, 14)}, made ${backupWhen(r.created)}${r.chainId ? ` on ${r.chainId}` : ''}: ${backupParts(r.files)}.${opens}`,
+      r.opens === false ? 'err' : 'ok',
+    );
+  } catch (e) {
+    say(msg, sentence(e.message), 'err');
+  }
+});
+$('#backup-restore').addEventListener('click', async () => {
+  const msg = $('#backup-msg');
+  const password = new FormData($('#backup-form')).get('password');
+  if (!password) return say(msg, 'Type the passphrase of the wallet in the backup above, then choose the file.', 'err');
+  try {
+    const r = await api('restoreBackup', { password });
+    if (r.cancelled) return;
+    say(
+      msg,
+      `Restored wallet ${short(r.address, 14)} from ${r.name}. Umbra is restarting and will ask for its passphrase…`,
+      'ok',
+    );
+  } catch (e) {
+    say(msg, sentence(e.message), 'err');
+  }
+});
+
 /* ---------- private payments ---------- */
 let privateBusy = false;
 async function renderPrivate() {

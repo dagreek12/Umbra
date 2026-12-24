@@ -136,7 +136,12 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
     await waitFor(() => lim.budget && lim.budget.level === 'over', 30000, 'node 3 over its daily limit');
     assert.ok(lim.p2p.quiet && lim.mesh.refuseTunnels && !lim.cover.enabled, 'cover off, no new tunnels');
     const from = lim.chain.height;
-    await waitFor(() => lim.chain.height >= from + 3, 40000, 'blocks after the limit');
+    // (on the node the signatures are read from too: it can be a block behind the other)
+    await waitFor(
+      () => lim.chain.height >= from + 3 && nodes[0].chain.height >= from + 3,
+      40000,
+      'blocks after the limit',
+    );
     const signed = [from + 1, from + 2, from + 3].filter((h) =>
       nodes[0].chain.getBlock(h).commit.sigs.some((x) => x.v === lim.wallet.address),
     ).length;
@@ -431,8 +436,15 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
     assert.equal(late.lc.height, 0);
     const good = `${at}:${nodes[2].chain.getHeader(at).hash}`;
     late.useCheckpoint(good);
+    // (its account is proved once per poll, every two blocks here: "following" is the newest
+    // header with the account proved no more than a poll behind it. Asking for the two to be
+    // equal at the moment of looking depended on how the wallet's clock fell against the
+    // blocks, and now and then never came true.)
     await waitFor(
-      () => late.lc.height >= nodes[0].chain.height - 1 && late.accountHeight === late.lc.height,
+      () =>
+        late.lc.height >= nodes[0].chain.height - 1 &&
+        late.accountHeight > at &&
+        late.accountHeight >= late.lc.height - 2,
       30000,
       'the wallet to follow from the checkpoint',
     );
@@ -806,6 +818,7 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
         newcomer.unlock(PASS);
         await waitFor(() => newcomer.chain.height >= pruner.chain.height - 1, 60000, 'the newcomer to catch up');
         const at = newcomer.chain.height;
+        await waitFor(() => nodes[0].chain.height >= at, 20000, 'the first node to have that block too');
         assert.equal(
           newcomer.chain.getBlock(at).hash,
           nodes[0].chain.getBlock(at).hash,

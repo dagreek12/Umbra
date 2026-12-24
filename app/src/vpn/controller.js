@@ -23,9 +23,26 @@
  *
  * The answers lean one way. While a change of routes is being made, or after one has failed
  * partway, an address counts as outside only if it is outside both before and after.
+ *
+ * The firewall (Linux, a helper of this release or later). Routes decide where a packet
+ * goes; the helper's firewall decides whether it may leave at all (scripts/vpn-helper.js):
+ * into the tunnel, to the local network, or to an Umbra node this node is linked to, by
+ * address and port. It goes on with the tunnel, and with the kill switch it goes on at once
+ * and stays: before the first tunnel, between tunnels, until the VPN is turned off.
+ *
+ *  guarded            whether the firewall is loaded now
+ *  permits            set by vpn/outside.js: the links it must let through, asked for
+ *                     whenever the helper is told about the firewall
+ *  permit()           tell the helper that those links have changed
+ *  tidy()             at start: clear away what an earlier run of this app left behind
+ *
+ * With an older helper, or on macOS, there is no firewall and everything works as it did:
+ * on routes alone. info().firewall says which it is, and why.
  */
 const net = require('net');
 const os = require('os');
+const path = require('path');
+const nodeCrypto = require('crypto');
 const { EventEmitter } = require('events');
 const wg = require('./wireguard');
 const { resolve4, known } = require('../p2p/dns-cache');
@@ -91,16 +108,46 @@ function attached(ip) {
   return nets.list.some(([base, size]) => Math.floor(n / size) === Math.floor(base / size));
 }
 
+/**
+ * A name for an app's data folder, for the helper to keep with what that app turns on. It is
+ * the same on every run with that folder and different for another one, which is all that
+ * is asked of it: nothing depends on it being secret.
+ */
+const ownerOf = (dataDir) =>
+  nodeCrypto
+    .createHash('sha256')
+    .update('umbra-vpn-owner\0' + path.resolve(String(dataDir)))
+    .digest('hex')
+    .slice(0, 16);
+
 class VpnController extends EventEmitter {
   /**
    * @param {{helper?: any, dnsServer?: string, local?: (ip: string) => boolean}} [o]
    *   local: which addresses never enter a tunnel (tests replace it)
    */
-  constructor({ helper = new SocketHelper(), dnsServer = '1.1.1.1', local = attached } = {}) {
+  constructor({
+    helper = new SocketHelper(),
+    dnsServer = '1.1.1.1',
+    local = attached,
+    owner = null,
+    firewall = true,
+  } = {}) {
     super();
     this.helper = helper;
     this.dnsServer = dnsServer;
     this.local = local;
+    // a name for this app's data folder (hex): the helper keeps it with what this app turns
+    // on, so that the next run can tell its own leftovers from another Umbra app's tunnel
+    this.owner = owner;
+    this.firewall = firewall !== false; // false: never ask the helper for its firewall
+    // the helper's firewall as the helper last described it
+    this.fw = { available: false, on: false, reason: null, dnsBy: null };
+    this.armed = false; // the firewall was asked to stay without a tunnel (kill switch)
+    /** @type {() => {nodes: string[], inbound: string[]}} */
+    this.permits = () => ({ nodes: [], inbound: [] });
+    this.permitted = null; // the lists the helper has, as text
+    /** @type {Promise<boolean>|null} */
+    this.tidying = null; // tidy() under way
     this.enabled = false;
     this.killSwitch = false;
     this.keys = wg.genKeypair(); // fresh WireGuard key each app run
@@ -123,6 +170,89 @@ class VpnController extends EventEmitter {
     const ip = known(String(host || ''));
     if (!ip) return true;
     return !this.local(ip) && !this.excluded.includes(ip);
+  }
+
+  /** Whether the helper's firewall is loaded: then a link needs its say-so as well as a route. */
+  get guarded() {
+    return this.fw.on;
+  }
+
+  /** Take what the helper said about its firewall (every answer of a helper that has one says). */
+  _note(r) {
+    if (!r) return r;
+    if (r.guard)
+      this.fw = {
+        available: !!r.guard.available,
+        on: !!r.guard.on,
+        reason: r.guard.error || r.guard.reason || null,
+        dnsBy: r.dnsBy !== undefined ? r.dnsBy : this.fw.dnsBy,
+      };
+    return r;
+  }
+
+  /**
+   * Send the helper a command that sets up or changes the firewall, with the lists of links
+   * it must let through (when the helper has a firewall to put them in), and remember what
+   * it has been given once it has answered.
+   */
+  async _send(cmd) {
+    let lists = {};
+    let key = null;
+    if (this.firewall && this.fw.available) {
+      lists = this.permits();
+      key = JSON.stringify(lists);
+    }
+    const r = this._note(await this.helper.handle({ ...cmd, ...lists }));
+    if (key !== null) this.permitted = key;
+    return r;
+  }
+
+  /**
+   * The links this node has, or is about to open, have changed: tell the firewall. Resolves
+   * true once it lets exactly those through (or there is no firewall to tell), false when
+   * the helper could not be told, and the caller then leaves the new link alone.
+   */
+  permit() {
+    const run = async () => {
+      if (!this.guarded) return true;
+      const l = this.permits();
+      const key = JSON.stringify(l);
+      if (key === this.permitted) return true;
+      this._note(await this.helper.handle({ op: 'nodes', ...l }));
+      this.permitted = key;
+      return true;
+    };
+    const p = this.changing.then(run, run).catch(() => false);
+    this.changing = p;
+    return p;
+  }
+
+  /**
+   * What an earlier run of this app left in the helper when it ended without turning the VPN
+   * off (it crashed, or was killed): a tunnel that leads nowhere, or a firewall that blocks
+   * everything, with the app saying "off". Cleared away once, at start. Another Umbra app's
+   * tunnel is left alone: only what carries this app's name, or was left by a helper that
+   * was itself killed and belongs to nobody.
+   */
+  tidy() {
+    const run = async () => {
+      if (this.enabled || !this.platformSupported()) return false;
+      let st;
+      try {
+        st = this._note(await this.helper.handle({ op: 'status' }));
+      } catch (_) {
+        return false;
+      }
+      const g = st.guard || {};
+      if (!st.up && !g.on) return false;
+      if (st.owner ? st.owner !== this.owner : !g.adopted) return false;
+      if (this.enabled) return false;
+      this._note(await this.helper.handle({ op: 'down', disarm: true }));
+      return true;
+    };
+    // (enable() waits for this: a clearing-away still under way must not take down what is turned on next)
+    this.tidying = run();
+    return this.tidying;
   }
 
   /** Whether this address is outside a tunnel whose list of addresses routed around it is `list` (as given with 'routes'). */
@@ -149,7 +279,7 @@ class VpnController extends EventEmitter {
       if (this.excluded.length + ips.length > wg.MAX_EXCLUDED) return false;
       const excluded = [...this.excluded, ...ips];
       // (until the helper has answered, the new addresses still count as inside)
-      await this.helper.handle({ op: 'set-peer', peer: { ...this.peer, allowed: wg.allowedExcludingAll(excluded) } });
+      await this._send({ op: 'set-peer', peer: { ...this.peer, allowed: wg.allowedExcludingAll(excluded) } });
       this.excluded = excluded;
       this._set({ ...this.status, outside: excluded.length });
       return true;
@@ -166,28 +296,59 @@ class VpnController extends EventEmitter {
   async probe() {
     if (!this.platformSupported()) return { helper: false, reason: 'unsupported-os' };
     try {
-      await this.helper.handle({ op: 'status' });
-      return { helper: true };
+      const st = await this.helper.handle({ op: 'status' });
+      if (st.guard) this._note(st);
+      // (a helper from before the firewall: it works as it always did, and can be installed again for the rest)
+      else this.fw = { available: false, on: false, reason: 'old-helper', dnsBy: null };
+      return { helper: true, version: st.version || 1 };
     } catch (e) {
       return { helper: false, reason: e.message };
     }
   }
 
-  async enable({ killSwitch = false } = {}) {
+  /**
+   * hosts: the Umbra nodes this node may turn to (seeds, webhosts). With the kill switch
+   * their names are looked up now, while that is still possible: once the firewall is on
+   * and no tunnel is up there is no DNS, and the wallet has to find its first webhost by
+   * the addresses it remembers (p2p/dns-cache.js).
+   */
+  async enable({ killSwitch = false, hosts = [] } = {}) {
     if (!this.platformSupported()) throw new Error('The system-wide VPN works on Linux and macOS in this version');
+    if (this.tidying) await this.tidying.catch(() => {});
     const p = await this.probe();
     if (!p.helper) throw new Error('helper-missing');
     this.enabled = true;
     this.killSwitch = !!killSwitch;
+    if (this.killSwitch && this.firewall && this.fw.available) {
+      const names = [...new Set(hosts)].filter(Boolean).slice(0, 64);
+      let timer;
+      await Promise.race([
+        Promise.allSettled(names.map((h) => resolve4(h))),
+        new Promise((r) => {
+          timer = setTimeout(r, 4000);
+        }),
+      ]);
+      clearTimeout(timer);
+      try {
+        await this._send({ op: 'guard', on: true, ...(this.owner ? { owner: this.owner } : {}) });
+        this.armed = this.fw.on;
+      } catch (e) {
+        // (no firewall after all: the kill switch works on routes, between tunnels, as it did)
+        this.fw = { available: false, on: false, reason: e.message, dnsBy: null };
+      }
+    }
     this._set({ state: 'waiting', via: null, since: null, error: null });
     return this.info();
   }
 
   /** Take the tunnel interface down. Whether it is down afterwards is what the helper says, not what was hoped. */
   async _down() {
+    // (disarm: the firewall goes too, unless the kill switch is holding it between two tunnels)
+    const disarm = !this.enabled || !this.killSwitch;
     try {
-      await this.helper.handle({ op: 'down' });
+      this._note(await this.helper.handle({ op: 'down', disarm }));
       this.routing = false;
+      if (disarm) this.armed = false;
     } catch (e) {
       try {
         this.routing = !!(await this.helper.handle({ op: 'status' })).up;
@@ -252,15 +413,18 @@ class VpnController extends EventEmitter {
       this.routing = true;
       this.peer = null;
       const st = await this.helper.handle({ op: 'status' });
-      if (st.up) await this.helper.handle({ op: 'set-peer', peer });
+      // (with the firewall: the links that are left, by address and port, in the same step)
+      if (st.up) await this._send({ op: 'set-peer', peer });
       else
-        await this.helper.handle({
+        await this._send({
           op: 'up',
           privateKey: this.keys.privateKey,
           address: wgInfo.ip,
           dns: wgInfo.dns || this.dnsServer,
           peer,
           killSwitch: this.killSwitch,
+          ...(this.owner ? { owner: this.owner } : {}),
+          ...(this.firewall ? {} : { guard: false }),
         });
       this.excluded = exclude;
       this.peer = peer;
@@ -284,7 +448,7 @@ class VpnController extends EventEmitter {
       await this.changing;
       this.peer = null;
       // (with the kill switch the interface and its routes stay: what was outside still is)
-      if (this.killSwitch) await this.helper.handle({ op: 'clear-peer' });
+      if (this.killSwitch) this._note(await this.helper.handle({ op: 'clear-peer' }));
       else await this._down();
       this._set({ state: this.killSwitch ? 'blocked' : 'waiting', via: null, since: null, error: null });
     } catch (e) {
@@ -317,9 +481,12 @@ class VpnController extends EventEmitter {
       killSwitch: this.killSwitch,
       supported: this.platformSupported(),
       publicKey: this.keys.publicKey,
+      // the firewall next to the tunnel: on (it decides what may leave), or why there is none
+      firewall: { available: this.fw.available, on: this.fw.on, reason: this.fw.reason, armed: this.armed },
+      dnsBy: this.fw.dnsBy,
       ...this.status,
     };
   }
 }
 
-module.exports = { VpnController, SocketHelper, DEFAULT_SOCK };
+module.exports = { VpnController, SocketHelper, DEFAULT_SOCK, ownerOf };

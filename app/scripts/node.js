@@ -73,6 +73,7 @@
  *                           no sending, no new addresses. For a deposit server kept apart from the keys
  *   --sweep-min <UMB>       move deposits of at least this much to the main account (default 0.01)
  *   --no-sweep              leave deposits on their addresses (withdrawals are paid from the main account)
+ *   --rpc-backup-dir <dir>  where the RPC's "backupwallet" writes its files (default <data>/backups)
  *   --create-wallet         create a new wallet in --data if none exists
  *   --passphrase-file <f>   read the passphrase from a file (or set UMBRA_PASSPHRASE)
  */
@@ -168,6 +169,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
       watch,
       sweep: !a['no-sweep'],
       sweepMin: a['sweep-min'] !== undefined ? String(a['sweep-min']) : undefined,
+      backupDir: typeof a['rpc-backup-dir'] === 'string' ? path.resolve(a['rpc-backup-dir']) : undefined,
     };
     if (a['prune-bodies'] !== undefined)
       console.log(

@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <!-- This page is never shown. It opens Umbra's disguised links with the browser's own
+       network code (src/p2p/browser-link.js says why) and may do nothing else: no content
+       from anywhere, only its own script, and connections over wss. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src wss:">
+  <title>Umbra links</title>
+</head>
+<body>
+  <script src="link.js"></script>
+</body>
+</html>

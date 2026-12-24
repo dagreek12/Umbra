@@ -13,7 +13,8 @@
  *  - native: Node 24+ with OpenSSL 3.5 has ML-DSA and ML-KEM built in. About 15x
  *    faster to verify than the JavaScript version; used on servers when available.
  *  - noble: @noble/post-quantum and @noble/hashes (audited, pure JS). Works
- *    everywhere, including Electron. ESM-only, so loaded with dynamic import().
+ *    everywhere, and is what the desktop app uses: Electron's crypto is BoringSSL, not
+ *    OpenSSL (see nativeFits). ESM-only, so loaded with dynamic import().
  * Both use the standards' raw key and signature encodings, so either one verifies the
  * other's signatures and opens the other's key exchanges.
  *
@@ -136,7 +137,26 @@ function lru(max) {
 }
 
 /** Native ML-DSA-65 + ML-DSA-44 / ML-KEM-768 (Node 24+ built on OpenSSL 3.5). Throws if unavailable. */
+/**
+ * Whether "native" may be used here: Node's own OpenSSL, with ML-DSA, ML-KEM and SHA-3 from
+ * the one library. Electron's Node is built on BoringSSL. Up to Electron 39 it had no ML-DSA
+ * and the app used the JavaScript implementation without being asked; from Electron 45 it has
+ * ML-DSA and ML-KEM but still no SHA-3, so "native" would start and then fail on the first
+ * hash. And BoringSSL's ML-DSA and ML-KEM have not been through this project's interop test
+ * (scripts/interoptest.js). So the desktop app keeps to the JavaScript implementation, as
+ * every release of it has, and so does any other Node whose crypto has no SHA-3.
+ */
+function nativeFits() {
+  if (process.versions.electron) return false;
+  try {
+    return nodeCrypto.getHashes().includes('sha3-256') && nodeCrypto.createHash('sha3-256').digest().length === 32;
+  } catch (_) {
+    return false;
+  }
+}
+
 function loadNative() {
+  if (!nativeFits()) throw new Error("this Node's crypto is not OpenSSL with SHA-3 (Electron's is BoringSSL)");
   const c = nodeCrypto;
   const B = (u8) => (Buffer.isBuffer(u8) ? u8 : Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength));
   const pubKeys = lru(8_192);

@@ -30,8 +30,18 @@
  *
  * Rule 3 is the one that holds the others up: it is asked at the last moment, about the
  * address the link is really connected to.
+ *
+ * Where the VPN helper has a firewall (scripts/vpn-helper.js), a route is not enough for a
+ * link to stay outside the tunnel: the firewall lets it through by its address and port,
+ * and nothing else to that address. This file keeps that list for it: the links this node
+ * has, and the one it is about to open. With the kill switch the firewall is there before
+ * the first tunnel and between tunnels, so the list is what lets the wallet reach the next
+ * webhost while everything else is blocked.
  */
-const { hostOf, resolve4 } = require('../p2p/dns-cache');
+const { hostOf, portOf, resolve4, known } = require('../p2p/dns-cache');
+
+const MAX_PERMITS = 200; // of each kind (the helper takes 256)
+const RESERVE_MS = 30_000; // how long an address about to be dialled stays on the list by itself
 
 /** Whether a transaction shows the address of the wallet that sends it (anything but a payment between private notes). */
 const showsSender = (tx) => !tx || tx.type !== 'shielded' || (tx.amount || 0) > 0;
@@ -51,6 +61,38 @@ function keepLinksOutside({ vpn, p2p, log = () => {} }) {
       peer.close('link would run through the VPN');
     };
     const links = () => [...p2p.peers.values(), ...(p2p.pending || [])];
+    // What the firewall must let through. nodes: links this node opened, "address:their port".
+    // inbound: links others opened to this node, "address:this node's port". A link about to
+    // be opened is on the list before it is dialled, until it shows among the links itself.
+    const reserved = new Map();
+    vpn.permits = () => {
+      const nodes = new Set();
+      const inbound = new Set();
+      const now = Date.now();
+      for (const [key, until] of reserved) {
+        if (until > now) nodes.add(key);
+        else reserved.delete(key);
+      }
+      for (const peer of links()) {
+        if (peer.closed) continue;
+        const ip = peer.dialIp || known(String(peer.remoteHost || ''));
+        if (!ip || ip.startsWith('127.')) continue; // (this computer itself: never through the firewall's lists)
+        const port = peer.initiator ? portOf(peer.dialAddr) : peer.socket && peer.socket.localPort;
+        if (port) (peer.initiator ? nodes : inbound).add(`${ip}:${port}`);
+      }
+      const cut = (set) => [...set].sort().slice(0, MAX_PERMITS);
+      return { nodes: cut(nodes), inbound: cut(inbound) };
+    };
+    // (a link that has gone comes off the list a moment later: nothing waits for that)
+    let pruning = null;
+    p2p.on('peer-gone', () => {
+      if (!vpn.guarded || pruning) return;
+      pruning = setTimeout(() => {
+        pruning = null;
+        vpn.permit();
+      }, 1500);
+      if (pruning.unref) pruning.unref();
+    });
     // 1. before a tunnel's routes are set: links to addresses that will not be outside it
     vpn.on('routes', (list) => {
       for (const peer of links()) if (!vpn.outsideWith(list, peer.remoteHost)) close(peer);
@@ -59,9 +101,17 @@ function keepLinksOutside({ vpn, p2p, log = () => {} }) {
     p2p.gate = async (addr) => {
       const host = hostOf(addr);
       if (!host) return false;
-      if (!vpn.routing) return true;
+      if (!vpn.routing && !vpn.guarded) return true;
       const ip = await resolve4(host);
-      return (await vpn.keepOutside([ip])) ? ip : false;
+      if (vpn.guarded) {
+        const port = portOf(addr);
+        if (!port) return false;
+        reserved.set(`${ip}:${port}`, Date.now() + RESERVE_MS);
+      }
+      // (the route around the tunnel first: it takes the list for the firewall with it)
+      if (vpn.routing && !(await vpn.keepOutside([ip]))) return false;
+      if (vpn.guarded && !(await vpn.permit())) return false;
+      return ip;
     };
     // 3. before a link says who this node is
     p2p.allow = (peer) => {

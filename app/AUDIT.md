@@ -87,7 +87,19 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 ### 4. Privileged code
 
 - `scripts/vpn-helper.js` runs as root and is reached over a local socket. It only runs
-  `wg`, `ip` and `iptables` with checked arguments, one command at a time.
+  `wg-quick`, `wg`, `ip`, `nft` and `resolvectl` with checked arguments, one command at a
+  time. From 1.6.0 it also writes one nftables table (`guardScript`): every value in it has
+  passed a pattern (IPv4 addresses, ports, nothing else), it reaches `nft` as a file only
+  root can read, and it is replaced in one transaction. Things to try: a value that gets a
+  rule into the table that the app did not mean; a state (helper restarted, tunnel failed
+  halfway, rules cleared by another tool) in which the table is gone while the app believes
+  the kill switch is on; a packet that leaves around the tunnel with the table loaded
+  (`scripts/guardtest.js` sends real ones).
+- `src/p2p/browser-link.js` (desktop app): a local HTTP CONNECT relay on 127.0.0.1 for the
+  hidden page that opens disguised links. It serves only a connection the wallet itself is
+  waiting for (host and port of a link it just asked for), and connects it to the address the
+  wallet chose. Any program on the computer can reach the port: look for a way to make it
+  connect anywhere else.
 - `src/vpn/server.js` holds the firewall rules ("fence") that keep VPN clients off the
   webhost and its private networks.
 - The Electron app: `main.js` (IPC allowlist, context isolation, sandbox, CSP) and
@@ -375,7 +387,13 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 - **Upgrade bookkeeping.** It sits outside the Merkle root until activation (on purpose,
   so older nodes keep following). A wrong count only shows up at activation, as a
   state-root mismatch.
-- **The root VPN helper and its firewall rules.**
+- **The root VPN helper and its firewall rules.** On Linux the rules, not the routes, are
+  what holds traffic in the tunnel (invariant 16's second line of defence): the set of
+  Umbra nodes let through is by address and port, kept by `vpn/outside.js` from the links
+  the node has and the one it is about to open. A link to an address a peer made up still
+  goes out directly (it is an Umbra link, and says nothing before it is asked about), so
+  the list can be made to hold an address and port of an attacker's choosing for as long as
+  a dial takes: look at what else on the computer could use that hole.
 - **What goes into the tunnel (`vpn/controller.js`, `vpn/outside.js`).** The rule is
   invariant 16; everything rests on `inside(address)` never saying "outside" for an address
   the system routes into the tunnel. It answers from three things: the list of addresses
@@ -552,6 +570,8 @@ npm install
 node scripts/selftest.js && node scripts/featuretest.js
 node scripts/zktest.js             # private payments; --full also changes every byte of a proof
 node scripts/nettest.js && node scripts/vpntest.js && node scripts/traffictest.js
+node scripts/linktest.js           # disguised links through the Chrome or Chromium on this machine
+sudo node scripts/guardtest.js     # the helper's firewall, with real packets between network namespaces (Linux)
 node scripts/interoptest.js        # needs Node 24+ and the noble packages
 node tools/fuzz.js --seconds 600
 node tools/loadtest-private.js     # throughput of private payments on a local network

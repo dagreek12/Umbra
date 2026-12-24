@@ -72,6 +72,7 @@ answers error -28.
 | `--watch-only <file>` | no keys: follow the addresses in the file (one per line) |
 | `--sweep-min <UMB>` | sweep deposits of at least this much (default 0.01) |
 | `--no-sweep` | leave deposits where they land |
+| `--rpc-backup-dir <dir>` | where `backupwallet` writes (default `<data>/backups`) |
 | `--prune-bodies <n>` | works, but the RPC then can't rescan blocks older than `n` |
 
 ## Security
@@ -96,10 +97,32 @@ answers error -28.
 - The **24-word recovery phrase** (and which signature type, normally ML-DSA-65) restores the
   main account and every deposit address. Write it down offline.
 - The **keystore file** (`founder.keystore.json`) plus its passphrase does the same.
-- `<data>/walletd/` holds labels, the deposit history and the `request_id` log. Losing it loses
-  nothing on the chain: after a restore, call `getnewaddress` as many times as you had
-  addresses (they come back in the same order), then `rescanblockchain 0`. Back it up anyway
-  so labels and request IDs survive.
+- **`backupwallet`** (1.6.0) saves what the two above do not carry, with the keystore, in one
+  file: the deposit addresses handed out with their labels (`wallet-meta.json`) and the
+  `request_id` log (`walletd/requests.jsonl`), so that a restored wallet watches every address
+  it gave out and does not pay a retried withdrawal twice. The file goes into `<data>/backups`
+  (or `--rpc-backup-dir`), owner-only, under a name the node makes
+  (`umbra-backup-<address>-<date>-<label>.umbrabackup`), and is read back and checked before
+  the call answers. It opens with the wallet's passphrase and is as private as the keystore:
+  nothing in it is unsealed. Call it on a schedule and copy the files off the server (the
+  node never deletes one).
+
+  ```bash
+  curl -s --user umbra:$PASS --data-binary '{"jsonrpc":"1.0","id":1,"method":"backupwallet","params":["nightly"]}' http://127.0.0.1:8657/
+  # {"result":{"file":"/var/lib/umbra/backups/umbra-backup-umb1ab12cd34-20261223-031500-nightly.umbrabackup",
+  #            "address":"umb1…","created":"2026-12-23T03:15:00.000Z","bytes":18211,"sha256":"…",
+  #            "files":["founder.keystore.json","wallet-meta.json","walletd/requests.jsonl"],"skipped":[],"verified":true}, …}
+  ```
+
+  To check a file, and that your passphrase opens it: `node scripts/wallet.js backup-check <file>`.
+  To restore: stop the node, `node scripts/wallet.js backup-restore <file> --data <folder> --replace`
+  (a wallet already in the folder is kept, in `wallets/<its address>/`), start the node. With no
+  `walletd/state.json` in the folder it reads the chain from the first block and lists every
+  deposit again; that is all the history there is to restore.
+- Without such a file, `<data>/walletd/` holds the deposit history and the `request_id` log.
+  Losing it loses nothing on the chain: after a restore from the phrase, call `getnewaddress`
+  as many times as you had addresses (they come back in the same order), then
+  `rescanblockchain 0`. Labels and request IDs are gone in that case.
 
 ## Methods
 
@@ -177,6 +200,7 @@ payments of yours.
 | `estimatefee` | the fees |
 | `sweepdeposits` | txids of sweeps started now (they also run by themselves after each block) |
 | `rescanblockchain [start_height=0]` | reads blocks again, adding what is missing; never lists anything twice |
+| `backupwallet [label]` | saves a backup file (see "Backups") and returns `{file, address, created, bytes, sha256, files, skipped, verified}`. `label`: up to 40 letters, digits, `.`, `_`, `-`. Never a path, and never over an existing file. Error -13 on a watch-only node |
 
 - **`request_id`** (last parameter, up to 128 characters): your withdrawal's own ID. Calling
   again with the same one returns the first call's txid and sends nothing. The transaction is
@@ -274,6 +298,7 @@ Batches of up to 100 calls are answered in order.
 | wait 6 confirmations | final at 1 (BFT) |
 | UTXOs, change | accounts; deposits are swept to the main account |
 | `walletpassphrase` | the node unlocks with `--passphrase-file` at start |
+| `backupwallet "destination"` | `backupwallet [label]`: into the node's own backup folder, under its own name |
 | `fee` from fee rate | 0.001 UMB per started 8 KB |
 | addresses with checksums | `umb1` + 40 hex; check with `validateaddress` |
 | — | `request_id` on sends; `getbalances.on_deposit_addresses`; `include_internal` |

@@ -30,6 +30,12 @@ On the testnet, customers press **Request test UMB** to get coins.
 
 On Linux (.deb) and macOS, the Mesh page has the **System-wide VPN** switch. The first time it's turned on, it installs a small helper with the administrator password, which needs WireGuard tools.
 
+On Linux the helper also keeps a firewall next to the tunnel (it needs `nftables`: `sudo apt install nftables`). With it the kill switch blocks the internet from the moment it is turned on, DNS stays inside the tunnel, and a network cannot route your traffic around the VPN. If the app says the helper is from before the firewall, press **Update VPN helper**. **Check for leaks**, under the switch, shows where DNS goes, whether IPv6 gets out and which address websites see: run it once with the VPN off and once with it on.
+
+The links to webhosts that look like visits to a website are made by the browser engine inside the app, so they also look like a browser's to a network that inspects them.
+
+**Security > Backup** saves the wallet as one file: the sealed keys, your receive addresses, labels and contacts. It opens only with your passphrase. Keep a copy somewhere that is not this computer; "Restore from a backup…" (also on the first screen) brings it back.
+
 Existing preview wallets aren't affected. Network data is kept in its own folder.
 
 ## Signature choice
@@ -61,6 +67,8 @@ node scripts/wallet.js send umb1… 25
 node scripts/wallet.js send-many payroll.csv  # 2-500 "address,amount" lines, one transaction
 node scripts/wallet.js stake 100000
 node scripts/wallet.js vpn on --kill-switch   # system VPN until Ctrl+C (Linux/macOS, helper installed)
+node scripts/wallet.js vpn check              # look for leaks: DNS, IPv6, the address websites see
+node scripts/wallet.js backup ~/usb           # the wallet as one file (asks for the passphrase)
 ```
 
 It reads `network.json` from the current folder and shares the app's wallet folder. Add `--json` for output scripts can read, or `--data <folder>` to use another wallet.

@@ -148,4 +148,13 @@ function shelved(dir) {
   return [...seen.values()].sort((a, b) => b.at - a.at).map(({ address, file }) => ({ address, file }));
 }
 
-module.exports = { switchWallet, readKeystore, shelved, KEYSTORE, WALLET_FILES };
+module.exports = {
+  switchWallet,
+  readKeystore,
+  checkKeystore,
+  currentAddress,
+  moveWalletFiles,
+  shelved,
+  KEYSTORE,
+  WALLET_FILES,
+};

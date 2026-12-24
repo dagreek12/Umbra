@@ -5,11 +5,34 @@
  *
  * The desktop app is NOT root, but switching the computer's traffic into a
  * WireGuard tunnel needs root. This small daemon runs as root, listens on a local
- * socket that only the installing user's group can open, and accepts exactly five
- * commands: up, set-peer, clear-peer, down, status. Every field is validated
- * against strict patterns and the config file is written by the helper itself;
- * commands run with execFile (no shell), so nothing the app sends can become a
- * shell command.
+ * socket that only the installing user's group can open, and accepts exactly seven
+ * commands: up, set-peer, clear-peer, down, status, guard, nodes. Every field is
+ * validated against strict patterns, and the WireGuard config and the firewall rules are
+ * written by the helper itself; commands run with execFile (no shell), so nothing the
+ * app sends can become a shell command.
+ *
+ * The firewall (Linux, nftables)
+ * ------------------------------
+ * Routes alone decide badly: a narrower route beats the tunnel's (a network can hand one
+ * out with its DHCP answer), the local network's DNS server is reached around the tunnel,
+ * and with no interface at all there is nothing to stop traffic. So next to the tunnel the
+ * helper keeps one nftables table, "inet umbra_guard". While it is loaded, a packet may
+ * leave this computer only
+ *
+ *   - on the loopback or into the tunnel (IPv4; the tunnel carries no IPv6, so that is
+ *     refused at once instead of timing out),
+ *   - to an Umbra node this app is linked to: an address AND a port, never a whole address,
+ *   - to the local network's private addresses, but never DNS,
+ *   - as DHCP, or what IPv6 needs to keep its addresses (nothing that leaves the link).
+ *
+ * Everything else is refused, whatever the routes say. DNS asked of any other server is
+ * sent to the tunnel's own DNS server, inside the tunnel. The same table is the kill
+ * switch: the app can ask for it before the first tunnel exists ("guard"), and it then
+ * stays between tunnels and after the helper is restarted.
+ *
+ * The decision is made twice: where packets are created (so that what is refused fails at
+ * once), and again after routing, on the interface the packet really leaves by. The second
+ * one is what holds: an address rewrite can change the route after the first.
  *
  * This file is self-contained (Node built-ins only) so the installer can copy it
  * to a root-owned folder where the unprivileged app cannot modify it.
@@ -21,7 +44,10 @@ const net = require('net');
 const path = require('path');
 const { execFile } = require('child_process');
 
+const VERSION = 2; // 2: the firewall ("guard", "nodes")
 const IFACE = 'umbra0';
+const GUARD = 'umbra_guard';
+const MAX_NODES = 256;
 const KEY_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$/;
 const IP_RE = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const EP_RE = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}:\d{1,5}$/; // IPv4:port only, resolved by the app
@@ -33,29 +59,186 @@ const okAllowed = (a) =>
   (Array.isArray(a) && a.length >= 1 && a.length <= 400 && a.every((c) => c === '::/0' || CIDR_RE.test(c)));
 const allowedOf = (p) => p.allowed || ['0.0.0.0/0', '::/0'];
 const okEp = (s) => typeof s === 'string' && EP_RE.test(s) && +s.split(':')[1] > 0 && +s.split(':')[1] < 65536;
+/** A list of "IPv4:port" (the Umbra nodes this app is linked to), or nothing. */
+const okNodes = (a) => a === undefined || (Array.isArray(a) && a.length <= MAX_NODES && a.every(okEp));
+/** Which app asked: a short hex name it makes up for itself, so that it can tell its own leftovers from another app's. */
+const okOwner = (s) => s === undefined || s === null || (typeof s === 'string' && /^[0-9a-f]{8,64}$/.test(s));
 
 function realExec(cmd, args, input) {
   return new Promise((resolve, reject) => {
     const p = execFile(cmd, args, { timeout: 20_000 }, (err, stdout, stderr) =>
       err ? reject(new Error(`${cmd} ${args[0] || ''}: ${String(stderr || err.message).trim()}`)) : resolve(stdout),
     );
-    if (input !== undefined) {
+    if (input !== undefined && p.stdin) {
+      p.stdin.on('error', () => {}); // (a command that is not installed: the error comes through the callback)
       p.stdin.write(input);
       p.stdin.end();
     }
   });
 }
 
+/** Whether a program is installed (the places a root service looks in). */
+const installed = (name) =>
+  ['/usr/sbin', '/sbin', '/usr/bin', '/bin', '/usr/local/sbin', '/usr/local/bin'].some((d) =>
+    fs.existsSync(path.join(d, name)),
+  );
+
+/**
+ * The firewall rules, as one nftables script that replaces the table in a single step (there
+ * is no moment without it). Every value in it has passed the patterns above.
+ *
+ *   dns       the tunnel's DNS server: DNS asked of anyone else is sent there instead. Only
+ *             given while the tunnel has a peer; without it DNS is refused like the rest.
+ *   nodes     "ip:port" of the Umbra nodes this app opened links to
+ *   inbound   "ip:port" of nodes that opened a link to this one: their address, our port
+ *   endpoint  the tunnel's WireGuard endpoint, when it is not on this computer
+ *   address   this computer's address inside the tunnel, while the interface is there: what
+ *             is sent to it from anywhere but the tunnel (or this computer) is dropped. That
+ *             is how someone on the local network feels for a tunnel from outside, to learn
+ *             its address and what is open in it (CVE-2019-14899); wg-quick sets the same
+ *             rule itself when it is given a default route, which Umbra's routes are not.
+ */
+function guardScript({ dns = null, nodes = [], inbound = [], endpoint = null, address = null } = {}) {
+  if (dns !== null && !okIp(dns)) throw new Error('invalid DNS server');
+  if (address !== null && !okIp(address)) throw new Error('invalid tunnel address');
+  if (!okNodes(nodes) || !okNodes(inbound)) throw new Error('invalid node list');
+  if (endpoint !== null && !okEp(endpoint)) throw new Error('invalid endpoint');
+  const pair = (e) => e.replace(/:(\d+)$/, ' . $1');
+  const set = (name, list) => [
+    `  set ${name} {`,
+    '    type ipv4_addr . inet_service',
+    ...(list.length ? [`    elements = { ${[...new Set(list)].map(pair).join(', ')} }`] : []),
+    '  }',
+  ];
+  const refuse = ['    meta l4proto tcp reject with tcp reset', '    reject with icmpx type admin-prohibited'];
+  const remote = endpoint && !endpoint.startsWith('127.') ? endpoint.split(':') : null;
+  const lines = [
+    // (make sure it exists, delete it, write it again: one transaction)
+    `table inet ${GUARD}`,
+    `delete table inet ${GUARD}`,
+    `table inet ${GUARD} {`,
+    ...set('umbra_nodes', nodes),
+    ...set('umbra_inbound', inbound),
+    '  set local_nets {',
+    '    type ipv4_addr',
+    '    flags interval',
+    // private and link-local addresses, local multicast, broadcast: nothing that is routed on the internet
+    '    elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24, 239.0.0.0/8, 255.255.255.255 }',
+    '  }',
+    '  chain guard_permit {',
+    '    oifname "lo" accept',
+    `    meta nfproto ipv4 oifname "${IFACE}" accept`,
+    '    ip daddr . tcp dport @umbra_nodes accept',
+    '    ip daddr . tcp sport @umbra_inbound accept',
+    ...(remote ? [`    ip daddr ${remote[0]} udp dport ${remote[1]} accept`] : []),
+    '    ip daddr @local_nets meta l4proto { tcp, udp } th dport != { 53, 853 } accept',
+    '    ip daddr @local_nets meta l4proto != { tcp, udp } accept',
+    '    udp sport 68 udp dport 67 accept',
+    '    ip6 daddr { fe80::/10, ff02::/16 } icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld2-listener-report } accept',
+    '    ip6 saddr fe80::/10 ip6 daddr { fe80::/10, ff02::/16 } udp sport 546 udp dport 547 accept',
+    '  }',
+    '  chain guard_out {',
+    '    type filter hook output priority filter; policy accept;',
+    '    jump guard_permit',
+    // (DNS that was just pointed at the tunnel's server: where it really leaves is checked in guard_post)
+    ...(dns ? [`    ct status dnat ip daddr ${dns} meta l4proto { tcp, udp } th dport 53 accept`] : []),
+    ...refuse,
+    '  }',
+    '  chain guard_forward {',
+    '    type filter hook forward priority filter; policy accept;',
+    '    jump guard_permit',
+    ...refuse,
+    '  }',
+    '  chain guard_post {',
+    '    type filter hook postrouting priority filter; policy accept;',
+    '    jump guard_permit',
+    '    drop',
+    '  }',
+    '  chain guard_source {',
+    // what enters the tunnel carries the tunnel's address (the far end takes nothing else)
+    '    type nat hook postrouting priority srcnat; policy accept;',
+    `    meta nfproto ipv4 oifname "${IFACE}" masquerade`,
+    '  }',
+  ];
+  if (dns)
+    lines.push(
+      '  chain guard_dns_out {',
+      '    type nat hook output priority dstnat; policy accept;',
+      `    meta nfproto ipv4 oifname != { "lo", "${IFACE}" } meta l4proto { tcp, udp } th dport 53 dnat ip to ${dns}`,
+      '  }',
+      '  chain guard_dns_in {',
+      // (DNS passing through from a container or a virtual machine; not what is asked of this computer itself)
+      '    type nat hook prerouting priority dstnat; policy accept;',
+      `    meta nfproto ipv4 iifname != { "lo", "${IFACE}" } fib daddr type != local meta l4proto { tcp, udp } th dport 53 dnat ip to ${dns}`,
+      '  }',
+    );
+  if (address)
+    lines.push(
+      '  chain guard_in {',
+      '    type filter hook prerouting priority raw; policy accept;',
+      `    iifname != "${IFACE}" ip daddr ${address} fib saddr type != local drop`,
+      '  }',
+    );
+  lines.push('}', '');
+  return lines.join('\n');
+}
+
+/** Only the two lists of nodes, replaced in one step (the rules stay as they are). */
+function nodesScript({ nodes = [], inbound = [] } = {}) {
+  if (!okNodes(nodes) || !okNodes(inbound)) throw new Error('invalid node list');
+  const pair = (e) => e.replace(/:(\d+)$/, ' . $1');
+  const lines = [];
+  for (const [name, list] of [
+    ['umbra_nodes', nodes],
+    ['umbra_inbound', inbound],
+  ]) {
+    lines.push(`flush set inet ${GUARD} ${name}`);
+    if (list.length) lines.push(`add element inet ${GUARD} ${name} { ${[...new Set(list)].map(pair).join(', ')} }`);
+  }
+  return lines.join('\n') + '\n';
+}
+
 class VpnHelper {
+  /**
+   * @param {{confDir?: string, exec?: Function, platform?: string, stateFile?: string|null,
+   *          has?: (program: string) => boolean, firewall?: boolean}} [o]
+   *   stateFile: where "the kill switch is on, and who asked" is kept for a restart of the
+   *   helper (a folder that a reboot empties, like the rules themselves); firewall: false
+   *   leaves the firewall out altogether
+   */
   constructor({
     confDir = process.platform === 'darwin' ? '/usr/local/etc/wireguard' : '/etc/wireguard',
     exec = realExec,
+    platform = process.platform,
+    stateFile = null,
+    has = installed,
+    firewall = true,
   } = {}) {
     this.confDir = confDir;
     this.exec = exec;
-    this.state = { up: false, peer: null, killSwitch: false, address: null };
+    this.platform = platform;
+    this.stateFile = stateFile;
+    this.has = has;
+    this.state = { up: false, peer: null, killSwitch: false, address: null, dnsBy: null };
     this.iface = null; // interface settings kept for a restart when the route mode changes
     this.allowed = null; // AllowedIPs the routes currently match
+    this.owner = null; // the app that last brought the tunnel up or asked for the firewall
+    // the firewall: whether it can be used here, whether it is loaded, whether it was asked to
+    // stay without a tunnel (kill switch), and what is in it
+    this.guard = {
+      available: platform === 'linux' && firewall !== false ? null : false, // null: not tried yet
+      reason: firewall === false ? 'turned off' : platform === 'linux' ? null : 'only on Linux in this version',
+      on: false,
+      armed: false,
+      adopted: false,
+      dns: null, // the DNS server that DNS is sent to (only while the tunnel has a peer)
+      endpoint: null,
+      address: null, // this computer's address in the tunnel (only while the interface is there)
+      nodes: [],
+      inbound: [],
+      script: null, // the script the loaded table was written from
+      restored: 0,
+    };
     this.queue = Promise.resolve();
   }
 
@@ -83,7 +266,7 @@ class VpnHelper {
     const add = phase === 'remove' ? [] : [...n].filter((c) => !o.has(c));
     const del = phase === 'add' ? [] : [...o].filter((c) => !n.has(c));
     if (!add.length && !del.length) return;
-    if (process.platform === 'darwin') {
+    if (this.platform === 'darwin') {
       const ifn = fs.readFileSync(`/var/run/wireguard/${IFACE}.name`, 'utf8').trim();
       if (!/^utun\d+$/.test(ifn)) throw new Error('cannot find the tunnel interface');
       for (const c of add)
@@ -98,13 +281,14 @@ class VpnHelper {
     }
   }
 
+  /** wg-quick sets DNS through resolvconf on Linux; only ask for it where it will work. */
+  _quickDns() {
+    return this.platform === 'darwin' || this.has('resolvconf');
+  }
+
   _conf(c) {
     const lines = ['[Interface]', `PrivateKey = ${c.privateKey}`, `Address = ${c.address}/32`];
-    // wg-quick sets DNS through resolvconf on Linux; only ask for it where it will work
-    const canDns =
-      process.platform === 'darwin' ||
-      ['/usr/sbin/resolvconf', '/sbin/resolvconf', '/usr/bin/resolvconf'].some((f) => fs.existsSync(f));
-    if (c.dns && canDns) lines.push(`DNS = ${c.dns}`);
+    if (c.dns && this._quickDns()) lines.push(`DNS = ${c.dns}`);
     lines.push(
       '',
       '[Peer]',
@@ -118,40 +302,279 @@ class VpnHelper {
     return lines.join('\n');
   }
 
+  /**
+   * Point the system's DNS at the tunnel's server, and say how it was done. wg-quick does it
+   * where resolvconf is installed. Where it is not (a stock Ubuntu desktop), systemd-resolved
+   * is told the same two things resolvconf would have told it. Failing both, the firewall
+   * still sends every DNS question into the tunnel; with neither, the system keeps asking
+   * whoever it asked before, which on most home networks is the router, outside the tunnel.
+   */
+  async _dns(c) {
+    if (!c.dns) return null;
+    if (this._quickDns()) return 'wg-quick';
+    if (this.platform === 'linux' && this.has('resolvectl'))
+      try {
+        await this.exec('resolvectl', ['dns', IFACE, c.dns]);
+        await this.exec('resolvectl', ['domain', IFACE, '~.']);
+        return 'resolved';
+      } catch (_) {
+        /* not running: the firewall, if there is one */
+      }
+    return this.guard.on && this.guard.dns ? 'firewall' : 'none';
+  }
+
   _checkPeer(p) {
     if (!p || !okKey(p.publicKey) || !okKey(p.psk) || !okEp(p.endpoint) || !okAllowed(p.allowed))
       throw new Error('invalid peer');
   }
 
+  /* ---------- the firewall ---------- */
+
+  /** Whether the firewall can be used on this computer (asked once). */
+  async _canGuard() {
+    if (this.guard.available !== null) return this.guard.available;
+    try {
+      await this.exec('nft', ['--version']);
+      this.guard.available = true;
+    } catch (e) {
+      this.guard.available = false;
+      this.guard.reason = /ENOENT|not found/i.test(e.message)
+        ? 'nftables (the nft command) is not installed'
+        : e.message;
+    }
+    return this.guard.available;
+  }
+
+  /**
+   * Give nft a script. From a file that only root can read, not on its standard input: nft
+   * 1.0.9 takes a file or a pipe there and nothing else, and what Node hands a child process
+   * is neither.
+   */
+  async _nft(script) {
+    fs.mkdirSync(this.confDir, { recursive: true, mode: 0o700 });
+    const file = path.join(this.confDir, 'umbra-guard.nft');
+    fs.writeFileSync(file, script, { mode: 0o600 });
+    try {
+      await this.exec('nft', ['-f', file]);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  }
+
+  /** Load the firewall, or change it to these settings. Throws if the system refuses it: what was loaded before then still is. */
+  async _guardApply({ dns = null, endpoint = null, address = null } = {}) {
+    const script = guardScript({ dns, nodes: this.guard.nodes, inbound: this.guard.inbound, endpoint, address });
+    if (this.guard.on && script === this.guard.script) return;
+    await this._nft(script);
+    this.guard.on = true;
+    this.guard.adopted = false;
+    this.guard.dns = dns;
+    this.guard.endpoint = endpoint;
+    this.guard.address = address;
+    this.guard.script = script;
+    this._remember();
+  }
+
+  async _guardOff() {
+    if (this.guard.available === false && !this.guard.on) return;
+    await this._nft(`table inet ${GUARD}\ndelete table inet ${GUARD}\n`);
+    this.guard.on = false;
+    this.guard.adopted = false;
+    this.guard.dns = null;
+    this.guard.endpoint = null;
+    this.guard.address = null;
+    this.guard.script = null;
+    this._remember();
+  }
+
+  /**
+   * The table can be taken away from outside: a tool that reloads "the firewall" by clearing
+   * every rule on the system takes this one with them. So whenever the app asks how things
+   * stand, the helper looks, and puts the table back if it is gone (and says that it did).
+   */
+  async _guardCheck() {
+    if (!this.guard.on) return;
+    try {
+      await this.exec('nft', ['list', 'table', 'inet', GUARD]);
+      return;
+    } catch (_) {
+      /* gone */
+    }
+    this.guard.script = null;
+    this.guard.restored++;
+    try {
+      await this._guardApply({ dns: this.guard.dns, endpoint: this.guard.endpoint, address: this.guard.address });
+    } catch (e) {
+      this.guard.on = false;
+      this.guard.available = false;
+      this.guard.reason = e.message;
+    }
+  }
+
+  /** The firewall as it should be with no tunnel: still there if it was asked to stay, gone if not. */
+  async _guardSettle() {
+    if (this.guard.armed) await this._guardApply({ dns: null });
+    else if (this.guard.on) await this._guardOff();
+  }
+
+  /** Take these lists of nodes (when given) as the ones the firewall lets through. */
+  _takeNodes(cmd) {
+    if (!okNodes(cmd.nodes) || !okNodes(cmd.inbound) || !okOwner(cmd.owner))
+      throw new Error('invalid firewall settings');
+    if (cmd.nodes) this.guard.nodes = cmd.nodes.slice();
+    if (cmd.inbound) this.guard.inbound = cmd.inbound.slice();
+  }
+
+  _guardInfo() {
+    const g = this.guard;
+    return {
+      available: g.available === null ? this.platform === 'linux' : g.available,
+      reason: g.available === false ? g.reason : null,
+      on: g.on,
+      armed: g.armed,
+      adopted: g.adopted,
+      dns: g.dns,
+      nodes: g.nodes.length,
+      inbound: g.inbound.length,
+      restored: g.restored, // times the table was found gone and put back
+    };
+  }
+
+  /** Keep "the kill switch is on, and for whom" where a restarted helper finds it. */
+  _remember() {
+    if (!this.stateFile) return;
+    try {
+      if (this.guard.on || this.state.up)
+        fs.writeFileSync(
+          this.stateFile,
+          JSON.stringify({
+            owner: this.owner,
+            armed: this.guard.armed,
+            guard: this.guard.on,
+            up: this.state.up,
+            nodes: this.guard.nodes,
+            inbound: this.guard.inbound,
+          }),
+          { mode: 0o600 },
+        );
+      else fs.rmSync(this.stateFile, { force: true });
+    } catch (_) {
+      /* a restart then starts from nothing */
+    }
+  }
+
+  /**
+   * What a helper that was killed left behind. Its tunnel is taken down: the app it carried
+   * WireGuard for is not known to still be there. A firewall that was asked to stay without a
+   * tunnel (kill switch) stays, with the lists it has; one that only went with the tunnel
+   * goes with it.
+   */
+  async adopt() {
+    let saved = {};
+    try {
+      if (this.stateFile) saved = JSON.parse(fs.readFileSync(this.stateFile, 'utf8')) || {};
+    } catch (_) {
+      /* none */
+    }
+    const file = path.join(this.confDir, IFACE + '.conf');
+    if (fs.existsSync(file)) {
+      await this.exec('wg-quick', ['down', file]).catch(() => {});
+      fs.rmSync(file, { force: true });
+    }
+    if (this.platform !== 'linux' || this.guard.available === false) return;
+    let table = false;
+    try {
+      await this.exec('nft', ['list', 'table', 'inet', GUARD]);
+      table = true;
+    } catch (_) {
+      /* no table (or no nft: asked again when it is needed) */
+    }
+    if (!table) return this._remember();
+    this.guard.available = true;
+    if (saved.armed) {
+      this.guard.on = true;
+      this.guard.armed = true;
+      this.guard.adopted = true;
+      this.owner = okOwner(saved.owner) ? saved.owner || null : null;
+      // (the lists that are in the table, so that writing it again leaves the same links through)
+      if (Array.isArray(saved.nodes) && okNodes(saved.nodes)) this.guard.nodes = saved.nodes;
+      if (Array.isArray(saved.inbound) && okNodes(saved.inbound)) this.guard.inbound = saved.inbound;
+      this._remember();
+    } else await this._guardOff().catch(() => {});
+  }
+
+  async _ifaceDown() {
+    try {
+      await this.exec('wg-quick', ['down', path.join(this.confDir, IFACE + '.conf')]);
+    } finally {
+      fs.rmSync(path.join(this.confDir, IFACE + '.conf'), { force: true });
+    }
+    this.state = { up: false, peer: null, killSwitch: false, address: null, dnsBy: null };
+    this.allowed = null;
+  }
+
   async handle(cmd) {
     switch (cmd && cmd.op) {
       case 'status':
+        await this._canGuard();
+        await this._guardCheck();
         return {
+          version: VERSION,
           ...this.state,
           peer: this.state.peer && { publicKey: this.state.peer.publicKey, endpoint: this.state.peer.endpoint },
+          owner: this.owner,
+          guard: this._guardInfo(),
         };
       case 'up': {
         if (!okKey(cmd.privateKey) || !okIp(cmd.address) || (cmd.dns && !okIp(cmd.dns)))
           throw new Error('invalid interface settings');
         this._checkPeer(cmd.peer);
-        if (this.state.up) await this.handle({ op: 'down' });
+        this._takeNodes(cmd);
+        if (this.state.up) await this._ifaceDown();
+        if (cmd.owner) this.owner = cmd.owner;
         fs.mkdirSync(this.confDir, { recursive: true, mode: 0o700 });
         const file = path.join(this.confDir, IFACE + '.conf');
         fs.writeFileSync(file, this._conf(cmd), { mode: 0o600 });
-        await this.exec('wg-quick', ['up', file]);
+        // The firewall first, the interface second: nothing leaves around the tunnel while it
+        // comes up. Where the firewall cannot be loaded the tunnel still comes up, on its
+        // routes alone as before, and "status" says so.
+        const guard = cmd.guard !== false && (await this._canGuard());
+        let guardError = null;
+        if (guard)
+          try {
+            await this._guardApply({ dns: cmd.dns || null, endpoint: cmd.peer.endpoint, address: cmd.address });
+          } catch (e) {
+            guardError = e.message;
+          }
+        try {
+          await this.exec('wg-quick', ['up', file]);
+        } catch (e) {
+          await this._guardSettle().catch(() => {});
+          throw e;
+        }
         this.state = {
           up: true,
           peer: { publicKey: cmd.peer.publicKey, endpoint: cmd.peer.endpoint },
           killSwitch: !!cmd.killSwitch,
           address: cmd.address,
+          dnsBy: null,
         };
-        this.iface = { privateKey: cmd.privateKey, address: cmd.address, dns: cmd.dns, killSwitch: !!cmd.killSwitch };
+        this.iface = {
+          privateKey: cmd.privateKey,
+          address: cmd.address,
+          dns: cmd.dns,
+          killSwitch: !!cmd.killSwitch,
+          guard: cmd.guard,
+        };
         this.allowed = allowedOf(cmd.peer);
-        return { ok: true };
+        this.state.dnsBy = await this._dns(cmd);
+        this._remember();
+        return { ok: true, guard: { ...this._guardInfo(), error: guardError }, dnsBy: this.state.dnsBy };
       }
       case 'set-peer': {
         if (!this.state.up) throw new Error('interface is down');
         this._checkPeer(cmd.peer);
+        this._takeNodes(cmd);
         const next = allowedOf(cmd.peer);
         const fullDefault = (l) => (l || []).includes('0.0.0.0/0');
         if (fullDefault(this.allowed) !== fullDefault(next)) {
@@ -185,26 +608,85 @@ class VpnHelper {
         if (!fullDefault(next)) await this._updateRoutes(this.allowed, next, 'remove'); // then drop the old ones
         this.allowed = next;
         this.state.peer = { publicKey: cmd.peer.publicKey, endpoint: cmd.peer.endpoint };
-        return { ok: true };
+        // (the tunnel carries traffic again: DNS goes into it, to its own server)
+        let guardError = null;
+        if (this.guard.on)
+          try {
+            await this._guardApply({
+              dns: (this.iface && this.iface.dns) || null,
+              endpoint: cmd.peer.endpoint,
+              address: this.state.address,
+            });
+          } catch (e) {
+            guardError = e.message;
+          }
+        return { ok: true, guard: { ...this._guardInfo(), error: guardError } };
       }
       case 'clear-peer': {
         // kill switch: interface and routes stay, so traffic is blocked until the next tunnel
         if (this.state.up && this.state.peer)
           await this.exec('wg', ['set', IFACE, 'peer', this.state.peer.publicKey, 'remove']);
         this.state.peer = null;
-        return { ok: true };
+        // (no tunnel to send DNS into: it is refused at once, like everything else)
+        if (this.guard.on)
+          await this._guardApply({ dns: null, address: this.state.up ? this.state.address : null }).catch(() => {});
+        return { ok: true, guard: this._guardInfo() };
       }
       case 'down': {
-        if (this.state.up) {
+        // disarm: the kill switch is over too (the VPN was turned off, not just between tunnels)
+        if (cmd.disarm) this.guard.armed = false;
+        if (this.state.up) await this._ifaceDown();
+        await this._guardSettle();
+        this._remember();
+        return { ok: true, guard: this._guardInfo() };
+      }
+      case 'guard': {
+        // The kill switch, from the moment it is asked for: before the first tunnel, between
+        // tunnels, and until "guard off" or "down" with disarm.
+        this._takeNodes(cmd);
+        if (cmd.on) {
+          if (!(await this._canGuard())) throw new Error(`the firewall cannot be used here: ${this.guard.reason}`);
+          const was = this.guard.armed;
+          this.guard.armed = true;
+          if (cmd.owner) this.owner = cmd.owner;
           try {
-            await this.exec('wg-quick', ['down', path.join(this.confDir, IFACE + '.conf')]);
-          } finally {
-            fs.rmSync(path.join(this.confDir, IFACE + '.conf'), { force: true });
+            const peer = this.state.up && this.state.peer;
+            await this._guardApply({
+              dns: peer ? (this.iface && this.iface.dns) || null : null,
+              endpoint: peer ? peer.endpoint : null,
+              address: this.state.up ? this.state.address : null,
+            });
+          } catch (e) {
+            this.guard.armed = was;
+            throw e;
+          }
+          this._remember();
+        } else {
+          this.guard.armed = false;
+          if (!this.state.up) await this._guardSettle();
+          this._remember();
+        }
+        return { ok: true, guard: this._guardInfo() };
+      }
+      case 'nodes': {
+        // which Umbra nodes this app is linked to has changed
+        this._takeNodes(cmd);
+        if (this.guard.on) {
+          const lists = { nodes: this.guard.nodes, inbound: this.guard.inbound };
+          try {
+            await this._nft(nodesScript(lists));
+            this.guard.script = null; // (the table no longer matches the script it was written from)
+            this._remember();
+          } catch (_) {
+            // (not the table this helper wrote: write it whole)
+            await this._guardApply({
+              dns: this.guard.dns,
+              endpoint: this.guard.endpoint,
+              address: this.guard.address,
+            });
           }
         }
-        this.state = { up: false, peer: null, killSwitch: false, address: null };
-        this.allowed = null;
-        return { ok: true };
+        return { ok: true, guard: this._guardInfo() };
       }
       default:
         throw new Error('unknown command');
@@ -213,7 +695,7 @@ class VpnHelper {
 }
 
 function serve(sockPath, group) {
-  const helper = new VpnHelper();
+  const helper = new VpnHelper({ stateFile: process.platform === 'linux' ? '/run/umbra-vpn-helper.json' : null });
   try {
     fs.rmSync(sockPath, { force: true });
   } catch (_) {
@@ -243,6 +725,8 @@ function serve(sockPath, group) {
     });
     sock.on('error', () => {});
   });
+  // (first what an earlier helper left behind, then commands)
+  helper.queue = helper.adopt().catch((e) => console.error('leftovers:', e.message));
   server.listen(sockPath, () => {
     fs.chmodSync(sockPath, 0o660);
     if (group) {
@@ -254,6 +738,8 @@ function serve(sockPath, group) {
     }
     console.log(`umbra-vpn-helper listening on ${sockPath}`);
   });
+  // Stopped (an update of the helper, a shutdown): the tunnel goes down. A kill switch that
+  // was asked for stays in the firewall, and the next helper finds it there.
   const stop = () => {
     helper.run({ op: 'down' }).finally(() => process.exit(0));
   };
@@ -266,4 +752,4 @@ if (require.main === module) {
   serve(sock, process.argv[3]);
 }
 
-module.exports = { VpnHelper, okKey, okIp, okEp, IFACE };
+module.exports = { VpnHelper, guardScript, nodesScript, okKey, okIp, okEp, IFACE, GUARD, VERSION, MAX_NODES };

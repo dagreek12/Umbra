@@ -122,6 +122,10 @@ class WsSocket extends EventEmitter {
     sock.on('data', (d) => this._data(d));
     sock.on('error', (e) => this.emit('error', e));
     sock.on('close', () => this._closed());
+    // The other side has stopped sending without a WebSocket close (a browser tab that went
+    // away, a proxy that shut the connection): the link is over. A socket taken over from an
+    // HTTP server stays half open otherwise, until something is written to it.
+    sock.on('end', () => this.destroy());
     // flush what was queued before the upgrade FIRST: data already received in `head`
     // may trigger replies, which must not overtake earlier messages
     for (const q of this.queue) sock.write(q);
@@ -320,12 +324,48 @@ function createWsServer({ host = '127.0.0.1', port = 7443, path = '/', onSocket 
 }
 
 /**
- * Dial ws:// or wss:// with the headers a browser would send. Returns a WsSocket immediately.
+ * The desktop app opens disguised links with Chromium's own network code, so that their
+ * TLS hello is a browser's (p2p/browser-link.js). It hands that in here; without it (the
+ * command-line wallet, servers) links use Node's TLS below, as set up as a browser's as
+ * Node allows.
+ * @type {{dial: (url: string, lookup?: any) => any, status: () => any} | null}
+ */
+let browserLinks = null;
+const setBrowserLinks = (links) => {
+  browserLinks = links || null;
+};
+let nodeDials = 0; // wss links opened with Node's TLS
+/** How disguised links are made here, for the leak check: { using: 'browser' | 'node' | 'starting', ... }. */
+function linkLook() {
+  if (browserLinks) return { ...browserLinks.status(), viaNodeTls: nodeDials };
+  return {
+    mode: 'node',
+    using: 'node',
+    browser: null,
+    reason: 'not the desktop app',
+    hello: null,
+    viaNodeTls: nodeDials,
+  };
+}
+
+/**
+ * Dial ws:// or wss:// with the headers a browser would send. Returns a socket immediately
+ * (a WsSocket, or the browser's: the same to its user).
  * lookup: how the name is turned into an address (default: the remembering lookup).
  */
 function connectWs(urlStr, lookup = dnsCache.lookup) {
+  if (browserLinks) {
+    const viaBrowser = browserLinks.dial(urlStr, lookup);
+    if (viaBrowser) return viaBrowser;
+  }
+  return connectWsNode(urlStr, lookup);
+}
+
+/** The same with Node's own TLS and this file's WebSocket. */
+function connectWsNode(urlStr, lookup = dnsCache.lookup) {
   const u = new URL(urlStr);
   const tls = u.protocol === 'wss:';
+  if (tls) nodeDials++;
   const key = nodeCrypto.randomBytes(16).toString('base64');
   const ws = new WsSocket({ client: true, remoteAddress: u.hostname });
   const req = (tls ? https : http).request({
@@ -372,4 +412,14 @@ const dnsCache = require('./dns-cache');
 const isWsUrl = (s) =>
   typeof s === 'string' && s.length <= 200 && /^wss?:\/\/[A-Za-z0-9.\-]+(:\d{1,5})?(\/[A-Za-z0-9._~\/\-]*)?$/.test(s);
 
-module.exports = { createWsServer, connectWs, isWsUrl, WsSocket, postQuantumTls, maskInto };
+module.exports = {
+  createWsServer,
+  connectWs,
+  connectWsNode,
+  setBrowserLinks,
+  linkLook,
+  isWsUrl,
+  WsSocket,
+  postQuantumTls,
+  maskInto,
+};

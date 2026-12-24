@@ -189,6 +189,16 @@ h3 { font-family: var(--serif); font-weight: 400; font-size: 21px; margin: 0 0 1
 .check { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--muted); cursor: pointer; }
 .check input { width: 18px; height: 18px; accent-color: var(--corona); }
 .switch input:disabled + .track { opacity: 0.4; }
+/* the leak check: one finding a row, the verdict as a word first (colour only repeats it) */
+.leak-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 14px; }
+.leak { display: grid; grid-template-columns: 4.6em minmax(0, 1fr); column-gap: 14px; align-items: baseline; }
+.leak-mark { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.leak-ok .leak-mark { color: var(--flare); }
+.leak-warn .leak-mark { color: var(--penumbra); }
+.leak-bad .leak-mark, .leak-bad .leak-title { color: var(--coral); }
+.leak-title { margin: 0; font-family: var(--serif); font-size: 17px; }
+.leak-detail, .leak-fix { margin: 2px 0 0; font-size: 13.5px; color: var(--muted); max-width: 64ch; }
+.leak-fix { color: var(--text); }
 .jail { border-radius: 10px; padding: 12px 14px; background: rgba(240, 122, 106, 0.12); color: var(--coral); display: grid; gap: 10px; font-size: 14px; }
 .jail p { margin: 0; }
 .jail .btn { justify-self: start; }
@@ -272,6 +282,10 @@ textarea:focus { border-color: var(--penumbra); outline: none; }
 .inline-form .kicker { grid-column: 1 / -1; margin: 0; }
 .inline-form .btn { justify-self: start; }
 .inline-form label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
+/* a form whose buttons need a line of their own (three of them, under one field) */
+.inline-form.rows > * { grid-column: 1 / -1; }
+.inline-form.rows label { max-width: 36ch; }
+.inline-form.rows .btn-row { flex-wrap: wrap; }
 
 /* the payment request: the QR code is the one bright thing on the screen, on purpose (scanners need contrast) */
 .request { display: grid; grid-template-columns: minmax(160px, 220px) 1fr; gap: 20px; align-items: start; padding: 16px; border-radius: 12px; background: var(--night-2); }

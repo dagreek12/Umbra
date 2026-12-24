@@ -575,7 +575,12 @@ class P2PNode extends EventEmitter {
     if (this.listenEnabled) {
       this.server = net.createServer((s) => {
         const local = isLoopback(s.remoteAddress);
-        if (!local && (this.openInbound ? this.pending.size >= MAX_HANDSHAKES : this.peers.size + this.pending.size >= this.maxPeers * 2))
+        if (
+          !local &&
+          (this.openInbound
+            ? this.pending.size >= MAX_HANDSHAKES
+            : this.peers.size + this.pending.size >= this.maxPeers * 2)
+        )
           return s.destroy();
         const p = new Peer(this, s, false);
         p.local = local;
@@ -592,7 +597,11 @@ class P2PNode extends EventEmitter {
         ...this.ws,
         onSocket: (sock) => {
           // (these all come through Apache, from 127.0.0.1: none counts as local)
-          if (this.openInbound ? this.pending.size >= MAX_HANDSHAKES : this.peers.size + this.pending.size >= this.maxPeers * 2)
+          if (
+            this.openInbound
+              ? this.pending.size >= MAX_HANDSHAKES
+              : this.peers.size + this.pending.size >= this.maxPeers * 2
+          )
             return sock.destroy();
           this._track(new Peer(this, sock, false));
         },
@@ -643,16 +652,18 @@ class P2PNode extends EventEmitter {
   _dial(addr, ip = null) {
     if (this._linked(addr)) return;
     const lookup = ip ? dnsCache.fixed(ip) : dnsCache.lookup;
-    if (isWsUrl(addr)) {
-      this._track(new Peer(this, connectWs(addr, lookup), true, addr));
-      return;
+    let peer;
+    if (isWsUrl(addr)) peer = new Peer(this, connectWs(addr, lookup), true, addr);
+    else {
+      const [host, portStr] = addr.split(/:(?=\d+$)/);
+      const port = +portStr;
+      if (!host || !port) return;
+      const s = net.connect({ host, port, lookup });
+      s.once('error', () => {});
+      peer = new Peer(this, s, true, addr);
     }
-    const [host, portStr] = addr.split(/:(?=\d+$)/);
-    const port = +portStr;
-    if (!host || !port) return;
-    const s = net.connect({ host, port, lookup });
-    s.once('error', () => {});
-    this._track(new Peer(this, s, true, addr));
+    peer.dialIp = ip; // the address the gate named, known before the link is connected (vpn/outside.js)
+    this._track(peer);
   }
 
   _maintain() {

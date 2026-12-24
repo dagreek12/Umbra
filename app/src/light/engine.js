@@ -19,11 +19,12 @@ const { P2PNode } = require('../p2p/node');
 const { encodeTx, encodeBatch } = require('../core/txcodec');
 const { NetMesh } = require('../network/net-mesh');
 const { hostOf } = require('../p2p/dns-cache');
-const { isWsUrl } = require('../p2p/ws');
-const { CoverTraffic } = require('../network/cover-traffic');
+const { isWsUrl, linkLook } = require('../p2p/ws');
+const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
 const { ispView } = require('../network/isp-view');
-const { VpnController } = require('../vpn/controller');
+const { VpnController, ownerOf } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
+const { leakCheck } = require('../vpn/leakcheck');
 const { toMicro, fmt } = require('../core/engine');
 const { hoursOf, waitingView } = require('../core/amount');
 const { sample } = require('../core/sample');
@@ -189,11 +190,25 @@ class LightEngine extends EventEmitter {
     }); // a leaf: passes nothing on
     this.cover = new CoverTraffic(() => this.sites);
     this.cover.on('event', (e) => this._log(e.kind, e.text));
-    this.vpn = this.opts.vpnController || new VpnController({ helper: this.opts.vpnHelper });
+    this.vpn =
+      this.opts.vpnController ||
+      new VpnController({
+        helper: this.opts.vpnHelper,
+        // (vpnTidy names the kind of app, "desktop" or "cli": only one of a kind runs on a data
+        // folder at a time, so what carries its name with no VPN turned on is a leftover)
+        owner: ownerOf(this.dir + (this.opts.vpnTidy ? ':' + this.opts.vpnTidy : '')),
+        firewall: this.net.vpnFirewall !== false, // (network.json "vpnFirewall": false leaves the helper's firewall out)
+      });
     this.vpn.on('status', (s) => {
       this.emit('vpn', s);
       if (s.state === 'error') this._log('error', `VPN: ${s.error}`);
     });
+    // (an earlier run that ended with the VPN on: its tunnel or firewall would still be there)
+    if (this.opts.vpnTidy)
+      this.vpn
+        .tidy()
+        .then((did) => did && this._log('net', 'Cleared the VPN tunnel and firewall an earlier run left behind'))
+        .catch(() => {});
     // this wallet's links, and the payments that show its address, stay outside the VPN
     this.outsideVpn = keepLinksOutside({ vpn: this.vpn, p2p: this.p2p, log: (k, t) => this._log(k, t) });
     const params = { ...DEFAULT_PARAMS, ...(this.genesis.params || {}) };
@@ -286,7 +301,8 @@ class LightEngine extends EventEmitter {
     if (this.mesh) this.mesh.stop();
     if (this.cover) this.cover.setEnabled(false);
     if (this.p2p) this.p2p.stop();
-    if (this.vpn && this.vpn.enabled) this.vpn.disable();
+    // (kept for whoever is about to end the process: the helper's answer is worth waiting for)
+    if (this.vpn && this.vpn.enabled) this.vpnStopping = this.vpn.disable().catch(() => {});
     if (this.zkPool) {
       this.zkPool.close();
       this.zkPool = null;
@@ -836,7 +852,8 @@ class LightEngine extends EventEmitter {
     return this._submit({ type: 'register_webhost', data });
   }
   vpnEnable({ killSwitch } = {}) {
-    const r = this.vpn.enable({ killSwitch });
+    // (hosts: with the kill switch their names are looked up before the firewall closes)
+    const r = this.vpn.enable({ killSwitch, hosts: this.mesh && this.mesh.keepHosts ? this.mesh.keepHosts() : [] });
     setTimeout(() => this._dialWebhosts(), 500);
     return r;
   }
@@ -876,6 +893,21 @@ class LightEngine extends EventEmitter {
   }
   vpnDisable() {
     return this.vpn.disable();
+  }
+  /** "Is anything getting out around the VPN?": what this computer can see and try for itself (vpn/leakcheck.js). */
+  async vpnCheck() {
+    const n = this.net || {};
+    this._leakMemory = this._leakMemory || {};
+    return leakCheck({
+      vpn: this.vpn,
+      look: linkLook(),
+      peers: this.p2p ? this.p2p.peerList() : [],
+      fetchImpl: getBrowserFetch() || globalThis.fetch,
+      traceUrl: n.leakCheckUrl === false ? false : n.leakCheckUrl || undefined,
+      ipv6: n.leakCheckIpv6 !== false,
+      memory: this._leakMemory,
+      io: this.opts.leakIo,
+    });
   }
 
   /* ---------- read models ---------- */

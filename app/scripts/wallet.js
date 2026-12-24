@@ -18,6 +18,17 @@
  *   phrase                         show this wallet's 24-word recovery phrase (write it on paper; anyone
  *                                  with it has the wallet)
  *   address                        show this wallet's address
+ *   backup [file or folder] [--force]
+ *                                  save a backup of this wallet as one file: the sealed keys, receive
+ *                                  addresses, labels and contacts. Asks for the passphrase, since a backup
+ *                                  only helps if you can open it; the file is read back and checked.
+ *                                  Without a name: umbra-backup-<address>-<date>.umbrabackup, here
+ *   backup-check <file>            check a backup: that it is whole, whose wallet it holds, and that
+ *                                  your passphrase opens it
+ *   backup-restore <file> [--replace]
+ *                                  make the wallet in a backup the wallet in this folder. A wallet that
+ *                                  is here already is kept (wallets/<its address>/), and only replaced
+ *                                  with --replace
  *   balance                        balance, stake, validator/webhost status (alias: status)
  *   send <address> <amount>        send UMB
  *   send-many <file>               pay 2-500 recipients in one transaction (one signature):
@@ -34,13 +45,20 @@
  *   add-site <url>                 add a decoy site (webhosts only)
  *   faucet                         ask the test network faucet for test UMB
  *   peers                          list connected nodes
- *   vpn on [--kill-switch] [--via <entrance>]
+ *   vpn on [--kill-switch] [--check] [--via <entrance>]
  *                                  route this computer's traffic through webhost tunnels until
  *                                  Ctrl+C. Umbra's own links, and payments that show your
  *                                  address, stay outside them. Works through Apache2 webhosts:
  *                                  the tunnel then looks like an HTTPS visit to their website.
  *                                  --via wss://domain/secret uses only that webhost; without
- *                                  it, any VPN webhost can be met by chance
+ *                                  it, any VPN webhost can be met by chance.
+ *                                  --kill-switch blocks the internet whenever no tunnel is up:
+ *                                  on Linux from this moment on (the helper's firewall),
+ *                                  elsewhere between tunnels. --check looks for leaks once the
+ *                                  first tunnel is up
+ *   vpn check                      look for leaks now: where DNS goes, whether IPv6 gets out,
+ *                                  which address websites see (also from a second terminal
+ *                                  while "vpn on" runs in the first)
  *   webhosts                       list webhosts, which offer a VPN and which hide behind HTTPS
  *   watch                          stay connected and print activity until Ctrl+C
  *
@@ -117,6 +135,7 @@ const { Keystore } = require('../src/core/wallet');
 const { ADDR_RE } = require('../src/core/chain');
 const { aboutHours } = require('../src/core/amount');
 const { args, passphrase, secretLine, die } = require('./lib/cli');
+const { leakCheck, leakText } = require('../src/vpn/leakcheck');
 
 const a = args();
 const cmd = a._[0];
@@ -236,6 +255,96 @@ async function waitFor(fn, ms, what) {
     const info = ks.publicInfo();
     return out(info.address, { address: info.address });
   }
+  // a backup of the wallet as one file, and a wallet back from one (src/core/backup.js)
+  if (cmd === 'backup' || cmd === 'backup-check' || cmd === 'backup-restore') {
+    const backup = require('../src/core/backup');
+    const given = typeof a._[1] === 'string' ? path.resolve(a._[1]) : null;
+    const wrong = (e) =>
+      die(e.message === 'wrong passphrase' ? 'that passphrase does not open this wallet' : e.message);
+    if (cmd === 'backup') {
+      if (!ks.exists()) die(`no wallet in ${dataDir}. Run: node scripts/wallet.js create`);
+      const name = backup.backupName(ks.publicInfo().address);
+      // A folder (one that exists, or a name that ends in a slash): the backup goes into it
+      // under its own name. Anything else is the file's name, with ".umbrabackup" added if it
+      // has not got it.
+      const asked = typeof a._[1] === 'string' ? a._[1] : '';
+      const isDir = given && (/[\\/]$/.test(asked) || (fs.existsSync(given) && fs.statSync(given).isDirectory()));
+      const file = !given
+        ? path.resolve(name)
+        : isDir
+          ? path.join(given, name)
+          : given.endsWith(backup.EXT)
+            ? given
+            : given + backup.EXT;
+      if (fs.existsSync(file) && !a.force)
+        die(`${file} exists already: choose another name, or add --force to replace it`);
+      const pass = await passphrase(a, 'Wallet passphrase (the backup opens with it): ');
+      let app = null;
+      try {
+        app = require('../package.json').version;
+      } catch (_) {
+        /* not kept next to this tool */
+      }
+      let r;
+      try {
+        r = backup.writeBackup(dataDir, file, {
+          passphrase: pass,
+          chainId: net.genesis.chainId,
+          app,
+          overwrite: !!a.force,
+        });
+      } catch (e) {
+        wrong(e);
+      }
+      return out(
+        `Saved a backup of wallet ${r.address}\n  ${r.file}\n  It holds ${r.files.map((f) => f.name).join(', ')} (${nf(r.bytes)} bytes in all), and was read back and checked: your passphrase opens it.${r.skipped.length ? `\n  Left out because of its size: ${r.skipped.map((f) => f.name).join(', ')}` : ''}\nCopy it somewhere that is not this computer. Without the passphrase it is worth nothing, to you as to anyone.`,
+        r,
+      );
+    }
+    if (!given) die(`usage: wallet.js ${cmd} <file>${cmd === 'backup-restore' ? ' [--replace]' : ''}`);
+    if (!fs.existsSync(given)) die(`${given}: no such file`);
+    if (cmd === 'backup-check') {
+      const pass = await passphrase(a, 'Passphrase of the wallet in the backup: ');
+      let b;
+      try {
+        b = backup.readBackup(given, { passphrase: pass });
+      } catch (e) {
+        die(e.message);
+      }
+      const about = {
+        file: given,
+        address: b.address,
+        created: b.created,
+        app: b.app,
+        chainId: b.chainId,
+        files: b.files,
+        opens: b.opens,
+      };
+      if (!b.opens) {
+        out(`${given} is a whole backup of wallet ${b.address}, but that passphrase does NOT open it.`, about);
+        process.exit(3);
+      }
+      return out(
+        `${given} is a whole backup of wallet ${b.address}\n  made ${b.created || 'at an unknown time'}${b.app ? ` by Umbra ${b.app}` : ''}${b.chainId ? ` on ${b.chainId}` : ''}\n  ${b.files.map((f) => `${f.name} (${nf(f.bytes)} bytes)`).join(', ')}\n  your passphrase opens it.`,
+        about,
+      );
+    }
+    if (ks.exists() && !a.replace)
+      die(
+        `a wallet (${ks.publicInfo().address}) is in ${dataDir} already. Add --replace to put the backup's wallet in its place: the one that is here is kept, in ${path.join(dataDir, 'wallets')}. Or use --data <new folder>.`,
+      );
+    const pass = await passphrase(a, 'Passphrase of the wallet in the backup: ');
+    let r;
+    try {
+      r = backup.restoreBackup(dataDir, given, { passphrase: pass });
+    } catch (e) {
+      wrong(e);
+    }
+    return out(
+      `Restored wallet ${r.address} from ${given}\n  ${r.files.map((f) => f.name).join(', ')}${r.previous ? `\n  The wallet that was here (${r.previous}) is kept in ${path.join(dataDir, 'wallets')}.` : ''}`,
+      { ...r, dataDir },
+    );
+  }
   // commands that need only the wallet's keys and records: no network connection
   const OFFLINE = ['phrase', 'receive', 'request', 'contacts', 'contact-add', 'contact-remove'];
   if (OFFLINE.includes(cmd)) {
@@ -318,6 +427,40 @@ async function waitFor(fn, ms, what) {
       die(e.message);
     }
   }
+  if (cmd === 'vpn' && a._[1] === 'check') {
+    // What gets out around the VPN right now, seen from this computer. It needs no wallet, no
+    // passphrase and no node, and works from a second terminal while "vpn on" runs in the
+    // first: the VPN helper says whether a tunnel is up, whoever turned it on.
+    const { VpnController } = require('../src/vpn/controller');
+    const vpn = new VpnController();
+    await vpn.probe();
+    const r = await leakCheck({
+      vpn,
+      traceUrl: net.leakCheckUrl === false ? false : net.leakCheckUrl || undefined,
+      ipv6: net.leakCheckIpv6 !== false,
+      skip: ['links'], // (this process has no links of its own to look at)
+    });
+    out(
+      `${leakText(r)}\n· Links\n    The command-line wallet makes its HTTPS links to webhosts with Node's TLS; the desktop app makes them with its browser engine, and its own leak check shows how they look.`,
+      r,
+    );
+    process.exit(r.worst === 'bad' ? 3 : 0);
+  }
+  if (cmd === 'vpn' && a._[1] === 'on' && process.env.SSH_CONNECTION && !a.force) {
+    // Run over SSH from another network: this session's answers are not local traffic. They go
+    // into the tunnel once one is up, and with the kill switch they are blocked from the first
+    // moment (on Linux, by the helper's firewall), until the VPN is off again.
+    const from = process.env.SSH_CONNECTION.split(' ')[0] || '';
+    const near = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|::1$|fe[89ab]|f[cd])/i.test(from);
+    if (!near && a['kill-switch'])
+      die(
+        `you are connected over SSH from ${from}. The kill switch would cut this session the moment it is on, and it stays on until the VPN is turned off: you could be locked out until this computer is restarted. Run it at the computer itself, or add --force if this session comes in another way (a VPN of its own, a console).`,
+      );
+    if (!near)
+      console.error(
+        `Note: you are connected over SSH from ${from}. While a tunnel is up this session will stop answering (its answers go into the tunnel); it comes back between tunnels.`,
+      );
+  }
   if (!ks.exists())
     die(`no wallet in ${dataDir}. Run "node scripts/wallet.js create", or copy a founder.keystore.json there.`);
 
@@ -344,7 +487,7 @@ async function waitFor(fn, ms, what) {
     unstake: () => +a._[1] > 0,
     'register-webhost': () => isEntrance(a._[1]) && a._[1].length <= 100 && vpnPortOk,
     'add-site': () => /^https?:\/\//.test(a._[1] || ''),
-    vpn: () => a._[1] === 'on',
+    vpn: () => a._[1] === 'on' || a._[1] === 'check',
     shield: () => +a._[1] > 0 && (a.to === undefined || /^uz1[A-Za-z0-9_-]+$/.test(a.to)),
     'send-private': () => /^uz1[A-Za-z0-9_-]+$/.test(a._[1] || '') && +a._[2] > 0,
     unshield: () => +a._[1] > 0 && (a.to === undefined || ADDR_RE.test(a.to)),
@@ -357,7 +500,7 @@ async function waitFor(fn, ms, what) {
     'register-webhost':
       'register-webhost <host:port | wss://domain/secret> [--vpn-port <1-65535>]   (at most 100 characters)',
     'add-site': 'add-site <https://…>',
-    vpn: 'vpn on [--kill-switch] [--via wss://domain/secret]',
+    vpn: 'vpn on [--kill-switch] [--check] [--via wss://domain/secret]  |  vpn check',
     shield: 'shield <amount> [--to <uz1… private address>] [--note <text>]',
     'send-private': 'send-private <uz1… private address> <amount> [--note <text>]',
     unshield: 'unshield <amount> [--to <umb1… address>]',
@@ -412,6 +555,8 @@ async function waitFor(fn, ms, what) {
     ephemeralNodeKey: true,
     extraSeeds,
     via: cmd === 'vpn' ? a.via : undefined,
+    // ("vpn on" clears away what an earlier "vpn on" in this folder left behind when it was killed)
+    ...(cmd === 'vpn' && a._[1] === 'on' ? { vpnTidy: 'cli' } : {}),
   });
   await engine.init();
   const verbose = cmd === 'watch' || cmd === 'vpn';
@@ -428,12 +573,21 @@ async function waitFor(fn, ms, what) {
   }
   const finish = (code = 0) => {
     engine.stop();
-    setTimeout(() => process.exit(code), 200);
+    // (with the VPN on: once the helper has answered that it is down, four seconds at most)
+    Promise.race([
+      Promise.resolve(engine.vpnStopping),
+      new Promise((r) => {
+        setTimeout(r, 4000);
+      }),
+    ]).then(() => setTimeout(() => process.exit(code), 200));
   };
-  process.on('SIGINT', () => {
-    if (!json) console.log('\nstopping');
-    finish(0);
-  });
+  // (also when the terminal goes away or the process is told to end: a VPN left on by a
+  // wallet that is gone would keep this computer in a tunnel with nothing behind it)
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'])
+    process.on(signal, () => {
+      if (!json) console.log('\nstopping');
+      finish(0);
+    });
 
   try {
     if (!json && !verbose) process.stderr.write(`Connecting to ${net.genesis.chainId}…`);
@@ -766,7 +920,9 @@ async function waitFor(fn, ms, what) {
       }
       case 'vpn': {
         if (a._[1] !== 'on')
-          die('usage: wallet.js vpn on [--kill-switch] [--via wss://domain/secret]   (stops when you press Ctrl+C)');
+          die(
+            'usage: wallet.js vpn on [--kill-switch] [--check] [--via wss://domain/secret]   (stops when you press Ctrl+C)\n       wallet.js vpn check',
+          );
         const root = path.resolve(__dirname, '..');
         try {
           await engine.vpnEnable({ killSwitch: !!a['kill-switch'] });
@@ -786,8 +942,35 @@ async function waitFor(fn, ms, what) {
           console.log(
             'No webhost offers a VPN yet, so no tunnel can open. A webhost needs: node --vpn-server, then register-webhost … --vpn-port.',
           );
+        {
+          // the firewall next to the tunnel, or why there is none
+          const fw = engine.vpn.info().firewall;
+          const why = String(fw.reason || '');
+          console.log(
+            fw.on
+              ? "Firewall on: the internet is blocked from now until the first tunnel opens (kill switch). Umbra's own links stay open."
+              : fw.available
+                ? 'Firewall ready: it is loaded with each tunnel, and only the tunnel, your local network and Umbra nodes may then leave this computer.'
+                : why === 'old-helper'
+                  ? `No firewall: the VPN helper on this computer is from before it. Install it again to get it:\n  sudo bash "${root}/deploy/vpn/install-helper-linux.sh" "$(command -v node)" "${root}/scripts/vpn-helper.js" "$USER"`
+                  : `No firewall next to the tunnel (${why || 'not available'}): the VPN works on routes alone${a['kill-switch'] ? ', and the kill switch blocks between tunnels only' : ''}.`,
+          );
+        }
         const t = () => new Date().toTimeString().slice(0, 8);
+        let checked = !a.check;
         engine.on('vpn', (v) => {
+          if (v.state === 'connected' && !checked) {
+            // --check: look for leaks once, a moment after the first tunnel is up
+            checked = true;
+            setTimeout(
+              () =>
+                engine
+                  .vpnCheck()
+                  .then((r) => console.log(`${t()}  Leak check:\n${leakText(r)}`))
+                  .catch((e) => console.log(`${t()}  Leak check failed: ${e.message}`)),
+              3000,
+            );
+          }
           if (v.state === 'connected')
             console.log(
               `${t()}  VPN: connected via ${v.via}, inside HTTPS to ${v.webhostIp} (looks like a website visit); Umbra's own links and the payments that show your address stay outside the tunnel`,

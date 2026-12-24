@@ -52,6 +52,27 @@ jobs:
         working-directory: dist/umbra-app
       - run: npm test
         working-directory: dist/umbra-app
+      # The app itself, started once on this system before it is packaged.
+      - name: Let Electron's sandbox start on the Linux build machine
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: The app starts
+        working-directory: dist/umbra-app
+        shell: bash
+        run: |
+          run() { if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a "$@"; else "$@"; fi; }
+          UMBRA_SMOKE=1 run npx electron . 2>&1 | tee ../smoke.log
+          grep -q "SMOKE: app started (.*init ok)" ../smoke.log
+      # (Required on Linux. On macOS and Windows it is reported and does not stop the build:
+      # where the browser page cannot be had, the app makes these links with Node's TLS as
+      # every release before 1.6.0 did, and says so in its leak check.)
+      - name: Disguised links and a decoy visit through the app's own browser engine
+        working-directory: dist/umbra-app
+        shell: bash
+        continue-on-error: ${{ runner.os != 'Linux' }}
+        run: |
+          run() { if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a "$@"; else "$@"; fi; }
+          run npx electron scripts/electron-smoke.js
       # Code signing happens only when the certificates are stored as repository secrets
       # (Settings > Secrets and variables > Actions); without them the installers are built
       # unsigned, as before. See "Signed installers" in LAUNCH.md.

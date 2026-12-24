@@ -1,7 +1,7 @@
 {
   "name": "umbra",
   "productName": "Umbra",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Privacy-first proof-of-stake chain with post-quantum cryptography, cover traffic and encounter-triggered VPN tunnels.",
   "main": "main.js",
   "license": "UNLICENSED",
@@ -28,7 +28,7 @@
     "@noble/post-quantum": "^0.5.0"
   },
   "devDependencies": {
-    "electron": "^39.0.0",
+    "electron": "^45.0.0",
     "electron-builder": "^26.0.0"
   },
   "build": {

@@ -66,4 +66,20 @@ function hostOf(addr) {
   return addr.split(/:(?=\d+$)/)[0] || null;
 }
 
-module.exports = { lookup, resolve4, hostOf, known, fixed };
+/** Port part of "host:port" or of a ws(s):// entrance (443 or 80 when it names none); 0: none. */
+function portOf(addr) {
+  if (typeof addr !== 'string' || !addr) return 0;
+  if (/^wss?:\/\//.test(addr)) {
+    try {
+      const u = new URL(addr);
+      return +u.port || (u.protocol === 'wss:' ? 443 : 80);
+    } catch (_) {
+      return 0;
+    }
+  }
+  const m = /:(\d{1,5})$/.exec(addr);
+  const port = m ? +m[1] : 0;
+  return port > 0 && port < 65536 ? port : 0;
+}
+
+module.exports = { lookup, resolve4, hostOf, portOf, known, fixed };

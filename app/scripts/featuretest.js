@@ -1104,6 +1104,171 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
       'another wallet file: a keystore is checked first (public.json, junk and a key under the wrong address are refused, the wallet in use is untouched); the switch keeps the old wallet with its addresses, contacts and notes, copies the chosen file in (private to this user, the original unchanged), and switching back brings everything back',
     );
   }
+  // a wallet backup: one file that restores, checked when it is made and before it is used
+  {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const { Keystore } = require('../src/core/wallet');
+    const WS = require('../src/core/wallet-switch');
+    const B = require('../src/core/backup');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-backup-'));
+    const app = path.join(root, 'app');
+    const out = path.join(root, 'usb');
+    fs.mkdirSync(app);
+    fs.mkdirSync(path.join(app, 'walletd'));
+    new Keystore(app).create('first passphrase');
+    const first = JSON.parse(fs.readFileSync(path.join(app, WS.KEYSTORE))).address;
+    const keystoreBytes = fs.readFileSync(path.join(app, WS.KEYSTORE));
+    fs.writeFileSync(path.join(app, 'wallet-meta.json'), '{"contacts":["first"]}');
+    fs.writeFileSync(path.join(app, 'walletd', 'requests.jsonl'), '{"id":"w-1","txid":"ab"}\n');
+    fs.writeFileSync(path.join(app, 'walletd', 'ledger.jsonl'), '{"history":"the chain gives it back"}\n');
+    fs.writeFileSync(path.join(app, 'light-headers.json'), '{"network":true}'); // the network's, not the wallet's
+    fs.writeFileSync(path.join(app, 'node-key.json'), '{"a node is not a wallet":1}');
+
+    // made: whole, private, named for whose it is and when, and read back before it is called saved
+    const when = new Date(Date.UTC(2026, 11, 23, 10, 11, 12));
+    const name = B.backupName(first, when);
+    assert.equal(name, `umbra-backup-${first.slice(0, 12)}-20261223-101112.umbrabackup`);
+    assert.equal(
+      B.backupName(first, when, '../../etc/x y'),
+      `umbra-backup-${first.slice(0, 12)}-20261223-101112-etcxy.umbrabackup`,
+    );
+    assert.throws(
+      () => B.writeBackup(app, path.join(out, name), { passphrase: 'not the passphrase' }),
+      /wrong passphrase/,
+    );
+    assert.ok(!fs.existsSync(path.join(out, name)), 'a backup nobody can open is not written');
+    const made = B.writeBackup(app, path.join(out, name), {
+      passphrase: 'first passphrase',
+      chainId: 'umbra-5',
+      app: '1.6.0',
+      now: when,
+    });
+    assert.deepEqual(
+      made.files.map((f) => f.name),
+      [WS.KEYSTORE, 'wallet-meta.json', 'walletd/requests.jsonl'],
+      'the wallet, and nothing of the network or the node',
+    );
+    assert.ok(
+      made.verified && made.address === first && made.file === path.join(out, name) && made.skipped.length === 0,
+    );
+    if (process.platform !== 'win32') assert.equal(fs.statSync(made.file).mode & 0o777, 0o600);
+    assert.throws(() => B.writeBackup(app, made.file, { passphrase: 'first passphrase' }), /exists already/);
+    assert.throws(
+      () => B.writeBackup(app, path.join(app, 'wallet-meta.json'), { overwrite: true }),
+      /one of the wallet's own files/,
+    );
+    const text = fs.readFileSync(made.file, 'utf8');
+    assert.ok(!text.includes('first passphrase'), 'the passphrase is nowhere in it');
+    assert.ok(
+      text.includes(keystoreBytes.toString('base64')),
+      'the keystore is in it exactly as it is on disk: still sealed',
+    );
+
+    // checked: whose it is, what it holds, whether a passphrase opens it
+    let b = B.readBackup(made.file);
+    assert.deepEqual(
+      [b.address, b.created, b.app, b.chainId, b.opens],
+      [first, when.toISOString(), '1.6.0', 'umbra-5', null],
+    );
+    assert.equal(B.readBackup(made.file, { passphrase: 'first passphrase' }).opens, true);
+    assert.equal(B.readBackup(made.file, { passphrase: 'another passphrase' }).opens, false);
+    assert.equal(B.readBackup(fs.readFileSync(made.file)).address, first, 'from bytes as from a file');
+
+    // damaged, cut short, tampered with, or not a backup at all: refused, with what is wrong
+    const doc = JSON.parse(text);
+    const bad = (change, re) => {
+      const d = JSON.parse(text);
+      change(d);
+      assert.throws(() => B.readBackup(Buffer.from(JSON.stringify(d))), re);
+    };
+    assert.throws(() => B.readBackup(Buffer.from(text.slice(0, text.length - 40))), /not an Umbra wallet backup/);
+    assert.throws(() => B.readBackup(keystoreBytes), /keystore, not a backup/);
+    assert.throws(() => B.readBackup(Buffer.from('{"format":"something else"}')), /not an Umbra wallet backup/);
+    bad((d) => (d.version = 2), /newer Umbra/);
+    bad(
+      (d) => (d.files['wallet-meta.json'].data = Buffer.from('{"contacts":["evil"]}').toString('base64')),
+      /wallet-meta\.json is not what it was/,
+    );
+    bad((d) => delete d.files['wallet-meta.json'], /not what it was when it was made/);
+    bad((d) => delete d.files[WS.KEYSTORE], /holds no wallet/);
+    bad((d) => (d.created = '2020-01-01T00:00:00.000Z'), /not what it was when it was made/);
+    bad((d) => (d.address = 'umb1' + '0'.repeat(40)), /not what it was when it was made/);
+    // (a name that is not one of a wallet's files could be made to write anywhere: never read)
+    for (const evil of ['../../.bashrc', '/etc/passwd', 'node-key.json', 'walletd/../../x'])
+      bad((d) => (d.files[evil] = doc.files['wallet-meta.json']), /a file Umbra does not know/);
+    // (another wallet's keystore under this backup's name)
+    const other = path.join(root, 'other');
+    fs.mkdirSync(other);
+    new Keystore(other).create('second passphrase');
+    const second = JSON.parse(fs.readFileSync(path.join(other, WS.KEYSTORE))).address;
+    bad((d) => {
+      const k = fs.readFileSync(path.join(other, WS.KEYSTORE));
+      d.files[WS.KEYSTORE] = {
+        bytes: k.length,
+        sha256: require('crypto').createHash('sha256').update(k).digest('hex'),
+        data: k.toString('base64'),
+      };
+    }, /not what it was when it was made/);
+
+    // restored on another computer: the wallet with its records, opened by the same passphrase
+    const fresh = path.join(root, 'fresh');
+    assert.throws(() => B.restoreBackup(fresh, made.file, { passphrase: 'another passphrase' }), /wrong passphrase/);
+    assert.ok(!fs.existsSync(path.join(fresh, WS.KEYSTORE)), 'a wrong passphrase touches nothing');
+    let r = B.restoreBackup(fresh, made.file, { passphrase: 'first passphrase' });
+    assert.deepEqual([r.address, r.previous], [first, null]);
+    assert.deepEqual(fs.readFileSync(path.join(fresh, WS.KEYSTORE)), keystoreBytes);
+    assert.equal(fs.readFileSync(path.join(fresh, 'wallet-meta.json'), 'utf8'), '{"contacts":["first"]}');
+    assert.equal(fs.readFileSync(path.join(fresh, 'walletd', 'requests.jsonl'), 'utf8'), '{"id":"w-1","txid":"ab"}\n');
+    assert.ok(
+      !fs.existsSync(path.join(fresh, 'walletd', 'ledger.jsonl')) && !fs.existsSync(path.join(fresh, 'node-key.json')),
+    );
+    assert.equal(new Keystore(fresh).unlock('first passphrase').address, first);
+    if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(fresh, WS.KEYSTORE)).mode & 0o777, 0o600);
+
+    // restored where another wallet is in use: that one is kept, whole
+    fs.writeFileSync(path.join(other, 'wallet-meta.json'), '{"contacts":["second"]}');
+    r = B.restoreBackup(other, made.file, { passphrase: 'first passphrase' });
+    assert.deepEqual([r.address, r.previous], [first, second]);
+    assert.equal(
+      fs.readFileSync(path.join(other, 'wallets', second, 'wallet-meta.json'), 'utf8'),
+      '{"contacts":["second"]}',
+    );
+    assert.equal(new Keystore(path.join(other, 'wallets', second)).unlock('second passphrase').address, second);
+    assert.equal(fs.readFileSync(path.join(other, 'wallet-meta.json'), 'utf8'), '{"contacts":["first"]}');
+    assert.deepEqual(
+      WS.shelved(other).map((w) => w.address),
+      [second],
+      'and the app can switch back to it',
+    );
+    // restored over the same wallet (an older backup): what was in use is kept aside too
+    fs.writeFileSync(path.join(app, 'wallet-meta.json'), '{"contacts":["first","added later"]}');
+    r = B.restoreBackup(app, made.file);
+    assert.deepEqual([r.address, r.previous], [first, first]);
+    assert.equal(fs.readFileSync(path.join(app, 'wallet-meta.json'), 'utf8'), '{"contacts":["first"]}');
+    assert.equal(
+      fs.readFileSync(path.join(app, 'wallets', first, 'wallet-meta.json'), 'utf8'),
+      '{"contacts":["first","added later"]}',
+    );
+    assert.equal(
+      fs.readFileSync(path.join(app, 'wallets', first, 'walletd', 'requests.jsonl'), 'utf8'),
+      '{"id":"w-1","txid":"ab"}\n',
+    );
+    assert.ok(
+      fs.existsSync(path.join(app, 'light-headers.json')) && fs.existsSync(path.join(app, 'walletd', 'ledger.jsonl')),
+      "the network's files stay",
+    );
+    // no wallet, nothing to back up; a part too large to take is left out and named
+    assert.throws(() => B.makeBackup(path.join(root, 'empty')), /no wallet here/);
+    fs.writeFileSync(path.join(app, 'notes.json'), Buffer.alloc((1 << 20) + 1, 0x20));
+    const big = B.makeBackup(app);
+    assert.deepEqual(big.skipped, [{ name: 'notes.json', bytes: (1 << 20) + 1 }]);
+    fs.rmSync(root, { recursive: true, force: true });
+    ok(
+      "a wallet backup is one file with the sealed keys and the wallet's own records, written only if the passphrase opens it and read back before it counts; a damaged, altered or foreign file is refused before anything moves; restoring keeps the wallet that was in use",
+    );
+  }
 
   /* ---------------- a distant validator's late precommits still count ---------------- */
   {
