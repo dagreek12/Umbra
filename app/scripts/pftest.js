@@ -28,6 +28,7 @@ if (process.getuid() !== 0) {
   process.exit(1);
 }
 let n = 0;
+const seen = []; // the tunnel's interface and routes along the way, for the report
 let lastError = ''; // of the last connection that failed, for the report
 const ok = (m) => console.log(`  ✓ ${++n}. ${m}`);
 const sh = (cmd, args) => {
@@ -175,6 +176,11 @@ const dns = (host) =>
         ['inet 10.77.0.9', next.publicKey],
         'the next webhost: its address, and a new key',
       );
+      seen.push(
+        sh('ifconfig', [ifn]),
+        sh('route', ['-n', 'get', A]),
+        sh('/bin/sh', ['-c', `netstat -rnf inet | grep ${ifn} | head -40`]),
+      );
       const via = /interface: (\S+)/.exec(sh('route', ['-n', 'get', A]));
       assert.equal(via && via[1], ifn, 'the routes still lead into the tunnel');
       assert.equal(await tcp(A, 443, 3000), 'silent');
@@ -199,6 +205,7 @@ const dns = (host) =>
 })().catch((e) => {
   console.error('\nFAILED:', e.stack || e.message);
   console.error('last connection error:', lastError);
+  for (const x of seen) console.error(x);
   console.error(sh('pfctl', ['-a', ANCHOR, '-sr']));
   sh('pfctl', ['-a', ANCHOR, '-F', 'all']);
   process.exit(1);

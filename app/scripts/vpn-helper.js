@@ -438,12 +438,13 @@ class VpnHelper {
       if (this.platform === 'darwin') {
         await this.exec('ifconfig', [ifn, 'inet', `${cmd.address}/32`, cmd.address, 'alias']);
         if (was) await this.exec('ifconfig', [ifn, 'inet', was, '-alias']).catch(() => {});
-        // (macOS takes an address's routes away with it: all of the tunnel's are set again.
-        // Until they are, the firewall stops what would leave by the default route.)
-        for (const c of routes)
-          await this.exec('route', ['-q', '-n', 'add', '-inet', c, '-interface', ifn]).catch(() =>
-            this.exec('route', ['-q', '-n', 'change', '-inet', c, '-interface', ifn]),
-          );
+        // (On macOS a route belongs to an address, not only to an interface: those made with the
+        // old one are gone or lead nowhere now, and "route change" leaves them so. Each is taken
+        // out and made again. Meanwhile the firewall stops what would leave by the default route.)
+        for (const c of routes) {
+          await this.exec('route', ['-q', '-n', 'delete', '-inet', c, '-interface', ifn]).catch(() => {});
+          await this.exec('route', ['-q', '-n', 'add', '-inet', c, '-interface', ifn]);
+        }
       } else {
         await this.exec('ip', ['-4', 'address', 'replace', `${cmd.address}/32`, 'dev', IFACE]);
         if (was) await this.exec('ip', ['-4', 'address', 'del', `${was}/32`, 'dev', IFACE]).catch(() => {});
