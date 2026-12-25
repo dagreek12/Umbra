@@ -810,6 +810,26 @@ async function renderLedger(freshHeight) {
   if (S.selectedBlock == null && blocks.length) showBlock(blocks[0].height);
 }
 
+/**
+ * A hash lock, its claim or its refund (core/htlc.js). A claim or refund names only the lock;
+ * whom it pays is shown when this wallet knows the lock (t.to and t.amount are then set).
+ */
+function hashLockRow(t) {
+  const d = t.data || {};
+  const lock = d.lock ? `lock ${esc(short(d.lock, 14))}` : 'lock unknown';
+  const tail = `fee ${esc(t.fee)} · nonce ${esc(t.nonce)}`;
+  if (t.type === 'htlc_lock')
+    return `<div class="tx"><b>hash lock</b>
+      <span class="muted">${nf.format(t.amount)} UMB set aside by ${esc(short(t.from, 14))} for ${esc(short(t.to, 14))}</span>
+      <span>waits for its secret until block ${nf0.format(d.until)}, then goes back to the sender · ${lock} · hash ${esc(String(d.hash).slice(0, 16))}… · ${tail}</span></div>`;
+  const paid = t.to
+    ? `${nf.format(t.amount)} UMB ${t.type === 'htlc_claim' ? 'paid to' : 'back to'} ${esc(short(t.to, 14))}`
+    : `${lock}, made in an earlier block`;
+  return `<div class="tx"><b>${t.type === 'htlc_claim' ? 'hash lock claimed' : 'hash lock refunded'}</b>
+      <span class="muted">${paid}</span>
+      <span>${t.to ? `${lock} · ` : ''}${d.secret ? `secret ${esc(d.secret)} · ` : ''}sent by ${esc(short(t.from, 14))} · ${tail}</span></div>`;
+}
+
 async function showBlock(h) {
   S.selectedBlock = h;
   $$('#t-blocks tr').forEach((tr) => tr.classList.toggle('sel', +tr.dataset.h === h));
@@ -827,7 +847,9 @@ async function showBlock(h) {
             : 'between private notes: sender, recipient and amount are hidden'
       }</span>
       <span>fee ${t.fee} · ${t.data.proofRemoved || t.data.proofBytes == null ? 'proof checked by the validators and not kept here' : `proof of ${nf0.format(t.data.proofBytes)} bytes`}${t.data.places > 1 ? ` · could spend up to ${t.data.places} notes` : t.data.places === 1 ? ' · could spend one note' : ' · spends no note'}</span></div>`
-            : `<div class="tx"><b>${esc(t.type.replace('_', ' '))}</b>
+            : t.type === 'htlc_lock' || t.type === 'htlc_claim' || t.type === 'htlc_refund'
+              ? hashLockRow(t)
+              : `<div class="tx"><b>${esc(t.type.replace('_', ' '))}</b>
       <span class="muted">from ${esc(short(t.from, 14))}${t.to ? ' to ' + esc(short(t.to, 14)) : ''}</span>
       <span>${t.amount ? nf.format(t.amount) + ' UMB · ' : ''}fee ${esc(t.fee)} · nonce ${esc(t.nonce)}${t.data && t.data.url ? ' · ' + esc(t.data.url) : ''}${t.data && t.data.endpoint ? ' · ' + esc(t.data.endpoint) : ''}</span></div>`,
         )

@@ -516,6 +516,7 @@ async function rejects(p, code, what) {
     const secret = nodeCrypto.randomBytes(32).toString('hex');
     const hash = nodeCrypto.createHash('sha256').update(Buffer.from(secret, 'hex')).digest('hex');
     const tip = () => V1.call('getblockcount');
+    o._explorer(); // this node's explorer index follows new blocks from here on (the validator's is built later, by reading back)
 
     // what is refused
     await rejects(V1.call('htlclock', N.address, 5, 'abc', (await tip()) + 50), -32602, 'bad hash');
@@ -604,6 +605,36 @@ async function rejects(p, code, what) {
     assert.strictEqual(h.spend.secret, undefined);
     assert.ok(v.chain.state.bal(V.address) >= before - 2 * 1000, 'the 3 UMB came back (fees and rewards aside)');
     assert.deepStrictEqual((await V1.call('listhtlcs')).map((x) => x.state).sort(), ['claimed', 'refunded']);
+    // the explorer shows the same without the wallet RPC, on a node that followed the blocks and on one that reads back
+    for (const [who, e] of [
+      ['followed', o],
+      ['read back', v],
+    ]) {
+      const page = e.publicAddress(l.id);
+      assert.deepStrictEqual(
+        [page.hashLock.state, page.hashLock.to, page.hashLock.amount, page.hashLock.secret, page.hashLock.closedBy],
+        ['claimed', R, 5, secret, claim],
+        who,
+      );
+      const c = e.publicTx(claim);
+      assert.deepStrictEqual(
+        [c.type, c.to, c.amount, c.data.lock, c.data.secret],
+        ['htlc_claim', R, 5, l.id, secret],
+        who,
+      );
+      assert.ok(
+        e.publicAddress(V.address).txs.some((t) => t.id === claim && t.direction === 'none'),
+        `${who}: the claim is on the sender's page too`,
+      );
+      assert.ok(
+        e.publicAddress(R).txs.some((t) => t.id === claim && t.direction === 'in'),
+        `${who}: and paid the recipient`,
+      );
+      const r = e.publicTx(back);
+      assert.deepStrictEqual([r.type, r.to, r.amount, r.data.lock], ['htlc_refund', V.address, 3, l2.id], who);
+      assert.strictEqual(e.publicAddress(l2.id).hashLock.state, 'refunded', who);
+      assert.deepStrictEqual(e.publicAddress(V.address).hashLocks, [], who);
+    }
     assert.deepStrictEqual(await V1.call('listhtlcs', true), []);
 
     // 3. the index is on disk: a restarted RPC still answers for closed locks

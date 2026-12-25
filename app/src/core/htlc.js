@@ -116,4 +116,39 @@ function applyHtlc(state, tx, height, spendable) {
   return { id: d.id, to, amount: rec.amount };
 }
 
-module.exports = { applyHtlc, claimPays, lockId, hashOf, HTLC_TYPES, LIMITS };
+/**
+ * What an explorer or a wallet shows of a hash-lock transaction.
+ *
+ * A claim or a refund names only the lock's id: who is paid, and how much, are the lock's
+ * terms. `lockOf(id)` returns what the caller knows of that lock ({from, to, amount, hash,
+ * until}), or null. A closed lock is gone from the state, so only something that has read
+ * the lock's own transaction can know it; without it the view shows the id alone.
+ *
+ * The secret of a claim is shown: it is public from the moment the claim is in a block,
+ * and reading it is how the other side of a swap claims its own payment.
+ */
+function viewOf(tx, fmt, lockOf) {
+  const d = dataOf(tx) || {};
+  const base = { id: tx.id, type: tx.type, from: tx.from, fee: fmt(tx.fee), nonce: tx.nonce };
+  if (tx.type === 'htlc_lock')
+    return {
+      ...base,
+      to: tx.to,
+      amount: tx.amount ? fmt(tx.amount) : 0,
+      data: { lock: lockId(tx.from, tx.nonce), hash: d.hash, until: d.until },
+    };
+  const id = typeof d.id === 'string' && ADDR_RE.test(d.id) ? d.id : null;
+  const rec = id && lockOf ? lockOf(id) : null;
+  const data = { lock: id };
+  if (tx.type === 'htlc_claim' && typeof d.secret === 'string' && HEX64.test(d.secret)) data.secret = d.secret;
+  if (rec) Object.assign(data, { lockedBy: rec.from, lockedFor: rec.to, hash: rec.hash, until: rec.until });
+  // a claim pays the lock's recipient; a refund pays its sender back
+  return {
+    ...base,
+    to: rec ? (tx.type === 'htlc_claim' ? rec.to : rec.from) : null,
+    amount: rec ? fmt(rec.amount) : 0,
+    data,
+  };
+}
+
+module.exports = { applyHtlc, claimPays, lockId, hashOf, viewOf, HTLC_TYPES, LIMITS };

@@ -33,6 +33,7 @@ const { addWalletTools } = require('../core/wallet-tools');
 const { addShieldedWallet } = require('../core/shielded-wallet');
 const { addLightShielded } = require('./shielded');
 const SH = require('../core/shielded');
+const HL = require('../core/htlc');
 const { ZkPool } = require('../zk/pool');
 const { fromPhrase, chooseAlg } = require('../core/phrase');
 const U = require('../core/upgrades');
@@ -1132,16 +1133,25 @@ class LightEngine extends EventEmitter {
       txs: b.txs.map((t) =>
         t.type === 'shielded'
           ? SH.viewOf(t, fmt) // a private payment: only what it shows in public
-          : {
-              id: t.id,
-              type: t.type,
-              from: t.from,
-              to: t.to,
-              amount: t.amount ? fmt(t.amount) : 0,
-              fee: fmt(t.fee),
-              nonce: t.nonce,
-              data: t.data && { url: t.data.url, endpoint: t.data.endpoint },
-            },
+          : HL.HTLC_TYPES.has(t.type)
+            ? // a hash lock, its claim or its refund. A light wallet keeps no index of old blocks, so a claim
+              // or refund shows whom it pays only when its lock was made in this same block.
+              HL.viewOf(t, fmt, (id) => {
+                const made = b.txs.find((x) => x.type === 'htlc_lock' && HL.lockId(x.from, x.nonce) === id);
+                return made
+                  ? { from: made.from, to: made.to, amount: made.amount, hash: made.data.hash, until: made.data.until }
+                  : null;
+              })
+            : {
+                id: t.id,
+                type: t.type,
+                from: t.from,
+                to: t.to,
+                amount: t.amount ? fmt(t.amount) : 0,
+                fee: fmt(t.fee),
+                nonce: t.nonce,
+                data: t.data && { url: t.data.url, endpoint: t.data.endpoint },
+              },
       ),
     };
   }
