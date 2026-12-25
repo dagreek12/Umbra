@@ -62,11 +62,12 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 | `src/core/sig-check.js`, `verify-pool.js` | 434 | Signature checks off the main thread, result caching and ordering |
 | `src/core/snap.js` | 78 | How a transaction's remembered ID and encoding tell that `tx.data` is still what they were computed from (by its shape and leaves, where 0.6.0 compared its JSON) |
 | `src/core/hd.js`, `phrase.js`, `memo.js` | ~250 | Key derivation (HKDF-SHA256), BIP-39 recovery phrase, private notes (ML-KEM + GCM) |
-| `src/p2p/node.js` | 767 | Link handshake (ML-KEM + ML-DSA), per-direction AES-GCM keys, counters, framing, rate limits |
+| `src/p2p/node.js` | 2,139 | Link handshake (ML-KEM + ML-DSA), per-direction AES-GCM keys, counters, framing, rate limits; gossip passed on by telling (1.8.0, invariant 25) and packed frames (1.9.0, invariant 28) |
 | `src/network/mesh.js`, `net-mesh.js` | 769 | Tunnel key exchange and the derived WireGuard pre-shared key |
 | `src/network/onion.js`, `route.js` | 1,300 | The private route (1.7.0): a payment wrapped once per webhost (ML-KEM-768, HKDF-SHA256, AES-256-GCM, one-message keys), and what webhosts and wallets do with such cells. The format is this project's own composition and has no proof of its own (PRIVACY-DESIGN.md 9.6). Things to try: a cell that two webhosts can recognise as the same one (anything a layer shows besides its class, its expiry rounded to 64 blocks and its own delay); a cell taken twice; a way for a peer to choose which webhosts a wallet uses, beyond leaving some out; anything the node that sends its own payment does with it before it comes back from the network; a cell that makes a webhost do unbounded work or hold unbounded bytes, or one webhost that fills another's room for waiting cells; with quiet sending (a payment leaves in the place of a cover cell), anything a wallet does or sends that differs between a moment when it has a payment waiting and one when it has none, the size of the cell apart |
 | `src/zk/proof.js` | 860 | The proof system in two forms: GGM tree commitments (16 trees of 256 leaves, or 17 of 256 and 128 with grinding), the stream generator (SHAKE128, or AES-128-CTR for strings of 4 KB and more in the second form), the consistency check, the QuickSilver check, the Fiat-Shamir transcript |
 | `src/zk/transfer.js` | 632 | The statement of a private payment as constraints, for 0, 1, 2, 4 or 8 notes spent: 2 to 26 SHA3-256 calls, ring membership, amounts |
+| `src/vpn/meter.js` | 447 | The VPN page's figures: the tunnel interface's counters read once a second, the firewall's counters from the helper, and thirty minutes of where traffic left from; counts only (invariant 27) |
 | `src/vpn/controller.js`, `outside.js` | 414 | Which addresses a tunnel's routes leave outside it, and the rule that Umbra's own links and the payments that show a wallet's address never go through the system-wide VPN |
 | `src/zk/gf128.js`, `keccak.js`, `keccak-wasm.js` | 668 | GF(2^128) arithmetic; Keccak on lanes, on bits and on field elements; a WebAssembly Keccak assembled at start-up for runtimes without SHA-3 |
 | `src/zk/kernel.js`, `field-wasm.js` | 753 | The proof system's inner loops a second time, in WebAssembly assembled at start-up: two SHAKE128 streams per SIMD vector and the row sums; Keccak rounds on field elements, GF(2^128) multiplication on 64-bit words and the ring lookup. Used after reproducing the JavaScript results on test inputs; verification depends on them wherever they run |
@@ -96,7 +97,9 @@ Umbra where a specialist's time is best spent, and it is switched off by default
   rule into the table that the app did not mean; a state (helper restarted, tunnel failed
   halfway, rules cleared by another tool) in which the table is gone while the app believes
   the kill switch is on; a packet that leaves around the tunnel with the table loaded
-  (`scripts/guardtest.js` sends real ones).
+  (`scripts/guardtest.js` sends real ones). From 1.9.0 it answers `stats` (invariant 27):
+  it runs `wg show <interface> latest-handshakes` (never `dump`, which prints keys) and
+  `nft -j list counters`, and passes on only figures that are whole numbers.
 - `src/p2p/browser-link.js` (desktop app): a local HTTP CONNECT relay on 127.0.0.1 for the
   hidden page that opens disguised links. It serves only a connection the wallet itself is
   waiting for (host and port of a link it just asked for), and connects it to the address the
@@ -105,7 +108,8 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 - `src/vpn/server.js` holds the firewall rules ("fence") that keep VPN clients off the
   webhost and its private networks.
 - The Electron app: `main.js` (IPC allowlist, context isolation, sandbox, CSP) and
-  `renderer/app.js`.
+  `renderer/app.js`, `renderer/vpn-page.js`. Text that comes from the network (a webhost's
+  label, name, address) is put into the page as text, never as markup.
 
 ### Out of scope unless asked
 
@@ -367,9 +371,12 @@ Umbra where a specialist's time is best spent, and it is switched off by default
       told of (`_relayPlain`, `passing`).
     - **Asked, a node sends what a flood would have sent that peer, once**: a frame of the
       kind asked for that it keeps (two minutes, 96 MB at most), one copy per peer and ID,
-      under the rate of its other costly answers (`heavyOk`), and only to a peer that
-      announced `lazy1`. A peer without it is never told or asked and gets every frame
-      whole, as before.
+      and only to a peer that announced `lazy1`. What it told the peer of it hands over
+      whenever asked (1.9.0; until then that fell under the limit below, and a node behind
+      one link stopped getting votes above 50 a second); anything else, and a second copy
+      for a peer that could not put a packed frame together (28), at the rate of its other
+      costly answers (`heavyOk`). A peer without `lazy1` is never told or asked and gets
+      every frame whole, as before.
     - **What a peer can make a node remember is bounded**: 8,192 messages waited for,
       8,192 IDs in each of three sets per link, 16 tellers and 5 asks per message.
     - **What a peer can make a node wait is bounded.** A node holds an ask back while a
@@ -384,12 +391,28 @@ Umbra where a specialist's time is best spent, and it is switched off by default
       node gave up on (five tellers that all withheld it) is offered again when its maker
       sends it again: every node that has it then tells the peers that have not shown
       they have it (`again`).
+    - **A telling may be held back, never a message that a peer can only get here** (1.9.0).
+      Two nodes that both have a vote would each tell the other. So for each message one
+      end of a link goes first, by the last character of the message's ID and the two node
+      IDs (each end for half the messages), and the other waits 150 ms (`LAZY_HOLD_MS`)
+      and drops its telling if the message was named or sent to it meanwhile. A peer that
+      asks for a message it was told of late shows that it depends on this node: it is
+      told everything at once for a minute (`LAZY_NEEDS_MS`, `lazyLate`), and again when
+      a message is late for it after that; so of what a peer depends on a node for, about
+      one telling a minute is 150 ms late. Only that asking counts (were any asking to
+      count, a peer once told at once would stay so). What a peer sends changes only
+      what, and when, it is told itself. And a node that so far knows a message only from
+      peers that have broken their word waits for the held-back tellings (180 ms from the
+      first) before it asks one of those (`_lazyAsk`), so that a peer that tells at once
+      and never sends is not the only one known when the first wait ends.
     The claims to test: no frame other than a true copy passes for a vote a node has; no
     input from a peer makes a node hand out a frame it does not keep, a block copy it did
     not make, or one frame twice; a node with one honest peer that has a vote gets it, at
     the latest when the vote is sent again; and old and new releases keep one chain in
-    any mix (`scripts/gossiptest.js`, with `--old` against 1.7.2's own code;
-    `tools/fuzz.js --only gossip`).
+    any mix; and no peer can make a node hold back, for longer than 150 ms, the telling
+    of a message that another peer can get nowhere else (`scripts/gossiptest.js`, with
+    `--old` against the own code of 1.7.2, which floods, and of 1.8.0, which tells and takes
+    nothing packed; `tools/fuzz.js --only gossip`).
 26. A bandwidth limit never holds back or drops a block, a vote or a transaction
     (`network/bandwidth.js`). `RateBudget.spent`, which counts them, returns nothing;
     the calls that can say no (`room`, `mayForward`) are made only for chaff
@@ -398,6 +421,70 @@ Umbra where a specialist's time is best spent, and it is switched off by default
     a webhost may decline, and new tunnels (`refuseTunnels`). The claim to test: a
     validator on a node with `--rate-limit` signs every block whatever its customers
     send through it (`scripts/ratetest.js`: 88 Mbit/s offered to a webhost limited to 4).
+27. What the app shows of the VPN tunnel is counted, never read (`vpn/meter.js`, the
+    helper's `stats`, `renderer/vpn-page.js`; 1.9.0). The figures are the tunnel
+    interface's own counters and nine named counters in the helper's firewall (by protocol
+    and port 53, and what was stopped); the helper's answer holds counts, the interface's
+    name and the time of the last handshake, and is built field by field, so no key and no
+    address can ride along. The counting rules have no verdict (`guard_count_out`,
+    `guard_count_in`, and `guard_seen`, which accepts everything): loading them changes
+    nothing about what may leave. Nothing is kept on disk, and the meter reads only while
+    the VPN is on. The claims to test: a `stats` answer or a page that shows an address or
+    port of something the computer talked to; a packet whose fate differs with the counters
+    loaded (`scripts/guardtest.js` sends real ones through them).
+
+28. A packed frame (1.9.0, the capability `pack1`: `p2p/node.js`, "Packed frames") is
+    the frame it stands for, byte for byte, or nothing; and it costs the node that takes
+    it no more than it cost its sender, but for the small factors below. This matters
+    because a node passes gossip on before the engine has judged it (25): a frame that is
+    cheap to send and large on arrival would make it cheap to have rubbish carried to
+    every node.
+    - **Only public gossip is packed**: votes, proposals, decided blocks and traffic
+      reports (the kinds in `node.lazy`) and tellings. `Peer.sendPlain` is the one place
+      that packs, and on arrival anything else in a packed frame closes the link
+      (`_packedOk`). Nothing that is for one peer alone goes through DEFLATE: tunnel
+      frames, cells, VPN packets, requests and their answers. Each frame is deflated on
+      its own from a fixed dictionary (`PACK_DICT`); no state runs from one frame to the
+      next. So the length of a packed frame depends on public text only: what CRIME and
+      BREACH need, a secret and chosen text in one compressed stream, does not occur.
+    - **DEFLATE grows a body four times at most** (`PACK_RATIO`; 4 KB is always allowed).
+      Hex text sent as its bytes is twice, by its nature. A body that would grow further
+      closes the link, and a frame of this node's own that packs further is sent as it is.
+    - **A frame put together from copies is taken only when the engine finds it sound**
+      (the kind's `sound`), before it is kept, told of or handed to anything. Such a frame
+      can be hundreds of times what was sent for it. For a proposal
+      (`engine._soundProposal`): it is for the height being decided, from the proposer of
+      its round, with that validator's signature on the block's hash; the hash is
+      recomputed (it covers everything in the block, the previous commit's signatures
+      among it, except the block's own signature, which is checked, and its transactions,
+      which must be IDs that come to its transaction root); the message has its seven
+      fields in their order and no other; both signatures are lowercase hex; the frame is
+      equal to `JSON.stringify` of what was read from it; and no other frame has been
+      taken this way for the round. For a traffic report (`_soundReport`): `checkReport`
+      (both signatures, the wallet's stake), canonical base64, the same equality, and one
+      a node in twenty seconds. So nobody but the validator whose turn it is can have a
+      node put a proposal together, and that validator once a round. A decided block,
+      which the chain judges (`has`), is handed to the engine and passed on to nobody,
+      not to peers that flood and not to light wallets, until the chain has taken it,
+      and then as the node's own copy (`heldBack`, `offer`). A kind that says neither
+      takes no copies. What is not sound is asked for whole, which costs its sender the
+      frame; a proposal for a block the chain already has is dropped.
+    - **Per link**: 4 MB at once and 1 MB a second put together from copies (past that a
+      frame is asked for whole), 64 MB at once and 16 MB a second unpacked in all (past
+      that the link is closed), 4,096 pieces in a frame, and copies only from a message
+      whose ID is its bytes (never from a decided block, whose copies differ from node
+      to node).
+    - **Asking for a frame whole**: the peer that sent the pieces is asked first only if
+      it has no recent miss against it, and the second copy counts as a costly answer.
+    The claims to test: a packed frame that comes to other bytes than the frame it was
+    made from; a frame taken from copies that the round's proposer did not sign, or that
+    differs in one byte from what that validator's node wrote; rubbish that reaches a
+    second node for less than a quarter of its size sent; any byte of a tunnel, a cell, a
+    request or an answer that passes through DEFLATE (`scripts/gossiptest.js`, checks 15
+    and 18, where 19 ways of changing a true proposal and 7 of changing a report are each
+    refused and each of the rules was taken out in turn to see the check fail;
+    `tools/fuzz.js --only packed`, where a second reader of the format, written out
+    plainly in the fuzzer, must agree with the node on every frame).
 
 ## Where the risk is concentrated
 
@@ -525,10 +612,21 @@ Umbra where a specialist's time is best spent, and it is switched off by default
   customer who floods a limited webhost's uplink crowds out the answers coming back to
   the webhost's customers, his own among them: packets are passed on first come, first
   served, with no share per customer.
-- **Votes are still 6.9 KB each on the wire** (the signature in hexadecimal, in JSON) and
-  a proposal carries the previous block's signatures to nodes that hold them already.
-  With 30 validators that is 670 KB a block for each node after 1.8.0; a binary form
-  and proposals without the signatures would bring it to roughly a third.
+- **Most of what is left of a node's traffic is the signatures themselves** (1.9.0). With
+  30 validators a node receives 58 votes for a block, 3,309 bytes of signature each: 192 KB
+  of the 247 KB a block costs it. Less than that needs smaller or fewer signatures,
+  which is a change to the chain's rules and not to how nodes talk (ML-DSA-44 for
+  validators' votes would be 2,420 bytes, at security category 2 instead of 3; no
+  standardised post-quantum scheme lets many signatures be folded into one).
+- **Hex text is read in small letters and capitals alike** (`C.fromHex`), so a vote or a
+  proposal can be written in more than one way that verifies, and each way is a frame of
+  its own to the nodes that pass it on. Nothing is gained by it that sending any other
+  frame whole would not gain: each costs its sender its full size. Where size and cost
+  part, frames put together from copies, only the one way of writing is taken (28).
+- **Telling held back (1.9.0) saves half the tellings only between nodes that hear each
+  other within 135 ms.** On a slower link both ends tell, as under 1.8.0. A node that
+  depends on one peer for what it is told gets about one telling a minute 150 ms late.
+  The fall-back is `--plain-gossip`, per node: nothing packed, every telling at once.
 - **What a restarted validator still does not know (1.7.1).** Its own votes and the block
   of its lock with its proof are on disk; the votes it received from others are not, apart
   from that proof. Three consequences. (1) A block with more than 1,000 payments is written
@@ -677,9 +775,9 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 | Unit and integration tests | `scripts/selftest.js` (25 checks), `scripts/featuretest.js` (27; the proposer rotation among them: exact shares, the old rule steered by a timestamp and the new one not, validators joining, snapshots; and a light wallet's one-step catch-up: the same trusted state as header by header, every changed part refused, a made-up chain with a full commit by unknown keys refused, the fall-back when validators have left; and the `strict-blocks` rules beside the old ones; and `unstake-wait`: release at the block and not one earlier, the limit of 8, a validator that signs twice and unstakes in the same block losing 5% of the coins that left, once, coins that left before the offence untouched, proof taken in the last block of the window and refused in the next, the old rule unchanged beside it, and the switch on a running chain; and `key-leaves`: both leaves proving against the root, the tree kept from block to block equal to one rebuilt from a saved state under either rule, and a node stopped before the switch reaching the same root), `scripts/nettest.js` (27: four networked validators taking turns by the rotation, a pending payment sent ahead with a broken signature, private payments between them, a light wallet that makes and receives private payments and is lied to by nodes, a light wallet that joins 60 blocks late and catches up in one step, a full node that catches up on those blocks with its worker threads, another that catches up from a node which has removed old proofs, six payments made one right after another by one account all reaching a block, a light wallet that stakes, unstakes and sees its waiting coins and their return by proof, a double signature that costs a validator 5% and puts the rest of its stake in line, the command-line wallet, a disguised entrance, the VPN with a payment sent while it is up), `scripts/vpntest.js` (13: among them what a tunnel's routes leave outside it, on stand-ins and on a running wallet, that a failed change of routes leaves only what is certain, and on real sockets that a link sends nothing before it has been asked about), `scripts/traffictest.js`. New in `featuretest.js` with the second round of 1.0.0: the pay ledger under both rules side by side over three periods, and the switch between them on a running chain; a webhost's node and its receipts; snapshots in two files, with damage of every kind; a claim's two encodings; a network with a million buckets end to end, and a forged proof of absence that only the genesis's number refuses. With the third: fees by size (the largest ordinary transactions still pay the least fee, a claim pays for its size and is refused with less); public keys on disk (the same state roots as with keys in memory, the log cut back and written again on a restart, after a crash that left half a record, and when a second chain takes the log over); the one-text snapshot for older releases. All run in CI on Node 24 (native crypto) and Node 22 (JavaScript crypto). Not in CI, run by hand for 1.0.0 on both: `tools/upgrade-from-062.js`, with the code of 0.6.2 beside this release's: a data folder left by a 0.6.2 node is taken over (and given back), a 0.6.2 node starts from a checkpoint this release serves (and is told there is none once the new rules are in force), and a network of a 0.6.2 validator and a 1.0.0 validator makes blocks ("How to run everything") |
 | Private payments | `scripts/zktest.js` (34 checks; the second form of proof among them: its layout, both paths byte for byte, every field changed, another grinding counter, cheating provers, every size, neither form passing for the other, a known answer, and the rule and room on a chain): field arithmetic against a bit-by-bit reference; Keccak in three forms against OpenSSL; the tag correlation; honest proofs verify; a prover that skips its own check and breaks any single rule is refused (coins from nothing, a note outside the ring, a note without its key, single changed wires); no committed wire is unconstrained (any one flipped bit breaks a rule); every field of a proof and of its public input is bound; a known-answer proof pins the format across platforms and hashing back ends; the same for the four-note and eight-note sizes; the one-note and no-note sizes with their own forgeries (among them totals that wrap around by 2^53, shown to break exactly one rule), every wire constrained, and their own known answers; the WebAssembly kernels against the JavaScript (each step, whole proofs byte for byte, the same verdict on changed proofs); the chain rules (double spends, replays, rings, the turnstile, fees, the separate block room of private and ordinary payments, snapshots, replay from genesis; for a payment without nullifiers that its notes are numbered from its sender and transaction number, that it is refused from a sender that pays nothing in, and that its proof serves no other sender or number); the ID that covers a proof by its hash, the form without the proof refused as a new payment and in a proposal and accepted in a final block with nothing else changeable, the block store removing old proofs and a node catching up from it; proofs of a block checked on worker threads before the chain looks at it, and only for a block whose signed hash matches its body; the wallet (choosing notes, combining more than eight by itself); the node's store of records (rebuilt when lost, cut short, damaged or interrupted); and a light wallet on a made-up pool of 8,492 payments: what it reads, and that it refuses a changed, missing or reordered record, a false encrypted note, an unproven pool size, and drops the node that sent it |
 | Validators that restart | `scripts/restarttest.js` (14 checks): consensus instances on a network the test controls, stopped at exact points (after a proposal, a prevote, a precommit, between writing the locked block and recording the precommit) and at random, with every signature of every validator in every life checked for a second, different one and for a step backwards; the fault of the releases up to 1.7.0 shown with 1.4.9's own code as a control; four whole nodes stopped in the middle of a block with payments; older and newer validators on one network |
-| Gossip and bandwidth | `scripts/gossiptest.js` (13 checks; nodes with real links and signatures): the IDs, a peer's junk, a vote that comes round again, peers that tell and never send, decided blocks vouched for only by nodes that have them, flooding against telling on seven validators, old and new nodes mixed (with `--old`: the previous release's own code, updated one validator at a time and one put back), a ring, a node without stake, a chain that stands still, a restart. `scripts/ratetest.js` (3): the limiter on a moved clock, and a limited webhost under a customer's flood with its validator signing every block. `tools/gossip-cost.js` measures what a block costs each node, by kind, and what a limit leaves. |
+| Gossip and bandwidth | `scripts/gossiptest.js` (18 checks; nodes with real links and signatures): the IDs, a peer's junk, every message a peer was told of handed over when asked (600 votes at once) and the limit for the rest, a vote that comes round again, peers that tell and never send, decided blocks vouched for only by nodes that have them, flooding against telling on seven validators, old and new nodes mixed (with `--old`: the previous release's own code, updated one validator at a time and one put back), a ring, a node without stake, a chain that stands still, a restart. Since 1.9.0: packed frames (what a vote, a proposal and a traffic report go out as and that each comes out byte for byte; a frame that lacks a copy asked for whole; who is sent what; and what a packed frame may cost: the kinds, the factor of four, frames from copies taken only when sound, a decided block from copies passed on to nobody before the chain has it, the two allowances of a link), telling held back (on stand-ins and on real links), and what the engine takes as copies on four real validators (a true proposal, with and without payments in its block; 19 ways of changing one and 7 of changing a traffic report refused; rubbish made of true signatures put together, found not sound and passed on to nobody). `scripts/ratetest.js` (3): the limiter on a moved clock, and a limited webhost under a customer's flood with its validator signing every block. `tools/gossip-cost.js` measures what a block costs each node, by kind, and what a limit leaves. |
 | Interoperability | `scripts/interoptest.js`: native and JavaScript implementations verify and decrypt each other's output, both parameter sets |
-| Fuzzing | `tools/fuzz.js` (30 s in CI): mutated input to the transaction and block codecs, `applyTx` (all types), the link before and after the handshake, WebSocket framing, a node's request handlers, payment requests, recovery phrases, notes and upgrade signals, private payments with real proofs, private addresses and encrypted notes, and the answers a light wallet is sent about private payments (it must never throw, and never keep anything that isn't true of the chain); the memo check for `tx.data` (a changed value must never pass for the unchanged one); the proposer rotation under validators joining, leaving and changing stake at random, against a second implementation written out plainly; and the coins waiting after an unstake (per-address lists and a queue per height) against a plain model over runs of blocks that are committed or thrown away, with penalties at random, where the tree kept from block to block must have the root of one built from scratch, also across the block that switches `key-leaves` on; and the state tree itself (`tree`): leaves set, changed and removed in crowded buckets over trees made one from another, against a second implementation that builds from scratch (twelve mistakes planted in that code one at a time were each caught). Since the second round of 1.0.0: the tree with every number of buckets a genesis may set, with proofs of absence held to that number and trees made earlier checked for not having changed; the webhost pay ledger in leaves of its own against a plain model (who counts for whom, the order of the queue, the head counts, clearing, the older ledger taken over), over blocks that are committed or thrown away; and a claim in both of its encodings. Fifty-three mistakes were planted one at a time in the ledger, the tree, the key map, the snapshot files, the claim codec and a webhost's handling of receipts: every one that changes a result was caught by a test or a fuzz target (one only costs time). Invariants: refusals leave state untouched, accepted transactions move only their fee, decoded data re-encodes exactly, no input takes over a second, nothing throws past the link. Since 1.8.0 a target for gossip passed on by telling (`gossip`): what a peer tells, asks and sends, random and changed, against the bounds and rules of invariant 25. Run it longer with `node tools/fuzz.js --seconds 3600`; replay a failure with `--seed` |
+| Fuzzing | `tools/fuzz.js` (30 s in CI): mutated input to the transaction and block codecs, `applyTx` (all types), the link before and after the handshake, WebSocket framing, a node's request handlers, payment requests, recovery phrases, notes and upgrade signals, private payments with real proofs, private addresses and encrypted notes, and the answers a light wallet is sent about private payments (it must never throw, and never keep anything that isn't true of the chain); the memo check for `tx.data` (a changed value must never pass for the unchanged one); the proposer rotation under validators joining, leaving and changing stake at random, against a second implementation written out plainly; and the coins waiting after an unstake (per-address lists and a queue per height) against a plain model over runs of blocks that are committed or thrown away, with penalties at random, where the tree kept from block to block must have the root of one built from scratch, also across the block that switches `key-leaves` on; and the state tree itself (`tree`): leaves set, changed and removed in crowded buckets over trees made one from another, against a second implementation that builds from scratch (twelve mistakes planted in that code one at a time were each caught). Since the second round of 1.0.0: the tree with every number of buckets a genesis may set, with proofs of absence held to that number and trees made earlier checked for not having changed; the webhost pay ledger in leaves of its own against a plain model (who counts for whom, the order of the queue, the head counts, clearing, the older ledger taken over), over blocks that are committed or thrown away; and a claim in both of its encodings. Fifty-three mistakes were planted one at a time in the ledger, the tree, the key map, the snapshot files, the claim codec and a webhost's handling of receipts: every one that changes a result was caught by a test or a fuzz target (one only costs time). Invariants: refusals leave state untouched, accepted transactions move only their fee, decoded data re-encodes exactly, no input takes over a second, nothing throws past the link. Since 1.8.0 a target for gossip passed on by telling (`gossip`): what a peer tells, asks and sends, random and changed, against the bounds and rules of invariant 25. Since 1.9.0 a target for packed frames (`packed`): what one node packs, another unpacks to the same bytes, also as copies of what it keeps, and to nothing where it lacks a copy or has other bytes under an ID; frames written by hand and changed frames are read a second time by a plain reader of the format in the fuzzer, and the node must refuse exactly what that refuses and come to the same bytes otherwise (four mistakes planted in the node's reader were each caught); and a link's allowance holds. Run it longer with `node tools/fuzz.js --seconds 3600`; replay a failure with `--seed` |
 | QR codes | `tools/qr-check.py`: every version (1-40) and error-correction level decoded exactly by an independent reader (ZXing via OpenCV) |
 | Internal reviews | Two code reviews (0.5.0 and 0.6.0), and the reading that went with the 0.6.2 changes, which found that a proposer could steer the choice of the next proposer to itself, that an unchecked copy of a transaction could stand in for the real one, and that a transaction (and a block) could carry megabytes that no hash covered. Fixes are listed in LAUNCH.md. In 0.6.0 the review found that the transaction codec looked type names up on an object with a prototype (`'constructor' in CODE`), so a transaction with such a type could encode as a different type. It would still have been refused by signature, but the codec now uses a prototype-free table. The reading for 1.0.0 looked for work done more often than needed, in two rounds. The first found, besides wasted work, that unstaked coins were out of a penalty's reach after two minutes. The second asked what grows with the network and found that no snapshot could be written once about 138,000 accounts had sent a payment; that the webhost pay ledger was read whole for every block and could be filled at will by a webhost; that a webhost's node claimed (and the chain kept) a receipt for every tunnel of every customer; that receipts were lost when a claim was refused; and that a proof of absence must not say for itself how large the tree is. The fixes and measurements are in LAUNCH.md ("Network rules that changed", "The same work with less effort"). A last review for 1.0.0 went over the code for bugs: it gave light wallets and full nodes their trust window (above), limited how often a peer may ask for costly answers, made every random choice that an observer could learn from (cover traffic, peer choice, timing) come from the system's secure random source instead of `Math.random()`, made the amount parser refuse "1,5", "1e3" and more than 6 decimals instead of guessing, wrote keystores and node keys so that a crash cannot leave half a file, escaped every value from the network shown in the app, and capped the proposals a validator keeps for rounds ahead. Details in LAUNCH.md ("1.0.0"). The reading for 1.1.0 measured where checking a private payment's proof spends its time (61% rebuilding trees and stretching seeds) and moved the proof to FAEST version 3's layout and stream generator as a second form; it also found that the explorer showed a removed proof's size as if it were known, which it no longer can be (it depends on the form) |
 
@@ -691,7 +789,7 @@ node scripts/selftest.js && node scripts/featuretest.js
 node scripts/zktest.js             # private payments; --full also changes every byte of a proof
 node scripts/nettest.js && node scripts/vpntest.js && node scripts/traffictest.js
 node scripts/restarttest.js        # validators stopped and started in the middle of a block; --old <app folder> adds an older release as control and partner
-node scripts/gossiptest.js         # votes and blocks passed on by telling; --old <app folder of the release before> runs its own code beside this one's
+node scripts/gossiptest.js         # votes and blocks passed on by telling, packed frames; --old <app folder of an older release> runs its own code beside this one's (1.7.2 floods, 1.8.0 takes nothing packed)
 node scripts/ratetest.js           # the constant bandwidth limit: the limiter, and a limited webhost under load
 node tools/gossip-cost.js 30 30 4000   # what a block costs each of 30 validators in traffic, and what --rate-limit leaves (five minutes)
 node scripts/linktest.js           # disguised links through the Chrome or Chromium on this machine

@@ -379,8 +379,10 @@ class VpnController extends EventEmitter {
    * relayEndpoint: "127.0.0.1:<port>", the local end of WireGuard riding inside the link to
    * the webhost. keep: the other Umbra nodes this node is linked to or may turn to next.
    * Every route except the webhost's own address and those goes into the tunnel.
+   * about: what the app's VPN page shows of this tunnel and nothing else uses: the country
+   * the webhost says it is in, its Umbra address, and when the tunnel will be changed.
    */
-  async onTunnel({ label, host, wgInfo, psk, relayEndpoint, keep = [] }) {
+  async onTunnel({ label, host, wgInfo, psk, relayEndpoint, keep = [], about = {} }) {
     if (!this.enabled) return;
     try {
       // Only a tunnel that rides inside the link to the webhost: its routes can leave Umbra's
@@ -436,6 +438,11 @@ class VpnController extends EventEmitter {
         disguised: true,
         webhostIp: ip,
         outside: this.excluded.length,
+        // (for the VPN page: a name only where the link was dialled by name)
+        webhostHost: typeof host === 'string' && host !== ip && /^[A-Za-z0-9.-]{1,253}$/.test(host) ? host : null,
+        webhostAddr: typeof about.address === 'string' ? about.address : null,
+        country: typeof about.country === 'string' && /^[A-Z]{2}$/.test(about.country) ? about.country : null,
+        expires: Number.isFinite(about.expires) ? about.expires : null,
       });
     } catch (e) {
       await this._failed(e);

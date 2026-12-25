@@ -150,7 +150,10 @@ class WalletRpc {
     this.requests = new Map(); // request_id -> txid
     this.sweeping = new Set(); // receive indexes with a sweep on its way
     this.scanned = -1;
-    this.dirty = new Set(); // receive addresses paid in the blocks just read
+    this.dirty = new Set(); // receive addresses that were paid and have not been looked at for a sweep since
+    // the first sweep after a start looks at every deposit address: which ones were waiting
+    // is not kept on disk, and nothing may stay behind because the node was stopped
+    this.sweepAll = true;
     this.authFails = new Map(); // ip -> { n, until }
   }
 
@@ -458,7 +461,10 @@ class WalletRpc {
   /** After reading blocks: resend or give up on what is still unsent, then sweep new deposits. */
   _afterBlocks() {
     this._resend();
-    if (this.sweepOn && !this._catchingUp()) this._sweep();
+    if (this.sweepOn && !this._catchingUp()) {
+      this._sweep(this.sweepAll);
+      this.sweepAll = false;
+    }
   }
   _resend() {
     if (!this.pending.size) return;
@@ -482,7 +488,11 @@ class WalletRpc {
   }
   _fail(p, reason) {
     this.pending.delete(p.tx.id);
-    if (p.kind === 'sweep') this.sweeping.delete(p.index);
+    if (p.kind === 'sweep') {
+      // (what it was to move is still on its address: looked at again after the next block)
+      this.sweeping.delete(p.index);
+      if (p.tx.from) this.dirty.add(p.tx.from);
+    }
     this.failed.set(p.tx.id, { ...p, reason, height: this.chain.height });
     this.log(`wallet RPC: ${p.kind} ${p.tx.id.slice(0, 16)}… failed: ${reason}`);
   }
@@ -497,7 +507,15 @@ class WalletRpc {
     const out = [];
     for (const a of list) {
       const info = this.addrs.get(a);
-      if (!info || !info.index || this.sweeping.has(info.index)) continue;
+      if (!info || !info.index) continue;
+      if (this.sweeping.has(info.index)) {
+        // A sweep of this address is still on its way, signed for what the address held
+        // then. A deposit that came in since is not in it: the address stays marked, and is
+        // looked at again once that sweep is in a block. (Before 1.9.0 it was forgotten here,
+        // and the later deposit stayed on its address until the next one arrived there.)
+        this.dirty.add(a);
+        continue;
+      }
       const b = s.bal(a);
       if (b < this.sweepMin || b <= PARAMS.MIN_FEE) continue;
       try {

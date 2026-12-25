@@ -12,6 +12,7 @@ const SWITCHES = new Set([
   'light-terminal',
   'archive',
   'flood-gossip',
+  'plain-gossip',
   'no-listen',
   'create-wallet',
   'find',

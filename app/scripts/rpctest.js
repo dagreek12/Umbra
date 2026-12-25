@@ -284,6 +284,63 @@ async function rejects(p, code, what) {
     );
   }
 
+  // a deposit that arrives while the sweep of an earlier one is still on its way: both are
+  // swept, the second once the first sweep is in a block. (Until 1.9.0 the second stayed on
+  // its address until someone paid that address again. Here the node cannot take the first
+  // sweep for a moment, as when its mempool is full, so that the order is always this one.)
+  {
+    const d = await X1.call('getnewaddress', 'twice');
+    const send = x.sendSigned.bind(x);
+    let held = 0;
+    x.sendSigned = (tx) => {
+      if (tx.from !== d) return send(tx);
+      held++;
+      throw new Error('mempool full, try again');
+    };
+    const first = await V1.call('sendtoaddress', d, '40');
+    await waitFor(() => held >= 1, 30000, 'the first sweep to be signed');
+    const second = await V1.call('sendtoaddress', d, '2.5');
+    // (until the wallet has read its block, it is not a transaction it knows)
+    await waitFor(
+      () =>
+        X1.call('gettransaction', second).then(
+          (t) => t.confirmations >= 1,
+          () => false,
+        ),
+      30000,
+      'the second deposit in a block',
+    );
+    const waiting = await X1.call('getbalances');
+    assert.strictEqual(waiting.on_deposit_addresses, 42.5, 'both still on the address: the sweep has not gone out');
+    x.sendSigned = send;
+    await waitFor(async () => (await X1.call('getbalances')).on_deposit_addresses === 0, 30000, 'both deposits swept');
+    const mine = (await X1.call('listtransactions', '*', 200, 0, true)).filter(
+      (t) => t.category === 'internal' && t.to === d,
+    );
+    assert.deepStrictEqual(
+      mine.map((t) => Math.round((t.amount - (t.fee || 0)) * 1e6) / 1e6).sort((a, b) => a - b),
+      [2.5, 40],
+      'one sweep for each deposit, each for what the address held',
+    );
+    assert.ok((await X1.call('gettransaction', first)).confirmations >= 1);
+    // and a start of the wallet service looks at every deposit address once: what was left
+    // behind for any reason (here: put there while sweeping was held back) is swept then
+    x.sendSigned = (tx) => {
+      if (tx.from !== d) return send(tx);
+      throw new Error('this node refuses it'); // (not a passing reason: the sweep is given up)
+    };
+    await V1.call('sendtoaddress', d, '7');
+    await waitFor(async () => (await X1.call('getbalances')).on_deposit_addresses === 7, 30000, 'a third deposit');
+    await sleep(1500);
+    assert.strictEqual((await X1.call('getbalances')).on_deposit_addresses, 7, 'its sweep was refused');
+    x.sendSigned = send;
+    xr.sweepAll = true; // (as after a start)
+    await waitFor(async () => (await X1.call('getbalances')).on_deposit_addresses === 0, 30000, 'swept after a start');
+    ok(
+      'a deposit that arrives while an earlier sweep of its address is on its way is swept too, once that sweep is in a block; after a start every deposit address is looked at once',
+    );
+  }
+
   // withdrawals
   const payee = await V1.call('getnewaddress', 'withdrawals');
   {
@@ -364,7 +421,7 @@ async function rejects(p, code, what) {
       await X2.call('sendtoaddress', payee, '12.345678', '', '', false, 'wd-1'),
       (await X2.call('listtransactions', '*', 10_000)).find((t) => t.request_id === 'wd-1').txid,
     );
-    assert.strictEqual((await X2.call('listaddresses')).length, 4);
+    assert.strictEqual((await X2.call('listaddresses')).length, 5); // (the main one, three customers', and "twice")
 
     // a crash after signing, before sending: the same transaction goes out at the next start
     xr2.stop();

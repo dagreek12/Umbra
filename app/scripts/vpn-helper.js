@@ -44,7 +44,12 @@ const net = require('net');
 const path = require('path');
 const { execFile } = require('child_process');
 
-const VERSION = 2; // 2: the firewall ("guard", "nodes")
+const VERSION = 3; // 2: the firewall ("guard", "nodes"); 3: counts ("stats")
+// What the firewall counts, for the app's VPN page: packets it stopped from leaving outside
+// the tunnel ("kept"), and what went into the tunnel and came out of it, by kind. Counts
+// only: no address and no port is kept, and nothing of a packet is looked at but its protocol
+// and whether it is DNS.
+const COUNTERS = ['kept', 'out_tcp', 'out_udp', 'out_dns', 'out_other', 'in_tcp', 'in_udp', 'in_dns', 'in_other'];
 const IFACE = 'umbra0';
 const GUARD = 'umbra_guard';
 const MAX_NODES = 256;
@@ -117,6 +122,7 @@ function guardScript({ dns = null, nodes = [], inbound = [], endpoint = null, ad
     `table inet ${GUARD}`,
     `delete table inet ${GUARD}`,
     `table inet ${GUARD} {`,
+    ...COUNTERS.map((c) => `  counter ${c} { }`),
     ...set('umbra_nodes', nodes),
     ...set('umbra_inbound', inbound),
     '  set local_nets {',
@@ -142,17 +148,40 @@ function guardScript({ dns = null, nodes = [], inbound = [], endpoint = null, ad
     '    jump guard_permit',
     // (DNS that was just pointed at the tunnel's server: where it really leaves is checked in guard_post)
     ...(dns ? [`    ct status dnat ip daddr ${dns} meta l4proto { tcp, udp } th dport 53 accept`] : []),
+    '    counter name kept',
     ...refuse,
     '  }',
     '  chain guard_forward {',
     '    type filter hook forward priority filter; policy accept;',
     '    jump guard_permit',
+    '    counter name kept',
     ...refuse,
+    '  }',
+    // (what goes into the tunnel is counted here and nowhere else: every packet that leaves
+    // passes this hook once, whether this computer made it or passed it on)
+    '  chain guard_count_out {',
+    '    meta l4proto { tcp, udp } th dport 53 counter name out_dns return',
+    '    meta l4proto tcp counter name out_tcp return',
+    '    meta l4proto udp counter name out_udp return',
+    '    counter name out_other',
+    '  }',
+    '  chain guard_count_in {',
+    '    meta l4proto { tcp, udp } th sport 53 counter name in_dns return',
+    '    meta l4proto tcp counter name in_tcp return',
+    '    meta l4proto udp counter name in_udp return',
+    '    counter name in_other',
     '  }',
     '  chain guard_post {',
     '    type filter hook postrouting priority filter; policy accept;',
+    `    meta nfproto ipv4 oifname "${IFACE}" jump guard_count_out`,
     '    jump guard_permit',
+    '    counter name kept',
     '    drop',
+    '  }',
+    '  chain guard_seen {',
+    // (it only counts: nothing is decided here)
+    '    type filter hook prerouting priority filter; policy accept;',
+    `    meta nfproto ipv4 iifname "${IFACE}" jump guard_count_in`,
     '  }',
     '  chain guard_source {',
     // what enters the tunnel carries the tunnel's address (the far end takes nothing else)
@@ -213,8 +242,10 @@ class VpnHelper {
     stateFile = null,
     has = installed,
     firewall = true,
+    nameDir = '/var/run/wireguard',
   } = {}) {
     this.confDir = confDir;
+    this.nameDir = nameDir; // (macOS: where wg-quick notes which utun stands for the tunnel)
     this.exec = exec;
     this.platform = platform;
     this.stateFile = stateFile;
@@ -240,6 +271,8 @@ class VpnHelper {
       restored: 0,
     };
     this.queue = Promise.resolve();
+    // what tables that have since been replaced or removed had counted (a new table starts at zero)
+    this.carried = {};
   }
 
   /**
@@ -251,6 +284,23 @@ class VpnHelper {
     const p = this.queue.then(() => this.handle(cmd));
     this.queue = p.catch(() => {});
     return p;
+  }
+
+  /**
+   * The tunnel interface as the system names it: umbra0, or on macOS the utun that stands for
+   * it. Routes, and WireGuard's own "wg" command, know the tunnel by this name only (on macOS
+   * "wg set umbra0" finds nothing: wg-quick alone knows the other name).
+   */
+  _ifname() {
+    if (this.platform !== 'darwin') return IFACE;
+    let ifn = '';
+    try {
+      ifn = fs.readFileSync(path.join(this.nameDir, `${IFACE}.name`), 'utf8').trim();
+    } catch (_) {
+      /* no such file: the interface is not up */
+    }
+    if (!/^utun\d{1,4}$/.test(ifn)) throw new Error('cannot find the tunnel interface');
+    return ifn;
   }
 
   /**
@@ -267,8 +317,7 @@ class VpnHelper {
     const del = phase === 'add' ? [] : [...o].filter((c) => !n.has(c));
     if (!add.length && !del.length) return;
     if (this.platform === 'darwin') {
-      const ifn = fs.readFileSync(`/var/run/wireguard/${IFACE}.name`, 'utf8').trim();
-      if (!/^utun\d+$/.test(ifn)) throw new Error('cannot find the tunnel interface');
+      const ifn = this._ifname();
       for (const c of add)
         await this.exec('route', ['-q', '-n', 'add', '-inet', c, '-interface', ifn]).catch(() =>
           this.exec('route', ['-q', '-n', 'change', '-inet', c, '-interface', ifn]),
@@ -361,11 +410,59 @@ class VpnHelper {
     }
   }
 
+  /**
+   * What the loaded table has counted so far, by counter: {} with no table loaded, null if it
+   * cannot be read (an nft without JSON output, or one that fails).
+   */
+  async _countsNow() {
+    const now = {};
+    if (!this.guard.on) return now;
+    try {
+      const j = JSON.parse(await this.exec('nft', ['-j', 'list', 'counters', 'table', 'inet', GUARD]));
+      if (!j || !Array.isArray(j.nftables)) return null;
+      const whole = (x) => Number.isSafeInteger(x) && x >= 0;
+      for (const o of j.nftables) {
+        const c = o && o.counter;
+        if (c && COUNTERS.includes(c.name) && whole(c.packets) && whole(c.bytes))
+          now[c.name] = { packets: c.packets, bytes: c.bytes };
+      }
+    } catch (_) {
+      return null;
+    }
+    return now;
+  }
+
+  /** Take along what a table counted, once it has been replaced or removed. */
+  _carry(had) {
+    for (const [name, c] of Object.entries(had || {})) {
+      const a = this.carried[name] || { packets: 0, bytes: 0 };
+      this.carried[name] = { packets: a.packets + c.packets, bytes: a.bytes + c.bytes };
+    }
+  }
+
+  /**
+   * The counts since this helper started: those of the loaded table and of the tables before
+   * it. Null where the loaded table cannot be read: a figure that leaves part out is not given.
+   */
+  async _counts() {
+    const now = await this._countsNow();
+    if (!now) return null;
+    const out = {};
+    for (const name of COUNTERS) {
+      const a = this.carried[name] || { packets: 0, bytes: 0 };
+      const b = now[name] || { packets: 0, bytes: 0 };
+      out[name] = { packets: a.packets + b.packets, bytes: a.bytes + b.bytes };
+    }
+    return out;
+  }
+
   /** Load the firewall, or change it to these settings. Throws if the system refuses it: what was loaded before then still is. */
   async _guardApply({ dns = null, endpoint = null, address = null } = {}) {
     const script = guardScript({ dns, nodes: this.guard.nodes, inbound: this.guard.inbound, endpoint, address });
     if (this.guard.on && script === this.guard.script) return;
+    const had = await this._countsNow();
     await this._nft(script);
+    this._carry(had);
     this.guard.on = true;
     this.guard.adopted = false;
     this.guard.dns = dns;
@@ -377,7 +474,9 @@ class VpnHelper {
 
   async _guardOff() {
     if (this.guard.available === false && !this.guard.on) return;
+    const had = await this._countsNow();
     await this._nft(`table inet ${GUARD}\ndelete table inet ${GUARD}\n`);
+    this._carry(had);
     this.guard.on = false;
     this.guard.adopted = false;
     this.guard.dns = null;
@@ -525,6 +624,26 @@ class VpnHelper {
           owner: this.owner,
           guard: this._guardInfo(),
         };
+      case 'stats': {
+        // Counts only, for the app's VPN page: when the tunnel last heard from the webhost,
+        // and the firewall's counters. No key and no address is asked of anything or passed on.
+        const out = { version: VERSION, up: this.state.up, ifname: null, handshake: null, counts: null };
+        if (this.state.up) {
+          try {
+            const ifn = this._ifname();
+            out.ifname = ifn;
+            // (one line per peer: its public key, then the time in seconds; only the time is kept)
+            const hs = String(await this.exec('wg', ['show', ifn, 'latest-handshakes']))
+              .trim()
+              .split(/\s+/);
+            out.handshake = typeof hs[1] === 'string' && /^\d{1,12}$/.test(hs[1]) ? +hs[1] : null;
+          } catch (_) {
+            /* no interface at this moment */
+          }
+        }
+        if (this.guard.on) out.counts = await this._counts();
+        return out;
+      }
       case 'up': {
         if (!okKey(cmd.privateKey) || !okIp(cmd.address) || (cmd.dns && !okIp(cmd.dns)))
           throw new Error('invalid interface settings');
@@ -586,12 +705,12 @@ class VpnHelper {
         // (the same webhost with other routes, as when one more address is left outside the
         // tunnel: changed in place, so the tunnel does not have to be set up again)
         if (this.state.peer && this.state.peer.publicKey !== cmd.peer.publicKey)
-          await this.exec('wg', ['set', IFACE, 'peer', this.state.peer.publicKey, 'remove']);
+          await this.exec('wg', ['set', this._ifname(), 'peer', this.state.peer.publicKey, 'remove']);
         await this.exec(
           'wg',
           [
             'set',
-            IFACE,
+            this._ifname(),
             'peer',
             cmd.peer.publicKey,
             'preshared-key',
@@ -625,7 +744,7 @@ class VpnHelper {
       case 'clear-peer': {
         // kill switch: interface and routes stay, so traffic is blocked until the next tunnel
         if (this.state.up && this.state.peer)
-          await this.exec('wg', ['set', IFACE, 'peer', this.state.peer.publicKey, 'remove']);
+          await this.exec('wg', ['set', this._ifname(), 'peer', this.state.peer.publicKey, 'remove']);
         this.state.peer = null;
         // (no tunnel to send DNS into: it is refused at once, like everything else)
         if (this.guard.on)
@@ -752,4 +871,4 @@ if (require.main === module) {
   serve(sock, process.argv[3]);
 }
 
-module.exports = { VpnHelper, guardScript, nodesScript, okKey, okIp, okEp, IFACE, GUARD, VERSION, MAX_NODES };
+module.exports = { VpnHelper, guardScript, nodesScript, okKey, okIp, okEp, IFACE, GUARD, VERSION, MAX_NODES, COUNTERS };

@@ -319,6 +319,90 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Nodes send each other a third of what they did: signatures as bytes, proposals as copies (1.9.0)
+
+**What was left after 1.8.0.** With 30 validators a node sent 671 KB for a block, 14.8 GB a day, and nearly all of it was signatures written out as text. A validator's signature is 3,309 bytes, and in a vote it travelled as 6,618 hexadecimal characters inside JSON. A proposal repeated the signature of every vote that decided the block before, 30 of them, which every node had been sent seconds earlier. And each node's traffic report for the website repeated the node's key and its wallet's signature every minute.
+
+**What 1.9.0 does** (`src/p2p/node.js`, "Packed frames"). All of it happens between a message and the link's encryption. Unpacked, a vote, a proposal or a block is byte for byte what it was, with the same ID and the same checks; nothing on the chain changes; and a node on an older release is sent everything as before.
+
+- **A signature travels as its bytes.** Long hexadecimal text is sent as the bytes it stands for and written out again on arrival. A vote: 6.9 KB on the wire become 3.45 KB.
+- **A proposal names the signatures instead of repeating them**: "the 6,618 characters at this place in the vote with this ID", for a peer that was sent that vote. With 30 validators a proposal of 218 KB becomes about 10 KB. A decided block goes the same way to a node that is not a validator, and a traffic report copies the node's key and wallet signature from its report of the minute before (13 KB become 4).
+- **The rest is deflated** (DEFLATE, as in zip), starting from the words that votes, proposals and tellings are made of.
+- **One telling a link instead of two.** Under 1.8.0 two nodes that both had a vote each told the other so. Now one end of a link names a message first, and the other waits 150 ms and says nothing if the message was named to it meanwhile. Which end goes first is decided by the message and the two node IDs, so each does it for half of them. A node that depends on what one peer tells it, because it is not linked to a vote's maker, is told everything at once by that peer after the first message that was late for it, a minute at a time.
+
+**What a packed message may cost the node that takes it.** A node passes a vote or a proposal on before consensus has judged it. So anything that makes a message cheap to send and large on arrival would make it cheap to have rubbish carried to every node. That is kept as it was:
+
+- **Only votes, proposals, decided blocks, traffic reports and tellings are packed**: what is public and the same for every peer. Nothing that is for one peer alone goes through a compressor (tunnel frames, cells of the private route, VPN packets, requests and their answers), so the size of what is sent says nothing about a secret. A packed frame with anything else in it closes the link.
+- **DEFLATE may make a message four times its size and no more** (what nodes pass on packs to between a half and three quarters). A peer that sends one that grows further is disconnected.
+- **A message put together from copies is taken only when nobody but the right validator could have made it.** Such a message is twenty times what was sent for it, and one made to that end could be hundreds of times. For a proposal: the validator whose turn it is has signed it, the block's hash covers every part of it, the message is to the byte what a node writes for that proposal (no field more, no space, the signatures in small letters), and it is the first for its round. For a traffic report: both its signatures, the same strictness, once in twenty seconds a node. A decided block from copies is passed on to nobody until the chain has taken it. Anything else is dropped and asked for whole, which costs its sender every byte, as before 1.9.0.
+- **A link has an allowance**: 4 MB at once and 1 MB a second put together from copies, 64 MB and 16 MB a second unpacked in all.
+
+**Measured** (`tools/gossip-cost.js`, the same setup as for 1.8.0: validators on one machine, each its own node with real links and real signatures; a block every 4 seconds):
+
+| | 1.7.2 | 1.8.0 | 1.9.0 |
+|---|---|---|---|
+| 10 validators, 9 links each: sent by a node for a block | 2,124 KB | 201 KB | 76 KB |
+| 30 validators, 23 to 29 links each: sent by a node for a block | about 20 MB (the main network, measured live) | 671 KB | 247 KB |
+| ... in a day | about 420 GB | 14.8 GB (9 to 24 GB, by how often the node proposed) | 5.5 GB (4.6 to 6.4 GB) |
+| ... as a rate | 39 Mbit/s | 1.4 Mbit/s | 0.5 Mbit/s |
+
+- What is left with 30 validators: the votes 80% (197 KB, of which 192 KB are the 58 signatures themselves), the telling 11%, the traffic reports 5%, the proposal 4%. Less than this needs smaller or fewer signatures, which would be a change to the chain's rules.
+- **A validator with a large stake no longer pays for it.** Under 1.8.0 one that proposed 15% of the blocks sent 2.7 Mbit/s and one that proposed 25% sent 3.9, because a proposal went whole to every peer. Now they send 0.57 and 0.63 Mbit/s.
+- Blocks come as fast as before (seven validators, all linked, at a block time of half a second: a block every 0.50 s; 30 validators at 4 seconds: 60 blocks in 243 seconds, none needing a second round).
+- The telling is measured too high here. The 30 nodes of the measurement share two processor cores, and when they are all busy with one vote a telling that was held back often goes out before the other end's arrives: a quarter of them were dropped where half should be. With 10 validators on the same machine half were (78 of 159 a block). On a slow link, more than about 135 ms from end to end, both ends tell as under 1.8.0.
+- A node that is behind (its chain has not reached the block a proposal is for) is sent proposals whole, as under 1.8.0, until it has caught up: it cannot judge them yet.
+
+**With older releases.** One validator at a time, as before; the saving comes as the network updates. Between a 1.9.0 node and a 1.8.0 node everything goes as under 1.8.0, and a node on 1.7.2 or older is still sent everything whole. Six validators at a block time of half a second, real code of both releases (`scripts/gossiptest.js --old`): with three on 1.8.0, about 100 KB a node and block, falling to 42 KB as the three were stopped and started on 1.9.0 one after the other. With three on 1.7.2: about 570 KB, then 430, 255 and 42.
+
+- `--plain-gossip` makes a node tell and be told as 1.8.0 did, with nothing packed and every telling at once: for finding a fault, should there be one. (`--flood-gossip` still sends everything whole.)
+
+**`--rate-limit` and `--daily-limit` with 1.9.0.** Blocks and votes now take 0.5 Mbit/s of a node's line with 30 validators, so a limit leaves much more. What it leaves for tunnels and cover traffic, of what the node sends (each node's recorded traffic run through the limiter itself):
+
+| `--rate-limit` | A validator or webhost with an ordinary stake (blocks and votes: 0.50 Mbit/s) | A validator that proposes 15% of the blocks (0.57) | 25% of the blocks (0.63) |
+|---|---|---|---|
+| 1 | 0.5 (0.4 in its worst ten seconds) | 0.4 (0.3) | 0.4 (0.2) |
+| 2 | 1.5 (1.4) | 1.4 (1.3) | 1.4 (1.2) |
+| 3 | 2.5 (2.4) | 2.4 (2.3) | 2.4 (2.2) |
+| 5 | 4.5 (4.4) | 4.4 (4.3) | 4.4 (4.2) |
+| 10 | 9.5 (9.2) | 9.4 (9.1) | 9.4 (9.1) |
+| 20 | 19.5 | 19.4 | 19.3 |
+
+- **Lowest sensible setting: 2 Mbit/s for any validator or webhost** (it was 5, and 10 for a validator that proposes a large share). At 1 the chain's own traffic still fits, with nothing standing still, and half the line is left. A webhost whose customers stream video still wants 20 or more: a customer gets what is left.
+- The matching `--daily-limit`, which counts sent and received together: 15 GB or more (11 GB are blocks and votes; it was 40 GB, of which 30).
+- A hosting plan with a monthly traffic allowance: 30 validators cost a node about 0.33 TB a month in both directions together (0.9 TB on 1.8.0, 25 TB on 1.7.2).
+- These figures are for 30 validators and grow with their number, and they hold once the network runs 1.9.0.
+
+**Checked by** `scripts/gossiptest.js` (18 checks, five of them new): what a vote, a proposal and a traffic report go out as, and that each comes out byte for byte; a frame that copies from a message the taker lacks (or has other bytes of) comes to nothing and is asked for whole; who is sent what; the four bounds above, each taken out of the code in turn to see the check fail; telling held back, on stand-ins and on real links (of two nodes that both got 40 messages, 40 tellings went and 40 were never sent, and a node behind one of them got every message); on four real validators a true proposal taken as copies, with and without payments in its block, 19 ways of changing one and 7 of changing a traffic report refused, and rubbish made of true signatures put together, found not sound and passed on to nobody; and the published 1.8.0 and 1.7.2, their own code, as validators beside this release. `tools/fuzz.js` has a target for packed frames in which a second reader of the format, written out plainly, must agree with the node on every frame, changed and hand-made ones included.
+
+**What it does not cover**
+
+- A vote is still its signature, 3,309 bytes, and a node is sent 58 of them for a block. ML-DSA-44 for validators' votes would be 2,420 bytes at a lower security category, and no standardised post-quantum scheme folds many signatures into one. Both would be changes to the chain's rules, for the validators to vote on, and neither is proposed here.
+- Hexadecimal text is read in small letters and capitals alike, so a vote can be written in more than one way that verifies, each a frame of its own to the nodes that pass it on. That was so before, and each such frame costs its sender its full size. Where size and cost part, in frames from copies, only the one way of writing is taken.
+- A node that depends on a single peer for what it is told gets about one telling a minute 150 ms late.
+
+### A VPN page, a new look, and three faults put right (1.9.0)
+
+**The VPN has a page of its own in the app.** It was a panel under Mesh that said "connected" and little else. The page says:
+
+- **Where this computer's traffic leaves from**: the country the webhost states, its address and its Umbra address, when the tunnel opened and when it closes (each lasts a random 2 to 6 minutes), what your provider and what websites see of it. The country is the one the webhost's operator declares (`--region`): Umbra looks nothing up, so no outside service learns which webhost you use. A webhost that states none is shown by its label. **Webhost operators: set `--region <CC>`**, or customers see no country for you.
+- **The last half hour**, one box a stretch: through which webhost, held by the kill switch, or direct from your own address. The last is shown in red, because it is the one that matters: with the VPN on and the kill switch off, traffic leaves directly between two tunnels.
+- **The tunnel's traffic, live**: megabits a second down and up with the last minute as a graph, totals for this tunnel and since the VPN was turned on, packets, and what was dropped or in error on the way.
+- **By kind and "kept in"** (Linux, with the firewall): how much of it was TCP, UDP and DNS, and how many packets tried to leave around the tunnel and were stopped.
+
+These are counts and nothing else. They are the counters the system keeps for the tunnel interface like for any other (`/sys/class/net/umbra0/statistics`, `netstat -ib` on macOS), and counters in the helper's firewall. No packet is opened, no address or port of anything you connect to is seen or kept, nothing is written to disk or sent anywhere, and the page asks only while it is open. A webhost has no such view of its customers.
+
+**To get the counts by kind, install the VPN helper again** (the page offers "Update VPN helper"; it is helper version 3). An older helper keeps working as it did: the page then shows everything but those two figures. On macOS there is no firewall next to the tunnel yet, so there are none there.
+
+**A new look.** Black ground, corners cut at 45 degrees, hairlines, gold for what is live and yours. Three typefaces are bundled with the app under the SIL Open Font License (`renderer/fonts`, each with its licence text): Chakra Petch, Instrument Sans and JetBrains Mono. Nothing is fetched: the page's content policy allows only the app's own files.
+
+**Three faults put right.**
+
+- **The wallet RPC left a deposit unswept** (every release since 1.4.7). When a second deposit reached an address before the sweep of the first was in a block, it stayed on that address until someone paid the address again, or `sweepdeposits` was called. The deposit was listed and credited as always, and nothing was lost: it only did not move to the main account. Now the address stays marked until the earlier sweep is in a block, and is swept again then; and the first sweep after a start looks at every deposit address once, so nothing stays behind because the service was stopped. **Exchanges: update, and what was left on deposit addresses is swept at the first block after the start.**
+- **A node handed over at most 50 messages a second to a peer that asked for them** (1.8.0). Votes that are passed on by telling fell under the limit meant for answers that cost work (blocks, proofs). With today's 31 validators nobody reaches it. A node with a single link would have, at about 80 validators, and would then have missed votes. What a node told a peer of it now always hands over, once; the limit is for what a peer asks without having been told.
+- **macOS: a change of webhost named the tunnel wrongly.** WireGuard's own command knows the tunnel there by its `utun` name only, and the helper called it `umbra0` when it moved the tunnel to the next webhost or cleared it for the kill switch. The helper now reads the name the way it already did for routes. This part is checked with stand-ins for the commands; it has not been run on a Mac.
+
+**Two checks of the route test that could fail without a fault** (they did, once each, on the test machines after 1.8.0 was merged): one counted the transactions waiting at a node, and every 25th block all webhosts claim their receipts at once; the other waited a minute for two cover cells that come at random moments. The first now looks at what the transactions are, the second waits for the cells.
+
 ### A thirtieth of the traffic between nodes, and a constant bandwidth limit (1.8.0)
 
 **What was wrong, in every release up to 1.7.2.** A node sent every vote, every proposal and every decided block whole to every node it is linked to, and each of those sent it on to all of theirs. A vote is 6.9 KB on the wire (an ML-DSA-65 signature, written in hexadecimal inside JSON), a block takes two votes from every validator, and a proposal carries the signatures that decided the block before it. So with V validators whose nodes keep P links, each node sent 2 x V x P votes and P proposals for every block, nearly all of them to nodes that had them already. That grows with the validators times the links:
@@ -360,7 +444,7 @@ Nothing in a node's settings could lower that: `--daily-limit` holds back cover 
 - **The limit holds on average over a minute or two, not second by second.** A proposal is megabytes sent at once. The node makes up for it by letting optional traffic run a little slower for the next minutes instead of stopping it: a customer's download slows down, it does not stand still.
 - Where blocks and votes alone take more than the limit, the limit is a target the node steers by and not a cap: it then only switches tunnels and cover traffic off. The status line says what is left: `net 3.92 out 4.10 in Mbit/s (limit 5, 3.7 for tunnels and cover)`, or `(limit 2, no room)`.
 
-What a limit leaves for tunnels and cover traffic, of what the node sends, with 30 validators all on 1.8.0 (each node's recorded traffic run through the limiter itself, beside optional traffic that takes all it is given):
+What a limit leaves for tunnels and cover traffic, of what the node sends, with 30 validators all on 1.8.0 (each node's recorded traffic run through the limiter itself, beside optional traffic that takes all it is given). **With 1.9.0 blocks and votes take a third of this, and the lowest sensible settings are lower: see the table in the 1.9.0 section above.**
 
 | `--rate-limit` | A validator or webhost with an ordinary stake (blocks and votes: 1.4 Mbit/s) | A validator that proposes 15% of the blocks (2.7) | 25% of the blocks (3.9) |
 |---|---|---|---|
@@ -383,7 +467,7 @@ What a limit leaves for tunnels and cover traffic, of what the node sends, with 
 
 **What it does not cover**
 
-- A vote is still 6.9 KB. Written as bytes instead of hexadecimal in JSON it would be half that, and a proposal need not carry the last block's signatures to nodes that have them as votes already (207 KB of a proposal's 218 KB with 30 validators). Both change the messages between nodes and are left for a later release.
+- A vote is still 6.9 KB. Written as bytes instead of hexadecimal in JSON it would be half that, and a proposal need not carry the last block's signatures to nodes that have them as votes already (207 KB of a proposal's 218 KB with 30 validators). Both change the messages between nodes and are left for a later release. (1.9.0 does both, without changing the messages: see above.)
 - A validator's own proposal still goes to all its peers in one burst.
 - On a network with few links per node, a vote takes 0.1 to 0.2 seconds longer for every hop that has to ask for it.
 - A node's peers have always known its wallet address (it proves it when a link opens), so that a validator sends its own votes whole and others' by telling shows them nothing they did not know.

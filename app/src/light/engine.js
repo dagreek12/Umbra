@@ -26,6 +26,7 @@ const { ispView } = require('../network/isp-view');
 const { VpnController, ownerOf } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
 const { leakCheck } = require('../vpn/leakcheck');
+const { TunnelMeter } = require('../vpn/meter');
 const { toMicro, fmt } = require('../core/engine');
 const { hoursOf, waitingView } = require('../core/amount');
 const { sample } = require('../core/sample');
@@ -210,6 +211,9 @@ class LightEngine extends EventEmitter {
         .tidy()
         .then((did) => did && this._log('net', 'Cleared the VPN tunnel and firewall an earlier run left behind'))
         .catch(() => {});
+    // what the VPN page shows of the tunnel: counts of this computer's own traffic through it
+    this.meter = new TunnelMeter({ vpn: this.vpn, read: this.opts.vpnMeterRead });
+    this.meter.start();
     // this wallet's links, and the payments that show its address, stay outside the VPN
     this.outsideVpn = keepLinksOutside({ vpn: this.vpn, p2p: this.p2p, log: (k, t) => this._log(k, t) });
     const params = { ...DEFAULT_PARAMS, ...(this.genesis.params || {}) };
@@ -324,6 +328,7 @@ class LightEngine extends EventEmitter {
     if (this.p2p) this.p2p.stop();
     // (kept for whoever is about to end the process: the helper's answer is worth waiting for)
     if (this.vpn && this.vpn.enabled) this.vpnStopping = this.vpn.disable().catch(() => {});
+    if (this.meter) this.meter.stop();
     if (this.zkPool) {
       this.zkPool.close();
       this.zkPool = null;
@@ -914,6 +919,10 @@ class LightEngine extends EventEmitter {
   }
   vpnDisable() {
     return this.vpn.disable();
+  }
+  /** The VPN page's figures: counts of this computer's own tunnel, never what is in it (vpn/meter.js). */
+  vpnStats() {
+    return this.meter.snapshot();
   }
   /** "Is anything getting out around the VPN?": what this computer can see and try for itself (vpn/leakcheck.js). */
   async vpnCheck() {

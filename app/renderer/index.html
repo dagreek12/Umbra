@@ -49,6 +49,7 @@
       </div>
       <button class="nav on" data-view="overview">Overview</button>
       <button class="nav" data-view="wallet">Wallet</button>
+      <button class="nav" data-view="vpn">VPN</button>
       <button class="nav" data-view="mesh">Mesh</button>
       <button class="nav" data-view="ledger">Ledger</button>
       <button class="nav" data-view="security">Security</button>
@@ -313,6 +314,152 @@
         </div>
       </section>
 
+      <!-- VPN: the switch, where this computer's traffic leaves from, and the tunnel's own counters -->
+      <section class="view" id="view-vpn">
+        <div class="vp">
+          <header class="page-head vp-head">
+            <div class="vp-title">
+              <h2 id="vpn-title">VPN</h2>
+              <p class="vpn-state" id="vpn-state">Checking…</p>
+              <p class="vp-next" id="vp-next"></p>
+            </div>
+            <div class="vp-actions">
+              <label class="vp-chip" title="Block the internet whenever no tunnel is up. Choose this before turning the VPN on.">
+                <input type="checkbox" id="vpn-kill"><i aria-hidden="true"></i>
+                <span>Kill switch<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
+              </label>
+              <label class="vp-power">
+                <input type="checkbox" id="vpn-on" aria-label="System-wide VPN: route this computer's traffic through tunnels">
+                <span aria-hidden="true"><span class="if-on">VPN is on</span><span class="if-off">Turn the VPN on</span></span>
+              </label>
+            </div>
+          </header>
+
+          <div class="vp-notes">
+            <p class="hint" id="vpn-fw" hidden></p>
+            <p class="hint" id="vpn-hint">When your node meets a webhost, this computer's traffic goes through it over WireGuard, with a pre-shared key from the ML-KEM handshake. Each tunnel lasts a random 2–6 minutes. Umbra's own links never go through it, and neither does a payment that shows your address: coming out of a webhost, they would tie your wallet to everything else leaving it.</p>
+            <div class="btn-row"><button class="btn btn-gold" id="vpn-install" type="button" hidden>Install VPN helper</button></div>
+            <p class="form-msg" id="vpn-msg" role="status"></p>
+          </div>
+
+          <section aria-labelledby="vp-trail-h">
+            <div class="vp-trail-head">
+              <h3 id="vp-trail-h">Where your traffic left from, the last 30 minutes</h3>
+              <p id="vp-trail-sum"></p>
+            </div>
+            <div class="vp-trail" id="vp-trail" role="img" aria-label="Nothing recorded yet"></div>
+            <div class="vp-trail-ends" aria-hidden="true"><span>30 min ago</span><span>now</span></div>
+            <ul class="vp-key">
+              <li><i class="k-tunnel"></i>Through a webhost</li>
+              <li><i class="k-nowhere"></i>Nothing left: held by the kill switch</li>
+              <li><i class="k-direct"></i>Direct, from your own address</li>
+            </ul>
+          </section>
+
+          <div class="vp-grid">
+            <section class="vp-card vp-conn" aria-labelledby="vp-conn-h">
+              <div>
+                <h3 id="vp-conn-h">Connected to</h3>
+                <p class="vp-place none" id="vp-place">Nothing yet</p>
+                <p class="vp-note" id="vp-place-note"></p>
+              </div>
+              <div class="vp-path" id="vp-path" aria-hidden="true">
+                <div class="vp-hop"><span>This computer</span><b id="vp-hop-if">umbra0</b></div>
+                <div class="vp-wire" id="vp-wire-1"></div>
+                <div class="vp-hop" id="vp-hop-host"><span>Webhost</span><b id="vp-hop-cc">–</b></div>
+                <div class="vp-wire" id="vp-wire-2"></div>
+                <div class="vp-hop"><span>Internet</span><b id="vp-hop-as">–</b></div>
+              </div>
+              <div class="vp-left">
+                <div class="vp-left-row"><span id="vp-left-label">No tunnel is open</span><b id="vp-left"></b></div>
+                <div class="vp-bar" id="vp-left-bar" role="img" aria-label="No tunnel is open"><div></div></div>
+                <p class="vp-note">Each tunnel lasts a random 2 to 6 minutes, so nobody watches one exit for long.</p>
+              </div>
+              <dl class="vp-facts" id="vp-facts">
+                <div class="all"><dt>Webhost</dt><dd class="fig" id="vp-host">–</dd></div>
+                <div><dt>What your provider sees</dt><dd id="vp-isp">–</dd></div>
+                <div><dt>What websites see</dt><dd id="vp-sites">–</dd></div>
+                <div><dt>Tunnel</dt><dd id="vp-tunnel">–</dd></div>
+                <div><dt>Key</dt><dd id="vp-key">–</dd></div>
+                <div><dt>Opened</dt><dd class="fig" id="vp-opened">–</dd></div>
+                <div><dt>Last handshake</dt><dd class="fig" id="vp-handshake">–</dd></div>
+              </dl>
+            </section>
+
+            <section class="vp-card vp-traffic" aria-labelledby="vp-traffic-h">
+              <div class="vp-card-head">
+                <h3 id="vp-traffic-h">Tunnel traffic, live</h3>
+                <p>Counters of <code id="vp-if-name">umbra0</code>, read once a second</p>
+              </div>
+              <div class="vp-rates">
+                <div class="vp-rate down"><span>Down</span><b><span id="vp-down">0.00</span><small> Mbit/s</small></b></div>
+                <div class="vp-rate up"><span>Up</span><b><span id="vp-up">0.00</span><small> Mbit/s</small></b></div>
+                <div class="vp-rate"><span>Fastest so far</span><b><span id="vp-peak">0.00</span><small> Mbit/s</small></b></div>
+              </div>
+              <svg class="vp-graph" id="vp-graph" viewBox="0 0 640 150" preserveAspectRatio="none" role="img" aria-label="Speed over the last 60 seconds">
+                <line class="grid" x1="0" y1="0.5" x2="640" y2="0.5"></line>
+                <line class="grid" x1="0" y1="50" x2="640" y2="50"></line>
+                <line class="grid" x1="0" y1="100" x2="640" y2="100"></line>
+                <line class="base" x1="0" y1="149.5" x2="640" y2="149.5"></line>
+                <polygon class="down-fill" id="vp-g-fill" points=""></polygon>
+                <polyline class="down-line" id="vp-g-down" points=""></polyline>
+                <polyline class="up-line" id="vp-g-up" points=""></polyline>
+              </svg>
+              <div class="vp-axis" aria-hidden="true"><span>60 s ago</span><span id="vp-scale"></span><span>now</span></div>
+              <div class="vp-legend" aria-hidden="true"><span><i></i>Down</span><span><i class="up"></i>Up</span></div>
+              <dl class="vp-facts four">
+                <div><dt>This tunnel</dt><dd class="fig" id="vp-t-bytes">–</dd></div>
+                <div><dt>Since the VPN was turned on</dt><dd class="fig" id="vp-s-bytes">–</dd></div>
+                <div><dt>Packets</dt><dd class="fig" id="vp-s-packets">–</dd></div>
+                <div><dt>Lost on the way</dt><dd class="fig" id="vp-s-lost">–</dd></div>
+              </dl>
+              <div class="vp-kinds" id="vp-kinds">
+                <div class="vp-kinds-head"><span>By kind, since the VPN was turned on</span><span id="vp-kinds-total"></span></div>
+                <div class="vp-kind k-tcp"><span>TCP</span><div class="vp-bar"><div></div></div><span class="fig">–</span></div>
+                <div class="vp-kind k-udp"><span>UDP</span><div class="vp-bar"><div></div></div><span class="fig">–</span></div>
+                <div class="vp-kind k-dns"><span>DNS</span><div class="vp-bar"><div></div></div><span class="fig">–</span></div>
+                <div class="vp-kind k-other"><span>Other</span><div class="vp-bar"><div></div></div><span class="fig">–</span></div>
+              </div>
+              <p class="vp-note" id="vp-kinds-note" hidden></p>
+              <p class="vp-note">Counts only. Umbra reads the counters the system keeps for the tunnel and the ones its firewall keeps: it never opens a packet, and keeps no address or port of anything you connect to. Nothing here is saved or sent anywhere.</p>
+            </section>
+          </div>
+
+          <div class="vp-grid">
+            <section class="vp-card vp-small" aria-labelledby="vp-kept-h">
+              <h3 id="vp-kept-h">Kept in</h3>
+              <p class="vp-big"><span id="vp-kept">–</span><small> packets stopped</small></p>
+              <p id="vp-kept-last"></p>
+              <p class="vp-note" id="vp-kept-note">Packets that tried to leave this computer around the tunnel, and were stopped by the firewall: an app that ignores the routes, DNS sent to your router, anything at all while no tunnel was up.</p>
+            </section>
+
+            <section class="vp-card vp-small" aria-labelledby="vp-around-h">
+              <h3 id="vp-around-h">Around the tunnel</h3>
+              <ul class="vp-lines" id="vp-around"></ul>
+              <button class="btn btn-quiet" id="vpn-check" type="button">Check for leaks</button>
+              <p class="form-msg" id="vpn-check-msg" role="status"></p>
+              <div id="vpn-leaks" role="status" hidden>
+                <p class="vpn-state" id="vpn-leak-sum"></p>
+                <ul class="leak-list" id="vpn-leak-list"></ul>
+              </div>
+            </section>
+
+            <section class="vp-card vp-small" aria-labelledby="vp-if-h">
+              <h3 id="vp-if-h">The interface, as the system counts it</h3>
+              <dl class="vp-facts" id="vp-if">
+                <div><dt>Received</dt><dd class="fig" id="vp-if-rx">–</dd></div>
+                <div><dt>Sent</dt><dd class="fig" id="vp-if-tx">–</dd></div>
+                <div><dt>Dropped</dt><dd class="fig" id="vp-if-drop">–</dd></div>
+                <div><dt>Errors</dt><dd class="fig" id="vp-if-err">–</dd></div>
+                <div><dt>Largest packet (MTU)</dt><dd class="fig" id="vp-if-mtu">–</dd></div>
+                <div><dt>Keepalive</dt><dd class="fig" id="vp-if-keep">–</dd></div>
+              </dl>
+              <p class="vp-note" id="vp-if-note">The same figures the system's own tools print for any network interface.</p>
+            </section>
+          </div>
+        </div>
+      </section>
+
       <!-- Mesh -->
       <section class="view" id="view-mesh">
         <header class="page-head">
@@ -323,30 +470,6 @@
             <span>Live cover traffic from this device</span>
           </label>
         </header>
-        <section class="vpn-panel" id="vpn-panel" aria-labelledby="vpn-title">
-          <div class="vpn-head">
-            <h3 id="vpn-title">System-wide VPN</h3>
-            <label class="switch">
-              <input type="checkbox" id="vpn-on">
-              <span class="track"><span class="knob"></span></span>
-              <span>Route this computer's traffic through tunnels</span>
-            </label>
-          </div>
-          <p class="vpn-state" id="vpn-state">Checking…</p>
-          <p class="hint" id="vpn-fw" hidden></p>
-          <label class="check"><input type="checkbox" id="vpn-kill"> Block the internet whenever no tunnel is up (kill switch)</label>
-          <p class="hint" id="vpn-hint">When your node meets a webhost, this computer's traffic goes through it over WireGuard, with a pre-shared key from the ML-KEM handshake. Each tunnel lasts a random 2–6 minutes. Umbra's own links never go through it, and neither does a payment that shows your address: coming out of a webhost, they would tie your wallet to everything else leaving it.</p>
-          <div class="btn-row">
-            <button class="btn btn-gold" id="vpn-install" type="button" hidden>Install VPN helper</button>
-            <button class="btn btn-quiet" id="vpn-check" type="button">Check for leaks</button>
-          </div>
-          <p class="form-msg" id="vpn-msg" role="status"></p>
-          <div id="vpn-leaks" role="status" hidden>
-            <p class="vpn-state" id="vpn-leak-sum"></p>
-            <ul class="leak-list" id="vpn-leak-list"></ul>
-          </div>
-        </section>
-
         <section class="vpn-panel isp" aria-labelledby="isp-title">
           <div class="vpn-head">
             <h3 id="isp-title">What your ISP can see</h3>
@@ -472,6 +595,7 @@
 
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="app.js"></script>
+  <script src="vpn-page.js"></script>
   <script src="wallet-extra.js"></script>
 </body>
 </html>

@@ -199,7 +199,7 @@ payments of yours.
 | `sendtoaddress address amount [comment] [comment_to] [subtractfeefromamount=false] [request_id]` | the txid |
 | `sendmany "" {"address": amount, …} [minconf] [comment] [subtractfeefrom] [request_id]` | the txid |
 | `estimatefee` | the fees |
-| `sweepdeposits` | txids of sweeps started now (they also run by themselves after each block) |
+| `sweepdeposits` | txids of sweeps started now (they also run by themselves after each block, and for every deposit address once after a start) |
 | `rescanblockchain [start_height=0]` | reads blocks again, adding what is missing; never lists anything twice |
 | `backupwallet [label]` | saves a backup file (see "Backups") and returns `{file, address, created, bytes, sha256, files, skipped, verified}`. `label`: up to 40 letters, digits, `.`, `_`, `-`. Never a path, and never over an existing file. Error -13 on a watch-only node |
 

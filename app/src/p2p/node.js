@@ -19,6 +19,7 @@
 const { random } = require('../core/rand');
 const net = require('net');
 const nodeCrypto = require('crypto');
+const zlib = require('zlib');
 const { EventEmitter } = require('events');
 const C = require('../core/crypto');
 const { canonical } = require('../core/chain');
@@ -36,6 +37,7 @@ const PROTOCOL = 1;
 // tip1: answers 'gettip', the newest block with what a light wallet needs to check it without the headers before it (0.6.2)
 // mix1: passes private payments on as cells when it is a registered webhost, and says which webhosts it is linked to do (1.7.0, network/route.js)
 // lazy1: is told which votes, proposals and blocks a peer has and asks for the ones it lacks, instead of being sent them all (1.8.0, "Passing gossip on by telling" below)
+// pack1: takes gossip packed: deflated, and with the parts it already has given as copies from the messages it has them in (1.9.0, "Packed frames" below)
 const CAPS = [
   'txrelay2',
   'light',
@@ -48,6 +50,7 @@ const CAPS = [
   'lightcp1',
   'mix1',
   'lazy1',
+  'pack1',
 ];
 /** What a full node announces unless told otherwise. */
 const DEFAULT_CAPS = Object.freeze([
@@ -60,6 +63,7 @@ const DEFAULT_CAPS = Object.freeze([
   'tip1',
   'lightcp1',
   'lazy1',
+  'pack1',
 ]);
 // Links beyond maxPeers that node.extra may let in (the engine: between webhosts that pass cells
 // on to each other, so that a cell's next webhost can be reached when both are full).
@@ -75,6 +79,158 @@ const BIN_BLOCK = 3;
 // (cellIn, cellOut): with the tunnels' bytes, or with the link's, a webhost's public traffic
 // report (network/traffic.js) would show how many cells it took and passed on each minute.
 const BIN_CELL = 4;
+/*
+ * Packed frames (pack1, 1.9.0). What nodes pass on is mostly signatures written as text: a
+ * vote is a 3,309-byte signature in 6,618 hex characters, a proposal repeats the 6,618
+ * characters of every precommit of the block before, which every node was sent a block
+ * earlier, and a traffic report repeats the node's key and its wallet's signature, the same
+ * every minute. Three things are done about it, all between the message and the link's
+ * encryption, so that the message itself, its ID and everything checked on it stay byte for
+ * byte what they are:
+ *
+ *   deflated   text through DEFLATE (RFC 1951, zlib), starting from the words such messages
+ *              are made of (PACK_DICT). Only gossip is packed, which is public
+ *              and the same for every peer: nothing a link carries for one peer alone (tunnel
+ *              frames, cells, VPN packets, requests and their answers) goes through a
+ *              compressor, so the size of what is sent says nothing about a secret (the
+ *              weakness of compressing before encrypting, as in CRIME, needs a secret and
+ *              attacker-chosen text in one compressed stream).
+ *   as bytes   a long stretch of lowercase hex text is sent as the bytes it stands for, half
+ *              its length (DEFLATE gets hex to 53%, never to 50), and written out as the same
+ *              text again on arrival.
+ *   by copy    "the n bytes at offset o of the message with ID x" for a part the receiver has
+ *              in a message it was sent (a vote's signature inside a proposal or a decided
+ *              block, a node's key in its traffic report of the minute before). The receiver
+ *              puts the frame together and checks its SHA-256 before anything else looks at
+ *              it; if it lacks a message that is named, or the hash is another, it asks for
+ *              the frame whole. The same idea as compact block relay (BIP 152), applied to
+ *              signatures.
+ *
+ * What a packed frame may cost the node that takes it. A node passes gossip on before the
+ * engine has judged it, so whatever a peer can make a node take, it can have carried to
+ * every node; and a frame that is cheap to send and large once unpacked would make that
+ * cheap. So:
+ *
+ *   - only what is packed on the way out is taken packed: gossip of the kinds that are told
+ *     of, and tellings. Anything else in a packed frame closes the link.
+ *   - DEFLATE may make a body four times its size and no more (PACK_RATIO; what nodes pass on
+ *     packs to between a half and three quarters). Hex as bytes is twice, by its nature.
+ *   - a frame put together from copies can be hundreds of times what was sent for it. It is
+ *     taken only when the engine finds it sound before anything is done with it (the kind's
+ *     `sound`: for a proposal the proposer's signature, the block's hash over all of it and
+ *     not a character besides, once a round; for a traffic report its signatures, once in a
+ *     while a node); a decided block, which the chain judges, is passed on to nobody until
+ *     the chain has taken it. So nobody but the one validator whose turn it is can have a
+ *     node put a proposal together, and what is put together is the message that validator
+ *     signed. What is not sound is dropped and asked for whole, as a frame that lacks a copy.
+ *   - a link may have so many bytes put together from copies and no more (COPY_BURST,
+ *     COPY_PER_S), and so many unpacked in all (PACK_BURST, PACK_PER_S); past the first a
+ *     frame is asked for whole, past the second the link is closed.
+ *
+ * A packed frame is [BIN_PACK][flags][body]. Without PACK_OPS the body is the frame, deflated
+ * (PACK_Z). With PACK_OPS it is [u32 n][the pieces, n bytes][bytes], the pieces deflated if
+ * PACK_Z, and the pieces are
+ *
+ *   [0][u32 the frame's length]                              a frame with no copies, or
+ *   [1][u32 the frame's length][32 its SHA-256][kind][id]    one with copies ([n][n bytes] each)
+ *
+ * and then, in the order of the frame, any number of
+ *
+ *   [1][u32 n][n bytes]              text as it is
+ *   [2][n][id][u32 o][u32 n]         n bytes at offset o of the kept message with that ID
+ *   [3][u32 n]                       2n characters of hex: the next n of the bytes after the pieces
+ *
+ * A frame is packed only for a peer that announced pack1, and only where that makes it
+ * smaller.
+ */
+const BIN_PACK = 5;
+const PACK_Z = 1;
+const PACK_OPS = 2;
+const PACK_MIN = 48; // a frame smaller than this is sent as it is
+// What a deflated body may grow to: four times its size (and never more than a frame may
+// be). What nodes pass on is hex, base64 and the same few words of JSON, which pack to
+// between a half and three quarters. A body that claims more is a peer making this node
+// work for little sent, and the link is closed; a frame of this node's own that would pack
+// further is sent as it is.
+const PACK_RATIO = 4;
+const PACK_FLOOR = 4096; // (a small body may always grow to this: the words of PACK_DICT are a few hundred bytes for a few)
+/*
+ * The text DEFLATE starts from (a preset dictionary: zlib's deflateSetDictionary): the words
+ * that votes, proposals, blocks, traffic reports and tells are made of, so that the 250
+ * characters around a vote's signature pack to 115 bytes and not 200. It is part of pack1:
+ * both ends start from the same text, so it is never changed (another text is another
+ * capability). What comes most often stands last.
+ */
+const PACK_DICT = Buffer.from(
+  [
+    // a traffic report
+    '{"t":"gossip","d":{"kind":"netstat","body":{"v":3,"chainId":"umbra-5","node":"umb1',
+    '","wallet":"umb1',
+    '","region":null,"t":17',
+    ',"window":60,"up":',
+    ',"down":',
+    ',"tunnel":0,"tunnels":0,"peers":',
+    ',"links":{"??":',
+    '},"cover":0,"chaff":0,"via":{"umb1',
+    '":',
+    ',"umb1',
+    '},"dsaPub":"',
+    '","walletSig":"',
+    // a decided block, a proposal
+    '"}]}}}}',
+    ',"commit":{"round":0,"sigs":[{"v":"umb1',
+    '{"t":"gossip","d":{"kind":"block","body":{"height":',
+    '{"t":"gossip","d":{"kind":"cons","body":{"kind":"proposal","height":',
+    ',"round":0,"validRound":-1,"block":{"height":',
+    ',"chainId":"umbra-5","prevHash":"',
+    '","round":0,"timestamp":17',
+    ',"proposer":"umb1',
+    '","proposerPub":"',
+    '","lastCommit":{"round":0,"sigs":[{"v":"umb1',
+    '"},{"v":"umb1',
+    '","s":"',
+    '"}]},"txRoot":"0000000000000000000000000000000000000000000000000000000000000000","txCount":0,"stateRoot":"',
+    '","valHash":"',
+    '","txs":[],"signal":',
+    ',"hash":"',
+    '","sig":"',
+    '"},"proposer":"umb1',
+    // what a peer is told of
+    '{"t":"gh","d":{"k":"block","ids":["',
+    '{"t":"gh","d":{"k":"netstat","ids":["',
+    '"],"n":[0,',
+    '{"t":"gh","d":{"k":"cons","ids":["',
+    '","',
+    '"]}}',
+    // a vote
+    ',"resend":0.',
+    '{"t":"gossip","d":{"kind":"cons","body":{"kind":"vote","type":"precommit","height":',
+    ',"round":0,"hash":null,"validator":"umb1',
+    '{"t":"gossip","d":{"kind":"cons","body":{"kind":"vote","type":"prevote","height":',
+    ',"round":0,"hash":"',
+    '","validator":"umb1',
+    '","sig":"',
+    '"}}}',
+  ].join(''),
+  'latin1',
+);
+// (level 1: text like this packs as well at any level, in less time)
+const packDeflate = (buf) => zlib.deflateRawSync(buf, { level: 1, dictionary: PACK_DICT });
+const HEX_MIN = 128; // hex text shorter than this stays text (hashes and addresses: DEFLATE does as well)
+const REF_MIN = 512; // a part shorter than this is not worth naming
+const REF_KEY = 48; // a message's part is found by its first characters, then compared whole
+const REF_PARTS = 4; // parts of one message that later ones may copy
+const REF_PIECES_MAX = 4096; // pieces in one frame
+const REF_FRAME_MIN = 8 * 1024; // a frame smaller than this (a vote) repeats nothing: no copies looked for
+// What a link may have unpacked for it: 16 MB a second, 64 MB at once (all the votes and
+// proposals of a thousand validators through one link are 6 MB a second). And of that, what
+// may be put together from copies, where a few kilobytes sent come to megabytes: 1 MB a
+// second, 4 MB at once (a proposal and a decided block of 150 validators every four seconds,
+// through one link). Past that a frame is asked for whole, which costs its sender the frame.
+const PACK_BURST = 64 * 1024 * 1024;
+const PACK_PER_S = 16 * 1024 * 1024;
+const COPY_BURST = 4 * 1024 * 1024;
+const COPY_PER_S = 1024 * 1024;
 /*
  * Link shaping, on disguised links (WebSocket inside HTTPS, e.g. behind Apache2).
  * An observer of such a link sees only TLS records: their sizes and timing. Without
@@ -92,7 +248,9 @@ const BIN_CELL = 4;
 const SHAPED = 0xfe;
 const CHAFF = 0xfd;
 /** The first plaintext byte of a frame, as a buffer ready for the cipher (made once, not for every frame). */
-const KIND_BYTE = Object.fromEntries([BIN_VPN, BIN_TXS, BIN_BLOCK, BIN_CELL, CHAFF].map((k) => [k, Buffer.from([k])]));
+const KIND_BYTE = Object.fromEntries(
+  [BIN_VPN, BIN_TXS, BIN_BLOCK, BIN_CELL, BIN_PACK, CHAFF].map((k) => [k, Buffer.from([k])]),
+);
 const padTo = (n) =>
   n <= 1024
     ? 1024
@@ -153,6 +311,20 @@ const gidOf =
  * of peers that keep their word. (As the broken promises that libp2p's gossipsub 1.1 counts
  * against a peer.)
  *
+ * Two nodes that both have a message would each tell the other: on a well-connected network,
+ * where nearly every node has a vote from its maker, two tellings a link for nothing. So one
+ * end of a link names a message first, and the other holds its telling back for LAZY_HOLD_MS
+ * and drops it when the message has been named to it meanwhile. Which end goes first is
+ * decided by the message (the last character of its ID) and the two node IDs, so both ends
+ * agree and each goes first for half the messages. A peer that asks for a message it was told
+ * of late shows that it depends on this node's telling: it is told everything at once for
+ * the next minute (LAZY_NEEDS_MS), and again when a message was late for it after that. So
+ * of what a peer depends on this node for, about one telling a minute is late, by
+ * LAZY_HOLD_MS, and no peer can make a node hold back what it tells others. And a node that so far knows a message only from peers that
+ * have broken their word waits for the tellings that are held back before it asks one of
+ * those. (1.9.0. A peer of an older release always tells at once: with it only this end's
+ * half is saved.)
+ *
  * Of a large message (LAZY_BIG and up) a node also says how many bytes it has. A proposal is
  * hundreds of kilobytes and takes a far peer a second to receive from its maker, by which
  * time nearer peers have told of it. So a node that is told of a large message looks first whether a
@@ -180,6 +352,13 @@ const gidOf =
  */
 const LAZY_ID_RE = /^[A-Za-z0-9+/:=_-]{8,100}$/;
 const LAZY_BATCH_MS = 15; // IDs for a peer are collected this long and sent in one frame
+// What a peer has named in the meantime is not named back to it (Peer._sendTells). A timer
+// that is due runs before what has arrived on the links is read, and on a busy node much may
+// have arrived: so a telling that was held back goes out after that has been read, in the
+// same turn of the loop.
+const afterInput = (fn) => setImmediate(fn);
+const LAZY_HOLD_MS = 150; // the end of a link that does not go first holds its telling this long
+const LAZY_NEEDS_MS = 60_000; // a peer that asked for what it was told of late is told at once for this long
 const LAZY_GRACE_MS = 80; // told of a message: wait this long (and up to half as long again) for it to come by itself
 const LAZY_RETRY_MS = 400; // asked and nothing came: ask the next peer that has it
 const LAZY_TRIES = 5;
@@ -225,11 +404,16 @@ class Peer extends EventEmitter {
     this.chaffTimer = null; // link shaping
     this.lazyKnows = new Set(); // IDs of messages the node at the other end has (lazy1)
     this.lazyTold = new Set(); // IDs it was told of by this node, and has not shown it has
+    this.lazyWhole = new Set(); // IDs it was sent a second time, whole, because it asked for that (pack1)
     this.lazySent = new Set(); // IDs it asked for and was sent
     this.lazyMiss = 0; // it told of messages and did not send them when asked (halves every minute)
     this.lazyMissAt = 0;
     this.lazyOut = null; // kind -> IDs waiting to be told
     this.lazyTimer = null;
+    this.lazyHeld = null; // ID -> { kind, size, at }: tellings held back (LAZY_HOLD_MS), oldest first
+    this.lazyHoldTimer = null;
+    this.lazyLate = new Set(); // IDs it was told of after such a wait
+    this.lazyAskedAt = 0; // when it last asked for a message it depends on this node for
     this.ready = false;
     this.closed = false;
     this.sendCtr = 0n;
@@ -396,9 +580,19 @@ class Peer extends EventEmitter {
       return this.node.emit('cell', this, pt.subarray(1));
     }
     this.rate.n++;
+    let packed = null;
+    if (pt[0] === BIN_PACK) {
+      // a packed frame: the frame it stands for, or nothing yet (a message it copies from is
+      // not here: the whole frame has been asked for)
+      if (!this.node.packOn) throw new Error('unexpected packed frame');
+      packed = this.node._unpack(this, pt);
+      if (!packed) return undefined;
+      pt = packed.pt;
+    }
     const msg = JSON.parse(pt.toString());
     if (!msg || typeof msg.t !== 'string') throw new Error('bad message');
-    this.node._onMessage(this, msg, pt);
+    if (packed && !this.node._packedOk(this, msg, pt, packed)) return undefined;
+    this.node._onMessage(this, msg, pt, !!(packed && packed.copied));
   }
 
   _onHello(h) {
@@ -560,7 +754,10 @@ class Peer extends EventEmitter {
   }
 
   send(t, d) {
-    this._sendEncrypted(null, Buffer.from(JSON.stringify({ t, d })));
+    const pt = Buffer.from(JSON.stringify({ t, d }));
+    // (the IDs a peer is told of are public and the same for every peer: packed like gossip)
+    if (t === 'gh') return void this.sendPlain(pt);
+    this._sendEncrypted(null, pt);
   }
 
   /** Bytes queued to this peer and not yet sent. */
@@ -585,8 +782,26 @@ class Peer extends EventEmitter {
     return true;
   }
 
-  /** An already-serialized message (gossip is serialized once, not once per peer). */
-  sendPlain(pt) {
+  /**
+   * An already-serialized message (gossip is serialized once, not once per peer). Packed for
+   * a peer that takes packed frames, where that is smaller (BIN_PACK above); `ref`: the same
+   * frame as pieces, for a peer that has every message it copies from; false: as it is (what
+   * is not gossip of a kind that is told of is never packed).
+   */
+  sendPlain(pt, ref = null) {
+    if (ref !== false && this.node.packOn && this.caps.has('pack1') && pt.length >= PACK_MIN) {
+      if (ref && ref.ids.every((id) => this.lazyKnows.has(id) || this.lazyTold.has(id) || this.lazySent.has(id))) {
+        this.node.packStats.byCopy++;
+        this.node.packStats.saved += pt.length - ref.buf.length;
+        return void this._sendEncrypted(BIN_PACK, ref.buf);
+      }
+      const z = this.node._packed(pt);
+      if (z) {
+        this.node.packStats.deflated++;
+        this.node.packStats.saved += pt.length - z.length;
+        return void this._sendEncrypted(BIN_PACK, z);
+      }
+    }
     this._sendEncrypted(null, pt);
   }
 
@@ -600,9 +815,20 @@ class Peer extends EventEmitter {
    * Tell the other end that this node has a message (of `size` bytes); IDs go out together a
    * moment later.
    */
-  _tell(kind, id, size = 0) {
+  _tell(kind, id, size = 0, now = false) {
     if (this.lazyTold.size >= LAZY_KNOWN_MAX) this.lazyTold.clear();
     this.lazyTold.add(id);
+    if (!now && this._holds(id)) {
+      const held = this.lazyHeld || (this.lazyHeld = new Map());
+      if (!held.has(id)) held.set(id, { kind, size, at: Date.now() });
+      if (held.size >= LAZY_KNOWN_MAX) return void this._tellHeld(true); // (bounded like everything kept for a link)
+      if (!this.lazyHoldTimer) {
+        this.lazyHoldTimer = setTimeout(() => afterInput(() => this._tellHeld()), this.node.lazyHoldMs);
+        this.lazyHoldTimer.unref?.();
+      }
+      return;
+    }
+    if (this.lazyHeld) this.lazyHeld.delete(id);
     const q = this.lazyOut || (this.lazyOut = new Map());
     let ids = q.get(kind);
     if (!ids) q.set(kind, (ids = new Map()));
@@ -613,13 +839,72 @@ class Peer extends EventEmitter {
     }
   }
 
+  /**
+   * Is the telling of this message to this peer held back? Yes where the other end names it
+   * first (see LAZY_HOLD_MS above), unless the peer depends on what this node tells it.
+   */
+  _holds(id) {
+    const node = this.node;
+    if (!(node.lazyHoldMs > 0) || Date.now() - this.lazyAskedAt <= LAZY_NEEDS_MS) return false;
+    const lowerFirst = (id.charCodeAt(id.length - 1) & 1) === 0;
+    return node.id < this.id !== lowerFirst;
+  }
+
   _tellNow() {
     this.lazyTimer = null;
     const q = this.lazyOut;
     this.lazyOut = null;
     if (!q || this.closed || !this.ready) return;
+    this._sendTells(q, false);
+  }
+
+  /** Tell what was held back long enough (all: whatever was held back) and has not been named by the other end. */
+  _tellHeld(all = false) {
+    clearTimeout(this.lazyHoldTimer);
+    this.lazyHoldTimer = null;
+    const held = this.lazyHeld;
+    if (!held) return;
+    if (this.closed || !this.ready) {
+      this.lazyHeld = null;
+      return;
+    }
+    const now = Date.now();
+    const hold = this.node.lazyHoldMs;
+    const q = new Map();
+    for (const [id, x] of held) {
+      if (!all && now - x.at < hold - LAZY_BATCH_MS) break; // (oldest first: the rest is younger)
+      held.delete(id);
+      let ids = q.get(x.kind);
+      if (!ids) q.set(x.kind, (ids = new Map()));
+      ids.set(id, x.size);
+    }
+    this._sendTells(q, true);
+    if (!held.size) this.lazyHeld = null;
+    else {
+      const first = held.values().next().value;
+      this.lazyHoldTimer = setTimeout(
+        () => afterInput(() => this._tellHeld()),
+        Math.max(LAZY_BATCH_MS, first.at + hold - now),
+      );
+      this.lazyHoldTimer.unref?.();
+    }
+  }
+
+  /** q: kind -> (ID -> size). late: these were held back. */
+  _sendTells(q, late) {
     for (const [k, map] of q) {
+      // (what the other end has named or sent meanwhile is not named back)
+      for (const id of [...map.keys()])
+        if (this.lazyKnows.has(id)) {
+          map.delete(id);
+          this.node.lazyStats.spared++;
+        }
+      if (!map.size) continue;
       const ids = [...map.keys()];
+      if (late) {
+        if (this.lazyLate.size + ids.length > LAZY_KNOWN_MAX) this.lazyLate.clear();
+        for (const id of ids) this.lazyLate.add(id);
+      }
       // (sizes only where a message is large: for the rest the list would be a fifth more bytes)
       const sizes = [...map.values()].map((n) => (n >= LAZY_BIG ? n : 0));
       for (let i = 0; i < ids.length; i += LAZY_IDS_PER_FRAME) {
@@ -652,6 +937,7 @@ class Peer extends EventEmitter {
     this.closed = true;
     clearTimeout(this.chaffTimer);
     clearTimeout(this.lazyTimer);
+    clearTimeout(this.lazyHoldTimer);
     if (this.big) {
       this.node.inflight -= this.big;
       this.big = 0;
@@ -728,7 +1014,8 @@ class P2PNode extends EventEmitter {
     this.lazyBytes = 0;
     this.lazyHave = new Map(); // IDs of the kinds without a `has` of their own
     this.lazyWant = new Map(); // ID -> { kind, from, asked, last, tries, timer }: told of, not here yet
-    this.lazyStats = { told: 0, asked: 0, served: 0, again: 0, missed: 0, retold: 0 };
+    this.lazyStats = { told: 0, asked: 0, served: 0, again: 0, missed: 0, retold: 0, spared: 0 };
+    this.lazyHoldMs = LAZY_HOLD_MS; // (0: this node holds no telling back)
     this.dupIn = 0; // gossip frames that arrived a second time, and their bytes
     this.dupBytes = 0;
     // What light wallets get of each gossip kind: null = nothing, a function = a slimmer
@@ -745,6 +1032,15 @@ class P2PNode extends EventEmitter {
     this.inflight = 0; // bytes of large frames half-received from all peers
     this.caps = caps.filter((x) => CAPS.includes(x));
     this.lazyOn = this.caps.includes('lazy1');
+    // (pack1 rests on lazy1: a piece is copied from a message that was kept for the peers
+    // that ask. A node that floods takes no packed frames, and does not say it does.)
+    if (!this.lazyOn) this.caps = this.caps.filter((x) => x !== 'pack1');
+    this.packOn = this.caps.includes('pack1');
+    this.packCache = new WeakMap(); // frame -> its packed form, or null where that is no smaller
+    this.refCache = new WeakMap(); // frame -> its form as pieces ({buf, ids}), or null
+    this.refIndex = new Map(); // the first characters of a kept message's part -> { id, off, len }
+    this.packStats = { deflated: 0, byCopy: 0, saved: 0, unpacked: 0, missing: 0, unsound: 0, dropped: 0 };
+    this.heldBack = new Map(); // IDs of decided blocks that came as copies and were passed on to nobody yet
     this.closedIn = 0;
     this.closedOut = 0; // bytes on links that have since closed
     this.pending = new Set();
@@ -929,7 +1225,8 @@ class P2PNode extends EventEmitter {
     }
   }
 
-  _onMessage(p, msg, pt) {
+  /** rebuilt: the frame was put together from copies of what this node has (pack1). */
+  _onMessage(p, msg, pt, rebuilt = false) {
     if (msg.t === 'getpeers') {
       const list = [...this.peers.values()]
         .filter((x) => x !== p && (x.url || x.listenPort))
@@ -970,7 +1267,16 @@ class P2PNode extends EventEmitter {
         // the same bytes go on to the other peers: serialized once, deduplicated the same way everywhere
         const flood = this.noFlood.has(d.kind) ? floodsTo : null;
         const some = typeof rf === 'function' ? rf : null;
-        this._relayPlain(pt, d, p, flood && some ? (x) => flood(x) && some(x) : flood || some, id, false, again);
+        this._relayPlain(
+          pt,
+          d,
+          p,
+          flood && some ? (x) => flood(x) && some(x) : flood || some,
+          id,
+          false,
+          again,
+          rebuilt,
+        );
       }
       return this.emit('gossip', d.kind, d.body, p);
     }
@@ -991,12 +1297,25 @@ class P2PNode extends EventEmitter {
    * that are told the ID, unless `whole` (a message of this node's own, of a kind it pushes).
    * again: the message has come round a second time: peers that were told of it and have not
    * shown they have it are told once more.
+   * rebuilt: it was put together from copies (pack1).
    */
-  _relayPlain(pt, d, except, only = null, id = null, whole = false, again = false) {
+  _relayPlain(pt, d, except, only = null, id = null, whole = false, again = false, rebuilt = false) {
     // (a kind the engine judges, a decided block, that came from a peer: passing through.
     // This node vouches for it when it has it, with its own copy: offer)
     const passing = !!(id && except && this.lazy.get(d.kind).has);
-    if (id && !passing) this._lazyKeep(d.kind, id, pt);
+    if (passing) {
+      // Put together from copies, it cost its sender next to nothing: it goes to nobody (not
+      // to peers that flood, not to light wallets) until this node's chain has taken it, and
+      // then as this node's own copy (offer).
+      if (rebuilt) {
+        this.heldBack.set(id, 1);
+        if (this.heldBack.size > 256) this.heldBack.delete(this.heldBack.keys().next().value);
+        return;
+      }
+      this.heldBack.delete(id); // (a whole copy is passing through: they get that one)
+    }
+    if (id && !passing) this._lazyKeep(d.kind, id, pt, d.body);
+    let ref; // (pack1) the frame as pieces: made when the first peer that takes packed frames is sent it whole
     let lightPt; // undefined = not made yet, null = light wallets get nothing
     for (const p of this.peers.values()) {
       if (p === except || (only && !only(p))) continue;
@@ -1005,7 +1324,7 @@ class P2PNode extends EventEmitter {
           const view = this.lightViews.get(d.kind);
           lightPt = view ? Buffer.from(JSON.stringify({ t: 'gossip', d: { kind: d.kind, body: view(d.body) } })) : null;
         }
-        if (lightPt) p.sendPlain(lightPt);
+        if (lightPt) p.sendPlain(lightPt, false);
         continue;
       }
       if (id && p.caps.has('lazy1')) {
@@ -1014,13 +1333,15 @@ class P2PNode extends EventEmitter {
         else {
           if (!p.lazyKnows.has(id) && (again || !p.lazyTold.has(id))) {
             if (p.lazyTold.has(id)) this.lazyStats.retold++;
-            p._tell(d.kind, id, pt.length);
+            p._tell(d.kind, id, pt.length, again); // (once more: at once)
             this.lazyStats.told++;
           }
           continue;
         }
       }
-      p.sendPlain(pt);
+      if (ref === undefined)
+        ref = this.packOn && p.caps.has('pack1') ? this._pieces(d.kind, d.body, pt, id) : undefined;
+      p.sendPlain(pt, id ? ref || null : false);
     }
   }
 
@@ -1047,9 +1368,10 @@ class P2PNode extends EventEmitter {
 
   /**
    * Offer a message this node has to the peers that are told of messages (lazy1): each asks
-   * for it if it lacks it. Nothing goes to the other peers (what reached this node whole
-   * went on to them when it came). For a block this node took from a peer's copy: from now
-   * on it has the block, and its own copy to hand out.
+   * for it if it lacks it. Nothing goes to the other peers: what reached this node whole went
+   * on to them when it came. What reached it as copies did not (_relayPlain): they are sent
+   * it now. For a block this node took from a peer's copy: from now on it has the block, and
+   * its own copy to hand out.
    */
   offer(kind, body, only = null) {
     const d = { kind, body };
@@ -1058,10 +1380,25 @@ class P2PNode extends EventEmitter {
     const id = this._lazyId(kind, body, pt, gid);
     if (!id) return; // (this node floods, or the kind is not one that is told of)
     this._seen(gid);
-    this._lazyKeep(kind, id, pt);
+    this._lazyKeep(kind, id, pt, body);
+    const late = this.heldBack.delete(id);
+    const flood = this.noFlood.has(kind) ? floodsTo : null;
+    let lightPt; // (as in _relayPlain)
     for (const p of this.peers.values()) {
-      if (!p.caps || !p.caps.has('lazy1') || (only && !only(p))) continue;
-      if (p.caps.has('light') && this.lightViews.has(kind)) continue;
+      if (!p.caps || (only && !only(p))) continue;
+      if (p.caps.has('light') && this.lightViews.has(kind)) {
+        if (!late) continue;
+        if (lightPt === undefined) {
+          const view = this.lightViews.get(kind);
+          lightPt = view ? Buffer.from(JSON.stringify({ t: 'gossip', d: { kind, body: view(body) } })) : null;
+        }
+        if (lightPt) p.sendPlain(lightPt, false);
+        continue;
+      }
+      if (!p.caps.has('lazy1')) {
+        if (late && (!flood || flood(p))) p.sendPlain(pt, false);
+        continue;
+      }
       if (p.lazyKnows.has(id) || p.lazyTold.has(id)) continue;
       p._tell(kind, id, pt.length);
       this.lazyStats.told++;
@@ -1092,18 +1429,460 @@ class P2PNode extends EventEmitter {
     if (this.lazyHave.size > SEEN_MAX) this.lazyHave.delete(this.lazyHave.keys().next().value);
   }
 
-  /** Keep a frame ready for peers that ask for it, for a while and within a size. */
-  _lazyKeep(kind, id, pt) {
+  /**
+   * Keep a frame ready for peers that ask for it, for a while and within a size. body: the
+   * message in it, for a kind whose messages have a piece that later ones repeat (pack1).
+   */
+  _lazyKeep(kind, id, pt, body = null) {
     this._lazyMark(kind, id);
     if (this.lazyStore.has(id)) return;
     const now = Date.now();
-    this.lazyStore.set(id, { kind, pt, at: now });
+    const e = { kind, pt, at: now, refKeys: null };
+    this.lazyStore.set(id, e);
     this.lazyBytes += pt.length;
-    for (const [k, e] of this.lazyStore) {
-      if (this.lazyBytes <= LAZY_KEEP_BYTES && now - e.at <= LAZY_KEEP_MS) break;
-      this.lazyStore.delete(k);
-      this.lazyBytes -= e.pt.length;
+    const lz = this.lazy.get(kind);
+    // Only where the ID is the frame's own bytes: then every node that has a message under
+    // this ID has these bytes at this place. (A decided block's ID is its height and hash,
+    // and each node keeps its own copy of it: nothing is copied from those.)
+    if (this.packOn && body && lz && lz.part && !lz.has) {
+      // (a kind whose newest message is the one to copy from: this frame as pieces first,
+      // from the message that had the place until now)
+      if (lz.renew) this._pieces(kind, body, pt, id);
+      let parts = null;
+      try {
+        parts = lz.part(body);
+      } catch (_) {
+        parts = null;
+      }
+      if (typeof parts === 'string') parts = [parts];
+      if (Array.isArray(parts)) {
+        for (const part of parts.slice(0, REF_PARTS)) {
+          if (typeof part !== 'string' || part.length < REF_MIN || !/^[\x21-\x7e]+$/.test(part)) continue;
+          const off = pt.indexOf(part, 0, 'latin1');
+          const key = part.slice(0, REF_KEY);
+          // (the first message with this text keeps the place: a later frame that repeats it
+          // cannot make this node name a message its peers were never sent. Not so for a kind
+          // that says `renew`: there each message repeats the one before, and the newest is
+          // the one peers still have)
+          if (off < 0 || (!lz.renew && this.refIndex.has(key))) continue;
+          (e.refKeys || (e.refKeys = [])).push(key);
+          this.refIndex.set(key, { id, off, len: part.length });
+        }
+      }
     }
+    for (const [k, x] of this.lazyStore) {
+      if (this.lazyBytes <= LAZY_KEEP_BYTES && now - x.at <= LAZY_KEEP_MS) break;
+      this.lazyStore.delete(k);
+      this.lazyBytes -= x.pt.length;
+      if (x.refKeys)
+        for (const key of x.refKeys) {
+          const r = this.refIndex.get(key);
+          if (r && r.id === k) this.refIndex.delete(key);
+        }
+    }
+  }
+
+  /* ---------- packed frames (pack1) ---------- */
+
+  /**
+   * The stretches of a frame that are lowercase hex text, HEX_MIN characters or more (an even
+   * number of them): [[start, end], ...] in order. Signatures are written that way, two
+   * characters for a byte. (Byte by byte, once through: no pattern that could be made to
+   * look at the same text again and again.)
+   */
+  _hexRuns(pt) {
+    const runs = [];
+    let start = -1;
+    for (let i = 0; i <= pt.length; i++) {
+      const c = i < pt.length ? pt[i] : 0;
+      if ((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+        if (start < 0) start = i;
+      } else if (start >= 0) {
+        if (i - start >= HEX_MIN) runs.push([start, start + ((i - start) & ~1)]);
+        start = -1;
+      }
+    }
+    return runs;
+  }
+
+  /**
+   * A frame as pieces (see BIN_PACK above for how they are written). copies: [{pos, len, id,
+   * off}], the parts of it that are in kept messages, in order and not overlapping; runs: its
+   * hex text, from _hexRuns. {script, raw}: the pieces, and the bytes of the hex text among
+   * them; null where the pieces would be more than a frame may have.
+   */
+  _ops(pt, copies, runs) {
+    const script = [];
+    const raw = [];
+    let count = 0;
+    let at = 0;
+    const head = (op, n) => {
+      const b = Buffer.allocUnsafe(5);
+      b[0] = op;
+      b.writeUInt32BE(n, 1);
+      return b;
+    };
+    const text = (to) => {
+      if (to <= at) return;
+      script.push(head(1, to - at), pt.subarray(at, to));
+      count++;
+      at = to;
+    };
+    let c = 0;
+    let r = 0;
+    while (c < copies.length || r < runs.length) {
+      // the next piece that is not plain text: a copy, or a stretch of hex outside every copy
+      const copy = c < copies.length ? copies[c] : null;
+      const run = r < runs.length ? runs[r] : null;
+      if (run && (run[0] < at || (copy && run[1] > copy.pos && run[0] < copy.pos + copy.len))) {
+        r++; // (inside a copy, or begun before where the pieces stand now)
+        continue;
+      }
+      if (copy && (!run || copy.pos <= run[0])) {
+        text(copy.pos);
+        const b = Buffer.allocUnsafe(10 + copy.id.length);
+        b[0] = 2;
+        b[1] = copy.id.length;
+        b.write(copy.id, 2, 'latin1');
+        b.writeUInt32BE(copy.off, 2 + copy.id.length);
+        b.writeUInt32BE(copy.len, 6 + copy.id.length);
+        script.push(b);
+        at = copy.pos + copy.len;
+        c++;
+      } else {
+        text(run[0]);
+        const bytes = Buffer.from(pt.toString('latin1', run[0], run[1]), 'hex');
+        script.push(head(3, bytes.length));
+        raw.push(bytes);
+        at = run[1];
+        r++;
+      }
+      count++;
+    }
+    text(pt.length);
+    return count <= REF_PIECES_MAX ? { script, raw } : null;
+  }
+
+  /**
+   * The body of a packed frame from its pieces: [flags][u32 n][the pieces, n bytes][the bytes
+   * of its hex text]. The pieces are deflated where that makes them smaller; the bytes are
+   * signatures, which no compressor makes smaller.
+   */
+  _packBody(head, ops) {
+    let script = Buffer.concat([head, ...ops.script]);
+    let flags = PACK_OPS;
+    const d = packDeflate(script);
+    if (d.length < script.length && script.length <= Math.max(PACK_FLOOR, PACK_RATIO * d.length)) {
+      script = d;
+      flags |= PACK_Z;
+    }
+    const first = Buffer.allocUnsafe(5);
+    first[0] = flags;
+    first.writeUInt32BE(script.length, 1);
+    return Buffer.concat([first, script, ...ops.raw]);
+  }
+
+  /**
+   * A frame packed for any peer that takes packed frames: its hex text as bytes and the rest
+   * deflated, or all of it deflated where it has little hex. The body of a packed frame
+   * ([flags]...), or null where packing makes it no smaller.
+   */
+  _packed(pt) {
+    let z = this.packCache.get(pt);
+    if (z !== undefined) return z;
+    z = null;
+    try {
+      const runs = this._hexRuns(pt);
+      let hex = 0;
+      for (const [a, b] of runs) hex += b - a;
+      const ops = hex * 4 >= pt.length ? this._ops(pt, [], runs) : null;
+      if (ops) {
+        const head = Buffer.allocUnsafe(5);
+        head[0] = 0; // (no copies in it: the pieces are all of the frame)
+        head.writeUInt32BE(pt.length, 1);
+        z = this._packBody(head, ops);
+      } else {
+        const d = packDeflate(pt);
+        if (pt.length <= Math.max(PACK_FLOOR, PACK_RATIO * d.length))
+          z = Buffer.concat([Buffer.from([PACK_Z]), d], d.length + 1);
+      }
+      if (z && z.length + 1 > pt.length * 0.9) z = null;
+    } catch (_) {
+      z = null;
+    }
+    this.packCache.set(pt, z);
+    return z;
+  }
+
+  /**
+   * A frame with the parts a peer already has given as copies from the messages it has them
+   * in (the kind's `parts` says which strings in the message may be such parts). {buf, ids}:
+   * the packed frame's body and the IDs of the messages it copies from, or null where too
+   * little of the frame is such copies.
+   */
+  _pieces(kind, body, pt, id) {
+    if (!this.packOn || !id || pt.length < REF_FRAME_MIN) return null;
+    let ref = this.refCache.get(pt);
+    if (ref !== undefined) return ref;
+    ref = null;
+    const lz = this.lazy.get(kind);
+    try {
+      const list = lz && lz.parts ? lz.parts(body) : null;
+      if (Array.isArray(list) && list.length) {
+        // where each part stands in this frame, and where in the message it is copied from.
+        // (The list is in the order of the frame: each is looked for after the one before,
+        // so that the whole frame is gone through once.)
+        const copies = [];
+        const ids = new Set();
+        let from = 0;
+        let copied = 0;
+        for (const str of list) {
+          if (copies.length >= REF_PIECES_MAX / 4) break;
+          if (typeof str !== 'string' || str.length < REF_MIN) continue;
+          const r = this.refIndex.get(str.slice(0, REF_KEY));
+          if (!r || r.id === id || r.len !== str.length) continue;
+          const e = this.lazyStore.get(r.id);
+          if (!e || e.pt.length < r.off + r.len) continue;
+          const pos = pt.indexOf(str, from, 'latin1');
+          if (pos < 0) break; // (not in that order after all: what was found so far is used)
+          if (e.pt.compare(pt, pos, pos + r.len, r.off, r.off + r.len) !== 0) continue;
+          copies.push({ pos, len: r.len, id: r.id, off: r.off });
+          ids.add(r.id);
+          copied += r.len;
+          from = pos + r.len;
+        }
+        const ops = copied * 4 >= pt.length ? this._ops(pt, copies, this._hexRuns(pt)) : null;
+        if (ops) {
+          const len = Buffer.allocUnsafe(5);
+          len[0] = 1; // (with copies: its SHA-256, and what to ask for if it cannot be put together)
+          len.writeUInt32BE(pt.length, 1);
+          const head = Buffer.concat([
+            len,
+            nodeCrypto.createHash('sha256').update(pt).digest(),
+            Buffer.from([kind.length]),
+            Buffer.from(kind, 'latin1'),
+            Buffer.from([id.length]),
+            Buffer.from(id, 'latin1'),
+          ]);
+          ref = { buf: this._packBody(head, ops), ids: [...ids] };
+        }
+      }
+    } catch (_) {
+      ref = null;
+    }
+    this.refCache.set(pt, ref);
+    return ref;
+  }
+
+  /**
+   * The frame a packed frame stands for: { pt, copied, kind, id } (copied: it was put
+   * together from copies, and is the message `id` of that kind by its sender's word). Throws
+   * on one that is not written as packed frames are, or that asks for more work than a link
+   * may (the link is closed); returns null where a message it copies from is not here, the
+   * link has had as much put together from copies as it may, or what came together is not
+   * the frame it said it was: then the frame is asked for whole.
+   */
+  _unpack(p, pt) {
+    if (pt.length < 3) throw new Error('short packed frame');
+    const flags = pt[1];
+    if (flags === 0 || flags & ~(PACK_Z | PACK_OPS)) throw new Error('bad packed frame');
+    let body = pt.subarray(2);
+    let raw = null;
+    if (flags & PACK_OPS) {
+      // [u32 n][the pieces, n bytes][the bytes of the hex text]
+      if (body.length < 4) throw new Error('short packed frame');
+      const n = body.readUInt32BE(0);
+      if (n > body.length - 4) throw new Error('bad packed frame');
+      raw = body.subarray(4 + n);
+      body = body.subarray(4, 4 + n);
+    }
+    // (what this link has had unpacked lately: PACK_BURST, PACK_PER_S)
+    const now = Date.now();
+    const room = p.packRoom || (p.packRoom = { t: now, n: PACK_BURST });
+    room.n = Math.min(PACK_BURST, room.n + ((now - room.t) * PACK_PER_S) / 1000);
+    room.t = now;
+    const spend = (bytes) => {
+      room.n -= bytes;
+      if (room.n < 0) throw new Error('more packed frames than a link may send');
+    };
+    if (flags & PACK_Z) {
+      const most = Math.min(MAX_FRAME, Math.max(PACK_FLOOR, PACK_RATIO * body.length));
+      const first = Math.min(most, 8 * body.length);
+      spend(first); // (before the work is done; the rest once it is known)
+      try {
+        body = zlib.inflateRawSync(body, { maxOutputLength: most, dictionary: PACK_DICT });
+      } catch (_) {
+        throw new Error('a packed frame that does not unpack');
+      }
+      spend(Math.max(0, body.length - first));
+    }
+    this.packStats.unpacked++;
+    if (!(flags & PACK_OPS)) {
+      if (body[0] !== 0x7b) throw new Error('a packed frame that is no message'); // ("{": packed frames hold JSON messages only)
+      return { pt: body, copied: false, kind: null, id: null };
+    }
+    // the pieces: [0 or 1][u32 the frame's length], with copies [32 its SHA-256][kind][id], then each piece
+    if (body.length < 5 || body[0] > 1) throw new Error('bad packed frame');
+    const hashed = body[0] === 1;
+    const total = body.readUInt32BE(1);
+    if (total < 2 || total > MAX_FRAME) throw new Error('bad packed frame');
+    spend(total);
+    let o = 5;
+    const str = () => {
+      const n = body[o++];
+      if (!(n > 0) || o + n > body.length) throw new Error('bad packed frame');
+      const v = body.toString('latin1', o, o + n);
+      o += n;
+      return v;
+    };
+    let hash = null;
+    let kind = null;
+    let id = null;
+    if (hashed) {
+      if (o + 32 > body.length) throw new Error('bad packed frame');
+      hash = body.subarray(o, o + 32);
+      o += 32;
+      kind = str();
+      id = str();
+      if (!this.lazy.has(kind) || !LAZY_ID_RE.test(id)) throw new Error('bad packed frame');
+    }
+    const parts = [];
+    let n = 0;
+    let r = 0; // (how far into the bytes of the hex text)
+    let count = 0;
+    let copies = 0; // (bytes that are copies)
+    let missing = false;
+    while (o < body.length) {
+      const op = body[o++];
+      if (++count > REF_PIECES_MAX) throw new Error('bad packed frame');
+      if (op === 1 || op === 3) {
+        // text as it is, or hex text given as its bytes
+        if (o + 4 > body.length) throw new Error('bad packed frame');
+        const len = body.readUInt32BE(o);
+        o += 4;
+        if (len === 0 || len > MAX_FRAME) throw new Error('bad packed frame');
+        if (op === 1) {
+          if (o + len > body.length) throw new Error('bad packed frame');
+          parts.push(body.subarray(o, o + len));
+          o += len;
+          n += len;
+        } else {
+          if (r + len > raw.length) throw new Error('bad packed frame');
+          parts.push(Buffer.from(raw.toString('hex', r, r + len), 'latin1'));
+          r += len;
+          n += 2 * len;
+        }
+      } else if (op === 2) {
+        // a copy from a message this node was sent (only a frame that gives its hash has these)
+        if (!hashed) throw new Error('bad packed frame');
+        const from = str();
+        if (!LAZY_ID_RE.test(from) || o + 8 > body.length) throw new Error('bad packed frame');
+        const off = body.readUInt32BE(o);
+        const len = body.readUInt32BE(o + 4);
+        o += 8;
+        if (len === 0 || len > MAX_FRAME) throw new Error('bad packed frame');
+        const e = this.lazyStore.get(from);
+        // (only from a message whose ID is its bytes, as on the sending side)
+        if (!e || this.lazy.get(e.kind).has || off + len > e.pt.length) missing = true;
+        else parts.push(e.pt.subarray(off, off + len));
+        n += len;
+        copies += len;
+      } else throw new Error('bad packed frame');
+      if (n > total) throw new Error('bad packed frame');
+    }
+    if (n !== total || r !== raw.length) throw new Error('bad packed frame');
+    if (hashed && !missing) {
+      // (what this link has had put together from copies lately: COPY_BURST, COPY_PER_S)
+      const c = p.copyRoom || (p.copyRoom = { t: now, n: COPY_BURST });
+      c.n = Math.min(COPY_BURST, c.n + ((now - c.t) * COPY_PER_S) / 1000);
+      c.t = now;
+      if (c.n < copies)
+        missing = true; // (not put together: asked for whole, like a frame that lacks a copy)
+      else c.n -= copies;
+    }
+    let full = missing ? null : Buffer.concat(parts, total);
+    // (a frame begins with text of its own, never with a copy: "{", as every JSON message)
+    if (full && full[0] !== 0x7b) throw new Error('a packed frame that is no message');
+    // (with copies: a kept message here may not be, byte for byte, what the sender has under that ID)
+    if (full && hashed && !nodeCrypto.createHash('sha256').update(full).digest().equals(hash)) full = null;
+    if (full) return { pt: full, copied: hashed, kind, id };
+    // not to be had from what this node holds: the whole frame, from that peer or another
+    this.packStats.missing++;
+    this._wantWhole(p, kind, id);
+    return null;
+  }
+
+  /**
+   * May the message a packed frame came to be taken (the frame as it arrived unpacked: pt)?
+   * Throws where a packed frame may never hold such a message; false where it was put
+   * together from copies and is not sound: then it has been asked for whole.
+   */
+  _packedOk(p, msg, pt, packed) {
+    // only what is packed on the way out is taken packed: tellings, and gossip of the kinds that are told of
+    if (msg.t === 'gh' && !packed.copied) return true;
+    const d = msg.t === 'gossip' && msg.d && typeof msg.d === 'object' ? msg.d : null;
+    const lz = d && typeof d.kind === 'string' ? this.lazy.get(d.kind) : null;
+    if (!lz) throw new Error('a packed frame of a kind that is not packed');
+    if (!packed.copied) return true;
+    if (d.kind !== packed.kind) throw new Error('bad packed frame');
+    // Put together from copies, it cost its sender a fraction of its size. A kind the chain
+    // judges (a decided block) goes to nobody before the chain has taken it (_relayPlain);
+    // any other is taken only if the engine finds it sound, here, before anything is done
+    // with it. A kind that says neither takes no copies.
+    // (`sound` may also say null: not taken, and not worth having whole either, as a proposal
+    // for a block that is decided. Then it counts as had, so that it is not fetched again.)
+    let ok = false;
+    if (lz.has) ok = true;
+    else if (lz.sound) {
+      try {
+        ok = lz.sound(d.body, pt);
+      } catch (_) {
+        ok = false;
+      }
+    }
+    if (ok === true) return true;
+    const id = this._lazyId(d.kind, d.body, pt, gidOf(pt));
+    if (ok === null) {
+      this.packStats.dropped++;
+      if (id) {
+        p._knows(id);
+        this._lazyCame(d.kind, id, p);
+      }
+      return false;
+    }
+    this.packStats.unsound++;
+    if (id) this._wantWhole(p, d.kind, id);
+    return false;
+  }
+
+  /** Ask for a message whole: a packed frame of it could not be put together here, or was not sound. */
+  _wantWhole(p, kind, id) {
+    if (!this.lazyOn || this._lazyHas(kind, id)) return;
+    let w = this.lazyWant.get(id);
+    const fresh = !w;
+    if (!w) {
+      if (this.lazyWant.size >= LAZY_WANTS_MAX) return;
+      w = { kind, from: [], asked: new Set(), last: null, tries: 0, slow: 0, size: 0, timer: null, at: Date.now() };
+      this.lazyWant.set(id, w);
+    }
+    if (w.kind !== kind) return;
+    w.whole = true;
+    if (Math.round(p._misses()) > 0) {
+      // A peer that has told of messages lately and not sent them waits its turn like any
+      // other. (It could otherwise put itself first for a message this node is waiting for,
+      // again and again, by sending pieces of it that come to nothing, and hold each up
+      // for a wait.)
+      if (w.from.length < 16 && !w.from.includes(p.id)) w.from.push(p.id);
+      if (!fresh) return;
+    } else {
+      // the peer that sent the pieces has the frame: asked first, also if it was asked before
+      w.from = [p.id, ...w.from.filter((x) => x !== p.id)].slice(0, 16);
+      w.asked.delete(p.id);
+      w.last = null;
+    }
+    clearTimeout(w.timer);
+    w.timer = setTimeout(() => this._lazyAsk(id), 0);
+    w.timer.unref?.();
   }
 
   /** A message with this ID has arrived whole, from peer p. */
@@ -1143,7 +1922,17 @@ class P2PNode extends EventEmitter {
         continue;
       }
       if (this.lazyWant.size >= LAZY_WANTS_MAX) continue;
-      w = { kind: d.k, from: [p.id], asked: new Set(), last: null, tries: 0, slow: 0, size, timer: null };
+      w = {
+        kind: d.k,
+        from: [p.id],
+        asked: new Set(),
+        last: null,
+        tries: 0,
+        slow: 0,
+        size,
+        timer: null,
+        at: Date.now(),
+      };
       w.timer = setTimeout(() => this._lazyAsk(id), LAZY_GRACE_MS * (1 + random() / 2));
       w.timer.unref?.();
       this.lazyWant.set(id, w);
@@ -1194,6 +1983,19 @@ class P2PNode extends EventEmitter {
       if (m < least) least = m;
       return m;
     });
+    // Every peer that has told of it so far has broken its word lately, and the peers that
+    // hold their telling back (LAZY_HOLD_MS) have not had the time to tell: they are waited
+    // for, once. (A peer that tells at once and never sends would otherwise be the only one
+    // known when the first wait is over, and be asked each time.)
+    if (least > 0 && !w.held) {
+      const until = w.at + LAZY_HOLD_MS + 2 * LAZY_BATCH_MS;
+      if (now < until) {
+        w.held = true;
+        w.timer = setTimeout(() => this._lazyAsk(id), until - now);
+        w.timer.unref?.();
+        return;
+      }
+    }
     let pool = open.filter((_, i) => miss[i] === least);
     if (this.lazyPrefer && pool.length > 1) {
       const preferred = pool.filter((x) => this.lazyPrefer(x));
@@ -1204,7 +2006,7 @@ class P2PNode extends EventEmitter {
     w.last = p.id;
     if (w.tries++) this.lazyStats.again++;
     this.lazyStats.asked++;
-    p.send('gw', { k: w.kind, ids: [id] });
+    p.send('gw', w.whole ? { k: w.kind, ids: [id], whole: 1 } : { k: w.kind, ids: [id] });
     w.timer = setTimeout(() => this._lazyAsk(id), LAZY_RETRY_MS);
     w.timer.unref?.();
   }
@@ -1216,24 +2018,73 @@ class P2PNode extends EventEmitter {
    */
   _halfHere(p, size = 0) {
     if (!(p.need > 0) || p.have >= 4 + p.need || p.have < p.need / 2) return false;
-    return !size || (p.need >= size + 16 && p.need <= size + 16 + 5 + 16384);
+    // (from a peer that packs frames, 1.9.0, it may be down to 45% of that: its signatures
+    // as bytes. As copies of what this node has it is a few kilobytes, and here in one piece.)
+    const least = this.packOn && p.caps.has('pack1') ? size * 0.45 : size + 16;
+    return !size || (p.need >= least && p.need <= size + 16 + 5 + 16384);
   }
 
   /** 'gw': a peer asks for messages. Each is sent to it once, and no faster than other costly replies. */
   _onWant(p, d) {
     if (!this.lazyOn || !p.caps.has('lazy1') || !d || typeof d.k !== 'string') return;
     if (!Array.isArray(d.ids) || d.ids.length > LAZY_IDS_PER_FRAME) return;
+    // whole: the peer could not put a packed frame of the message together (it lacks a
+    // message that one copies from). It is sent once more for that, never as pieces.
+    const whole = d.whole === 1 || d.whole === true;
+    // It asks for a message it was told of late: it depends on what this node tells it, and
+    // is told everything at once for LAZY_NEEDS_MS from here. (Only that asking counts. Were
+    // any asking to keep it so, a peer once told at once would stay so for good: it is then
+    // often the first to tell, so it is asked, so it tells at once. After the time it is held
+    // back from again, and if the peer still depends on this node the next message that is
+    // late for it says so.)
+    if (!whole) {
+      let late = false;
+      for (const id of d.ids) if (typeof id === 'string' && p.lazyLate.delete(id)) late = true;
+      if (late) {
+        p.lazyAskedAt = Date.now();
+        if (p.lazyHeld) p._tellHeld(true);
+      }
+    }
     for (const id of d.ids) {
       if (typeof id !== 'string') continue;
       const e = this.lazyStore.get(id);
-      if (!e || e.kind !== d.k || p.lazySent.has(id)) continue;
-      if (!p.heavyOk()) break;
+      if (!e || e.kind !== d.k) continue;
+      if (p.lazySent.has(id) && !(whole && !p.lazyWhole.has(id))) continue;
+      // What this node told the peer of, it hands over when asked: one copy of a message to a
+      // peer, which is what passing it on always cost, however many there are (a node behind
+      // one link gets every vote of every validator this way, hundreds a second on a large
+      // network). Only a message the peer was not told of over this link counts as an answer
+      // that costs work, of which a link gets so many a second (heavyOk). Until 1.9.0 every
+      // answer did, and a node with one link stopped getting votes above 50 a second.
+      // (And a message sent a second time, whole: a node asks for that when a packed frame
+      // came to nothing, which is seldom. It is a second copy, and counts.)
+      if ((whole || !p.lazyTold.has(id)) && !p.heavyOk()) break;
       if (p.lazySent.size >= LAZY_KNOWN_MAX) p.lazySent.clear();
       p.lazySent.add(id);
+      if (whole) {
+        if (p.lazyWhole.size >= LAZY_KNOWN_MAX) p.lazyWhole.clear();
+        p.lazyWhole.add(id);
+      }
       p._knows(id);
-      p.sendPlain(e.pt);
+      p.sendPlain(e.pt, whole ? null : this._piecesOfKept(e, id));
       this.lazyStats.served++;
     }
+  }
+
+  /** A kept frame as pieces (the message in it is read again for that: once, then remembered). */
+  _piecesOfKept(e, id) {
+    if (!this.packOn) return null;
+    const lz = this.lazy.get(e.kind);
+    if (!lz || !lz.parts) return null;
+    const known = this.refCache.get(e.pt);
+    if (known !== undefined) return known;
+    let body = null;
+    try {
+      body = JSON.parse(e.pt.toString()).d.body;
+    } catch (_) {
+      body = null;
+    }
+    return this._pieces(e.kind, body, e.pt, id);
   }
 
   sendTo(id, t, d) {
@@ -1286,4 +2137,4 @@ class P2PNode extends EventEmitter {
   }
 }
 
-module.exports = { CAPS, DEFAULT_CAPS, P2PNode, PROTOCOL, Peer }; // Peer: for tools/fuzz.js
+module.exports = { CAPS, DEFAULT_CAPS, P2PNode, PROTOCOL, Peer, PACK_DICT }; // Peer, PACK_DICT: for tools/fuzz.js
