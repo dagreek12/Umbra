@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Umbra app: Overview</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600&amp;family=Instrument+Sans:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#08070e}
+a{color:#f4c04f}a:hover{color:#ffe3a1}
+h1,h2,h3,p,dl,dd,ul{margin:0}
+ul{padding:0;list-style:none}
+button{font:inherit;cursor:pointer}
+a:focus-visible,button:focus-visible{outline:2px solid #f4c04f;outline-offset:3px}
+.navlink{color:#948dae;text-decoration:none}.navlink:hover{color:#f1edfb}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</helmet>
+<div style="background: #08070e; color: #f1edfb; font-family: 'Instrument Sans', system-ui, sans-serif; font-size: 15px; line-height: 1.5; display: flex; flex-wrap: wrap; min-height: 900px; font-variant-numeric: tabular-nums">
+
+<nav aria-label="Main" style="flex: 1 1 200px; max-width: 228px; box-sizing: border-box; padding: 26px 18px 22px; border-right: 1px solid #2b2840; display: flex; flex-direction: column; gap: 6px">
+  <a href="Overview.dc.html" style="display: flex; align-items: center; gap: 12px; text-decoration: none; color: #f1edfb; padding: 0 8px 28px">
+    <svg width="34" height="34" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="22" fill="none" stroke="#f4c04f" stroke-width="2.5"></circle><circle cx="35" cy="29" r="21" fill="#08070e"></circle><circle cx="13.5" cy="43.5" r="3" fill="#ffe3a1"></circle></svg>
+    <span style="font-family: 'Chakra Petch', sans-serif; font-weight: 600; font-size: 24px; letter-spacing: 0.04em">Umbra</span>
+  </a>
+  <a href="Overview.dc.html" aria-current="page" style="display: block; padding: 11px 14px; font-family: 'Chakra Petch', sans-serif; font-weight: 600; font-size: 16px; color: #08070e; background: #f4c04f; text-decoration: none; clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%)">Overview</a>
+  <a class="navlink" href="#wallet" style="display: block; padding: 11px 14px; font-family: 'Chakra Petch', sans-serif; font-weight: 500; font-size: 16px">Wallet</a>
+  <a class="navlink" href="Main.dc.html" style="display: block; padding: 11px 14px; font-family: 'Chakra Petch', sans-serif; font-weight: 500; font-size: 16px">VPN</a>
+  <a class="navlink" href="#mesh" style="display: block; padding: 11px 14px; font-family: 'Chakra Petch', sans-serif; font-weight: 500; font-size: 16px">Mesh</a>
+  <a class="navlink" href="#ledger" style="display: block; padding: 11px 14px; font-family: 'Chakra Petch', sans-serif; font-weight: 500; font-size: 16px">Ledger</a>
+  <a class="navlink" href="#security" style="display: block; padding: 11px 14px; font-family: 'Chakra Petch', sans-serif; font-weight: 500; font-size: 16px">Security</a>
+  <div style="margin-top: auto; padding: 18px 14px 0; border-top: 1px solid #2b2840; display: flex; flex-direction: column; gap: 2px">
+    <span style="font-family: 'JetBrains Mono', monospace; font-size: 13px; color: #f1edfb">Block 132,418</span>
+    <span style="font-size: 13px; color: #948dae; white-space: nowrap">Main network</span>
+  </div>
+</nav>
+
+<main style="flex: 999 1 560px; min-width: 0; display: flex; flex-wrap: wrap">
+
+  <!-- the sky: who is around, and the tunnel that is open -->
+  <section aria-labelledby="sky-h" style="flex: 999 1 480px; min-width: 0; box-sizing: border-box; padding: 30px 40px 28px; display: flex; flex-direction: column; gap: 18px">
+    <div style="display: flex; flex-direction: column; gap: 8px">
+      <h1 id="sky-h" style="font-family: 'Chakra Petch', sans-serif; font-weight: 600; font-size: 44px; line-height: 1; letter-spacing: 0.01em">Overview</h1>
+      <p style="font-size: 17px; max-width: 56ch">You are in the shadow of a webhost in <span style="color: #f4c04f">Germany</span>. 6 webhosts and 41 cover nodes are in reach.</p>
+    </div>
+    <svg viewBox="0 0 720 560" role="img" aria-label="The nodes around you drawn as a sky: six webhosts on two rings, many small cover nodes, and one bright line from you to the webhost whose tunnel is open" style="width: 100%; height: auto; display: block; flex: 1 1 auto; max-height: 600px">
+      <circle cx="360" cy="280" r="250" fill="none" stroke="#2b2840" stroke-width="1"></circle>
+      <circle cx="360" cy="280" r="178" fill="none" stroke="#2b2840" stroke-width="1"></circle>
+      <circle cx="360" cy="280" r="104" fill="none" stroke="#2b2840" stroke-width="1" stroke-dasharray="2 6"></circle>
+      <line x1="360" y1="280" x2="498" y2="168" stroke="#f4c04f" stroke-width="2"></line>
+      <line x1="360" y1="280" x2="236" y2="152" stroke="#5a5480" stroke-width="1" stroke-dasharray="4 5"></line>
+      <line x1="360" y1="280" x2="182" y2="372" stroke="#5a5480" stroke-width="1" stroke-dasharray="4 5"></line>
+      <line x1="360" y1="280" x2="566" y2="400" stroke="#5a5480" stroke-width="1" stroke-dasharray="4 5"></line>
+      <circle cx="360" cy="280" r="58" fill="none" stroke="#f4c04f" stroke-width="2"></circle>
+      <circle cx="368" cy="272" r="56" fill="#08070e"></circle>
+      <circle cx="311" cy="311" r="5" fill="#ffe3a1"></circle>
+      <rect x="489" y="159" width="18" height="18" fill="#f4c04f" transform="rotate(45 498 168)"></rect>
+      <rect x="229" y="145" width="14" height="14" fill="none" stroke="#f4c04f" stroke-width="2" transform="rotate(45 236 152)"></rect>
+      <rect x="175" y="365" width="14" height="14" fill="none" stroke="#f4c04f" stroke-width="2" transform="rotate(45 182 372)"></rect>
+      <rect x="559" y="393" width="14" height="14" fill="none" stroke="#f4c04f" stroke-width="2" transform="rotate(45 566 400)"></rect>
+      <rect x="373" y="23" width="14" height="14" fill="none" stroke="#f4c04f" stroke-width="2" transform="rotate(45 380 30)"></rect>
+      <rect x="323" y="509" width="14" height="14" fill="none" stroke="#f4c04f" stroke-width="2" transform="rotate(45 330 516)"></rect>
+      <g fill="#b3a4ff">
+        <rect x="118" y="214" width="5" height="5"></rect><rect x="150" y="120" width="5" height="5"></rect><rect x="210" y="70" width="5" height="5"></rect><rect x="300" y="44" width="5" height="5"></rect><rect x="452" y="52" width="5" height="5"></rect><rect x="540" y="96" width="5" height="5"></rect><rect x="596" y="180" width="5" height="5"></rect><rect x="612" y="282" width="5" height="5"></rect><rect x="580" y="330" width="5" height="5"></rect><rect x="520" y="458" width="5" height="5"></rect><rect x="430" y="508" width="5" height="5"></rect><rect x="250" y="498" width="5" height="5"></rect><rect x="170" y="446" width="5" height="5"></rect><rect x="112" y="320" width="5" height="5"></rect>
+        <rect x="204" y="236" width="5" height="5"></rect><rect x="262" y="128" width="5" height="5"></rect><rect x="402" y="110" width="5" height="5"></rect><rect x="506" y="238" width="5" height="5"></rect><rect x="514" y="336" width="5" height="5"></rect><rect x="446" y="430" width="5" height="5"></rect><rect x="300" y="446" width="5" height="5"></rect><rect x="216" y="330" width="5" height="5"></rect>
+      </g>
+      <rect x="514" y="142" width="140" height="26" fill="#08070e"></rect>
+      <text x="520" y="160" fill="#f4c04f" font-family="Chakra Petch, sans-serif" font-weight="600" font-size="16">DE, tunnel open</text>
+      <text x="170" y="140" fill="#948dae" font-family="Chakra Petch, sans-serif" font-weight="500" font-size="14">NL</text>
+      <text x="126" y="392" fill="#948dae" font-family="Chakra Petch, sans-serif" font-weight="500" font-size="14">FR</text>
+      <text x="586" y="420" fill="#948dae" font-family="Chakra Petch, sans-serif" font-weight="500" font-size="14">SE</text>
+      <text x="400" y="34" fill="#948dae" font-family="Chakra Petch, sans-serif" font-weight="500" font-size="14">PL</text>
+      <text x="352" y="554" fill="#948dae" font-family="Chakra Petch, sans-serif" font-weight="500" font-size="14">US</text>
+    </svg>
+    <div style="display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; color: #948dae">
+      <span style="display: inline-flex; align-items: center; gap: 8px"><span aria-hidden="true" style="width: 10px; height: 10px; background: #f4c04f; transform: rotate(45deg); display: inline-block"></span>webhost</span>
+      <span style="display: inline-flex; align-items: center; gap: 8px"><span aria-hidden="true" style="width: 5px; height: 5px; background: #b3a4ff; display: inline-block"></span>cover node</span>
+      <span style="display: inline-flex; align-items: center; gap: 8px"><span aria-hidden="true" style="width: 20px; height: 2px; background: #f4c04f; display: inline-block"></span>open tunnel</span>
+      <span style="display: inline-flex; align-items: center; gap: 8px"><span aria-hidden="true" style="width: 20px; border-top: 1px dashed #948dae; display: inline-block"></span>met lately</span>
+    </div>
+  </section>
+
+  <!-- the side: money, tunnel, cover -->
+  <aside aria-label="Your wallet and your cover" style="flex: 1 1 340px; max-width: 420px; min-width: 0; box-sizing: border-box; padding: 30px 28px 28px; border-left: 1px solid #2b2840; display: flex; flex-direction: column; gap: 26px">
+    <div style="display: flex; flex-direction: column; gap: 6px">
+      <h2 style="font-size: 13px; font-weight: 400; color: #948dae">Balance</h2>
+      <p style="font-family: 'JetBrains Mono', monospace; font-weight: 500; font-size: 38px; line-height: 1.1">12,480.50<span style="font-size: 16px; color: #948dae"> UMB</span></p>
+      <p style="font-size: 14px; color: #948dae">2,000 UMB more are staked behind your webhost</p>
+      <div style="display: flex; gap: 10px; margin-top: 10px">
+        <button type="button" style="flex: 1 1 0; min-height: 44px; border: 0; background: #f4c04f; color: #141005; font-family: 'Chakra Petch', sans-serif; font-weight: 600; font-size: 16px; clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%)">Send</button>
+        <button type="button" style="flex: 1 1 0; min-height: 44px; border: 0; background: transparent; color: #f1edfb; box-shadow: inset 0 0 0 1px #5a5480; font-family: 'Chakra Petch', sans-serif; font-weight: 600; font-size: 16px">Receive</button>
+      </div>
+    </div>
+
+    <div style="background: #f4c04f; padding: 1px; clip-path: polygon(0 0, calc(100% - 18px) 0, 100% 18px, 100% 100%, 0 100%)">
+      <div style="background: #17130a; padding: 18px 20px 20px; clip-path: polygon(0 0, calc(100% - 18px) 0, 100% 18px, 100% 100%, 0 100%); display: flex; flex-direction: column; gap: 10px">
+        <h2 style="font-family: 'Chakra Petch', sans-serif; font-weight: 600; font-size: 20px; color: #f4c04f">Tunnel open</h2>
+        <p style="font-size: 15px">All of this computer's traffic is leaving through a webhost in Germany.</p>
+        <div style="display: flex; justify-content: space-between; gap: 12px; font-size: 14px"><span style="color: #c9c0dd">Closes in</span><span style="font-family: 'JetBrains Mono', monospace; color: #f4c04f">2:41</span></div>
+        <div role="img" aria-label="About two thirds of this tunnel's time is left" style="height: 6px; background: #3a3112"><div style="width: 62%; height: 100%; background: #f4c04f"></div></div>
+        <a href="Main.dc.html" style="align-self: flex-start; font-family: 'Chakra Petch', sans-serif; font-weight: 600; font-size: 15px; min-height: 44px; display: inline-flex; align-items: center">See where and how much</a>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-direction: column; gap: 12px">
+      <h2 style="font-family: 'Chakra Petch', sans-serif; font-weight: 600; font-size: 20px">What your provider sees</h2>
+      <div style="display: flex; align-items: baseline; gap: 10px"><span style="font-family: 'JetBrains Mono', monospace; font-weight: 500; font-size: 38px; line-height: 1.1; color: #b3a4ff">92%</span><span style="font-size: 14px; color: #948dae">of the visits it can see are decoys</span></div>
+      <div role="img" aria-label="92 percent decoys, 8 percent your own visits" style="display: flex; height: 10px; gap: 2px"><div style="flex: 92 1 0; background: #b3a4ff"></div><div style="flex: 8 1 0; background: #5a5480"></div></div>
+      <p style="font-size: 14px; color: #948dae">118 decoy visits this hour. Inside a tunnel your own visits do not show at all.</p>
+    </div>
+
+    <dl style="margin-top: auto; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 20px; padding-top: 18px; border-top: 1px solid #2b2840">
+      <div><dt style="font-size: 13px; color: #948dae">Validators</dt><dd style="font-family: 'JetBrains Mono', monospace; font-size: 15px">31</dd></div>
+      <div><dt style="font-size: 13px; color: #948dae">A block every</dt><dd style="font-family: 'JetBrains Mono', monospace; font-size: 15px">4.0 s</dd></div>
+    </dl>
+  </aside>
+</main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1360,"height":900}}'>
+class Component extends DCLogic {
+renderVals() {
+return {};
+}
+}
+</script>
+</body>
+</html>
