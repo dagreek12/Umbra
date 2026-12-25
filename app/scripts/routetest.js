@@ -1901,6 +1901,11 @@ const cellTo = (hops, payload, more = {}) =>
     await fund(cust, 600);
     const pv = () => cust.shieldedOverview();
     const zkCount = () => nodes[0].chain.state.zk.count;
+    // (node 0, whose count is compared, may be a block behind the node a check just waited for)
+    const level = async () => {
+      const top = Math.max(...nodes.map((e) => e.chain.height));
+      await waitFor(() => nodes[0].chain.height >= top, 30000, 'node 0 to have the newest block');
+    };
     const settled = async (w = cust) => {
       await waitFor(
         () => w.shieldedOverview().pending === 0 && w.shieldedOverview().synced,
@@ -2119,12 +2124,14 @@ const cellTo = (hops, payload, more = {}) =>
         const real = e.route._accept.bind(e.route);
         e.route._accept = (cell, no) => (lose ? { ok: true } : real(cell, no)); // (says "taken" and drops it)
       });
+      await level();
       const zk0 = zkCount();
       const patience = cust.route.retryMs;
       cust.route.retryMs = 4000;
       const r5 = await cust.sendShielded({ to: nodes[0].shieldedOverview().address, amount: 3, memo: 'second try' });
       assert.equal(r5.via, 'route');
       await sleep(2500);
+      assert.ok(!nodes.some((e) => e._findTx(r5.id)) && !got.some((g) => g.id === r5.id), 'no node has this payment');
       assert.equal(zkCount(), zk0, 'the first cell went nowhere');
       assert.ok(
         pv().pending > 0 && pv().history.find((x) => x.tx === r5.id).waiting,
@@ -2161,6 +2168,7 @@ const cellTo = (hops, payload, more = {}) =>
       const accept = nodes.map((e) => e.route._accept);
       nodes.forEach((e) => (e.route._accept = () => ({ ok: true })));
       got.length = 0;
+      await level();
       const zk0 = zkCount();
       const to = nodes[0].shieldedOverview().address;
       const r7 = await stubborn.sendShielded({ to, amount: 10 });
@@ -2218,6 +2226,7 @@ const cellTo = (hops, payload, more = {}) =>
         [strict.shieldedOverview().route.ready, strict.shieldedOverview().route.mode],
         [false, 'require'],
       );
+      await level();
       const zk0 = zkCount();
       await assert.rejects(
         strict.sendShielded({ to: nodes[0].shieldedOverview().address, amount: 5 }),
@@ -2270,6 +2279,7 @@ const cellTo = (hops, payload, more = {}) =>
         'the wallet to connect',
       );
       const seen0 = nodes.reduce((a, e) => a + e.route.stats.coverSeen, 0);
+      await level();
       const zk0 = zkCount();
       const mem0 = new Set(nodes[0].chain.mempool.keys());
       got.length = 0;
