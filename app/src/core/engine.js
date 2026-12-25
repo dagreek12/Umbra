@@ -41,7 +41,8 @@ const {
 } = require('./chain');
 const { createVerifier } = require('./verify-pool');
 const { TxRelay } = require('../network/txrelay');
-const { Reporter, checkReport, TrafficBook, REPORT_EVERY_MS } = require('../network/traffic');
+const { Reporter, checkReport, bodyOf: reportBodyOf, TrafficBook, REPORT_EVERY_MS } = require('../network/traffic');
+const M = require('./merkle');
 const { GeoIP } = require('../network/geoip');
 const { DailyBudget, RateBudget } = require('../network/bandwidth');
 const { hostOf } = require('../p2p/dns-cache');
@@ -61,6 +62,7 @@ const { decodeTx } = require('./txcodec');
 const { VpnController, ownerOf } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
 const { leakCheck } = require('../vpn/leakcheck');
+const { TunnelMeter } = require('../vpn/meter');
 const { VpnServer } = require('../vpn/server');
 const { startApi } = require('../api/server');
 const { startMetrics } = require('../api/metrics');
@@ -112,6 +114,8 @@ const SYNC_REPLY_BYTES = 32 * 1024 * 1024; // per getblocks reply (at least one 
 const SYNC_MAX_PARTS = 64;
 const MAX_REPLY_JSON = 24 * 1024 * 1024; // JSON replies older peers and light wallets can take
 const HEX64 = /^[0-9a-f]{64}$/;
+const PROPOSAL_KEYS = ['kind', 'height', 'round', 'validRound', 'block', 'proposer', 'sig']; // (a proposal's, in the order consensus writes them)
+const HEX_TEXT = /^[0-9a-f]+$/;
 const headerView = (b) => {
   if (!b || typeof b !== 'object') return b;
   const { txs: _txs, txIds: _txIds, ...h } = b;
@@ -520,7 +524,13 @@ class UmbraEngine extends EventEmitter {
     const passesOn = !this.plain && n.routeRelay !== false;
     // ("floodGossip": true, --flood-gossip: this node sends and is sent every vote and block
     // whole on every link, as every release before 1.8.0 did; for finding a fault)
-    const caps = n.floodGossip ? DEFAULT_CAPS.filter((c) => c !== 'lazy1') : DEFAULT_CAPS;
+    // ("plainGossip": true, --plain-gossip: votes and blocks are told of as in 1.8.0, with nothing
+    // packed and every telling at once; for the same)
+    const caps = n.floodGossip
+      ? DEFAULT_CAPS.filter((c) => c !== 'lazy1')
+      : n.plainGossip
+        ? DEFAULT_CAPS.filter((c) => c !== 'pack1')
+        : DEFAULT_CAPS;
     this.p2p = new P2PNode({
       chainId: this.chainId,
       genesisHash: this.genesis.hash,
@@ -540,6 +550,7 @@ class UmbraEngine extends EventEmitter {
       getHeight: () => this.chain.height,
     });
     if (this.plain) this.p2p.quiet = true;
+    if (n.plainGossip) this.p2p.lazyHoldMs = 0;
     this.traffic = new TrafficBook();
     // countries for the map from addresses, offline (network/geoip.js): only when a database is given
     this.geoip = null;
@@ -558,9 +569,38 @@ class UmbraEngine extends EventEmitter {
     // Its own votes and proposals a validator still sends whole to all its peers, at once.
     // A decided block it only tells of: its peers were deciding it themselves, and those that
     // did not ask. (Peers without lazy1 are sent everything whole, as before.)
-    this.p2p.lazy.set('cons', { push: true, id: consId });
-    this.p2p.lazy.set('block', { push: false, id: blockId, has: (id) => this.chain.height >= blockHeightOf(id) });
-    this.p2p.lazy.set('netstat', { push: true });
+    // (pack1: a precommit's signature is text that later messages repeat, a proposal in the
+    // previous block's commit and a decided block in that and in its own. A peer that was
+    // sent the precommits gets those messages with "copy it from there" in their place.)
+    const sigsOf = (c) => (c && Array.isArray(c.sigs) ? c.sigs.map((e) => e && e.s) : []);
+    this.p2p.lazy.set('cons', {
+      push: true,
+      id: consId,
+      part: (b) => (b && b.kind === 'vote' && b.type === 'precommit' ? b.sig : null),
+      // (not of a proposal that is sent again: it has a number in it that no signature is over, see sound)
+      parts: (b) =>
+        b && b.kind === 'proposal' && b.block && b.resend === undefined ? sigsOf(b.block.lastCommit) : null,
+      sound: (b, pt) => this._soundProposal(b, pt),
+    });
+    this.p2p.lazy.set('block', {
+      push: false,
+      id: blockId,
+      has: (id) => this.chain.height >= blockHeightOf(id),
+      parts: (b) => (b ? [...sigsOf(b.lastCommit), ...sigsOf(b.commit)] : null),
+    });
+    // (a traffic report repeats the node's key and its wallet's signature every minute: two
+    // thirds of it. A node that has the report of the minute before is sent those as copies)
+    const constOf = (b) => (b ? [b.dsaPub, b.walletSig] : null);
+    this.p2p.lazy.set('netstat', {
+      push: true,
+      part: constOf,
+      parts: constOf,
+      renew: true,
+      sound: (b, pt) => this._soundReport(b, pt),
+    });
+    this._copied = { h: -1, rounds: new Map() }; // proposals taken as copies for the height being decided: round -> the frame's hash
+    this._reportCopied = new Map(); // node -> when a report of it was last taken as copies
+    this._reportOk = new WeakSet(); // reports whose signatures were checked when they came as copies
     // (asked first for a message several peers have: validators' nodes, which have staked for
     // their place; a node that tells and does not send then delays nobody who has such a peer)
     this.p2p.lazyPrefer = (p) =>
@@ -638,6 +678,9 @@ class UmbraEngine extends EventEmitter {
         .tidy()
         .then((did) => did && this._log('net', 'Cleared the VPN tunnel and firewall an earlier run left behind'))
         .catch(() => {});
+    // what the VPN page shows of the tunnel: counts of this computer's own traffic through it
+    this.meter = new TunnelMeter({ vpn: this.vpn, read: this.opts.vpnMeterRead });
+    this.meter.start();
     // this node's links, and the payments that show its wallet's address, stay outside the VPN
     this.outsideVpn = keepLinksOutside({ vpn: this.vpn, p2p: this.p2p, log: (k, t) => this._log(k, t) });
     if (n.vpnServer && n.vpnServer.enabled) {
@@ -739,7 +782,9 @@ class UmbraEngine extends EventEmitter {
         }
       } else if (kind === 'faucet') this._serveFaucet(body);
       else if (kind === 'netstat') {
-        if (checkReport(body, { chainId: this.chainId, state: this.chain.state })) this.traffic.add(body);
+        // (one that came as copies was checked before it was taken: _soundReport)
+        if (this._reportOk.has(body) || checkReport(body, { chainId: this.chainId, state: this.chain.state }))
+          this.traffic.add(body);
       }
     });
     this.p2p.on('direct', (t, d, p) => this._direct(t, d, p));
@@ -997,6 +1042,7 @@ class UmbraEngine extends EventEmitter {
     if (this.metricsServer) this.metricsServer.close();
     // (kept for whoever is about to end the process: the helper's answer is worth waiting for)
     if (this.vpn && this.vpn.enabled) this.vpnStopping = this.vpn.disable().catch(() => {});
+    if (this.meter) this.meter.stop();
     if (this.vpnServer) this.vpnServer.stop();
     if (this.chain) this.chain.store.close && this.chain.store.close();
     this.running = false;
@@ -1598,6 +1644,89 @@ class UmbraEngine extends EventEmitter {
     } catch (_) {
       return false;
     }
+  }
+
+  /**
+   * Whether a proposal that came as copies of what this node has (pack1, p2p/node.js) is taken
+   * that way. A node passes a proposal on before consensus has looked at it, and one that came
+   * as copies cost its sender a twentieth of its size: were any such frame taken, flooding the
+   * network with rubbish would cost a twentieth too. So it is taken only when nobody but the
+   * validator whose turn it is could have made it, and that validator only once a round:
+   *   - it is for the block being decided, from the proposer of its round, with that
+   *     validator's signature on the block's hash (_worthExpanding);
+   *   - the block's hash is the hash of the block in it, which covers everything in the block
+   *     (the signatures of the block before among it) but its own signature, checked here, and
+   *     its transactions, which are named by ID and must come to its transaction root;
+   *   - the message holds nothing else, and the frame is, byte for byte, what a node writes
+   *     for it: no key twice, no space, no field of someone's invention, the two signatures
+   *     in small letters;
+   *   - and no other frame has been taken this way for the round.
+   * Anything else is asked for whole and then taken as proposals always were; but for one
+   * that is for a block this chain already has (null): that one is dropped.
+   */
+  _soundProposal(m, pt) {
+    if (!m || m.kind !== 'proposal' || !m.block || typeof m.block !== 'object' || Array.isArray(m.block)) return false;
+    const keys = Object.keys(m);
+    if (keys.length !== PROPOSAL_KEYS.length || keys.some((k, i) => k !== PROPOSAL_KEYS[i])) return false;
+    const b = m.block;
+    // (for a block this chain has: nobody needs it from this node, whole or not. Nodes that
+    // took it in time have it for those that are behind, and this node has the block for them.)
+    if (Number.isInteger(m.height) && m.height <= this.chain.height) return null;
+    if (m.height !== this.chain.height + 1 || b.height !== m.height || b.proposer !== m.proposer) return false;
+    // (what the block's hash does not cover, chain.js headerOf)
+    if (b.commit !== undefined || b.vals !== undefined || b.id !== undefined || b._txn !== undefined) return false;
+    // (its transactions named by ID, or, of a block without any, the empty list: as _compactBlock writes them)
+    if (
+      b.txIds !== undefined
+        ? b.txs !== undefined || !Array.isArray(b.txIds) || !b.txIds.length
+        : !Array.isArray(b.txs) || b.txs.length
+    )
+      return false;
+    const ids = b.txIds || [];
+    if (ids.length !== b.txCount || ids.length > this.chain.maxBlockTxs) return false;
+    if (typeof b.hash !== 'string' || typeof b.proposerPub !== 'string') return false;
+    // (a signature is read from hex text, in small letters or capitals alike: here only the one way of writing it)
+    if (typeof b.sig !== 'string' || typeof m.sig !== 'string' || !HEX_TEXT.test(b.sig) || !HEX_TEXT.test(m.sig))
+      return false;
+    if (!this._worthExpanding(m)) return false;
+    try {
+      if (blockHash(b) !== b.hash) return false;
+      if (!ids.every((x) => typeof x === 'string' && HEX64.test(x))) return false;
+      if (M.root(ids.map((x) => M.leafHash(x))) !== b.txRoot) return false;
+      const pub = C.fromHex(b.proposerPub);
+      if (C.addressFromPub(pub) !== b.proposer || !verifySig(pub, C.fromHex(b.hash), C.fromHex(b.sig))) return false;
+    } catch (_) {
+      return false;
+    }
+    if (!Buffer.from(JSON.stringify({ t: 'gossip', d: { kind: 'cons', body: m } })).equals(pt)) return false;
+    // (one frame a round, whatever else may be found that can be written in two ways)
+    if (this._copied.h !== m.height) this._copied = { h: m.height, rounds: new Map() };
+    const frame = C.hashHex(pt);
+    const had = this._copied.rounds.get(m.round);
+    if (had === undefined ? this._copied.rounds.size >= 64 : had !== frame) return false;
+    this._copied.rounds.set(m.round, frame);
+    return true;
+  }
+
+  /**
+   * The same for a traffic report that came as copies of the node's report before: both its
+   * signatures and its wallet's stake (checkReport), nothing in it but what they are over,
+   * written as a node writes it, and no more than one a node every twenty seconds (a staked
+   * operator can sign as many reports as it likes).
+   */
+  _soundReport(r, pt) {
+    if (!checkReport(r, { chainId: this.chainId, state: this.chain.state })) return false;
+    // (its key and signatures are read from base64 text, which can be written in many ways: here only the one)
+    for (const x of [r.dsaPub, r.walletSig, r.sig]) if (Buffer.from(x, 'base64').toString('base64') !== x) return false;
+    const body = { ...reportBodyOf(r), dsaPub: r.dsaPub, walletSig: r.walletSig, sig: r.sig };
+    if (!Buffer.from(JSON.stringify({ t: 'gossip', d: { kind: 'netstat', body } })).equals(pt)) return false;
+    const now = Date.now();
+    if (now - (this._reportCopied.get(r.node) || 0) < 20_000) return false;
+    this._reportCopied.delete(r.node);
+    this._reportCopied.set(r.node, now);
+    if (this._reportCopied.size > 4000) this._reportCopied.delete(this._reportCopied.keys().next().value);
+    this._reportOk.add(r);
+    return true;
   }
 
   /**
@@ -2458,6 +2587,11 @@ class UmbraEngine extends EventEmitter {
   async vpnDisable() {
     if (!this.vpn) return { enabled: false };
     return this.vpn.disable();
+  }
+  /** The VPN page's figures: counts of this computer's own tunnel, never what is in it (vpn/meter.js). */
+  vpnStats() {
+    if (!this.meter) throw new Error('the system VPN needs network mode');
+    return this.meter.snapshot();
   }
   /** "Is anything getting out around the VPN?": what this computer can see and try for itself (vpn/leakcheck.js). */
   async vpnCheck() {

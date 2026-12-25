@@ -436,6 +436,7 @@ process.on('exit', cleanup);
   }
 
   /* 2. the tunnel is up */
+  let statsBefore = null;
   {
     const u = await helper.run(upCmd());
     assert.ok(u.guard.on && u.guard.dns === '1.1.1.1' && u.dnsBy === 'firewall', JSON.stringify(u));
@@ -480,6 +481,19 @@ process.on('exit', cleanup);
       around().leaks.map((p) => p.line),
       [`tcp 192.168.50.2 ${NODE}:443`],
     );
+    // what the firewall counted meanwhile (the app's VPN page shows it): packets that were
+    // stopped before the tunnel, and what went into the tunnel and came back, by kind
+    const st = await helper.run({ op: 'stats' });
+    assert.ok(st.version >= 3 && st.up && st.counts, JSON.stringify(st).slice(0, 300));
+    assert.ok(
+      st.counts.kept.packets >= 5,
+      `packets stopped while no tunnel was up were counted (${st.counts.kept.packets})`,
+    );
+    assert.ok(st.counts.out_tcp.packets > 0 && st.counts.out_tcp.bytes > 0, 'TCP into the tunnel');
+    assert.ok(st.counts.out_dns.packets > 0, 'DNS into the tunnel');
+    assert.ok(st.counts.in_tcp.packets > 0 && st.counts.in_dns.packets > 0, 'and what came back out of it');
+    assert.ok(!JSON.stringify(st).match(/[A-Za-z0-9+/]{43}=/), 'no key in the answer');
+    statsBefore = st.counts;
     ok(
       "tunnel up: everything goes through it, a container's traffic too; DNS asked of the home router is answered by the tunnel's DNS server through the tunnel; the Umbra node stays outside on its own port, and another port of its address is refused; the tunnel's own address answers through the tunnel only",
     );
@@ -539,6 +553,16 @@ process.on('exit', cleanup);
     assert.ok((await rules()).includes('dnat ip to 1.1.1.1'));
     reached((await probe(pc, 'udp:192.168.50.1:53'))['udp:192.168.50.1:53'], '10.77.0.2', '1.1.1.1');
     around();
+    // the table was written anew twice meanwhile (a new table counts from zero): what the
+    // helper says it has counted never goes down, and the DNS that was refused is in it
+    const st = await helper.run({ op: 'stats' });
+    for (const [name, c] of Object.entries(statsBefore))
+      assert.ok(
+        st.counts[name].packets >= c.packets && st.counts[name].bytes >= c.bytes,
+        `${name} went down across a change of the firewall (${c.packets} -> ${st.counts[name].packets})`,
+      );
+    assert.ok(st.counts.kept.packets > statsBefore.kept.packets, 'the DNS refused between two tunnels was counted');
+    assert.ok(st.counts.out_dns.packets > statsBefore.out_dns.packets, 'and the DNS sent into the next one');
     ok('between tunnels DNS is refused like everything else, and sent into the tunnel again with the next one');
   }
 

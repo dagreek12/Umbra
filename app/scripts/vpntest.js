@@ -85,7 +85,8 @@ async function waitFor(fn, ms, what) {
       peer: { publicKey: key, psk: key, endpoint: '127.0.0.1:51820' },
     };
     await Promise.all([h.run(upCmd), h.run({ op: 'down' })]);
-    // (on Linux the firewall goes on before the interface comes up, and off after it is down)
+    // (on Linux the firewall goes on before the interface comes up, and off after it is down;
+    // before a loaded table is taken away, the helper reads what it has counted: nft -j)
     assert.deepEqual(slow, [
       'nft --version start',
       'nft --version end',
@@ -95,6 +96,8 @@ async function waitFor(fn, ms, what) {
       'wg-quick up end',
       'wg-quick down start',
       'wg-quick down end',
+      'nft -j start',
+      'nft -j end',
       'nft -f start',
       'nft -f end',
     ]);
@@ -379,7 +382,7 @@ async function waitFor(fn, ms, what) {
   // for nft that records what it is given. scripts/guardtest.js sends real packets through the
   // same rules.
   {
-    const { guardScript, nodesScript } = require('./vpn-helper');
+    const { guardScript, nodesScript, COUNTERS } = require('./vpn-helper');
     const key = 'A'.repeat(43) + '=';
     const upCmd = (extra = {}) => ({
       op: 'up',
@@ -392,7 +395,7 @@ async function waitFor(fn, ms, what) {
     let dirs = 0;
     const mk = (o = {}) => {
       const run = [];
-      const st = { missing: new Set(), fail: null };
+      const st = { missing: new Set(), fail: null, out: null };
       const confDir = path.join(tmp, 'wg-fw-' + ++dirs);
       const h = new VpnHelper({
         confDir,
@@ -404,13 +407,15 @@ async function waitFor(fn, ms, what) {
           run.push({ cmd, args, input, line: [cmd, ...args].join(' ') });
           if (st.missing.has(cmd)) throw new Error(`${cmd} ${args[0] || ''}: spawn ${cmd} ENOENT`);
           if (st.fail && st.fail(cmd, args)) throw new Error(`${cmd} ${args[0]}: failed`);
-          return '';
+          return st.out ? st.out(cmd, args) : '';
         },
         ...o,
       });
       return { h, run, st, confDir };
     };
     const loaded = (run) => run.filter((r) => r.cmd === 'nft' && r.args[0] === '-f').map((r) => r.input);
+    // (what the helper did, without its looks at the firewall's counters: nft -j, before a table is replaced)
+    const acts = (run) => run.filter((r) => !(r.cmd === 'nft' && r.args[0] === '-j'));
     const last = (run) => loaded(run)[loaded(run).length - 1];
     const GONE = 'table inet umbra_guard\ndelete table inet umbra_guard\n';
 
@@ -434,13 +439,29 @@ async function waitFor(fn, ms, what) {
     assert.ok(!plain.includes('dnat'), 'no tunnel: DNS is refused, not sent anywhere');
     assert.match(
       plain,
-      /chain guard_post \{\n\s+type filter hook postrouting priority filter; policy accept;\n\s+jump guard_permit\n\s+drop\n/,
+      /chain guard_post \{\n\s+type filter hook postrouting priority filter; policy accept;\n\s+meta nfproto ipv4 oifname "umbra0" jump guard_count_out\n\s+jump guard_permit\n\s+counter name kept\n\s+drop\n/,
     );
     assert.match(
       plain,
-      /chain guard_out \{[^}]*jump guard_permit\n\s+meta l4proto tcp reject with tcp reset\n\s+reject with icmpx type admin-prohibited\n/,
+      /chain guard_out \{[^}]*jump guard_permit\n\s+counter name kept\n\s+meta l4proto tcp reject with tcp reset\n\s+reject with icmpx type admin-prohibited\n/,
     );
-    assert.match(plain, /chain guard_forward \{[^}]*jump guard_permit\n\s+meta l4proto tcp reject/);
+    assert.match(
+      plain,
+      /chain guard_forward \{[^}]*jump guard_permit\n\s+counter name kept\n\s+meta l4proto tcp reject/,
+    );
+    // what is counted (1.9.0, for the app's VPN page): packets that were stopped, and what went
+    // into the tunnel and came out of it, by kind. A counting rule decides nothing: it has no
+    // verdict but "return", and the chain that counts what arrives accepts everything
+    for (const c of ['kept', 'out_tcp', 'out_udp', 'out_dns', 'out_other', 'in_tcp', 'in_udp', 'in_dns', 'in_other'])
+      assert.ok(plain.includes(`  counter ${c} { }`), `the counter ${c}`);
+    for (const chain of ['guard_count_out', 'guard_count_in']) {
+      const body = new RegExp(`chain ${chain} \\{\\n([^}]*)\\}`).exec(plain)[1];
+      assert.ok(!/accept|drop|reject|dnat|masquerade/.test(body), `${chain} only counts`);
+    }
+    assert.match(
+      plain,
+      /chain guard_seen \{\n\s+type filter hook prerouting priority filter; policy accept;\n\s+meta nfproto ipv4 iifname "umbra0" jump guard_count_in\n\s+\}/,
+    );
     const withDns = guardScript({ dns: '10.77.0.1', endpoint: '127.0.0.1:40000' });
     assert.ok(
       withDns.includes('oifname != { "lo", "umbra0" } meta l4proto { tcp, udp } th dport 53 dnat ip to 10.77.0.1'),
@@ -482,7 +503,7 @@ async function waitFor(fn, ms, what) {
       assert.deepEqual(fs.readdirSync(h.confDir), [], 'the script is not left lying about');
       run.length = 0;
       r = await h.run(upCmd({ nodes: ['198.51.100.7:443', '203.0.113.9:7447'] }));
-      const order = run.map((x) => x.line.replace(/ \/.*$/, ''));
+      const order = acts(run).map((x) => x.line.replace(/ \/.*$/, ''));
       assert.deepEqual(order, ['nft -f', 'wg-quick up'], 'the firewall first, then the interface');
       assert.ok(last(run).includes('dnat ip to 1.1.1.1') && last(run).includes('203.0.113.9 . 7447'));
       assert.ok(last(run).includes('iifname != "umbra0" ip daddr 10.77.3.4 fib saddr type != local drop'));
@@ -503,7 +524,7 @@ async function waitFor(fn, ms, what) {
       run.length = 0;
       r = await h.run({ op: 'down' });
       assert.deepEqual(
-        run.map((x) => x.line.replace(/ \/.*$/, '')),
+        acts(run).map((x) => x.line.replace(/ \/.*$/, '')),
         ['wg-quick down', 'nft -f'],
       );
       assert.ok(r.guard.on && r.guard.armed && !last(run).includes('dnat') && last(run) !== GONE);
@@ -573,7 +594,11 @@ async function waitFor(fn, ms, what) {
       assert.ok(h.state.up && !r.guard.on && /nft -f: failed/.test(r.guard.error));
     }
     // macOS, and the firewall turned off: nft is never run
-    for (const o of [{ platform: 'darwin' }, { firewall: false }]) {
+    // (on macOS wg-quick notes in a file which utun stands for the tunnel)
+    const macDir = path.join(tmp, 'wg-names');
+    fs.mkdirSync(macDir, { recursive: true });
+    fs.writeFileSync(path.join(macDir, 'umbra0.name'), 'utun7\n');
+    for (const o of [{ platform: 'darwin', nameDir: macDir }, { firewall: false }]) {
       const { h, run } = mk(o);
       await h.run({ op: 'status' });
       await h.run(upCmd());
@@ -582,6 +607,74 @@ async function waitFor(fn, ms, what) {
       assert.ok(!run.some((x) => x.cmd === 'nft'), JSON.stringify(o));
       assert.equal((await h.run({ op: 'status' })).guard.available, false);
       await assert.rejects(h.run({ op: 'guard', on: true }), /cannot be used here/);
+    }
+    // macOS: WireGuard's own command knows the tunnel by its utun name only ("wg set umbra0"
+    // finds nothing there), so a change of webhost and the kill switch name it that way
+    {
+      const { h, run, st } = mk({ platform: 'darwin', nameDir: macDir });
+      await h.run(upCmd());
+      const other = Buffer.alloc(32, 9).toString('base64');
+      await h.run({ op: 'set-peer', peer: { ...upCmd().peer, publicKey: other } });
+      await h.run({ op: 'clear-peer' });
+      const sets = run.filter((x) => x.cmd === 'wg' && x.args[0] === 'set');
+      assert.equal(sets.length, 3, 'the old webhost out, the new one in, and out again');
+      assert.ok(
+        sets.every((x) => x.args[1] === 'utun7'),
+        sets.map((x) => x.args[1]).join(' '),
+      );
+      // what the VPN page asks: counts only, and the name of the interface to read them from
+      st.out = (cmd, args) => (cmd === 'wg' && args[0] === 'show' ? `${other}\t1766606400\n` : '');
+      await h.run({ op: 'set-peer', peer: upCmd().peer });
+      const s = await h.run({ op: 'stats' });
+      assert.deepEqual(s, { version: 3, up: true, ifname: 'utun7', handshake: 1766606400, counts: null });
+      assert.ok(run.some((x) => x.line === 'wg show utun7 latest-handshakes'));
+      assert.ok(!run.some((x) => x.cmd === 'wg' && x.args[0] === 'show' && /dump|private|preshared/.test(x.line)));
+      // without that note nothing is guessed: the change is refused, as a tunnel that is gone would be
+      fs.renameSync(path.join(macDir, 'umbra0.name'), path.join(macDir, 'gone'));
+      await assert.rejects(h.run({ op: 'clear-peer' }), /cannot find the tunnel interface/);
+      assert.deepEqual(
+        { ...(await h.run({ op: 'stats' })), version: 0 },
+        { version: 0, up: true, ifname: null, handshake: null, counts: null },
+      );
+      fs.renameSync(path.join(macDir, 'gone'), path.join(macDir, 'umbra0.name'));
+    }
+    // Linux: the counts of the firewall, carried over every change of its table
+    {
+      const { h, run, st } = mk();
+      const table = (n) =>
+        JSON.stringify({
+          nftables: [
+            { metainfo: { version: '1.0.9' } },
+            { counter: { family: 'inet', name: 'kept', table: 'umbra_guard', packets: n, bytes: n * 60 } },
+            { counter: { family: 'inet', name: 'out_tcp', table: 'umbra_guard', packets: 4 * n, bytes: 4000 * n } },
+            { counter: { family: 'inet', name: 'someone_elses', table: 'umbra_guard', packets: 99, bytes: 99 } },
+            { counter: { family: 'inet', name: 'in_dns', table: 'umbra_guard', packets: 3, bytes: 'many' } },
+            { counter: { family: 'inet', name: 'in_udp', table: 'umbra_guard', packets: -1, bytes: 10 } },
+          ],
+        });
+      let n = 5;
+      st.out = (cmd, args) => (cmd === 'nft' && args[0] === '-j' ? table(n) : '');
+      assert.equal((await h.run({ op: 'stats' })).counts, null, 'no firewall loaded: nothing to count');
+      await h.run(upCmd());
+      let s = await h.run({ op: 'stats' });
+      assert.deepEqual(s.counts.kept, { packets: 5, bytes: 300 });
+      assert.deepEqual(s.counts.out_tcp, { packets: 20, bytes: 20000 });
+      for (const c of ['in_dns', 'in_udp'])
+        assert.deepEqual(s.counts[c], { packets: 0, bytes: 0 }, 'a figure that is not a count is not passed on');
+      assert.deepEqual(Object.keys(s.counts).sort(), [...COUNTERS].sort(), 'its own counters and no others');
+      assert.equal(s.ifname, 'umbra0');
+      // the table is written anew (the kill switch between two tunnels): a new table counts from zero
+      await h.run({ op: 'clear-peer' });
+      n = 2;
+      s = await h.run({ op: 'stats' });
+      assert.deepEqual(s.counts.kept, { packets: 7, bytes: 420 }, 'what the table before it counted is kept');
+      // an nft that cannot be read (too old for JSON, or failing): no counts, and nothing else breaks
+      st.out = () => 'not json';
+      s = await h.run({ op: 'stats' });
+      assert.equal(s.counts, null, 'a figure with a part missing is not given');
+      assert.ok(s.up && s.version === 3);
+      await h.run({ op: 'down', disarm: true });
+      assert.ok(run.some((x) => x.line === 'nft -j list counters table inet umbra_guard'));
     }
     {
       const { h, run } = mk();
@@ -667,6 +760,422 @@ async function waitFor(fn, ms, what) {
     }
     ok(
       'the firewall: only the tunnel, the local network (never its DNS) and Umbra nodes by address and port may leave; it is loaded before the interface comes up, stays between tunnels and through a restart of the helper with the kill switch, goes with the tunnel without it; DNS is sent into the tunnel; nothing unchecked reaches the rules; without nft the tunnel works as before and says so',
+    );
+  }
+
+  // The VPN page's figures (vpn/meter.js): how much goes through the tunnel and at what rate,
+  // of what kind, what was stopped outside it, and where this computer's traffic left from in
+  // the last half hour. Here on a clock and on counters that are moved by hand.
+  {
+    const { TunnelMeter, parseNetstat, readLinux, leavesBy } = require('../src/vpn/meter');
+    let clock = 1_800_000_000_000;
+    let counters = null; // what the interface says of itself; null: there is no interface
+    let answer = () => {
+      throw new Error('unknown command');
+    };
+    const asked = [];
+    const read = [];
+    const vpn = Object.assign(new EventEmitter(), {
+      routing: false,
+      helper: {
+        handle: async (cmd) => {
+          asked.push(cmd.op);
+          return answer(cmd);
+        },
+      },
+      st: { enabled: false, killSwitch: false, firewall: { on: false }, state: 'off', via: null, since: null },
+      info() {
+        return this.st;
+      },
+      set(s) {
+        this.st = { ...this.st, ...s };
+        this.emit('status', this.st);
+      },
+    });
+    const c0 = {
+      rxBytes: 0,
+      txBytes: 0,
+      rxPackets: 0,
+      txPackets: 0,
+      rxDropped: 0,
+      txDropped: 0,
+      rxErrors: 0,
+      txErrors: 0,
+    };
+    const m = new TunnelMeter({
+      vpn,
+      now: () => clock,
+      platform: 'linux',
+      read: async (name) => {
+        read.push(name);
+        return counters ? { name, mtu: 1420, ...counters } : null;
+      },
+    });
+    const step = async (ms = 1000) => {
+      clock += ms;
+      await m.tick();
+    };
+    const t0 = clock;
+
+    // off: nothing is read and nobody is asked
+    await step();
+    let s = m.snapshot();
+    assert.ok(!s.enabled && s.state === 'off' && s.leaves === 'direct' && s.tunnel === null && s.session === null);
+    assert.ok(s.kinds === null && s.kept === null && s.iface === null);
+    assert.deepEqual(s.trail, [{ leaves: 'direct', state: 'off', via: null, country: null, from: t0, to: null }]);
+    assert.equal(read.length + asked.length, 0, 'with the VPN off nothing is read');
+
+    // turned on, no kill switch: until the first tunnel traffic leaves as before, and the page says so
+    vpn.set({ enabled: true, state: 'waiting' });
+    await step();
+    s = m.snapshot();
+    assert.ok(s.enabled && s.state === 'waiting' && s.leaves === 'direct' && s.tunnel === null);
+    assert.deepEqual(s.session, {
+      since: clock - 1000,
+      down: 0,
+      up: 0,
+      packetsIn: 0,
+      packetsOut: 0,
+      droppedIn: 0,
+      droppedOut: 0,
+      errorsIn: 0,
+      errorsOut: 0,
+    });
+    assert.equal(s.helper, 'old', 'a helper from before 1.9.0: no counts by kind, the rest works');
+    assert.deepEqual(asked, ['stats']);
+    assert.deepEqual(read, ['umbra0']);
+
+    // the first tunnel: what the interface has carried since it came up belongs to this session
+    vpn.routing = true;
+    const since1 = clock;
+    vpn.set({
+      state: 'connected',
+      via: 'peer-a1b2c3',
+      since: since1,
+      country: 'DE',
+      webhostIp: '203.0.113.5',
+      webhostHost: 'cdn.example.org',
+      webhostAddr: 'umb1host',
+      expires: since1 + 240_000,
+    });
+    counters = { ...c0, rxBytes: 1000, txBytes: 500, rxPackets: 4, txPackets: 3 };
+    await step();
+    s = m.snapshot();
+    assert.ok(s.leaves === 'tunnel' && s.session.down === 1000 && s.session.up === 500 && s.session.packetsIn === 4);
+    assert.deepEqual(s.rate, { down: 0, up: 0, peakDown: 0, peakUp: 0 }, 'no rate from a single reading');
+    assert.deepEqual(
+      { ...s.tunnel },
+      {
+        via: 'peer-a1b2c3',
+        country: 'DE',
+        host: 'cdn.example.org',
+        ip: '203.0.113.5',
+        hostAddr: 'umb1host',
+        since: since1,
+        expires: since1 + 240_000,
+        handshake: null,
+        down: 1000,
+        up: 500,
+        packetsIn: 4,
+        packetsOut: 3,
+      },
+    );
+    assert.equal(s.iface.mtu, 1420);
+    // a megabit a second down, a tenth of that up: by the time that really passed between two readings
+    counters = { ...counters, rxBytes: 126_000, txBytes: 13_000, rxPackets: 104, txPackets: 53 };
+    await step(1000);
+    s = m.snapshot();
+    assert.deepEqual(s.rate, { down: 125_000, up: 12_500, peakDown: 125_000, peakUp: 12_500 });
+    counters = { ...counters, rxBytes: 376_000, txBytes: 13_000 };
+    await step(2500); // (a reading that came late)
+    s = m.snapshot();
+    assert.deepEqual(s.rate, { down: 100_000, up: 0, peakDown: 125_000, peakUp: 12_500 });
+    assert.deepEqual(s.history.slice(-3), [
+      { down: 0, up: 0 },
+      { down: 125_000, up: 12_500 },
+      { down: 100_000, up: 0 },
+    ]);
+    assert.ok(s.session.down === 376_000 && s.tunnel.down === 376_000);
+
+    // an older helper is asked again only once a minute; a new one every two seconds while the
+    // page is looked at (it asked just now), every twenty otherwise
+    const before = asked.length;
+    for (let i = 0; i < 20; i++) await step();
+    assert.equal(asked.length, before, 'not asked again within the minute');
+    let fw = { kept: [40, 2400], out_tcp: [10, 9000], in_tcp: [12, 90_000], out_dns: [2, 140], in_dns: [2, 300] };
+    let hs = Math.floor(clock / 1000) - 7;
+    answer = () => ({
+      version: 3,
+      up: true,
+      ifname: 'umbra0',
+      handshake: hs,
+      counts: Object.fromEntries(Object.entries(fw).map(([k, [packets, bytes]]) => [k, { packets, bytes }])),
+    });
+    for (let i = 0; i < 45; i++) await step();
+    assert.equal(asked.length, before + 1, 'asked again after a minute');
+    s = m.snapshot();
+    assert.equal(s.helper, 'ok');
+    assert.equal(s.tunnel.handshake, hs * 1000);
+    // (what the firewall counted before the page first saw it is not this session's)
+    assert.deepEqual(s.kept, { packets: 0, bytes: 0, last: null });
+    assert.deepEqual(s.kinds.tcp, { down: { bytes: 0, packets: 0 }, up: { bytes: 0, packets: 0 } });
+    fw = { ...fw, kept: [43, 2580], out_tcp: [110, 99_000], in_tcp: [212, 1_090_000], out_udp: [5, 600] };
+    await step(2000);
+    m.snapshot();
+    await step(2000);
+    s = m.snapshot();
+    assert.deepEqual(s.kept, { packets: 3, bytes: 180, last: clock - 2000 });
+    assert.deepEqual(s.kinds, {
+      tcp: { down: { packets: 200, bytes: 1_000_000 }, up: { packets: 100, bytes: 90_000 } },
+      udp: { down: { packets: 0, bytes: 0 }, up: { packets: 5, bytes: 600 } },
+      dns: { down: { packets: 0, bytes: 0 }, up: { packets: 0, bytes: 0 } },
+      other: { down: { packets: 0, bytes: 0 }, up: { packets: 0, bytes: 0 } },
+    });
+    const polls = asked.length;
+    for (let i = 0; i < 6; i++) {
+      m.snapshot(); // (someone is looking)
+      await step();
+    }
+    assert.equal(asked.length - polls, 3, 'every two seconds while the page is open');
+    for (let i = 0; i < 40; i++) await step();
+    assert.equal(asked.length - polls, 3 + 2, 'every twenty seconds while it is not');
+    // the helper was started again and counts from zero: nothing is taken away and nothing counted twice
+    fw = { kept: [1, 60], out_tcp: [1, 60], in_tcp: [1, 60] };
+    m.snapshot();
+    await step(2000);
+    s = m.snapshot();
+    assert.deepEqual(s.kept, { packets: 3, bytes: 180, last: s.kept.last });
+    fw = { kept: [2, 120], out_tcp: [1, 60], in_tcp: [1, 60] };
+    await step(2000);
+    s = m.snapshot();
+    assert.deepEqual(s.kept, { packets: 4, bytes: 240, last: clock });
+    assert.equal(s.kinds.tcp.down.bytes, 1_000_000);
+    // the counters cannot be read for a moment (or no firewall is loaded: macOS, no nftables): the
+    // page has no counts by kind meanwhile, and when they can be read again nothing is lost
+    const counted = answer;
+    const uncounted = () => ({ version: 3, up: true, ifname: 'umbra0', handshake: hs, counts: null });
+    answer = uncounted;
+    await step(2000);
+    s = m.snapshot();
+    assert.ok(s.helper === 'ok' && s.kinds === null && s.kept === null);
+    answer = counted;
+    fw = { kept: [5, 300], out_tcp: [1, 60], in_tcp: [1, 60] };
+    await step(2000);
+    s = m.snapshot();
+    assert.ok(s.kept.packets === 7 && s.kept.bytes === 420 && s.kept.last === clock, JSON.stringify(s.kept));
+    assert.equal(s.kinds.tcp.down.bytes, 1_000_000);
+    // figures that are not counts are not shown as counts
+    answer = () => ({
+      version: 3,
+      up: true,
+      ifname: 'umbra0',
+      handshake: 'soon',
+      counts: { kept: { packets: -5, bytes: 1e30 }, out_tcp: 'x' },
+    });
+    await step(2000);
+    s = m.snapshot();
+    assert.ok(
+      s.tunnel.handshake === null && s.kept.packets === 7 && s.kinds.tcp.up.packets === 100,
+      JSON.stringify(s.kept),
+    );
+    answer = uncounted;
+    await step(2000);
+
+    // the kill switch between two tunnels: nothing leaves; the next tunnel has its own totals,
+    // the session's go on
+    const end1 = clock;
+    vpn.set({ killSwitch: true, state: 'blocked', via: null, since: null, country: null });
+    await step();
+    s = m.snapshot();
+    assert.ok(s.state === 'blocked' && s.leaves === 'nowhere' && s.tunnel === null && s.session.down === 376_000);
+    const since2 = clock;
+    vpn.set({
+      state: 'connected',
+      via: 'peer-d4e5f6',
+      since: since2,
+      country: null,
+      webhostIp: '198.51.100.9',
+      webhostHost: null,
+    });
+    counters = { ...counters, rxBytes: 380_000, txErrors: 3, txDropped: 2 }; // (what was sent into a tunnel with nobody at its end)
+    await step();
+    s = m.snapshot();
+    assert.ok(s.tunnel.via === 'peer-d4e5f6' && s.tunnel.country === null && s.tunnel.host === null);
+    assert.ok(s.tunnel.down === 4000 && s.session.down === 380_000, `${s.tunnel.down} ${s.session.down}`);
+    assert.ok(s.session.errorsOut === 3 && s.session.droppedOut === 2);
+    // the interface was taken down and brought up again (no kill switch): it counts from zero
+    counters = { ...c0, rxBytes: 700, txBytes: 90 };
+    await step();
+    s = m.snapshot();
+    assert.ok(s.session.down === 380_700 && s.session.up === 13_090 && s.rate.down === 700, JSON.stringify(s.session));
+    counters = null; // gone for a moment
+    await step();
+    s = m.snapshot();
+    assert.ok(s.iface === null && s.rate.down === 0 && s.session.down === 380_700);
+    counters = { ...c0, rxBytes: 50 };
+    await step();
+    assert.equal(m.snapshot().session.down, 380_750);
+
+    // where traffic left from: the last half hour, in order, and nothing older
+    s = m.snapshot();
+    assert.deepEqual(
+      s.trail.map((x) => [x.leaves, x.state, x.via, x.country]),
+      [
+        ['direct', 'off', null, null],
+        ['direct', 'waiting', null, null],
+        ['tunnel', 'connected', 'peer-a1b2c3', 'DE'],
+        ['nowhere', 'blocked', null, null],
+        ['tunnel', 'connected', 'peer-d4e5f6', null],
+      ],
+    );
+    assert.ok(
+      s.trail[2].from === since1 && s.trail[2].to === end1 && s.trail[3].to === since2 && s.trail[4].to === null,
+    );
+    assert.ok(
+      s.trail.every((x, i) => i === 0 || x.from === s.trail[i - 1].to),
+      'no gap and no overlap',
+    );
+    // (the same tunnel reported again, as when one more address is left outside it: no new entry)
+    vpn.set({ outside: 3 });
+    assert.equal(m.snapshot().trail.length, 5);
+    await step(29 * 60_000);
+    s = m.snapshot();
+    assert.deepEqual(
+      s.trail.map((x) => x.state),
+      ['connected', 'blocked', 'connected'],
+    );
+    assert.equal(s.trail[0].from, clock - 30 * 60_000, 'cut off at half an hour');
+    assert.equal(s.trailMs, 30 * 60_000);
+
+    // turned off, then on again: the totals start anew, the half hour stays
+    vpn.routing = false;
+    vpn.set({ enabled: false, killSwitch: false, state: 'off', via: null, since: null });
+    await step();
+    s = m.snapshot();
+    assert.ok(!s.enabled && s.session === null && s.tunnel === null && s.leaves === 'direct' && s.rate.down === 0);
+    assert.ok(s.history.length === 0 && s.rate.peakDown === 0, 'no tunnel, no speed to show');
+    vpn.set({ enabled: true, killSwitch: true, firewall: { on: true }, state: 'waiting' });
+    s = m.snapshot();
+    assert.ok(s.session.down === 0 && s.history.length === 0 && s.rate.peakDown === 0);
+    assert.equal(s.leaves, 'nowhere', 'the kill switch holds from the moment it is turned on');
+    assert.deepEqual(
+      s.trail.map((x) => x.leaves),
+      ['tunnel', 'nowhere', 'tunnel', 'direct', 'nowhere'],
+    );
+    // a change that failed: blocked where the tunnel's routes or the firewall still stand, open otherwise
+    assert.equal(leavesBy({ enabled: true, state: 'error', firewall: { on: false } }, true), 'nowhere');
+    assert.equal(leavesBy({ enabled: true, state: 'error', firewall: { on: false } }, false), 'direct');
+    assert.equal(leavesBy({ enabled: false, state: 'error', firewall: { on: false } }, true), 'nowhere');
+    assert.equal(leavesBy({ enabled: true, state: 'waiting', firewall: { on: false } }, false), 'direct');
+
+    // the page gets these figures and no others: nothing about what this computer talked to
+    assert.deepEqual(Object.keys(s).sort(), [
+      'at',
+      'enabled',
+      'helper',
+      'history',
+      'iface',
+      'kept',
+      'killSwitch',
+      'kinds',
+      'leaves',
+      'rate',
+      'session',
+      'state',
+      'trail',
+      'trailMs',
+      'tunnel',
+    ]);
+    m.stop();
+    assert.equal(vpn.listenerCount('status'), 0);
+
+    // macOS: the helper says which utun stands for the tunnel, and its counters are netstat's
+    {
+      const mac = [];
+      const v2 = Object.assign(new EventEmitter(), {
+        routing: true,
+        helper: { handle: async () => ({ version: 3, up: true, ifname: 'utun7', handshake: 0, counts: null }) },
+        info: () => ({
+          enabled: true,
+          killSwitch: false,
+          firewall: { on: false },
+          state: 'connected',
+          via: 'peer-x',
+          since: clock,
+        }),
+      });
+      const m2 = new TunnelMeter({
+        vpn: v2,
+        now: () => clock,
+        platform: 'darwin',
+        read: async (name) => {
+          mac.push(name);
+          return null;
+        },
+      });
+      clock += 1000;
+      await m2.tick();
+      assert.deepEqual(mac, ['utun7']);
+      assert.equal(m2.snapshot().tunnel.handshake, null, 'no handshake yet');
+      m2.stop();
+      const table = [
+        'Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll',
+        'utun7      1420  <Link#21>                          5321     2    6400123     4100     1     512345     0',
+        'utun7      1420  10.77.3/24    10.77.3.4            5321     -    6400123     4100     -     512345     -',
+        'utun70     1380  <Link#22>                             1     0         60        1     0         60     0',
+      ].join('\n');
+      assert.deepEqual(parseNetstat(table, 'utun7'), {
+        name: 'utun7',
+        mtu: 1420,
+        rxBytes: 6_400_123,
+        txBytes: 512_345,
+        rxPackets: 5321,
+        txPackets: 4100,
+        rxDropped: 0,
+        txDropped: 0,
+        rxErrors: 2,
+        txErrors: 1,
+      });
+      assert.equal(parseNetstat(table, 'utun70').rxBytes, 60);
+      assert.equal(parseNetstat(table, 'utun8'), null);
+      assert.equal(parseNetstat('netstat: interface utun7 does not exist', 'utun7'), null);
+      assert.equal(parseNetstat(table.replace('6400123     4100     1', 'lots     4100     1'), 'utun7'), null);
+    }
+    // Linux: the counters as the system publishes them for any interface
+    {
+      const sys = path.join(tmp, 'sysnet');
+      const names = [
+        'rx_bytes',
+        'tx_bytes',
+        'rx_packets',
+        'tx_packets',
+        'rx_dropped',
+        'tx_dropped',
+        'rx_errors',
+        'tx_errors',
+      ];
+      fs.mkdirSync(path.join(sys, 'umbra0', 'statistics'), { recursive: true });
+      names.forEach((n, i) => fs.writeFileSync(path.join(sys, 'umbra0', 'statistics', n), `${(i + 1) * 111}\n`));
+      fs.writeFileSync(path.join(sys, 'umbra0', 'mtu'), '1420\n');
+      assert.deepEqual(await readLinux('umbra0', sys), {
+        name: 'umbra0',
+        mtu: 1420,
+        rxBytes: 111,
+        txBytes: 222,
+        rxPackets: 333,
+        txPackets: 444,
+        rxDropped: 555,
+        txDropped: 666,
+        rxErrors: 777,
+        txErrors: 888,
+      });
+      assert.equal(await readLinux('umbra1', sys), null, 'no such interface');
+      assert.equal(await readLinux('../umbra0', sys), null);
+      fs.writeFileSync(path.join(sys, 'umbra0', 'statistics', 'rx_bytes'), 'n/a\n');
+      assert.equal(await readLinux('umbra0', sys), null);
+    }
+    ok(
+      "the VPN page's figures: rates by the time that really passed, totals for the tunnel and since the VPN was turned on, counts by kind and of packets stopped (carried over a helper that starts again), and the half hour of where traffic left from; with the VPN off nothing is read",
     );
   }
 

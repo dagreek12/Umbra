@@ -61,6 +61,14 @@
  *                the kind it asked for, once. Two votes get one ID only if they are the same
  *                vote but for the number of one that is sent again; and of a decided block a
  *                node keeps and hands out its own copy alone, never one that came from a peer
+ *   packed       packed frames (p2p/node.js, pack1): votes, proposals, blocks, traffic reports and
+ *                tells, packed by one node and unpacked by another, come out byte for byte the
+ *                frame they were, also as copies of what the taker keeps, and where it lacks
+ *                a message that is copied from (or has other bytes under its ID) nothing comes
+ *                out and the frame is asked for whole. Frames written by hand and changed ones
+ *                are read a second time by a plain reader of the format in this file: the
+ *                node must refuse exactly what that refuses and come to the same bytes
+ *                otherwise. And one link cannot have more unpacked than its allowance
  *
  * Exit code 1 with the failing input (hex) if any invariant breaks. "Unexpected" errors
  * (TypeError, RangeError) are counted and listed: they are refusals too, but worth a look.
@@ -1660,12 +1668,19 @@ function timed(target, fn, input, limit = SLOW_MS) {
           lazyMissAt: 0,
           lazyOut: null,
           lazyTimer: null,
+          lazyHeld: null,
+          lazyHoldTimer: null,
+          lazyLate: new Set(),
+          lazyAskedAt: 0,
+          lazyWhole: new Set(),
           got: [],
           served: new Set(), // frames it was sent because it asked
           heavyOk: () => true,
           close() {},
         };
-        for (const m of ['_knows', '_tell', '_tellNow', '_misses', '_missed']) x[m] = P2P.Peer.prototype[m];
+        for (const m of ['_knows', '_tell', '_tellNow', '_tellHeld', '_sendTells', '_holds', '_misses', '_missed'])
+          x[m] = P2P.Peer.prototype[m];
+        x.node = gnode;
         x.send = (t, d) => x.got.push([t, d]);
         x.sendPlain = (pt) => x.got.push(['frame', pt]);
         gnode.peers.set(x.id, x);
@@ -1911,6 +1926,458 @@ function timed(target, fn, input, limit = SLOW_MS) {
         for (const x of gpeers) if (x.got.length > 2000) x.got.length = 0;
       }
       tally('gossip', changed ? 'ok' : 'refused', null);
+    };
+  }
+
+  {
+    // ---- packed frames (p2p/node.js: pack1). One node makes them, another takes them, and a
+    // plain second reading of the format (below) says what every frame must come to.
+    const nodeCrypto = require('crypto');
+    const zlib = require('zlib');
+    const P2P = require('../src/p2p/node');
+    const { consId } = require('../src/network/gossip-ids');
+    const sha = (x) => nodeCrypto.createHash('sha256').update(x).digest('base64');
+    const ID_RE = /^[A-Za-z0-9+/:=_-]{8,100}$/;
+    const MAX = 32 * 1024 * 1024;
+    const mk = () => {
+      const k = C.provider().dsa.keygen();
+      const n = new P2P.P2PNode({
+        chainId: 'fuzz',
+        genesisHash: 'g',
+        identity: { address: C.addressFromPub(k.publicKey), publicKey: k.publicKey, secretKey: k.secretKey },
+        listen: false,
+      });
+      const sigs = (x) => (x && Array.isArray(x.sigs) ? x.sigs : null);
+      const consts = (x) => (x ? [x.dsaPub, x.walletSig] : null);
+      n.lazy.set('cons', { push: true, id: consId, part: (x) => (x && x.kind === 'vote' ? x.sig : null), parts: sigs });
+      n.lazy.set('block', {
+        push: false,
+        id: (x) => (x && typeof x.hash === 'string' ? `${x.height}:${x.hash}` : null),
+        has: () => false,
+        parts: sigs,
+      });
+      n.lazy.set('netstat', { push: true, part: consts, parts: consts, renew: true });
+      return n;
+    };
+    let a = null; // makes packed frames
+    let b = null; // takes them
+    let kept = []; // messages a keeps, and b too unless `only`
+    let reporters = [];
+    let pruns = 0;
+    const link = () => ({
+      id: 'umb1' + bytes(20).toString('hex'),
+      caps: new Set(['lazy1', 'pack1']),
+      packRoom: null,
+      lazyMiss: 0,
+      lazyMissAt: 0,
+      _misses: P2P.Peer.prototype._misses,
+    });
+    const fresh = () => {
+      for (const n of [a, b]) if (n) n.stop();
+      a = mk();
+      b = mk();
+      kept = [];
+      reporters = Array.from({ length: 3 }, () => ({
+        node: 'umb1' + bytes(20).toString('hex'),
+        dsaPub: bytes(1952).toString('base64'),
+        walletSig: bytes(pick([2420, 3309])).toString('base64'),
+      }));
+    };
+    const hex = (n) => bytes(n).toString('hex');
+    const frameOf = (kind, body) => Buffer.from(JSON.stringify({ t: 'gossip', d: { kind, body } }));
+    const keep = (kind, body, only = false) => {
+      const pt = frameOf(kind, body);
+      const id = a._lazyId(kind, body, pt, sha(pt));
+      if (!id) return null;
+      a._lazyKeep(kind, id, pt, body);
+      if (!only) b._lazyKeep(kind, id, pt, body);
+      kept.push({ kind, id, pt, body });
+      if (kept.length > 40) kept.shift();
+      return { kind, id, pt, body };
+    };
+    const vote = () => ({
+      kind: 'vote',
+      type: pick(['prevote', 'precommit']),
+      height: ri(99),
+      round: ri(3),
+      hash: rnd() < 0.1 ? null : hex(32),
+      validator: 'umb1' + hex(20),
+      sig: hex(pick([40, 255, 256, 257, 300, 1200, 3309])),
+    });
+    // text with hex of every awkward length in it, capitals, quotes, and letters of more than one byte
+    const oddText = () => {
+      const part = () =>
+        pick([
+          () => hex(pick([1, 31, 32, 63, 64, 65, 200])),
+          () => hex(64).slice(0, pick([127, 128, 129, 255])),
+          () => hex(70).toUpperCase(),
+          () => 'g' + hex(64) + 'z' + hex(64),
+          () => '"\\\n\u00e9\u4e2d' + hex(8),
+          () => bytes(ri(90)).toString('base64'),
+          () => '',
+        ])();
+      return Array.from({ length: 1 + ri(6) }, part);
+    };
+    /** A frame to pack: [kind, body, pt]. */
+    const some = () => {
+      const r = ri(10);
+      if (r < 3) {
+        const m = keep('cons', vote(), rnd() < 0.15);
+        return [m.kind, m.body, m.pt];
+      }
+      if (r < 6) {
+        // a proposal or a decided block: signatures of kept votes (in their order, or not), and others
+        const votes = kept.filter((m) => m.kind === 'cons' && m.body.kind === 'vote');
+        let sigs = Array.from({ length: ri(12) }, () =>
+          votes.length && rnd() < 0.8 ? pick(votes).body.sig : hex(300),
+        );
+        if (rnd() < 0.2) sigs = sigs.concat(sigs.slice(0, 2));
+        const kind = pick(['cons', 'cons', 'block']);
+        const body =
+          kind === 'block'
+            ? { height: ri(50), hash: hex(32), sigs, sig: hex(3309), odd: oddText() }
+            : { kind: 'proposal', height: ri(50), sigs, own: hex(pick([64, 3309])), odd: oddText() };
+        if (kind === 'cons' && rnd() < 0.5) {
+          const m = keep(kind, body, rnd() < 0.2);
+          return [m.kind, m.body, m.pt];
+        }
+        return [kind, body, frameOf(kind, body)];
+      }
+      if (r < 8) {
+        const who = pick(reporters);
+        const body = {
+          v: 3,
+          node: who.node,
+          t: ri(1e9),
+          up: ri(1e9),
+          via: Object.fromEntries(Array.from({ length: ri(5) }, () => ['umb1' + hex(20), ri(1e6)])),
+          dsaPub: who.dsaPub,
+          walletSig: rnd() < 0.1 ? bytes(3309).toString('base64') : who.walletSig,
+          sig: bytes(3309).toString('base64'),
+        };
+        const m = keep('netstat', body, rnd() < 0.15);
+        return [m.kind, m.body, m.pt];
+      }
+      if (r < 9) {
+        const pt = Buffer.from(
+          JSON.stringify({
+            t: 'gh',
+            d: { k: 'cons', ids: Array.from({ length: 1 + ri(40) }, () => sha(bytes(8)).slice(0, 22)) },
+          }),
+        );
+        return [null, null, pt];
+      }
+      const body = { odd: oddText(), more: oddText() };
+      return ['other', body, frameOf('other', body)];
+    };
+    const wire = (body) => Buffer.concat([Buffer.from([5]), body]);
+    /** What a node made of a packed frame: the frame, or null. */
+    const frameOut = (got) => {
+      if (got === null) return null;
+      if (!got || !Buffer.isBuffer(got.pt) || typeof got.copied !== 'boolean')
+        throw new TypeError('an answer that is none');
+      return got.pt;
+    };
+
+    /**
+     * The format read a second time, as plainly as it can be: what a packed frame comes to on
+     * a node that keeps `store`. { bad } it is not written as packed frames are, { missing }
+     * it copies from what is not there or does not come to what it says, or { frame }.
+     */
+    const model = (pt, store, kinds, inflate) => {
+      const bad = { bad: true };
+      if (pt.length < 3) return bad; // (the first byte is the link's to look at)
+      const flags = pt[1];
+      if (flags < 1 || flags > 3) return bad;
+      let script = pt.subarray(2);
+      let raw = Buffer.alloc(0);
+      if (flags & 2) {
+        if (script.length < 4) return bad;
+        const n = script.readUInt32BE(0);
+        if (n > script.length - 4) return bad;
+        raw = script.subarray(4 + n);
+        script = script.subarray(4, 4 + n);
+      }
+      if (flags & 1) {
+        const most = Math.min(MAX, Math.max(4096, 4 * script.length));
+        try {
+          script = inflate(script, most);
+        } catch (_) {
+          return bad;
+        }
+      }
+      if (!(flags & 2)) return script[0] === 0x7b ? { frame: script } : bad;
+      if (script.length < 5 || script[0] > 1) return bad;
+      const hashed = script[0] === 1;
+      const total = script.readUInt32BE(1);
+      if (total < 2 || total > MAX) return bad;
+      let o = 5;
+      let hash = null;
+      const str = () => {
+        const n = script[o];
+        if (n === undefined || n === 0 || o + 1 + n > script.length) return null;
+        const v = script.toString('latin1', o + 1, o + 1 + n);
+        o += 1 + n;
+        return v;
+      };
+      if (hashed) {
+        if (o + 32 > script.length) return bad;
+        hash = script.subarray(o, o + 32);
+        o += 32;
+        const kind = str();
+        const id = kind === null ? null : str();
+        if (id === null || !kinds.has(kind) || !ID_RE.test(id)) return bad;
+      }
+      const out = [];
+      let n = 0;
+      let r = 0;
+      let ops = 0;
+      let missing = false;
+      while (o < script.length) {
+        const op = script[o++];
+        if (++ops > 4096) return bad;
+        if (op === 1 || op === 3) {
+          if (o + 4 > script.length) return bad;
+          const len = script.readUInt32BE(o);
+          o += 4;
+          if (len === 0 || len > MAX) return bad;
+          if (op === 1) {
+            if (o + len > script.length) return bad;
+            out.push(script.subarray(o, o + len));
+            o += len;
+            n += len;
+          } else {
+            if (r + len > raw.length) return bad;
+            out.push(Buffer.from(raw.subarray(r, r + len).toString('hex'), 'latin1'));
+            r += len;
+            n += 2 * len;
+          }
+        } else if (op === 2) {
+          if (!hashed) return bad;
+          const from = str();
+          if (from === null || !ID_RE.test(from) || o + 8 > script.length) return bad;
+          const off = script.readUInt32BE(o);
+          const len = script.readUInt32BE(o + 4);
+          o += 8;
+          if (len === 0 || len > MAX) return bad;
+          const e = store.get(from);
+          if (!e || e.kind === 'block' || off + len > e.pt.length) missing = true;
+          else out.push(e.pt.subarray(off, off + len));
+          n += len;
+        } else return bad;
+        if (n > total) return bad;
+      }
+      if (n !== total || r !== raw.length) return bad;
+      if (missing) return { missing: true };
+      const frame = Buffer.concat(out);
+      if (frame[0] !== 0x7b) return bad;
+      if (hashed && !nodeCrypto.createHash('sha256').update(frame).digest().equals(hash)) return { missing: true };
+      return { frame };
+    };
+    /** Pieces written by hand (not deflated, or deflated without the words a node starts from). */
+    const crafted = (pt) => {
+      const u32 = (n) => {
+        const x = Buffer.alloc(4);
+        x.writeUInt32BE(n >>> 0, 0);
+        return x;
+      };
+      const ops = [];
+      const raw = [];
+      const comes = []; // what the pieces come to here, while every piece is one that can be had
+      let known = true;
+      let total = 0;
+      const stored = [...b.lazyStore.entries()].filter(([, e]) => e.kind !== 'block');
+      for (let i = 1 + ri(7); i > 0; i--) {
+        const op = ops.length ? pick([1, 1, 2, 2, 3, 3, 9]) : pick([1, 1, 1, 2, 3]);
+        if (op === 1) {
+          const t = Buffer.from(
+            ops.length ? pick([hex(1 + ri(40)), '"}}}', 'x', '']) : pick(['{"t":"gossip","d":', '{', 'x']),
+          );
+          ops.push(Buffer.from([1]), u32(t.length), t);
+          comes.push(t);
+          total += t.length;
+        } else if (op === 3) {
+          const t = bytes(ri(80));
+          ops.push(Buffer.from([3]), u32(t.length));
+          if (rnd() < 0.95) raw.push(t);
+          else known = false;
+          comes.push(Buffer.from(t.toString('hex'), 'latin1'));
+          total += 2 * t.length;
+        } else if (op === 2) {
+          const there = stored.length && rnd() < 0.85;
+          const [id, e] = there ? pick(stored) : [sha(bytes(4)).slice(0, 22), { pt: Buffer.alloc(100) }];
+          const off = rnd() < 0.9 ? ri(e.pt.length) : ri(2 ** 32);
+          const len = rnd() < 0.9 ? ri(e.pt.length - Math.min(off, e.pt.length) + 2) : ri(2 ** 32);
+          ops.push(Buffer.from([2, id.length]), Buffer.from(id, 'latin1'), u32(off), u32(len));
+          if (there && len > 0 && off + len <= e.pt.length) comes.push(e.pt.subarray(off, off + len));
+          else known = false;
+          total += len;
+        } else {
+          ops.push(bytes(1 + ri(3)));
+          known = false;
+        }
+      }
+      const hashed = rnd() < 0.75;
+      const said = rnd() < 0.85 ? total : pick([0, 1, total + 1, total - 1, MAX + 1, 2 ** 32 - 1]);
+      const head = [Buffer.from([hashed ? 1 : pick([0, 0, 0, 2])]), u32(said)];
+      if (hashed) {
+        const id = rnd() < 0.95 ? sha(pt).slice(0, 22) : 'no id';
+        const kind = pick(['cons', 'cons', 'netstat', 'block', 'nope', '']);
+        // (the hash of what the pieces come to, or another)
+        const h =
+          known && rnd() < 0.85 ? nodeCrypto.createHash('sha256').update(Buffer.concat(comes)).digest() : bytes(32);
+        head.push(h, Buffer.from([kind.length]), Buffer.from(kind), Buffer.from([id.length]), Buffer.from(id));
+      }
+      let script = Buffer.concat([...head, ...ops]);
+      let flags = 2;
+      if (rnd() < 0.3) {
+        script = zlib.deflateRawSync(script);
+        flags = 3;
+      }
+      return wire(
+        Buffer.concat([Buffer.from([flags]), u32(rnd() < 0.95 ? script.length : ri(2 ** 16)), script, ...raw]),
+      );
+    };
+    targets.packed = () => {
+      if (!a || ++pruns % 2000 === 0) fresh();
+      const [kind, body, pt] = some();
+      const p = link();
+      const kinds = new Set(b.lazy.keys());
+      let ok = false;
+      // 1. what a node packs comes out the frame it was, byte for byte, and smaller on the way
+      let z;
+      try {
+        z = timed('packed', () => a._packed(pt), pt.subarray(0, 2000));
+      } catch (e) {
+        fail('packed', `packing threw: ${e && e.stack}`, pt.subarray(0, 2000));
+      }
+      if (z) {
+        if (z.length + 1 > pt.length * 0.9) fail('packed', 'packed a frame to no gain', pt.subarray(0, 2000));
+        let out;
+        try {
+          out = frameOut(timed('packed', () => b._unpack(p, wire(z)), pt.subarray(0, 2000)));
+        } catch (e) {
+          fail('packed', `what a node packed, a node refused: ${e && e.stack}`, pt.subarray(0, 2000));
+        }
+        if (!Buffer.isBuffer(out) || !out.equals(pt))
+          fail('packed', 'packed and unpacked, a frame came out another', pt.subarray(0, 2000));
+        ok = true;
+      }
+      // 2. as copies of what the taker keeps: the frame, or nothing and it asks for the frame whole
+      const id = kind ? a._lazyId(kind, body, pt, sha(pt)) : null;
+      let ref = null;
+      if (id) {
+        try {
+          ref = timed('packed', () => a._pieces(kind, body, pt, id), pt.subarray(0, 2000));
+        } catch (e) {
+          fail('packed', `making pieces threw: ${e && e.stack}`, pt.subarray(0, 2000));
+        }
+      }
+      if (ref) {
+        // (sometimes the taker has other bytes under an ID than the maker)
+        if (rnd() < 0.15) {
+          const x = b.lazyStore.get(pick(ref.ids));
+          if (x) {
+            const other = rnd() < 0.5 ? mutate(x.pt) : Buffer.concat([x.pt, bytes(3)]);
+            b.lazyBytes += other.length - x.pt.length;
+            x.pt = other;
+          }
+        }
+        const has = ref.ids.every((x) => b.lazyStore.has(x) && b.lazyStore.get(x).pt.equals(a.lazyStore.get(x).pt));
+        for (const w of b.lazyWant.values()) clearTimeout(w.timer);
+        b.lazyWant.clear();
+        let out;
+        try {
+          const got = timed('packed', () => b._unpack(p, wire(ref.buf)), pt.subarray(0, 2000));
+          if (got && !(got.copied === true && got.kind === kind && got.id === id))
+            fail('packed', 'a frame put together from copies was not marked as one', pt.subarray(0, 2000));
+          out = frameOut(got);
+        } catch (e) {
+          fail('packed', `pieces a node made, a node refused: ${e && e.stack}`, pt.subarray(0, 2000));
+        }
+        if (has && !(Buffer.isBuffer(out) && out.equals(pt)))
+          fail('packed', 'pieces of what the taker has did not come to the frame', pt.subarray(0, 2000));
+        if (out !== null && !(Buffer.isBuffer(out) && out.equals(pt)))
+          fail('packed', 'pieces came to another frame than the one they were made from', pt.subarray(0, 2000));
+        if (out === null && !b._lazyHas(kind, id)) {
+          const w = b.lazyWant.get(id);
+          if (!w || w.whole !== true || w.from[0] !== p.id)
+            fail('packed', 'a frame that could not be put together was not asked for whole', pt.subarray(0, 2000));
+        }
+        if (ref.buf.length >= pt.length) fail('packed', 'pieces larger than the frame', pt.subarray(0, 2000));
+        ok = true;
+      }
+      // 3. whatever arrives as a packed frame comes to what the format says, or is refused
+      for (let i = 0; i < 3; i++) {
+        const base = ref && rnd() < 0.5 ? wire(ref.buf) : z ? wire(z) : crafted(pt);
+        const bad = pick([() => mutate(base), () => crafted(pt), () => crafted(pt), () => wire(bytes(ri(40)))])();
+        const want = model(bad, b.lazyStore, kinds, (x, most) =>
+          zlib.inflateRawSync(x, { maxOutputLength: most, dictionary: P2P.PACK_DICT }),
+        );
+        const q = link();
+        for (const w of b.lazyWant.values()) clearTimeout(w.timer);
+        b.lazyWant.clear();
+        let out;
+        let err = null;
+        try {
+          out = frameOut(timed('packed', () => b._unpack(q, bad), bad.subarray(0, 2000)));
+        } catch (e) {
+          err = e;
+        }
+        if (err && !(err instanceof Error)) fail('packed', 'threw something that is no error', bad.subarray(0, 2000));
+        if (err && (err instanceof TypeError || err instanceof RangeError))
+          fail('packed', `a packed frame made it throw ${err.constructor.name}: ${err.message}`, bad.subarray(0, 2000));
+        if (want.bad ? !err : !!err)
+          fail(
+            'packed',
+            want.bad
+              ? 'a frame not written as packed frames are was taken'
+              : `a well-written frame was refused: ${err.message}`,
+            bad.subarray(0, 2000),
+          );
+        if (!err) {
+          if (want.missing ? out !== null : !(Buffer.isBuffer(out) && out.equals(want.frame)))
+            fail('packed', 'a packed frame came to something other than the format says', bad.subarray(0, 2000));
+          if (out && (out[0] !== 0x7b || out.length > MAX))
+            fail('packed', 'something that is no message came out', bad.subarray(0, 2000));
+        }
+        tally('packed', err ? 'refused' : 'ok', null);
+      }
+      // 4. now and then: one link cannot have more unpacked than its allowance
+      if (pruns % 2000 === 1) {
+        const chunk = () => bytes(360).toString('base64') + 'umbra'.repeat(80);
+        const big = Buffer.from(
+          JSON.stringify({ t: 'gossip', d: { kind: 'other', body: Array.from({ length: 1200 }, chunk) } }),
+        );
+        const zz = wire(Buffer.concat([Buffer.from([1]), zlib.deflateRawSync(big, { level: 1 })]));
+        const q = link();
+        const t0 = Date.now();
+        let taken = 0;
+        let stopped = false;
+        for (let i = 0; i < 400 && !stopped; i++) {
+          try {
+            const out = b._unpack(q, zz).pt;
+            if (!out.equals(big)) fail('packed', 'a large frame came out another', zz.subarray(0, 200));
+            taken += out.length;
+          } catch (e) {
+            if (!/more packed frames than a link may send/.test(e.message))
+              fail(
+                'packed',
+                `a large frame was refused: ${e.message} (${big.length} bytes from ${zz.length})`,
+                zz.subarray(0, 200),
+              );
+            stopped = true;
+          }
+        }
+        const may = 64 * 1024 * 1024 + (16 * 1024 * 1024 * (Date.now() - t0 + 50)) / 1000 + big.length;
+        if (!stopped || taken > may)
+          fail(
+            'packed',
+            `one link had ${taken} bytes unpacked where ${Math.round(may)} are its allowance`,
+            zz.subarray(0, 200),
+          );
+      }
+      tally('packed', ok ? 'ok' : 'refused', null);
     };
   }
 

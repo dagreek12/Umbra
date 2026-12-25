@@ -2208,7 +2208,7 @@ const cellTo = (hops, payload, more = {}) =>
       );
       const seen0 = nodes.reduce((a, e) => a + e.route.stats.coverSeen, 0);
       const zk0 = zkCount();
-      const mem0 = nodes[0].chain.mempool.size;
+      const mem0 = new Set(nodes[0].chain.mempool.keys());
       got.length = 0;
       await waitFor(() => busy.route.stats.coverSent >= 3, 40000, 'cover cells to be sent');
       await waitFor(
@@ -2218,7 +2218,13 @@ const cellTo = (hops, payload, more = {}) =>
       );
       assert.equal(zkCount(), zk0);
       assert.equal(got.filter((g) => g.from === null).length, 0, 'no webhost handed anything to its node');
-      assert.ok(nodes[0].chain.mempool.size <= mem0 + 1);
+      // Nothing of a cover cell becomes a transaction. (Counting the mempool does not say so:
+      // every 25th block each webhost claims its receipts, and until the next block those
+      // claims wait there together. What is new and is not such a claim is what counts.)
+      const came = [...nodes[0].chain.mempool]
+        .filter(([id, t]) => !mem0.has(id) && t.type !== 'service_claim')
+        .map(([, t]) => t.type);
+      assert.deepEqual(came, [], 'a cover cell put a transaction into the mempool');
       assert.deepEqual([busy.route.stats.sent, busy.route.status().onTheWay], [0, 0]);
       busy.stop();
       ok(
@@ -2284,8 +2290,13 @@ const cellTo = (hops, payload, more = {}) =>
       assert.ok(hush.events.some((e) => /leaves at one of this wallet's cover times/.test(e.text)));
       assert.ok(hush.events.some((e) => /was taken back before it left this wallet: nothing was spent/.test(e.text)));
       // cover cells go on, and nothing of the payment that was taken back ever reaches a node
+      // (Their moments are random, six seconds apart on average here, and a cell leaves only
+      // through a tunnel with a webhost that passes cells on, outside that tunnel's last
+      // seconds: one tunnel in six on this network is with the webhost that passes nothing on.
+      // Half a minute without a cell happens every few minutes on a slow machine, twice in a
+      // row now and then: the wait is for the second cell, not for a schedule.)
       const cover0 = hush.route.stats.coverSent;
-      await waitFor(() => hush.route.stats.coverSent >= cover0 + 2, 60000, 'two more cover cells');
+      await waitFor(() => hush.route.stats.coverSent >= cover0 + 2, 240000, 'two more cover cells');
       assert.equal(got.filter((g) => g.id === r2.id).length, 0);
       assert.ok(!nodes[2].shieldedOverview().notes.some((x) => x.memo === 'taken back'));
       const st = hush.route.stats;

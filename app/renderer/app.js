@@ -268,8 +268,14 @@ function go(view) {
   if (view === 'ledger') renderLedger();
   if (view === 'mesh') {
     renderMesh();
-    refreshVpn();
     renderIsp();
+  }
+  // (the VPN page reads the tunnel's counters once a second, and only while it is open)
+  if (window.vpnPage) {
+    if (view === 'vpn') {
+      refreshVpn();
+      window.vpnPage.show();
+    } else window.vpnPage.hide();
   }
 }
 
@@ -405,7 +411,7 @@ function addFeed(e) {
 }
 
 /* ================= wallet ================= */
-const ALLOC_COLORS = ['#e8b85c', '#3f3870', '#a99bd6'];
+const ALLOC_COLORS = ['#f4c04f', '#5a5480', '#b3a4ff'];
 function renderWallet() {
   const o = S.overview;
   $('#w-address').textContent = o.founder.address;
@@ -557,6 +563,20 @@ function renderEarn(o) {
 }
 
 /* ================= system-wide VPN ================= */
+const regionNames = typeof Intl.DisplayNames === 'function' ? new Intl.DisplayNames(['en'], { type: 'region' }) : null;
+/** Where the tunnel comes out, in words: the country its webhost states, or the webhost's label. */
+function vpnPlace(v) {
+  let name = null;
+  if (regionNames && typeof v.country === 'string' && /^[A-Z]{2}$/.test(v.country)) {
+    try {
+      name = regionNames.of(v.country);
+    } catch (_) {
+      name = null;
+    }
+  }
+  return name ? `a webhost in ${name}` : `webhost ${v.via || ''}`.trim();
+}
+
 async function refreshVpn() {
   try {
     renderVpn(await api('vpnStatus'));
@@ -567,6 +587,7 @@ async function refreshVpn() {
 
 function renderVpn(v) {
   if (!v) return;
+  if (window.vpnPage) window.vpnPage.status(v);
   const st = $('#vpn-state'),
     on = $('#vpn-on'),
     hint = $('#vpn-hint'),
@@ -604,7 +625,7 @@ function renderVpn(v) {
   const fwText = missing
     ? ''
     : fw.on
-      ? "Firewall on: only the tunnel, your local network and Umbra's own links can leave this computer. DNS goes through the tunnel."
+      ? '' // (said on the page itself, under "Around the tunnel")
       : fw.available
         ? ''
         : old
@@ -618,19 +639,25 @@ function renderVpn(v) {
                 : '';
   fwLine.textContent = fwText;
   fwLine.hidden = !fwText;
-  inst.hidden = !missing && !old;
-  inst.textContent = old ? 'Update VPN helper' : 'Install VPN helper';
+  // (S.vpnHelperOld: the helper cannot count yet what the VPN page shows, see vpn-page.js)
+  const stale = old || !!S.vpnHelperOld;
+  inst.hidden = !missing && !stale;
+  inst.textContent = stale && !missing ? 'Update VPN helper' : 'Install VPN helper';
   if (missing)
     hint.textContent =
       'The VPN helper is not installed yet. It needs WireGuard tools (Ubuntu: sudo apt install wireguard-tools · macOS: brew install wireguard-tools), then your administrator password once.';
+  // (once the VPN is on, the page below says all of this with what is actually happening)
+  hint.hidden = !!v.enabled && !missing;
   const text =
     {
       off: 'Off. Your traffic goes out directly.',
       waiting:
         fw.on && fw.armed
           ? "On. The internet is blocked until the first tunnel opens (kill switch). Umbra's own links stay open to find a webhost."
-          : 'On. Waiting for your node to meet a webhost…',
-      connected: `This computer's traffic is going through ${v.via || 'a webhost'}${v.since ? ' since ' + new Date(v.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}. Umbra's own links, and every payment that shows your address, stay outside it.`,
+          : v.killSwitch
+            ? 'On. Waiting for your node to meet a webhost…'
+            : 'On, and waiting to meet a webhost. Until then everything leaves directly, from your own address: the kill switch is off.',
+      connected: `Everything this computer sends is leaving through ${vpnPlace(v)}${v.since ? ', since ' + new Date(v.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}. Umbra's own links, and every payment that shows your address, stay outside it.`,
       blocked: "Kill switch: internet is blocked until the next tunnel opens. Umbra's own links stay open to find it.",
       error: `Problem: ${v.error || 'unknown'}`,
     }[v.state] || 'Off.';
@@ -716,7 +743,7 @@ function renderLeaks(r) {
 }
 
 $('#vpn-check').addEventListener('click', async (e) => {
-  const msg = $('#vpn-msg');
+  const msg = $('#vpn-check-msg');
   const btn = e.currentTarget;
   btn.disabled = true;
   msg.className = 'form-msg';
@@ -903,9 +930,20 @@ function startOrbit() {
   resize();
   orbit.height = S.overview ? S.overview.height : 0;
 
-  const GOLD = '232,184,92',
-    FLARE = '245,212,140',
-    LILAC = '169,155,214';
+  const GOLD = '244,192,79',
+    FLARE = '255,227,161',
+    LILAC = '179,164,255';
+  const DISPLAY = '"Chakra Petch",system-ui,sans-serif',
+    SANS = '"Instrument Sans",system-ui,sans-serif';
+  /** A square stood on its corner, the mark of a webhost. */
+  const diamond = (x, y, r) => {
+    ctx.beginPath();
+    ctx.moveTo(x, y - r);
+    ctx.lineTo(x + r, y);
+    ctx.lineTo(x, y + r);
+    ctx.lineTo(x - r, y);
+    ctx.closePath();
+  };
 
   // The picture turns slowly: thirty frames a second show it as well as sixty do, for half the work.
   let drawn = 0;
@@ -924,16 +962,14 @@ function startOrbit() {
       R2 = size * 0.4;
     const spin = reduceMotion ? 0 : now;
 
-    // orbits
-    ctx.setLineDash([2, 6]);
+    // orbits: two hairlines
     ctx.lineWidth = 1;
     for (const r of [R1, R2]) {
-      ctx.strokeStyle = `rgba(${LILAC},0.16)`;
+      ctx.strokeStyle = '#2b2840';
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
       ctx.stroke();
     }
-    ctx.setLineDash([]);
 
     // central eclipse: chain heartbeat
     const f = Math.max(0, 1 - (now - orbit.flare) / 900);
@@ -945,19 +981,17 @@ function startOrbit() {
     ctx.beginPath();
     ctx.arc(cx, cy, R0 * 2.4, 0, Math.PI * 2);
     ctx.fill();
-    const d = ctx.createLinearGradient(cx - R0, cy - R0, cx + R0, cy + R0);
-    d.addColorStop(0, '#2e2852');
-    d.addColorStop(1, '#110f22');
-    ctx.fillStyle = d;
+    // (the moon in front of it: the ground's own black)
+    ctx.fillStyle = '#08070e';
     ctx.beginPath();
     ctx.arc(cx + R0 * 0.06, cy - R0 * 0.06, R0 * 0.93, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = 'rgba(236,230,245,0.92)';
+    ctx.fillStyle = '#f1edfb';
     ctx.textAlign = 'center';
-    ctx.font = `${Math.round(R0 * 0.36)}px "Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif`;
+    ctx.font = `600 ${Math.round(R0 * 0.34)}px ${DISPLAY}`;
     ctx.fillText(nf0.format(orbit.height), cx + R0 * 0.06, cy + R0 * 0.06);
-    ctx.font = `${Math.max(10, Math.round(R0 * 0.15))}px system-ui,sans-serif`;
-    ctx.fillStyle = 'rgba(154,147,181,0.95)';
+    ctx.font = `${Math.max(10, Math.round(R0 * 0.15))}px ${SANS}`;
+    ctx.fillStyle = '#948dae';
     ctx.fillText('block height', cx + R0 * 0.06, cy + R0 * 0.34);
 
     const m = S.mesh;
@@ -1010,10 +1044,8 @@ function startOrbit() {
           const t = (now / 1400 + off + c.id.length * 0.13) % 1;
           const x = (1 - t) ** 2 * a[0] + 2 * (1 - t) * t * qx + t * t * b[0];
           const y = (1 - t) ** 2 * a[1] + 2 * (1 - t) * t * qy + t * t * b[1];
-          ctx.fillStyle = `rgba(255,241,201,0.95)`;
-          ctx.beginPath();
-          ctx.arc(x, y, 2.2, 0, Math.PI * 2);
-          ctx.fill();
+          ctx.fillStyle = `rgb(${FLARE})`;
+          ctx.fillRect(x - 2.2, y - 2.2, 4.4, 4.4);
         }
       }
     }
@@ -1036,36 +1068,30 @@ function startOrbit() {
       ctx.stroke();
     }
 
-    // webhosts
-    ctx.font = '11.5px system-ui,sans-serif';
+    // webhosts: gold diamonds, each in a hairline one
+    ctx.font = `11.5px ${SANS}`;
     for (const h of m.hosts) {
       const [x, y] = pos.get(h.id);
-      const glow = ctx.createRadialGradient(x, y, 0, x, y, 16);
-      glow.addColorStop(0, `rgba(${GOLD},0.55)`);
-      glow.addColorStop(1, `rgba(${GOLD},0)`);
-      ctx.fillStyle = glow;
-      ctx.beginPath();
-      ctx.arc(x, y, 16, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(${GOLD},0.45)`;
+      ctx.lineWidth = 1;
+      diamond(x, y, 12);
+      ctx.stroke();
+      ctx.fillStyle = `rgb(${GOLD})`;
+      diamond(x, y, 6.5);
       ctx.fill();
-      ctx.fillStyle = `rgb(${FLARE})`;
-      ctx.beginPath();
-      ctx.arc(x, y, 5.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = 'rgba(236,230,245,0.75)';
-      ctx.fillText(h.id, x, y + 24);
+      ctx.fillStyle = '#948dae';
+      ctx.fillText(h.id, x, y + 27);
     }
 
     // you
     const me = m.cover.find((n) => n.local);
     if (me) {
       const [x, y, a] = pos.get(me.id);
-      ctx.strokeStyle = 'rgba(236,230,245,0.9)';
+      ctx.strokeStyle = '#f1edfb';
       ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.arc(x, y, 9, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.fillStyle = 'rgba(236,230,245,0.95)';
-      ctx.font = 'italic 14px "Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif';
+      ctx.strokeRect(x - 9, y - 9, 18, 18);
+      ctx.fillStyle = '#f1edfb';
+      ctx.font = `600 14px ${DISPLAY}`;
       ctx.fillText('you', cx + Math.cos(a) * (R2 + 46), cy + Math.sin(a) * (R2 + 46) + 4);
     }
   }

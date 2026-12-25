@@ -135,6 +135,7 @@ const METHODS = [
   'vpnDisable',
   'vpnInstallHelper',
   'vpnCheck',
+  'vpnStats',
   'ispView',
   // 0.6.0: receiving privately, contacts, shared accounts, recovery phrase, upgrades, updates
   'restore',

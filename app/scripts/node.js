@@ -47,10 +47,13 @@
  *   --rate-limit <Mbit/s>   how fast this node sends and receives, each way, on average: customers' VPN
  *                           traffic and cover traffic get what blocks and votes leave of it, and with
  *                           nothing left for ten seconds new tunnels are refused; blocks and votes
- *                           always go on (5 or more for a validator; see "Bandwidth" in LAUNCH.md)
+ *                           always go on (2 or more; see "--rate-limit and --daily-limit with 1.9.0"
+ *                           in LAUNCH.md)
  *   --max-peers <n>         how many nodes this one keeps links to (default 24, at least 4)
  *   --flood-gossip          send every vote and block whole on every link, as releases before 1.8.0
  *                           did, instead of telling peers who has them (for finding a fault)
+ *   --plain-gossip          tell peers who has them as 1.8.0 did: nothing packed, every telling at
+ *                           once (for the same)
  *   --geoip <file>          an IP-to-country database (DB-IP's free country CSV, .csv or .csv.gz): places
  *                           nodes and peers that set no --region on the map, by their address; offline
  *   --api-host <ip>         address for the API (default 0.0.0.0; use 127.0.0.1 behind Caddy)
@@ -249,6 +252,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
       rateLimitMbit: a['rate-limit'] !== undefined ? +a['rate-limit'] : undefined,
       maxPeers: a['max-peers'] !== undefined ? +a['max-peers'] : undefined,
       floodGossip: a['flood-gossip'] ? true : undefined,
+      plainGossip: a['plain-gossip'] ? true : undefined,
       keepSignatures: a['keep-signatures'] !== undefined ? Math.max(1000, +a['keep-signatures'] | 0) : undefined,
       cover: a.cover !== undefined ? coverLevel(a.cover) : undefined,
       archive: !!a.archive,

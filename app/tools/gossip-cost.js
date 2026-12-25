@@ -63,13 +63,31 @@ const add = (kind, bytes) => {
   tally.set(kind, t);
 };
 const BIN = { 1: 'vpn packets', 2: 'transactions (binary)', 3: 'catch-up blocks', 4: 'private-route cells' };
+const packedBytes = { from: 0, to: 0 }; // what went out packed: as text, and on the wire
 const realSend = P2P.Peer.prototype._sendEncrypted;
+// (a frame that goes out packed, 1.9.0: counted as what it is, by the text it was packed from)
+const realPlain = P2P.Peer.prototype.sendPlain;
+P2P.Peer.prototype.sendPlain = function (pt, ...rest) {
+  this._costOf = pt;
+  try {
+    return realPlain.call(this, pt, ...rest);
+  } finally {
+    this._costOf = null;
+  }
+};
 P2P.Peer.prototype._sendEncrypted = function (kind, ...pts) {
   const before = this.bytesOut;
   const r = realSend.call(this, kind, ...pts);
   const wire = this.bytesOut - before;
   if (wire > 0) {
     let what;
+    const packed = kind === 5 && this._costOf;
+    if (packed) {
+      kind = null;
+      pts = [this._costOf];
+      packedBytes.from += this._costOf.length;
+      packedBytes.to += wire;
+    }
     if (kind !== null) what = BIN[kind] || 'binary ' + kind;
     else {
       const head = pts[0].subarray(0, 120).toString('latin1');
@@ -291,6 +309,7 @@ function limitTable(trace, proposers, addresses) {
   const start = nodes[0].chain.height;
   const t0 = Date.now();
   const before = nodes.map((e) => ({ ...e.p2p.byteTotals(), dup: e.p2p.dupIn || 0 }));
+  const tells0 = nodes.map((e) => ({ ...(e.p2p.lazyStats || {}) }));
   // every node's traffic, ten times a second: [bytes out, bytes in, the block it is working on,
   // the milliseconds this sample covers (a busy machine's timer comes late)]
   const trace = nodes.map(() => []);
@@ -350,6 +369,39 @@ function limitTable(trace, proposers, addresses) {
     `at one block every 4 s: ${day(total / N / blocks)} sent per node on average, ${day(Math.max(...sent) / blocks)} by the node that sent most`,
   );
   console.log(`frames that arrived a second time, per node per block: ${Math.round(dup / N / blocks)}`);
+  if (packedBytes.from) {
+    const st = nodes.reduce(
+      (a, e) => {
+        const x = e.p2p.packStats || {};
+        return {
+          byCopy: a.byCopy + (x.byCopy || 0),
+          missing: a.missing + (x.missing || 0),
+          unsound: a.unsound + (x.unsound || 0),
+          dropped: a.dropped + (x.dropped || 0),
+        };
+      },
+      { byCopy: 0, missing: 0, unsound: 0, dropped: 0 },
+    );
+    console.log(
+      `packed (pack1): ${kb(packedBytes.from / N / blocks).trim()} of text per node per block went out as ${kb(packedBytes.to / N / blocks).trim()}; ` +
+        `${st.byCopy} frames went as copies of what the peer had, ${st.missing + st.unsound} of them had to be asked for whole ` +
+        `(${st.missing} lacked a message that was copied from, ${st.unsound} were not taken as copies); ${st.dropped} more were for a block already decided and dropped`,
+    );
+  }
+  const tells = nodes.reduce(
+    (a, e, i) => {
+      const x = e.p2p.lazyStats || {};
+      return {
+        told: a.told + (x.told || 0) - (tells0[i].told || 0),
+        spared: a.spared + (x.spared || 0) - (tells0[i].spared || 0),
+      };
+    },
+    { told: 0, spared: 0 },
+  );
+  if (tells.told > 0)
+    console.log(
+      `tellings: of ${Math.round(tells.told / N / blocks)} a node had for its peers for a block, ${Math.round(tells.spared / N / blocks)} were never sent (the peer named the message first)`,
+    );
   console.log('by kind, per node per block:');
   const rows = [...tally.entries()].sort((a, b) => b[1].bytes - a[1].bytes);
   for (const [k, t] of rows)

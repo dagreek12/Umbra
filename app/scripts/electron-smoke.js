@@ -92,6 +92,147 @@ async function run() {
     ok("the app's window loads in the sandbox, with its bridge and without Node");
   }
 
+  // 1b. the VPN page in that window: its three typefaces come from the app's own folder (the
+  // page's content policy allows nothing else), and it draws what the meter gives it
+  {
+    const { EventEmitter } = require('events');
+    const { TunnelMeter } = require('../src/vpn/meter');
+    let clock = Date.now() - 60_000;
+    const c = {
+      rxBytes: 0,
+      txBytes: 0,
+      rxPackets: 0,
+      txPackets: 0,
+      rxDropped: 0,
+      txDropped: 0,
+      rxErrors: 0,
+      txErrors: 0,
+    };
+    const vpn = Object.assign(new EventEmitter(), {
+      routing: false,
+      helper: {
+        handle: async () => ({
+          version: 3,
+          up: true,
+          ifname: 'umbra0',
+          handshake: Math.floor(clock / 1000) - 9,
+          counts: null,
+        }),
+      },
+      st: {
+        enabled: false,
+        killSwitch: false,
+        supported: true,
+        firewall: { available: true, on: false },
+        state: 'off',
+      },
+      info() {
+        return this.st;
+      },
+      set(x) {
+        this.st = { ...this.st, ...x };
+        this.emit('status', this.st);
+      },
+    });
+    const meter = new TunnelMeter({
+      vpn,
+      now: () => clock,
+      platform: 'linux',
+      read: async (name) => ({ name, mtu: 1420, ...c }),
+    });
+    vpn.set({
+      enabled: true,
+      killSwitch: true,
+      firewall: { available: true, on: true, armed: true },
+      dnsBy: 'firewall',
+      state: 'waiting',
+    });
+    clock += 4000;
+    vpn.routing = true;
+    vpn.set({
+      state: 'connected',
+      via: 'peer-52ffe0',
+      since: clock,
+      country: 'DE',
+      webhostIp: '203.0.113.24',
+      webhostHost: 'host1.example.org',
+      webhostAddr: 'umb1' + '5e'.repeat(20),
+      expires: clock + 240_000,
+      outside: 4,
+    });
+    for (let i = 0; i < 6; i++) {
+      clock += 1000;
+      c.rxBytes += 125_000; // a megabit a second down, a tenth of it up
+      c.txBytes += 12_500;
+      c.rxPackets += 100;
+      c.txPackets += 50;
+      await meter.tick();
+    }
+    ipcMain.removeHandler('umbra:invoke');
+    ipcMain.handle('umbra:invoke', async (_e, method) =>
+      method === 'vpnStats'
+        ? { ok: true, data: meter.snapshot() }
+        : method === 'vpnStatus'
+          ? { ok: true, data: { available: true, ...vpn.info(), probe: { helper: true, version: 3 } } }
+          : { ok: false, error: 'smoke test' },
+    );
+    const win = new BrowserWindow({
+      show: false,
+      webPreferences: {
+        preload: path.join(ROOT, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+    await win.loadFile(path.join(ROOT, 'renderer', 'index.html'));
+    const got = await win.webContents.executeJavaScript(`(async () => {
+      const refused = [];
+      document.addEventListener('securitypolicyviolation', (e) => refused.push(e.violatedDirective + ' ' + e.blockedURI));
+      const faces = await Promise.all(
+        ['600 20px "Chakra Petch"', '500 16px "Chakra Petch"', '400 15px "Instrument Sans"', '700 15px "Instrument Sans"', '400 14px "JetBrains Mono"'].map((f) =>
+          document.fonts.load(f).then((l) => l.length, () => -1),
+        ),
+      );
+      window.renderVpn(await window.umbra.invoke('vpnStatus').then((r) => r.data));
+      window.vpnPage.show();
+      await new Promise((r) => setTimeout(r, 500));
+      window.vpnPage.hide();
+      const text = (s) => document.querySelector(s).textContent;
+      return {
+        refused,
+        faces,
+        nav: !!document.querySelector('.nav[data-view="vpn"]'),
+        state: text('#vpn-state').slice(0, 70),
+        place: text('#vp-place'),
+        trail: [...document.querySelectorAll('#vp-trail .vp-seg')].map((x) => x.className.replace('vp-seg', '').trim() || 'tunnel'),
+        down: text('#vp-down'),
+        up: text('#vp-up'),
+        left: /^[0-3]:[0-5][0-9]$/.test(text('#vp-left')),
+        graph: document.querySelector('#vp-g-down').getAttribute('points').split(' ').length,
+        around: document.querySelectorAll('#vp-around li').length,
+        on: document.querySelector('#vpn-on').checked,
+      };
+    })()`);
+    meter.stop();
+    win.destroy();
+    assert.deepStrictEqual(got, {
+      refused: [],
+      faces: [1, 1, 1, 1, 1],
+      nav: true,
+      state: 'Everything this computer sends is leaving through a webhost in Germany',
+      place: 'Germany',
+      trail: ['off tight', 'nowhere', 'now'],
+      down: '1.00',
+      up: '0.10',
+      left: true,
+      graph: 6,
+      around: 4,
+      on: true,
+    });
+    ok('the VPN page draws where the tunnel comes out and its counters, with typefaces loaded from the app itself');
+  }
+
   // a node with a disguised entrance behind a TLS front that notes each WebSocket request
   const WS = BASE + 1;
   const TLS = BASE + 2;

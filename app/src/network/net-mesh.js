@@ -382,7 +382,16 @@ class NetMesh extends EventEmitter {
           ...opening,
           ...(this.keepHosts ? this.keepHosts() : []),
         ].filter((h) => h && h !== tun.host);
-        await this.vpn.onTunnel({ label: tun.label, host: tun.host, wgInfo: w, psk: tun.psk, relayEndpoint, keep });
+        await this.vpn.onTunnel({
+          label: tun.label,
+          host: tun.host,
+          wgInfo: w,
+          psk: tun.psk,
+          relayEndpoint,
+          keep,
+          // (shown on the app's VPN page: the country is what the webhost itself states)
+          about: { country: peer.region || null, address: tun.hostAddr, expires: tun.expires },
+        });
       }
       this.emit('event', {
         kind: 'tunnel-open',

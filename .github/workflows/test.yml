@@ -102,11 +102,11 @@ jobs:
         run: node scripts/restarttest.js --old /tmp/umbra-older/app
       - name: The private route (cells, what a webhost takes and refuses, six webhosts with a light wallet and the command-line wallet)
         run: node scripts/routetest.js
-      # Votes, proposals and blocks passed on by telling who has them (1.8.0). LAST: the release
-      # before this one. Its own code (from its tag) runs as half of a network's validators, which
-      # are then stopped and started on this release one at a time, as an upgrade goes, and one
-      # is put back.
-      - name: Gossip by telling (IDs, peers that withhold, blocks, a ring; the last release's own code beside this one's)
+      # Votes, proposals and blocks passed on by telling who has them (1.8.0), packed (1.9.0).
+      # LAST: the last release that floods. Its own code (from its tag) runs as half of a
+      # network's validators, which are then stopped and started on this release one at a time,
+      # as an upgrade goes, and one is put back.
+      - name: Gossip by telling (IDs, peers that withhold, packed frames, blocks, a ring; 1.7.2's own code beside this one's)
         shell: bash
         env:
           TOKEN: ${{ github.token }}
@@ -116,6 +116,18 @@ jobs:
           mkdir -p /tmp/umbra-last && git -C .. archive "${LAST}" app | tar -x -C /tmp/umbra-last
           (cd /tmp/umbra-last/app && npm install --omit=dev --no-audit --no-fund)
           node scripts/gossiptest.js --old /tmp/umbra-last/app
+      # The release that tells but takes nothing packed (1.8.0), its own code beside this one's:
+      # it is told and tells as it does among its own, and is never sent a packed frame (1.9.0).
+      - name: Gossip with the release before (1.8.0 beside this one, updated one validator at a time)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          LAST: v1.8.0
+        run: |
+          git -C .. fetch -q --depth 1 "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${LAST}:refs/tags/${LAST}"
+          mkdir -p /tmp/umbra-1.8.0 && git -C .. archive "${LAST}" app | tar -x -C /tmp/umbra-1.8.0
+          (cd /tmp/umbra-1.8.0/app && npm install --omit=dev --no-audit --no-fund)
+          node scripts/gossiptest.js --old /tmp/umbra-1.8.0/app --only 13
       - name: The constant bandwidth limit (the limiter by itself; a limited webhost under a customer's flood)
         run: node scripts/ratetest.js
       - name: Traffic reports for the website map
