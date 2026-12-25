@@ -580,3 +580,7 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
   .vp-kind { grid-template-columns: 4.2em minmax(0, 1fr); }
   .vp-kind .fig { grid-column: 1 / -1; text-align: left; }
 }
+
+/* how payments leave (Wallet > Send): the choice under its label, as wide as the panel */
+#pub-route-pick:not([hidden]) { display: grid; gap: 6px; margin-top: 18px; align-items: stretch; }
+#pub-route-pick select { width: 100%; }

@@ -186,7 +186,7 @@ async function leakCheck({
       'tunnel',
       'ok',
       `A tunnel is up through ${info.via || 'a webhost'}`,
-      `This computer's traffic leaves from ${info.webhostIp || 'the webhost'}. Umbra's own links stay outside the tunnel, on purpose.`,
+      `This computer's traffic leaves from ${info.entry ? `the second webhost${info.entry.exitIp ? `, ${info.entry.exitIp}` : ''}` : info.webhostIp || 'the webhost'}. Umbra's own links stay outside the tunnel, on purpose.`,
     );
   else if (blocked)
     add(
@@ -399,7 +399,17 @@ async function leakCheck({
         `Websites see your own address, ${seen.ip}`,
         'That is the address this computer had with the VPN off: this request did not go through the tunnel.',
       );
-    else if (info.webhostIp && seen.ip === info.webhostIp)
+    else if (info.entry && info.webhostIp && seen.ip === info.webhostIp)
+      add(
+        'address',
+        'info',
+        `Websites see the first webhost, ${seen.ip}`,
+        `Two webhosts were asked for, and the second should be the one websites see. Both may belong to one operator${place}.`,
+      );
+    else if (
+      (info.entry ? info.entry.exitIp : info.webhostIp) &&
+      seen.ip === (info.entry ? info.entry.exitIp : info.webhostIp)
+    )
       add('address', 'ok', `Websites see the webhost, ${seen.ip}`, `Not this computer's own address${place}.`);
     else if (memory.directIp)
       add(
@@ -413,7 +423,7 @@ async function leakCheck({
         'address',
         'info',
         `Websites see ${seen.ip}`,
-        `${info.webhostIp ? `The webhost's entrance is at ${info.webhostIp}; a webhost can send traffic out from another address. ` : ''}To be sure this is not your own address${place}, run this check once with the VPN off: the two are then compared.`,
+        `${info.webhostIp && !info.entry ? `The webhost's entrance is at ${info.webhostIp}; a webhost can send traffic out from another address. ` : ''}To be sure this is not your own address${place}, run this check once with the VPN off: the two are then compared.`,
       );
   }
 

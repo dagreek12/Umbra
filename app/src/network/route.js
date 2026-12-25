@@ -37,6 +37,11 @@
  *     of other wallets lie between a payment and the cell it left in. The price is the
  *     wait for the next cover cell. Never the old way, like "require".
  *
+ * Payments that show their sender go the same way where the wallet's owner chose so (pubMode;
+ * core/public-route.js has the reasons). They travel in the same cells, so no webhost but the
+ * last can tell them from the others. Releases before 1.11.0 drop them at the last webhost,
+ * so theirs has to be one that says it takes them (ability "mix2").
+ *
  * As a webhost (full nodes that are registered webhosts):
  *   - a cell is taken from a customer through its open tunnel, or from another webhost; one
  *     layer comes off; it is held for the time its sender asked for (a second or two at the
@@ -66,10 +71,12 @@ const C = require('../core/crypto');
 const O = require('./onion');
 
 const CAP = 'mix1';
+const CAP_PUBLIC = 'mix2'; // hands payments that show their sender to the network too (1.11.0)
 // A cell travels in a frame of its own kind (p2p/node.js, sendCell), with one byte in front:
 const CELL_IN = 1; // [1][16-byte tunnel session][4-byte tag][cell]: a customer's cell, through its tunnel
 const CELL_HOP = 2; // [2][cell]: from one webhost to the next
 const MODES = Object.freeze(['off', 'prefer', 'require', 'quiet']);
+const MODES_PUBLIC = Object.freeze(['off', 'prefer', 'require']);
 const ADDR_RE = /^umb1[0-9a-f]{40}$/;
 
 const MIN_HOPS = 2; // fewer webhosts than this is no route
@@ -115,7 +122,7 @@ class PrivateRoute extends EventEmitter {
    * p2p, mesh, wallet, chainId
    * getWebhosts(): Map(address -> { kemPub, endpoint }) of verified webhosts
    * getHeight():   the chain height this node is sure of
-   * isDone(id):    this payment is with the network (in a block, or in this node's mempool from a peer)
+   * isDone(id, tx): this payment is with the network (in a block, or in this node's mempool from a peer)
    * deliver(buf):  a payment that leaves the route here -> true if it was one (webhosts)
    * relay:         pass cells on (full nodes; it takes a registered webhost to be asked to)
    * sparing():     near the day's bandwidth limit: no cover cells
@@ -132,6 +139,7 @@ class PrivateRoute extends EventEmitter {
     deliver = null,
     relay = false,
     mode = 'prefer',
+    pubMode = 'off',
     hops = 3,
     sameHost = false,
     coverMs = 20 * 60_000,
@@ -151,6 +159,7 @@ class PrivateRoute extends EventEmitter {
     super();
     Object.assign(this, { p2p, mesh, wallet, chainId, getWebhosts, getHeight, isDone, deliver, sparing, log });
     this.mode = MODES.includes(mode) ? mode : 'prefer';
+    this.pubMode = MODES_PUBLIC.includes(pubMode) ? pubMode : 'off'; // payments that show their sender
     this.hops = Math.min(O.MAX_HOPS, Math.max(MIN_HOPS, hops | 0 || 3));
     this.sameHost = !!sameHost; // webhosts registered at one host may share a route (test networks on one machine)
     this.relayOn = !!relay;
@@ -165,6 +174,7 @@ class PrivateRoute extends EventEmitter {
     this.quietMaxMs = Math.max(12 * this.coverMs, 10 * 60_000);
     this.jobs = new Map(); // payment id -> job (and 'cover:n' for a cover cell)
     this.relays = new Map(); // webhost address -> when a peer last said it passes cells on
+    this.takesPublic = new Map(); // webhost address -> when a peer last said it takes payments that show their sender off the route
     this.asked = new WeakMap(); // peer -> when it was last asked
     this.answered = new WeakSet(); // peers that have said who passes cells on
     this.open = new WeakSet(); // peers that were asked and have not answered yet
@@ -244,24 +254,39 @@ class PrivateRoute extends EventEmitter {
     return !!w && w.kemPub === C.toHex(me.kemPublicKey);
   }
 
+  /** Is the route in use at all, for payments of either kind? */
+  _on() {
+    return this.mode !== 'off' || this.pubMode !== 'off';
+  }
+  _modeOf(job) {
+    return job && job.open ? this.pubMode : this.mode;
+  }
+  _name(job) {
+    return `${job.open ? 'Payment' : 'Private payment'} ${String(job.id).slice(0, 10)}...`;
+  }
+  /** How often a payment is sent. One that shows its sender has a number that counts once: again does no harm. */
+  _triesOf(job) {
+    return job.open ? 2 * this.tries : this.tries;
+  }
+
   _canEnter(p, wh) {
     return !!(p.ready && p.caps && p.caps.has(CAP) && p.wallet && p.wallet !== this.wallet.address && wh.has(p.wallet));
   }
 
   /** The peers' word on who passes cells on, and what this node sees itself. */
   _ask(p) {
-    if (this.mode === 'off' || !p || !p.ready || !p.caps || !p.caps.has(CAP)) return;
+    if (!this._on() || !p || !p.ready || !p.caps || !p.caps.has(CAP)) return;
     const now = Date.now();
     if (now - (this.asked.get(p) || 0) < ASK_MS / 2) return;
     this.asked.set(p, now);
     this.open.add(p);
     p.send('getrelays', {});
   }
-  _learn(addr, now = Date.now()) {
+  _learn(addr, now = Date.now(), map = this.relays) {
     if (!ADDR_RE.test(addr)) return;
-    this.relays.delete(addr);
-    this.relays.set(addr, now);
-    if (this.relays.size > RELAYS_MAX) this.relays.delete(this.relays.keys().next().value);
+    map.delete(addr);
+    map.set(addr, now);
+    if (map.size > RELAYS_MAX) map.delete(map.keys().next().value);
   }
 
   /** Still waiting to hear who passes cells on (a peer was asked a moment ago and has not answered)? */
@@ -273,8 +298,11 @@ class PrivateRoute extends EventEmitter {
     return false;
   }
 
-  /** A route that starts at this webhost: [its address, one or two more], or null. */
-  _pick(entry, wh, avoid = null) {
+  /**
+   * A route that starts at this webhost: [its address, one or two more], or null. open: for a
+   * payment that shows its sender, so it has to end at a webhost that takes those.
+   */
+  _pick(entry, wh, avoid = null, open = false) {
     const first = wh.get(entry);
     if (!first) return null;
     const fresh = Date.now() - RELAY_FRESH_MS;
@@ -283,20 +311,31 @@ class PrivateRoute extends EventEmitter {
     const all = [...this.relays].filter(
       ([a, at]) => at >= fresh && a !== entry && a !== this.wallet.address && wh.has(a) && !(avoid && avoid.has(a)),
     );
-    for (const [a] of sample(all)) {
-      if (out.length >= this.hops) break;
-      // one webhost per host: two that were registered at the same place are one operator's
+    const order = sample(all).map(([a]) => a);
+    // one webhost per host: two that were registered at the same place are one operator's
+    const free = (a) => {
       const host = hostOf(wh.get(a).endpoint);
-      if (!this.sameHost && host && taken.has(host)) continue;
+      if (!this.sameHost && host && taken.has(host)) return false;
       taken.add(host);
-      out.push(a);
+      return true;
+    };
+    let last = null;
+    if (open) {
+      // (the last one first, at random among those that will do; the others as always)
+      last = order.find((a) => (this.takesPublic.get(a) || 0) >= fresh && free(a)) || null;
+      if (!last) return null;
     }
+    for (const a of order) {
+      if (out.length + (last ? 1 : 0) >= this.hops) break;
+      if (a !== last && free(a)) out.push(a);
+    }
+    if (last) out.push(last);
     return out.length >= MIN_HOPS ? out : null;
   }
 
-  /** Whether a payment could go by the route about now: { ok, why, learning }. */
-  possible() {
-    if (this.mode === 'off') return { ok: false, why: 'the private route is switched off' };
+  /** Whether a payment could go by the route about now: { ok, why, learning }. open: one that shows its sender. */
+  possible(open = false) {
+    if (open ? !this._on() : this.mode === 'off') return { ok: false, why: 'the private route is switched off' };
     if (!this.mesh || this.mesh.plain) return { ok: false, why: 'this node opens no tunnels' };
     const wh = this.getWebhosts();
     const learning = this._learning();
@@ -307,11 +346,14 @@ class PrivateRoute extends EventEmitter {
         learning,
         why: 'none of the nodes this wallet is linked to is a webhost that passes private payments on',
       };
-    if (!entries.some((p) => this._pick(p.wallet, wh)))
+    if (!entries.some((p) => this._pick(p.wallet, wh, null, open)))
       return {
         ok: false,
         learning,
-        why: 'fewer than two webhosts at different hosts that pass private payments on are known',
+        why:
+          open && entries.some((p) => this._pick(p.wallet, wh))
+            ? 'no webhost is known that takes payments of this kind off the route (they need version 1.11.0)'
+            : 'fewer than two webhosts at different hosts that pass private payments on are known',
       };
     return { ok: true };
   }
@@ -333,9 +375,11 @@ class PrivateRoute extends EventEmitter {
    * Send a payment by the route. Resolves once it is with a first webhost, { via: 'route',
    * hops, entry }, or, in mode "prefer", when no route can be had: { via: 'direct', why }
    * (the caller then sends it the old way). Mode "require" rejects instead.
+   * open: a payment that shows its sender (it goes by pubMode, never quietly).
    */
-  send(tx) {
-    if (this.mode === 'off') return Promise.resolve({ via: 'direct', why: 'the private route is switched off' });
+  send(tx, { open = false } = {}) {
+    const mode = open ? this.pubMode : this.mode;
+    if (mode === 'off') return Promise.resolve({ via: 'direct', why: 'the private route is switched off' });
     const have = this.jobs.get(tx.id);
     if (have)
       return Promise.resolve({
@@ -350,8 +394,8 @@ class PrivateRoute extends EventEmitter {
       bytes = null;
     }
     const cls = bytes ? O.classFor(bytes.length) : -1;
-    if (cls < 0) return this._cannot(null, 'this payment does not fit a cell');
-    if (this.mode === 'quiet') {
+    if (cls < 0) return this._cannot(null, 'this payment does not fit a cell', mode);
+    if (mode === 'quiet') {
       // It leaves in the place of one of this wallet's cover cells (_pump), whenever that is:
       // the caller is told at once that it is on its way, and its notes are held meanwhile.
       const p = this.possible();
@@ -389,6 +433,7 @@ class PrivateRoute extends EventEmitter {
         bytes: Buffer.from(bytes),
         cls,
         real: true,
+        open,
         state: 'queued',
         tries: 0,
         queuedAt: Date.now(),
@@ -429,7 +474,7 @@ class PrivateRoute extends EventEmitter {
     if (!MODES.includes(mode)) throw new Error('the private route is "prefer", "require", "quiet" or "off"');
     if (mode === this.mode) return this.mode;
     for (const j of this.jobs.values())
-      if (j.real)
+      if (j.real && !j.open)
         throw new Error(
           'a private payment is still on its way or waiting to leave: change this once it has arrived or been taken back',
         );
@@ -437,19 +482,36 @@ class PrivateRoute extends EventEmitter {
       throw new Error('quiet sending puts payments in the place of cover cells: it cannot go with "routeCover": false');
     const was = this.mode;
     this.mode = mode;
-    if (mode === 'off')
-      this.jobs.clear(); // (cover cells that waited for a tunnel)
-    else if (was === 'off') for (const p of this.p2p.peers.values()) this._ask(p);
+    this._switched(was !== 'off' || this.pubMode !== 'off');
     return this.mode;
+  }
+  /** The same for payments that show their sender. */
+  setPublicMode(mode) {
+    if (!MODES_PUBLIC.includes(mode)) throw new Error('payments go by the route "prefer", "require" or "off"');
+    if (mode === this.pubMode) return mode;
+    for (const j of this.jobs.values())
+      if (j.open && !this.isDone(j.id, j.tx))
+        throw new Error('a payment is still on its way by the private route: change this once it has arrived');
+    const was = this._on();
+    this.pubMode = mode;
+    this._switched(was);
+    return mode;
+  }
+  _switched(wasOn) {
+    if (!this._on()) {
+      for (const [id, j] of this.jobs) if (!j.real) this.jobs.delete(id); // (cover cells that waited for a tunnel)
+    } else if (!wasOn) for (const p of this.p2p.peers.values()) this._ask(p);
   }
 
   /** No route for this payment: the old way (prefer) or an error (require, quiet). */
-  _cannot(job, why) {
+  _cannot(job, why, mode = this._modeOf(job)) {
     if (job) this.jobs.delete(job.id);
     const settle = job && job.settle;
-    if (this.mode === 'require' || this.mode === 'quiet') {
+    if (mode === 'require' || mode === 'quiet') {
       const e = new Error(
-        `this payment was not sent: ${why}, and this wallet sends private payments by the private route only (privateRoute "${this.mode}"). Nothing was spent`,
+        job && job.open
+          ? `this payment was not sent: ${why}, and this wallet sends payments by the private route only (publicRoute "require"). Nothing was spent`
+          : `this payment was not sent: ${why}, and this wallet sends private payments by the private route only (privateRoute "${mode}"). Nothing was spent`,
       );
       if (settle) return void settle.reject(e);
       return Promise.reject(e);
@@ -472,7 +534,7 @@ class PrivateRoute extends EventEmitter {
     this.stats.lost++;
     this.log(
       'error',
-      `Private payment ${job.id.slice(0, 10)}... has not arrived by the private route (${why}). It is not sent another way. Its notes stay held until block ${job.until.toLocaleString('en-US')}, in case it still arrives`,
+      `${this._name(job)} has not arrived by the private route (${why}). It is not sent another way. ${job.open ? 'No other payment takes its number' : 'Its notes stay held'} until block ${job.until.toLocaleString('en-US')}, in case it still arrives`,
     );
   }
 
@@ -505,7 +567,7 @@ class PrivateRoute extends EventEmitter {
   /** Put the next waiting cell into the open tunnel, if there is one that can carry it. */
   _pump() {
     const t = this.mesh && this.mesh.tunnel;
-    if (!t || !t.ok || this.mode === 'off') return;
+    if (!t || !t.ok || !this._on()) return;
     const now = Date.now();
     const peer = this.p2p.peers.get(t.peerId);
     const wh = this.getWebhosts();
@@ -530,7 +592,7 @@ class PrivateRoute extends EventEmitter {
     let route = ride ? this._pick(t.hostAddr, wh, ride.avoid) : null;
     if (!route) {
       ride = null;
-      route = this._pick(t.hostAddr, wh, job.avoid);
+      route = this._pick(t.hostAddr, wh, job.avoid, job.open);
     }
     if (!route) return;
     const cover = ride ? job : null;
@@ -578,7 +640,7 @@ class PrivateRoute extends EventEmitter {
     const label = 'peer-' + peer.id.slice(4, 10);
     this.log(
       'tx',
-      `Private payment ${job.id.slice(0, 10)}... went into the chance tunnel with webhost ${label}: ${route.length} webhosts pass it on, none of them sees both this wallet and the payment${job.tries > 1 ? ` (try ${job.tries})` : ''}`,
+      `${this._name(job)} went into the chance tunnel with webhost ${label}: ${route.length} webhosts pass it on, none of them sees both ${job.open ? 'where this wallet is' : 'this wallet'} and the payment${job.tries > 1 ? ` (try ${job.tries})` : ''}`,
     );
     if (job.settle) {
       job.settle.resolve({ via: 'route', hops: route.length, entry: label });
@@ -599,76 +661,82 @@ class PrivateRoute extends EventEmitter {
     const why =
       d.why === 'busy' ? 'it is busy' : d.why === 'off' ? 'it passes nothing on right now' : 'it could not pass it on';
     if (d.why === 'next' && job.route && job.route[1]) job.avoid.add(job.route[1]);
-    if (job.tries >= this.tries) return void this._giveUp(job, `the webhosts it met did not take it: ${why}`);
+    if (job.tries >= this._triesOf(job)) return void this._giveUp(job, `the webhosts it met did not take it: ${why}`);
     job.state = 'queued';
     job.queuedAt = Date.now();
     this.log(
       'tx',
-      `Private payment ${job.id.slice(0, 10)}... was not taken by that webhost (${why}): it goes again ${job.quiet ? "in the place of this wallet's next cover cell" : 'through the next chance tunnel'}`,
+      `${this._name(job)} was not taken by that webhost (${why}): it goes again ${job.quiet ? "in the place of this wallet's next cover cell" : 'through the next chance tunnel'}`,
     );
   }
 
   tick() {
     const now = Date.now();
     // what this node sees itself: linked webhosts that pass cells on
-    if (this.mode !== 'off') {
+    if (this._on()) {
       const wh = this.getWebhosts();
       for (const p of this.p2p.peers.values()) {
-        if (this._canEnter(p, wh)) this._learn(p.wallet, now);
+        if (this._canEnter(p, wh)) {
+          this._learn(p.wallet, now);
+          if (p.caps.has(CAP_PUBLIC)) this._learn(p.wallet, now, this.takesPublic);
+        }
         if (now - (this.asked.get(p) || 0) >= ASK_MS) this._ask(p);
       }
     }
     for (const job of [...this.jobs.values()]) {
-      const name = job.id.slice(0, 10);
+      const name = this._name(job);
       if (!job.real) {
         if (now - job.queuedAt > this.handoverMs) this.jobs.delete(job.id);
         continue;
       }
       if (job.state === 'lost') {
         // given up, its notes still held: until it arrives after all, or no cell of it can any more
-        if (this.isDone(job.id)) {
+        if (this.isDone(job.id, job.tx)) {
           this.jobs.delete(job.id);
           this.stats.delivered++;
           this.stats.lost--;
-          this.log('tx', `Private payment ${name}... reached the network by the private route after all`);
+          this.log('tx', `${name} reached the network by the private route after all`);
         } else if (this.getHeight() > job.until) {
           this.jobs.delete(job.id);
-          this.log('error', `Private payment ${name}... did not arrive and was not sent: nothing was spent`);
+          this.log(
+            'error',
+            `${name} did not arrive and was not sent: nothing was spent${job.open ? '. Send it again if you still want to' : ''}`,
+          );
         }
         continue;
       }
       if (job.state === 'sent') {
-        if (this.isDone(job.id)) {
+        if (this.isDone(job.id, job.tx)) {
           this.jobs.delete(job.id);
           this.stats.delivered++;
           this.log(
             'tx',
-            `Private payment ${name}... reached the network by the private route${job.tries > 1 ? ` on try ${job.tries}` : ''}`,
+            `${name} reached the network by the private route${job.tries > 1 ? ` on try ${job.tries}` : ''}`,
           );
         } else if (now - job.handAt > this._patience()) {
-          if (job.tries >= this.tries) this._giveUp(job, `not in a block after ${job.tries} tries`);
+          if (job.tries >= this._triesOf(job)) this._giveUp(job, `not in a block after ${job.tries} tries`);
           else {
             job.state = 'queued';
             job.queuedAt = now;
             this.log(
               'tx',
               job.quiet
-                ? `Private payment ${name}... is not in a block yet: it goes again by other webhosts, in the place of this wallet's next cover cell`
-                : `Private payment ${name}... is not in a block yet: sending it again by other webhosts`,
+                ? `${name} is not in a block yet: it goes again by other webhosts, in the place of this wallet's next cover cell`
+                : `${name} is not in a block yet: sending it again by other webhosts`,
             );
           }
         }
         continue;
       }
       // waiting for a tunnel
-      if (!job.settle && this.isDone(job.id)) {
+      if (!job.settle && this.isDone(job.id, job.tx)) {
         this.jobs.delete(job.id); // (an earlier try arrived after all)
         this.stats.delivered++;
         continue;
       }
-      const p = this.possible();
+      const p = this.possible(job.open);
       const waited = now - job.queuedAt;
-      const noTunnel = 'no chance tunnel with a webhost that passes private payments on opened in time';
+      const noTunnel = `no chance tunnel with a webhost that passes ${job.open ? '' : 'private '}payments on opened in time`;
       if (job.settle) {
         // not handed over yet: said at once when no route can be had, else it waits for a tunnel
         if (!p.ok && waited >= (p.learning ? this.settleMs : 0)) this._cannot(job, p.why);
@@ -677,7 +745,7 @@ class PrivateRoute extends EventEmitter {
           job.said = true;
           this.log(
             'tx',
-            `Private payment ${name}... waits for a chance tunnel with a webhost (they open by chance: usually within seconds, ${Math.round(this.handoverMs / 1000)} s at most)`,
+            `${name} waits for a chance tunnel with a webhost (they open by chance: usually within seconds, ${Math.round(this.handoverMs / 1000)} s at most)`,
           );
         }
       } else if (job.quiet) {
@@ -688,23 +756,23 @@ class PrivateRoute extends EventEmitter {
             this.jobs.delete(job.id);
             this.log(
               'error',
-              `Private payment ${name}... found no cover cell to leave in (${p.ok ? 'no chance tunnel carried one' : p.why}) and was not sent: nothing was spent`,
+              `${name} found no cover cell to leave in (${p.ok ? 'no chance tunnel carried one' : p.why}) and was not sent: nothing was spent`,
             );
           }
         }
       } else if (waited > this.handoverMs) {
         // on its way again after a try that came to nothing: a tunnel that never comes is a try too
-        if (++job.tries >= this.tries) this._giveUp(job, p.ok ? noTunnel : p.why);
+        if (++job.tries >= this._triesOf(job)) this._giveUp(job, p.ok ? noTunnel : p.why);
         else job.queuedAt = now;
       }
     }
     // cover cells, at random moments (the gaps are exponential: no rhythm)
-    if (this.coverMs && this.mode !== 'off' && !this.sparing()) {
+    if (this.coverMs && this._on() && !this.sparing()) {
       if (!this.nextCover) this.nextCover = now - Math.log(1 - random()) * this.coverMs;
       if (now >= this.nextCover) {
         this.nextCover = now - Math.log(1 - random()) * this.coverMs;
         const waitingCover = [...this.jobs.values()].some((j) => !j.real);
-        if (!waitingCover && this.possible().ok) {
+        if (!waitingCover && this.possible(this.mode === 'off').ok) {
           const id = 'cover:' + ++this.coverN;
           const u = random();
           const cls = COVER_CLASSES.find(([p]) => u < p)[1];
@@ -924,19 +992,37 @@ class PrivateRoute extends EventEmitter {
       if (!this.relayOn || !peer.heavyOk || !peer.heavyOk()) return;
       const wh = this.getWebhosts();
       const list = [];
+      const pub = new Set(); // ...and which of them take payments that show their sender off it
       for (const p of this.p2p.peers.values())
-        if (p !== peer && p.ready && p.caps && p.caps.has(CAP) && p.wallet && wh.has(p.wallet)) list.push(p.wallet);
-      if (this.relaying()) list.push(this.wallet.address);
-      peer.send('relays', { v: 1, list: sample(list, 500) });
+        if (p !== peer && p.ready && p.caps && p.caps.has(CAP) && p.wallet && wh.has(p.wallet)) {
+          list.push(p.wallet);
+          if (p.caps.has(CAP_PUBLIC)) pub.add(p.wallet);
+        }
+      if (this.relaying()) {
+        list.push(this.wallet.address);
+        pub.add(this.wallet.address);
+      }
+      const told = sample(list, 500);
+      peer.send('relays', { v: 1, list: told, pub: told.filter((a) => pub.has(a)) });
     } else if (t === 'relays') {
       // (an answer to this node's own question only: a list nobody asked for is not taken)
-      if (this.mode === 'off' || !this.open.has(peer) || !d || !Array.isArray(d.list)) return;
+      if (!this._on() || !this.open.has(peer) || !d || !Array.isArray(d.list)) return;
       this.open.delete(peer);
       this.answered.add(peer);
       const now = Date.now();
       // (who is a webhost is not taken from this: only addresses on the verified list are ever used)
       for (const a of d.list.slice(0, 500)) if (typeof a === 'string') this._learn(a, now);
+      if (Array.isArray(d.pub))
+        for (const a of d.pub.slice(0, 500)) if (typeof a === 'string') this._learn(a, now, this.takesPublic);
     }
+  }
+
+  /** Payments that show their sender: how many wait for a tunnel, are on their way, or did not arrive. */
+  publicCounts() {
+    const c = { waiting: 0, onTheWay: 0, late: 0 };
+    for (const j of this.jobs.values())
+      if (j.open) c[j.state === 'queued' && !j.tries ? 'waiting' : j.state === 'lost' ? 'late' : 'onTheWay']++;
+    return c;
   }
 
   /** For the app and the command line. */
@@ -950,7 +1036,7 @@ class PrivateRoute extends EventEmitter {
     let waitingForCover = 0; // quiet sending: for a cover cell to take the place of
     let onTheWay = 0;
     for (const j of this.jobs.values()) {
-      if (!j.real) continue;
+      if (!j.real || j.open) continue;
       if (j.state === 'sent') onTheWay++;
       else if (j.state === 'queued') {
         if (j.quiet) waitingForCover++;
@@ -986,6 +1072,7 @@ class PrivateRoute extends EventEmitter {
 /**
  * The route's settings as network.json names them:
  *   "privateRoute": "prefer" (default) | "require" | "quiet" | "off"
+ *   "publicRoute": "off" (default) | "prefer" | "require": payments that show their sender
  *   "routeHops": 2 to 4 webhosts (default 3)
  *   "routeHoldSeconds": how long, on average, the webhost after the first holds a cell
  *       (default 15; it holds up to four times that); "routeQuietHoldSeconds": the same for a
@@ -1001,6 +1088,11 @@ function routeOptions(n = {}) {
     if (!MODES.includes(n.privateRoute))
       throw new Error('"privateRoute" in network.json is "prefer", "require", "quiet" or "off"');
     o.mode = n.privateRoute;
+  }
+  if (n.publicRoute !== undefined) {
+    if (!MODES_PUBLIC.includes(n.publicRoute))
+      throw new Error('"publicRoute" in network.json is "off", "prefer" or "require"');
+    o.pubMode = n.publicRoute;
   }
   if (n.routeHops !== undefined) {
     if (!Number.isInteger(n.routeHops) || n.routeHops < MIN_HOPS || n.routeHops > O.MAX_HOPS)
@@ -1042,4 +1134,4 @@ function routeOptions(n = {}) {
 const ttlFor = (blockMs) =>
   Math.min(MAX_AHEAD - 2 * EXPIRY_STEP, Math.max(60, Math.ceil(600_000 / Math.max(1, +blockMs || 4000))));
 
-module.exports = { PrivateRoute, routeOptions, ttlFor, CAP, CELL_IN, CELL_HOP, MODES };
+module.exports = { PrivateRoute, routeOptions, ttlFor, CAP, CAP_PUBLIC, CELL_IN, CELL_HOP, MODES, MODES_PUBLIC };

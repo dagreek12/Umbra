@@ -612,6 +612,11 @@ const methods = {
       if (this.route.mode !== 'off')
         this._log('tx', `Private payment ${tx.id.slice(0, 10)}... is sent the usual way: ${r.why}`);
     }
+    // (coins moved in show this wallet's address: by the route where its owner chose that)
+    if (showsSender(tx) && this._prSend(tx, () => this._shDirect(tx))) {
+      this.pendingTx.set(tx.id, { nonce: tx.nonce, t: Date.now(), from: tx.from });
+      return this.leftBy(tx.id);
+    }
     this._shDirect(tx);
     return { via: 'direct' };
   },

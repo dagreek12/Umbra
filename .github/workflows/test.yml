@@ -188,3 +188,33 @@ jobs:
         run: |
           UMBRA_SMOKE=1 xvfb-run -a npx electron . 2>&1 | tee "$RUNNER_TEMP/smoke.log"
           grep -q "SMOKE: app started (.*init ok)" "$RUNNER_TEMP/smoke.log"
+
+  # The VPN helper's firewall on a real Mac: judged by what gets out, with wireguard-tools for
+  # the part that needs a tunnel. The test takes its rules away again after two minutes at most.
+  macfirewall:
+    name: The firewall on macOS
+    runs-on: macos-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Check out
+        working-directory: .
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 50 origin "${GITHUB_REF}"
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git checkout -q "${GITHUB_SHA}" 2>/dev/null || git checkout -q FETCH_HEAD
+          git log -1 --oneline
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --omit=dev
+      - run: brew install wireguard-tools
+      - name: The kill switch and the firewall, by what gets out
+        run: sudo env "PATH=$PATH" node scripts/pftest.js

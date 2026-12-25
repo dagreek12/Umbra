@@ -461,7 +461,50 @@ function renderWallet() {
     $('#stake-hint').textContent +=
       ` You've missed ${o.founder.missed} block${o.founder.missed === 1 ? '' : 's'} in this ${o.liveness ? o.liveness.livenessWindow : 100}-block window.`;
   $('#live-cover').checked = o.liveCover;
+  const pr = o.publicRoute;
+  $('#pub-route').hidden = $('#pub-route-pick').hidden = !pr;
+  if (pr) {
+    $('#pub-route').textContent = publicRouteLine(pr);
+    if (document.activeElement !== $('#pub-route-mode')) $('#pub-route-mode').value = pr.mode;
+  }
 }
+/** What the private route does for payments that show this wallet's address, and what it is doing now. */
+function publicRouteLine(pr) {
+  if (pr.direct)
+    return 'This node shows its peers which wallet runs it, as validators and webhosts do, so its payments leave the usual way.';
+  if (pr.mode === 'off')
+    return 'The nodes this wallet is linked to see which internet address a payment comes from. The private route hides that from them. The ledger shows sender, recipient and amount either way.';
+  const n = [
+    pr.waiting && `${pr.waiting} waiting to leave: keep the app open`,
+    pr.onTheWay && `${pr.onTheWay} on the way`,
+    pr.late && `${pr.late} not arrived, and not sent another way`,
+  ].filter(Boolean);
+  const now = n.length ? ` Now: ${n.join('; ')}.` : '';
+  if (!pr.ready)
+    return `No private route right now (${pr.why}). ${pr.mode === 'prefer' ? 'Payments go the usual way until there is one.' : 'Payments are not sent until there is one.'}${now}`;
+  return `Payments go through a chance tunnel and webhosts, so the nodes this wallet is linked to do not see them leave. That takes about half a minute, and sometimes several minutes. The ledger still shows sender, recipient and amount.${now}`;
+}
+$('#pub-route-mode').addEventListener('change', async (ev) => {
+  const box = ev.target;
+  const mode = box.value;
+  box.disabled = true;
+  try {
+    await api('setPublicRoute', { mode });
+    toast(
+      mode === 'off'
+        ? 'Payments and stakes leave the usual way.'
+        : mode === 'require'
+          ? 'Payments and stakes leave by the private route only.'
+          : 'Payments and stakes leave by the private route when there is one.',
+    );
+  } catch (e) {
+    if (S.overview && S.overview.publicRoute) box.value = S.overview.publicRoute.mode;
+    toast(e.message.charAt(0).toUpperCase() + e.message.slice(1) + '.');
+  } finally {
+    box.disabled = false;
+    box.blur();
+  }
+});
 
 $$('form.panel').forEach((form) => {
   form.addEventListener('submit', async (ev) => {
@@ -482,9 +525,11 @@ $$('form.panel').forEach((form) => {
         requestFaucet: 'Requested',
       }[action];
       msg.className = 'form-msg ok';
-      msg.textContent = r.id
-        ? `${done}. Transaction ${r.id.slice(0, 10)}… will be in the next block.${action === 'unstake' && S.overview ? ` The UMB returns to your balance after ${unstakeWaitText(S.overview.params)}.` : ''}`
-        : `${done}. If a faucet is online, test UMB arrives within a few blocks.`;
+      msg.textContent = r.routed
+        ? `${done}. Transaction ${r.id.slice(0, 10)}… goes by the private route and is in a block within a minute or so. Keep the app open until it has left.`
+        : r.id
+          ? `${done}. Transaction ${r.id.slice(0, 10)}… will be in the next block.${action === 'unstake' && S.overview ? ` The UMB returns to your balance after ${unstakeWaitText(S.overview.params)}.` : ''}`
+          : `${done}. If a faucet is online, test UMB arrives within a few blocks.`;
       form.reset();
     } catch (e) {
       msg.className = 'form-msg err';
@@ -574,6 +619,7 @@ function vpnPlace(v) {
       name = null;
     }
   }
+  if (v.entry) return `two webhosts${name ? `, the second in ${name}` : ''}`;
   return name ? `a webhost in ${name}` : `webhost ${v.via || ''}`.trim();
 }
 
@@ -598,7 +644,7 @@ function renderVpn(v) {
   if (v.available === false || v.supported === false) $('#vpn-fw').hidden = true;
   if (v.available === false) {
     on.disabled = true;
-    $('#vpn-kill').disabled = true;
+    $('#vpn-kill').disabled = $('#vpn-two').disabled = true;
     inst.hidden = true;
     st.textContent = 'Available on a live network';
     hint.textContent =
@@ -607,13 +653,14 @@ function renderVpn(v) {
   }
   if (v.supported === false) {
     on.disabled = true;
-    $('#vpn-kill').disabled = true;
+    $('#vpn-kill').disabled = $('#vpn-two').disabled = true;
     st.textContent = 'Not available on this operating system yet';
     hint.textContent = 'The system-wide VPN works on Linux and macOS in this version. Chance tunnels still run.';
     return;
   }
   on.disabled = false;
-  $('#vpn-kill').disabled = !!v.enabled;
+  $('#vpn-kill').disabled = $('#vpn-two').disabled = !!v.enabled;
+  if (v.enabled) $('#vpn-two').checked = !!v.twoHop;
   on.checked = !!v.enabled;
   $('#vpn-kill').checked = !!v.killSwitch;
   const missing = v.probe && v.probe.helper === false;
@@ -622,7 +669,7 @@ function renderVpn(v) {
   const fwLine = $('#vpn-fw');
   const why = String(fw.reason || '');
   const old = !missing && !fw.available && why === 'old-helper';
-  const fwText = missing
+  let fwText = missing
     ? ''
     : fw.on
       ? '' // (said on the page itself, under "Around the tunnel")
@@ -637,10 +684,15 @@ function renderVpn(v) {
               : why
                 ? `No firewall next to the tunnel: ${why}.`
                 : '';
+  const tooOld = !missing && !old && v.helperVersion && v.helperVersion < 4;
+  if (tooOld)
+    fwText =
+      'The VPN helper on this computer is from before 1.11.0. With the kill switch on, only the first tunnel after turning the VPN on may carry traffic. Update it below.';
   fwLine.textContent = fwText;
   fwLine.hidden = !fwText;
   // (S.vpnHelperOld: the helper cannot count yet what the VPN page shows, see vpn-page.js)
-  const stale = old || !!S.vpnHelperOld;
+  // (helperVersion under 4: it cannot change webhosts with the kill switch on)
+  const stale = old || !!S.vpnHelperOld || (!missing && v.helperVersion && v.helperVersion < 4);
   inst.hidden = !missing && !stale;
   inst.textContent = stale && !missing ? 'Update VPN helper' : 'Install VPN helper';
   if (missing)
@@ -661,7 +713,7 @@ function renderVpn(v) {
       blocked: "Kill switch: internet is blocked until the next tunnel opens. Umbra's own links stay open to find it.",
       error: `Problem: ${v.error || 'unknown'}`,
     }[v.state] || 'Off.';
-  st.textContent = text;
+  st.textContent = text + (v.enabled && v.why && v.state !== 'connected' ? ` No tunnel right now: ${v.why}.` : '');
   if (v.state === 'connected') st.classList.add('on');
   if (v.state === 'error') st.classList.add('bad');
 }
@@ -672,7 +724,9 @@ $('#vpn-on').addEventListener('change', async (e) => {
   msg.textContent = '';
   try {
     renderVpn(
-      e.target.checked ? await api('vpnEnable', { killSwitch: $('#vpn-kill').checked }) : await api('vpnDisable'),
+      e.target.checked
+        ? await api('vpnEnable', { killSwitch: $('#vpn-kill').checked, twoHop: $('#vpn-two').checked })
+        : await api('vpnDisable'),
     );
     refreshVpn();
   } catch (err) {

@@ -1697,6 +1697,74 @@ const cellTo = (hops, payload, more = {}) =>
     );
   }
 
+  {
+    // payments that show their sender, where the wallet's owner chose the route for them
+    const w = wallet({ pubMode: 'require', hops: 3 });
+    const pub = (nonce) => ({
+      ...signTx({ type: 'transfer', to: addrOf(), amount: 5, fee: 1000, nonce }, newKeypair(), CHAIN),
+    });
+    // nobody has said it takes them off the route: no route, and in this mode not sent at all
+    w.route.answered.add(w.pa).add(w.pb);
+    w.route.asked = new WeakMap();
+    assert.equal(w.route.possible().ok, true);
+    assert.match(w.route.possible(true).why, /takes payments of this kind off the route/);
+    await assert.rejects(w.route.send(pub(1), { open: true }), /was not sent.*Nothing was spent/);
+    // D says so (through A), and only D: every such payment ends there, whatever the way to it
+    w.route.open.add(w.pa);
+    const all4 = [A, B, D, E].map((h) => h.address);
+    const nobody = addrOf();
+    w.p2p.emit('direct', 'relays', { v: 1, list: all4, pub: [D.address, nobody, 5] }, w.pa);
+    const mids = new Set();
+    for (let i = 0; i < 400; i++) {
+      const p = w.route._pick(A.address, w.webhosts, null, true);
+      assert.ok(p.length === 3 && p[0] === A.address && p[2] === D.address && new Set(p).size === 3);
+      mids.add(p[1]);
+    }
+    assert.deepEqual([...mids].sort(), [B.address, E.address].sort());
+    assert.equal(w.route._pick(D.address, w.webhosts, null, true), null, 'the first is not the last as well');
+    const tx = pub(1);
+    w.tunnel(w.pa, A);
+    const r = await w.route.send(tx, { open: true });
+    assert.deepEqual([r.via, r.hops], ['route', 3]);
+    const f = follow(w.pa.cells[0]);
+    assert.ok(f.via[2] === D && f.body.equals(encodeTx(tx)));
+    assert.equal(w.pa.cells[0].length, 21 + O.SIZES[0], 'as large as a private payment or a cover cell');
+    assert.deepEqual(w.route.publicCounts(), { waiting: 0, onTheWay: 1, late: 0 });
+    assert.equal(w.route.status().onTheWay, 0, 'not counted with the private ones');
+    assert.throws(() => w.route.setPublicMode('off'), /still on its way/);
+    assert.equal(w.route.setMode('off'), 'off');
+    assert.ok(w.route.tracking(tx.id), 'switching the other kind off does not touch it');
+    // it goes six times before it is given up, never another way
+    for (let i = 2; i <= 6; i++) {
+      w.route.jobs.get(tx.id).handAt = 0;
+      w.route.tick();
+      w.tunnel(w.pa, A);
+      w.route.tick();
+      assert.equal(w.pa.cells.length, i);
+    }
+    w.route.jobs.get(tx.id).handAt = 0;
+    w.route.tick();
+    assert.equal(w.route.stateOf(tx.id), 'lost');
+    assert.equal(w.route.stats.direct, 0);
+    w.world.done.add(tx.id);
+    w.route.tick();
+    assert.ok(!w.route.tracking(tx.id) && w.route.stats.delivered === 1);
+    w.route.setPublicMode('off');
+    assert.equal(w.route.possible(true).ok, false);
+    w.route.stop();
+    // a webhost says which of those it names take them
+    const h = webhostA();
+    h.pb.caps.add('mix2');
+    h.p2p.emit('direct', 'getrelays', {}, h.cust);
+    const said = h.cust.sent.find(([t]) => t === 'relays')[1];
+    assert.deepEqual([...said.pub].sort(), [A.address, B.address].sort());
+    assert.ok(said.list.includes(D.address));
+    h.route.stop();
+    ok(
+      'payments that show their sender: off unless chosen; they end only at a webhost that says it takes them, in cells of the same size as every other; six tries, never another way; the setting for private payments and this one do not touch each other',
+    );
+  }
+
   /* ================================================================ on a network */
   const PASS = 'route test passphrase';
   const BASE = 28440 + Math.floor(Math.random() * 400);
@@ -1833,6 +1901,11 @@ const cellTo = (hops, payload, more = {}) =>
     await fund(cust, 600);
     const pv = () => cust.shieldedOverview();
     const zkCount = () => nodes[0].chain.state.zk.count;
+    // (node 0, whose count is compared, may be a block behind the node a check just waited for)
+    const level = async () => {
+      const top = Math.max(...nodes.map((e) => e.chain.height));
+      await waitFor(() => nodes[0].chain.height >= top, 30000, 'node 0 to have the newest block');
+    };
     const settled = async (w = cust) => {
       await waitFor(
         () => w.shieldedOverview().pending === 0 && w.shieldedOverview().synced,
@@ -2051,12 +2124,14 @@ const cellTo = (hops, payload, more = {}) =>
         const real = e.route._accept.bind(e.route);
         e.route._accept = (cell, no) => (lose ? { ok: true } : real(cell, no)); // (says "taken" and drops it)
       });
+      await level();
       const zk0 = zkCount();
       const patience = cust.route.retryMs;
       cust.route.retryMs = 4000;
       const r5 = await cust.sendShielded({ to: nodes[0].shieldedOverview().address, amount: 3, memo: 'second try' });
       assert.equal(r5.via, 'route');
       await sleep(2500);
+      assert.ok(!nodes.some((e) => e._findTx(r5.id)) && !got.some((g) => g.id === r5.id), 'no node has this payment');
       assert.equal(zkCount(), zk0, 'the first cell went nowhere');
       assert.ok(
         pv().pending > 0 && pv().history.find((x) => x.tx === r5.id).waiting,
@@ -2093,6 +2168,7 @@ const cellTo = (hops, payload, more = {}) =>
       const accept = nodes.map((e) => e.route._accept);
       nodes.forEach((e) => (e.route._accept = () => ({ ok: true })));
       got.length = 0;
+      await level();
       const zk0 = zkCount();
       const to = nodes[0].shieldedOverview().address;
       const r7 = await stubborn.sendShielded({ to, amount: 10 });
@@ -2150,6 +2226,7 @@ const cellTo = (hops, payload, more = {}) =>
         [strict.shieldedOverview().route.ready, strict.shieldedOverview().route.mode],
         [false, 'require'],
       );
+      await level();
       const zk0 = zkCount();
       await assert.rejects(
         strict.sendShielded({ to: nodes[0].shieldedOverview().address, amount: 5 }),
@@ -2202,6 +2279,7 @@ const cellTo = (hops, payload, more = {}) =>
         'the wallet to connect',
       );
       const seen0 = nodes.reduce((a, e) => a + e.route.stats.coverSeen, 0);
+      await level();
       const zk0 = zkCount();
       const mem0 = new Set(nodes[0].chain.mempool.keys());
       got.length = 0;
@@ -2391,6 +2469,19 @@ const cellTo = (hops, payload, more = {}) =>
         cli('send-private', to, '1', '--route', 'sometimes'),
         /--route takes one of: prefer, require, off/,
       );
+      // a public payment and coins moved in by the route, where the command says so
+      got.length = 0;
+      const payee = addrOf();
+      const s4 = await cli('send', payee, '3', '--route-public', 'require');
+      assert.deepEqual([s4.status, s4.via, nodes[0].chain.state.bal(payee)], ['included', 'route', 3 * DECIMALS]);
+      const s5 = await cli('shield', '5', '--route-public', 'require');
+      assert.deepEqual([s5.status, s5.via], ['included', 'route']);
+      for (const x of [s4, s5]) {
+        assert.ok(got.some((g) => g.id === x.id && g.from === null));
+        assert.ok(!got.some((g) => g.id === x.id && g.light));
+      }
+      assert.equal((await cli('send', payee, '1')).via, 'direct', 'the usual way unless told otherwise');
+      await assert.rejects(cli('send', payee, '1', '--route-public', 'quiet'), /--route-public takes one of/);
       // settings that ask for quiet sending: a command that pays and ends cannot wait for a
       // cover cell, so it sends by the route at once, and never the usual way
       const quietFile = path.join(root, 'cli-quiet.json');
@@ -2404,7 +2495,78 @@ const cellTo = (hops, payload, more = {}) =>
         /--route takes one of: prefer, require, off/,
       );
       ok(
-        'the command-line wallet: send-private goes into a chance tunnel and is passed on by three webhosts (no node is handed it by the wallet), says so, shows the state of the route with "private", and takes --route require, prefer or off for one run; where the settings ask for quiet sending it sends by the route only',
+        'the command-line wallet: send-private goes into a chance tunnel and is passed on by three webhosts (no node is handed it by the wallet), says so, shows the state of the route with "private", and takes --route require, prefer or off for one run; send and shield go by the route with --route-public require; where the settings ask for quiet sending it sends by the route only',
+      );
+    }
+
+    {
+      // public payments by the route, on the network
+      const open = light('open', { publicRoute: 'require' });
+      await open.init();
+      open.setup(PASS);
+      await fund(open, 500);
+      const me2 = open.wallet.address;
+      await waitFor(() => open.overview().publicRoute.ready, 20000, 'a route for public payments');
+      got.length = 0;
+      const to = addrOf();
+      const a1 = open.send({ to, amount: 3 });
+      const a2 = open.send({ to, amount: 4 });
+      const a3 = open.stake({ amount: 5 });
+      assert.deepEqual([a1.routed, a2.nonce - a1.nonce, a3.nonce - a1.nonce], [true, 1, 2]);
+      for (const x of [a1, a2, a3]) assert.equal((await open.leftBy(x.id)).via, 'route');
+      await waitFor(() => nodes[0].chain.state.nonce(me2) === 3, 90000, 'three payments to arrive');
+      assert.deepEqual([nodes[0].chain.state.bal(to), nodes[0].chain.state.stake(me2)], [7 * DECIMALS, 5 * DECIMALS]);
+      await waitFor(() => open.account.n === 3 && open.pendingTx.size === 0, 30000, 'the wallet to see them');
+      for (const x of [a1, a2, a3]) {
+        const g = got.filter((y) => y.id === x.id);
+        assert.ok(
+          g.some((y) => y.from === null),
+          'it left the route at a webhost',
+        );
+        assert.ok(!g.some((y) => y.from === open.p2p.id), 'no node was handed it by the wallet');
+      }
+      assert.deepEqual(open.setPublicRoute({ mode: 'off' }), { mode: 'off', kept: true });
+      const b1 = open.send({ to, amount: 1 });
+      assert.ok(!b1.routed && (await open.leftBy(b1.id)).via === 'direct');
+      await waitFor(() => got.some((y) => y.id === b1.id && y.from === open.p2p.id), 20000, 'the usual way');
+      open.stop();
+      // a full node that is no validator and no webhost: its own mempool holds nothing until the payment is back
+      const dir = path.join(root, 'plainfull');
+      const full = new UmbraEngine(dir, {
+        mode: 'network',
+        blockMs: FAST.blockMs,
+        network: {
+          genesis,
+          port: BASE + N + 5,
+          host: '127.0.0.1',
+          seeds: [0, 1, 2].map((i) => `127.0.0.1:${BASE + i}`),
+          timeouts: FAST.timeouts,
+          blockMs: FAST.blockMs,
+          meshTickMs: 150,
+          ...ROUTE,
+          publicRoute: 'prefer',
+        },
+      });
+      stopAll.push(full);
+      await full.init();
+      full.setup(PASS);
+      const fa = full.wallet.address;
+      nodes[0].send({ to: fa, amount: 50 });
+      await waitFor(() => full.chain.state.bal(fa) > 0, 60000, 'the full node to follow the chain');
+      await waitFor(() => full.overview().publicRoute.ready, 30000, 'its route');
+      got.length = 0;
+      const c1 = full.send({ to, amount: 2 });
+      assert.ok(c1.routed && !full.chain.mempool.has(c1.id));
+      const c2 = full.send({ to, amount: 2 });
+      assert.equal(c2.nonce, c1.nonce + 1, 'no number is used twice');
+      assert.throws(() => full.send({ to, amount: 4000 }));
+      await waitFor(() => nodes[0].chain.state.nonce(fa) === 2, 90000, 'both to arrive');
+      // (the first any node had of them came off the route, not from the node that made them)
+      for (const x of [c1, c2]) assert.equal(got.find((y) => y.id === x.id).from, null);
+      assert.ok(nodes[0].overview().publicRoute.direct, 'a validator sends the usual way: its address is public');
+      full.stop();
+      ok(
+        'public payments on the network: two payments and a stake, sent one after another by a light wallet, all left through chance tunnels and were handed to the network by webhosts, none by the wallet; the same for a full node, which puts nothing in its own mempool before; switched off, they go the usual way',
       );
     }
 
@@ -2413,10 +2575,20 @@ const cellTo = (hops, payload, more = {}) =>
       const e = nodes[2];
       const k = newKeypair();
       const pub = signTx({ type: 'transfer', to: addrOf(), amount: 1, fee: 1000, nonce: 1 }, k, CHAIN);
-      assert.equal(e._routeDeliver(encodeTx(pub)), false, 'a public payment');
+      const forged = {
+        ...pub,
+        sig: signTx({ type: 'transfer', to: addrOf(), amount: 2, fee: 1000, nonce: 1 }, k, CHAIN).sig,
+      };
+      assert.equal(e._routeDeliver(encodeTx(forged)), false, "a public payment with another's signature");
+      assert.equal(
+        e._routeDeliver(encodeTx(pub)),
+        true,
+        'a public payment is handed over (and the chain then refuses it: no coins)',
+      );
+      assert.ok(!e.chain.mempool.has(pub.id));
       assert.equal(e._routeDeliver(rnd(500)), false, 'bytes that are no transaction');
       assert.equal(e._routeDeliver(Buffer.alloc(0)), false);
-      // a private payment that moves coins in shows its sender: not by this way either
+      // a private payment that moves coins in, and one between notes
       const fromChain = (pred) => {
         for (let h = e.chain.height; h > 0; h--) {
           const t = e.chain.getBlock(h).txs.find((x) => x.type === 'shielded' && !SH.proofRemoved(x) && pred(x));
@@ -2427,10 +2599,10 @@ const cellTo = (hops, payload, more = {}) =>
       const movedIn = fromChain((x) => (x.amount || 0) > 0);
       const between = fromChain((x) => !((x.amount || 0) > 0));
       assert.ok(movedIn && between);
-      assert.equal(e._routeDeliver(encodeTx(movedIn)), false, 'coins moved in');
+      assert.equal(e._routeDeliver(encodeTx(movedIn)), true, 'coins moved in');
       assert.equal(e._routeDeliver(encodeTx(between)), true, 'a payment between notes is what the route is for');
       ok(
-        'a webhost hands its node only private payments that show no sender: a public payment, coins moved in, or other bytes arriving by the route are dropped',
+        'a webhost hands its node payments of either kind that arrive by the route; a public one with a wrong signature and bytes that are no payment are dropped',
       );
     }
 

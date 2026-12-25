@@ -223,7 +223,7 @@ const methods = {
   },
   _shxWalletSender() {
     const a = this.wallet.address;
-    return { signer: this.wallet, nonce: this.chain.nextNonce(a), withPubKey: !this.chain.knowsKey(a) };
+    return { signer: this.wallet, nonce: this._nextNonce(a), withPubKey: !this.chain.knowsKey(a) };
   },
   _shxPublicFree() {
     const s = this.chain.state;
@@ -241,6 +241,9 @@ const methods = {
       if (this.route.mode !== 'off')
         this._log('tx', `Private payment ${tx.id.slice(0, 10)}... is sent the usual way: ${r.why}`);
     }
+    // (coins moved in show this wallet's address: by the route where its owner chose that)
+    const usual = () => this._shDirect(tx).catch((e) => this._log('error', `Payment not sent: ${e.message}`));
+    if (this.mode === 'network' && showsSender(tx) && this._prSend(tx, usual)) return this.leftBy(tx.id);
     await this._shDirect(tx);
     return { via: 'direct' };
   },

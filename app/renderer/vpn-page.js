@@ -141,6 +141,7 @@ const vpnPage = (() => {
   /* ---------- connected to ---------- */
   function connection(s) {
     const t = s.tunnel;
+    const two = t && t.entry;
     const place = $('#vp-place');
     const name = t ? country(t.country) : null;
     place.className = 'vp-place' + (t && name ? '' : s.leaves === 'direct' && s.enabled ? ' bad' : ' none');
@@ -158,7 +159,7 @@ const vpnPage = (() => {
       '#vp-place-note',
       t
         ? name
-          ? 'The country its operator declares. Umbra does not look it up.'
+          ? `The country its operator declares. Umbra does not look it up.${two ? ' It is the second webhost: the first one sees you, not this traffic.' : ''}`
           : 'Its operator declares none, and Umbra does not look one up.'
         : !s.enabled
           ? 'Everything this computer sends leaves from your own address.'
@@ -169,10 +170,23 @@ const vpnPage = (() => {
     const ifn = (s.iface && s.iface.name) || 'umbra0';
     set('#vp-hop-if', ifn);
     set('#vp-if-name', ifn);
-    set('#vp-hop-cc', t ? t.country || 'webhost' : '–');
+    set(
+      '#vp-hop-cc',
+      t ? (two ? `${two.country || 'first'} → ${t.country || 'second'}` : t.country || 'webhost') : '–',
+    );
     set(
       '#vp-hop-as',
-      t ? (t.ip ? `as ${t.ip}` : "as the webhost's address") : s.leaves === 'nowhere' ? 'held' : 'directly',
+      two
+        ? two.exitIp
+          ? `as ${two.exitIp}`
+          : "as the second webhost's address"
+        : t
+          ? t.ip
+            ? `as ${t.ip}`
+            : "as the webhost's address"
+          : s.leaves === 'nowhere'
+            ? 'held'
+            : 'directly',
     );
     $('#vp-hop-host').classList.toggle('live', !!t);
     $('#vp-wire-1').className = 'vp-wire' + (t ? ' live' : s.enabled && s.leaves === 'nowhere' ? ' cut' : '');
@@ -180,7 +194,11 @@ const vpnPage = (() => {
     const where = t ? t.host || t.ip || '' : '';
     set(
       '#vp-host',
-      t ? `${t.hostAddr ? short(t.hostAddr, 12) + ' ' : ''}${where ? 'at ' + where : t.via || ''}`.trim() || '–' : '–',
+      two
+        ? `${short(two.address, 12)}${where ? ' at ' + where : ''}, then ${short(t.hostAddr, 12)}`
+        : t
+          ? `${t.hostAddr ? short(t.hostAddr, 12) + ' ' : ''}${where ? 'at ' + where : t.via || ''}`.trim() || '–'
+          : '–',
     );
     set(
       '#vp-isp',
@@ -190,8 +208,24 @@ const vpnPage = (() => {
           ? "Umbra's own links, as HTTPS"
           : 'Everything, as it is',
     );
-    set('#vp-sites', t ? "The webhost's address, not yours" : s.leaves === 'nowhere' ? 'Nothing' : 'Your own address');
-    set('#vp-tunnel', t ? 'WireGuard, inside the link to the webhost' : '–');
+    set(
+      '#vp-sites',
+      t
+        ? two
+          ? "The second webhost's address, not yours"
+          : "The webhost's address, not yours"
+        : s.leaves === 'nowhere'
+          ? 'Nothing'
+          : 'Your own address',
+    );
+    set(
+      '#vp-tunnel',
+      t
+        ? two
+          ? 'WireGuard to the second webhost, passed on by the first'
+          : 'WireGuard, inside the link to the webhost'
+        : '–',
+    );
     set('#vp-key', t ? 'ML-KEM-768, agreed for this tunnel only' : '–');
     set('#vp-opened', t && t.since ? time(t.since) : '–');
     set(
@@ -291,7 +325,7 @@ const vpnPage = (() => {
           : s.helper === 'missing'
             ? 'The VPN helper did not answer, so there are no counts by kind right now.'
             : s.helper === 'ok'
-              ? 'No counts by kind here: they come from the firewall next to the tunnel, which this computer does not have (Linux with nftables has it).'
+              ? 'No counts by kind here: only the firewall on Linux (nftables) keeps them.'
               : '';
     note.hidden = !why;
     set('#vp-kinds-note', why);

@@ -435,6 +435,7 @@ const mbit = (bytes, seconds) => (bytes * 8) / seconds / 1e6;
     assert.ok(quietSeen.refused, 'new tunnels are refused after ten seconds without room');
     // the validator on that node signed all along
     const blocks = h1 - h0;
+    await waitFor(() => nodes[0].chain.height >= h1, 20000, 'the first node to have those blocks too');
     let signed = 0;
     for (let h = h0 + 1; h <= h1; h++)
       if (nodes[0].chain.getBlock(h).commit.sigs.some((s) => s.v === host.wallet.address)) signed++;

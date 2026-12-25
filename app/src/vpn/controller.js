@@ -24,7 +24,7 @@
  * The answers lean one way. While a change of routes is being made, or after one has failed
  * partway, an address counts as outside only if it is outside both before and after.
  *
- * The firewall (Linux, a helper of this release or later). Routes decide where a packet
+ * The firewall (Linux: nftables; macOS from helper version 4: pf). Routes decide where a packet
  * goes; the helper's firewall decides whether it may leave at all (scripts/vpn-helper.js):
  * into the tunnel, to the local network, or to an Umbra node this node is linked to, by
  * address and port. It goes on with the tunnel, and with the kill switch it goes on at once
@@ -36,7 +36,7 @@
  *  permit()           tell the helper that those links have changed
  *  tidy()             at start: clear away what an earlier run of this app left behind
  *
- * With an older helper, or on macOS, there is no firewall and everything works as it did:
+ * With an older helper there is no firewall and everything works as it did:
  * on routes alone. info().firewall says which it is, and why.
  */
 const net = require('net');
@@ -150,7 +150,12 @@ class VpnController extends EventEmitter {
     this.tidying = null; // tidy() under way
     this.enabled = false;
     this.killSwitch = false;
-    this.keys = wg.genKeypair(); // fresh WireGuard key each app run
+    this.keys = wg.genKeypair(); // the tunnel's WireGuard key: a new one for each tunnel (onTunnel)
+    this.helperVersion = null; // what the helper said it is
+    // two webhosts to a tunnel (network/net-mesh.js, "Two hops"): the entry sees this computer,
+    // the exit sees the traffic
+    this.twoHop = false;
+    this.why = null; // why no tunnel can open right now, where that is known
     this.status = { state: 'off', via: null, since: null, error: null };
     this.routing = false; // the tunnel interface is up, or may be: its routes decide what goes where
     this.excluded = []; // IPv4 addresses that are certainly routed around the tunnel while it is
@@ -297,6 +302,7 @@ class VpnController extends EventEmitter {
     if (!this.platformSupported()) return { helper: false, reason: 'unsupported-os' };
     try {
       const st = await this.helper.handle({ op: 'status' });
+      this.helperVersion = st.version || 1;
       if (st.guard) this._note(st);
       // (a helper from before the firewall: it works as it always did, and can be installed again for the rest)
       else this.fw = { available: false, on: false, reason: 'old-helper', dnsBy: null };
@@ -312,13 +318,15 @@ class VpnController extends EventEmitter {
    * and no tunnel is up there is no DNS, and the wallet has to find its first webhost by
    * the addresses it remembers (p2p/dns-cache.js).
    */
-  async enable({ killSwitch = false, hosts = [] } = {}) {
+  async enable({ killSwitch = false, twoHop = false, hosts = [] } = {}) {
     if (!this.platformSupported()) throw new Error('The system-wide VPN works on Linux and macOS in this version');
     if (this.tidying) await this.tidying.catch(() => {});
     const p = await this.probe();
     if (!p.helper) throw new Error('helper-missing');
     this.enabled = true;
     this.killSwitch = !!killSwitch;
+    this.twoHop = !!twoHop;
+    this.why = null;
     if (this.killSwitch && this.firewall && this.fw.available) {
       const names = [...new Set(hosts)].filter(Boolean).slice(0, 64);
       let timer;
@@ -380,9 +388,11 @@ class VpnController extends EventEmitter {
    * the webhost. keep: the other Umbra nodes this node is linked to or may turn to next.
    * Every route except the webhost's own address and those goes into the tunnel.
    * about: what the app's VPN page shows of this tunnel and nothing else uses: the country
-   * the webhost says it is in, its Umbra address, and when the tunnel will be changed.
+   * the webhost says it is in, its Umbra address, and when the tunnel will be changed; with two
+   * webhosts to the tunnel these are the exit's, and about.entry has the entry's.
+   * keys: the WireGuard key pair this tunnel was opened with.
    */
-  async onTunnel({ label, host, wgInfo, psk, relayEndpoint, keep = [], about = {} }) {
+  async onTunnel({ label, host, wgInfo, psk, relayEndpoint, keep = [], about = {}, keys = null }) {
     if (!this.enabled) return;
     try {
       // Only a tunnel that rides inside the link to the webhost: its routes can leave Umbra's
@@ -416,13 +426,33 @@ class VpnController extends EventEmitter {
       this.peer = null;
       const st = await this.helper.handle({ op: 'status' });
       // (with the firewall: the links that are left, by address and port, in the same step)
-      if (st.up) await this._send({ op: 'set-peer', peer });
+      const pair = keys || this.keys;
+      const address = wgInfo.ip;
+      const dns = wgInfo.dns || this.dnsServer;
+      if (st.up && st.address && (st.version || 1) < 4 && (st.address !== address || pair !== this.keys)) {
+        // A helper that cannot give the interface the new webhost's address: nothing would come
+        // back. Where its firewall holds, the interface is made anew; without one that would
+        // open a gap the kill switch promises not to have.
+        if (!this.guarded)
+          throw new Error(
+            'the VPN helper on this computer is too old to change webhosts with the kill switch on: update it',
+          );
+        await this._send({
+          op: 'up',
+          privateKey: pair.privateKey,
+          address,
+          dns,
+          peer,
+          killSwitch: this.killSwitch,
+          ...(this.owner ? { owner: this.owner } : {}),
+        });
+      } else if (st.up) await this._send({ op: 'set-peer', peer, privateKey: pair.privateKey, address, dns });
       else
         await this._send({
           op: 'up',
-          privateKey: this.keys.privateKey,
-          address: wgInfo.ip,
-          dns: wgInfo.dns || this.dnsServer,
+          privateKey: pair.privateKey,
+          address,
+          dns,
           peer,
           killSwitch: this.killSwitch,
           ...(this.owner ? { owner: this.owner } : {}),
@@ -430,6 +460,8 @@ class VpnController extends EventEmitter {
         });
       this.excluded = exclude;
       this.peer = peer;
+      this.keys = pair;
+      this.why = null;
       this._set({
         state: 'connected',
         via: label,
@@ -443,6 +475,14 @@ class VpnController extends EventEmitter {
         webhostAddr: typeof about.address === 'string' ? about.address : null,
         country: typeof about.country === 'string' && /^[A-Z]{2}$/.test(about.country) ? about.country : null,
         expires: Number.isFinite(about.expires) ? about.expires : null,
+        entry: about.entry
+          ? {
+              via: about.entry.label,
+              address: about.entry.address,
+              country: /^[A-Z]{2}$/.test(about.entry.country || '') ? about.entry.country : null,
+              exitIp: wg.isIPv4(about.entry.exitIp) ? about.entry.exitIp : null,
+            }
+          : null,
       });
     } catch (e) {
       await this._failed(e);
@@ -478,6 +518,13 @@ class VpnController extends EventEmitter {
     this._set({ state: 'error', via: null, since: null, error: e.message });
   }
 
+  /** No tunnel can open right now, and why (said once per reason, while none is up). */
+  waitingFor(why) {
+    if (!this.enabled || this.why === why) return;
+    this.why = why;
+    if (this.status.state === 'waiting' || this.status.state === 'blocked') this._set(this.status);
+  }
+
   _set(s) {
     this.status = s;
     this.emit('status', this.info());
@@ -486,6 +533,9 @@ class VpnController extends EventEmitter {
     return {
       enabled: this.enabled,
       killSwitch: this.killSwitch,
+      twoHop: this.twoHop,
+      why: this.why,
+      helperVersion: this.helperVersion,
       supported: this.platformSupported(),
       publicKey: this.keys.publicKey,
       // the firewall next to the tunnel: on (it decides what may leave), or why there is none

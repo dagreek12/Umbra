@@ -33,6 +33,7 @@ const { toMicro, fmt } = require('../core/engine');
 const { hoursOf, waitingView } = require('../core/amount');
 const { sample } = require('../core/sample');
 const { addWalletTools } = require('../core/wallet-tools');
+const { addPublicRoute } = require('../core/public-route');
 const { addShieldedWallet } = require('../core/shielded-wallet');
 const { addLightShielded } = require('./shielded');
 const SH = require('../core/shielded');
@@ -236,6 +237,7 @@ class LightEngine extends EventEmitter {
       coverStats: () => this.cover.stats,
       vpn: this.vpn,
       tickMs: this.net.meshTickMs || 2500,
+      sameHost: !!this.net.routeSameHost,
       lifeMs: this.net.meshLifeMs,
       receiptInfo: () => ({
         chainId: this.chainId,
@@ -259,12 +261,14 @@ class LightEngine extends EventEmitter {
       chainId: this.chainId,
       getWebhosts: () => this.webhosts,
       getHeight: () => this.lc.height,
-      isDone: (id) => this._shLanded(id),
+      // (a payment with a number: once its number is used it is in a block, as this wallet signs one with each)
+      isDone: (id, tx) =>
+        tx && showsSender(tx) ? ((this._wtAccount(tx.from) || {}).n || 0) >= tx.nonce : this._shLanded(id),
       log: (k, t) => this._log(k, t),
       ttlBlocks: ttlFor(this.net.blockMs),
       // (how payments leave: the command line's --route for this run, else what was chosen in
       // the app, else network.json)
-      ...routeOptions(this._routeNet(this.net)),
+      ...routeOptions(this._prNet(this._routeNet(this.net))),
     });
     this.p2p.on('peer', (p) => {
       this._log('net', `Connected to full node ${p.id.slice(0, 14)}... at ${p.remoteHost} (post-quantum handshake ok)`);
@@ -392,7 +396,8 @@ class LightEngine extends EventEmitter {
       best.send('getsites', {});
     }
     const now = Date.now();
-    for (const [id, x] of this.pendingTx) if (now - x.t > 120_000) this.pendingTx.delete(id);
+    for (const [id, x] of this.pendingTx)
+      if (now - x.t > 120_000 && !this.route.tracking(id)) this.pendingTx.delete(id);
     this._lsTick(); // records of private payments this wallet hasn't looked at yet
   }
 
@@ -417,7 +422,8 @@ class LightEngine extends EventEmitter {
     // (and until the first answer has arrived: an answer for a block that has just been passed is dropped)
     const big =
       now - (this.lastBig || 0) > 60_000 ||
-      this.pendingTx.size ||
+      // (not on account of a payment that went by the private route: a node could tell by it who waits for one)
+      [...this.pendingTx.keys()].some((id) => !this.route.tracking(id)) ||
       this.unbonding.length ||
       this.upgradesLeaf === undefined;
     if (big) {
@@ -849,8 +855,14 @@ class LightEngine extends EventEmitter {
     const tx = signTxWithFee({ ...fields, nonce }, signer, this.chainId, {
       withPubKey: !acct.k,
     });
-    this._sendTx(tx);
-    this.pendingTx.set(tx.id, { nonce, t: Date.now(), from: signer.address });
+    const pend = () => this.pendingTx.set(tx.id, { nonce, t: Date.now(), from: signer.address });
+    const routed = this._prSend(tx, () => {
+      this._sendTx(tx);
+      pend();
+    });
+    if (!routed) this._sendTx(tx);
+    pend();
+    if (routed) return { id: tx.id, nonce, routed: true };
     this._log(
       'tx',
       `Submitted ${tx.type} ${tx.id.slice(0, 10)}... to the network (${sigBytes(tx)}-byte ${sigAlgOf(sigBytes(tx)) || 'ML-DSA'} signature, ${txBytes(tx)} bytes in all)`,
@@ -963,9 +975,13 @@ class LightEngine extends EventEmitter {
     if (wgPort !== undefined) data.wg = { port: +wgPort };
     return this._submit({ type: 'register_webhost', data });
   }
-  vpnEnable({ killSwitch } = {}) {
+  vpnEnable({ killSwitch, twoHop } = {}) {
     // (hosts: with the kill switch their names are looked up before the firewall closes)
-    const r = this.vpn.enable({ killSwitch, hosts: this.mesh && this.mesh.keepHosts ? this.mesh.keepHosts() : [] });
+    const r = this.vpn.enable({
+      killSwitch,
+      twoHop,
+      hosts: this.mesh && this.mesh.keepHosts ? this.mesh.keepHosts() : [],
+    });
     setTimeout(() => this._dialWebhosts(), 500);
     return r;
   }
@@ -1095,6 +1111,7 @@ class LightEngine extends EventEmitter {
       })),
       sites: this.sites.map((url) => ({ url, addedBy: 'network', height: 0 })),
       mempool: this.pendingTx.size,
+      publicRoute: this._prView(), // how payments that show this wallet's address leave
       shielded: (() => {
         const v = this.shieldedOverview();
         return { on: v.on, available: v.available, balance: v.balance || 0, pending: v.pending || 0, pool: v.pool };
@@ -1265,6 +1282,7 @@ class LightEngine extends EventEmitter {
 }
 
 addWalletTools(LightEngine);
+addPublicRoute(LightEngine);
 addShieldedWallet(LightEngine); // private payments: the wallet (core/shielded-wallet.js)...
 addLightShielded(LightEngine); // ...and following them without the chain (light/shielded.js)
 // "check for updates" (only when asked; see core/updates.js)

@@ -382,7 +382,7 @@ async function waitFor(fn, ms, what) {
   // for nft that records what it is given. scripts/guardtest.js sends real packets through the
   // same rules.
   {
-    const { guardScript, nodesScript, COUNTERS } = require('./vpn-helper');
+    const { guardScript, pfScript, nodesScript, COUNTERS } = require('./vpn-helper');
     const key = 'A'.repeat(43) + '=';
     const upCmd = (extra = {}) => ({
       op: 'up',
@@ -626,9 +626,71 @@ async function waitFor(fn, ms, what) {
       st.out = (cmd, args) => (cmd === 'wg' && args[0] === 'show' ? `${other}\t1766606400\n` : '');
       await h.run({ op: 'set-peer', peer: upCmd().peer });
       const s = await h.run({ op: 'stats' });
-      assert.deepEqual(s, { version: 3, up: true, ifname: 'utun7', handshake: 1766606400, counts: null });
+      assert.deepEqual(s, { version: 4, up: true, ifname: 'utun7', handshake: 1766606400, counts: null });
       assert.ok(run.some((x) => x.line === 'wg show utun7 latest-handshakes'));
       assert.ok(!run.some((x) => x.cmd === 'wg' && x.args[0] === 'show' && /dump|private|preshared/.test(x.line)));
+      // the next webhost's address and the next tunnel's key, on the utun (ifconfig, not ip)
+      run.length = 0;
+      await h.run({
+        op: 'set-peer',
+        peer: { ...upCmd().peer, publicKey: other },
+        privateKey: key,
+        address: '10.77.9.9',
+        dns: '1.1.1.1',
+      });
+      assert.deepEqual(
+        run.filter((x) => x.cmd === 'ifconfig').map((x) => x.line),
+        ['ifconfig utun7 inet 10.77.9.9/32 10.77.9.9 alias', `ifconfig utun7 inet ${upCmd().address} -alias`],
+      );
+      const lines = run.map((x) => x.line);
+      const gone = lines.findIndex((x) => x.endsWith('-alias'));
+      const set = lines.slice(gone).filter((x) => /^route -q -n add -inet \S+ -interface utun7$/.test(x));
+      assert.ok(set.length >= 1, 'the routes that went with the old address are set again after it');
+      // macOS's own firewall: the rules in an anchor, with the tunnel's name once there is one
+      {
+        const { h: m, run: did, st: say } = mk({ platform: 'darwin', nameDir: macDir });
+        say.out = (cmd, args) =>
+          cmd !== 'pfctl'
+            ? ''
+            : args[0] === '-sr'
+              ? 'scrub-anchor "com.apple/*" all\nanchor "com.apple/*" all\n'
+              : args[0] === '-E'
+                ? 'pf enabled\nToken : 4711\n'
+                : args[0] === '-si'
+                  ? 'Status: Enabled for 0 days'
+                  : 'block return out quick all';
+        let g = await m.run({ op: 'guard', on: true, nodes: ['198.51.100.7:443'], inbound: ['198.51.100.8:7447'] });
+        assert.ok(g.guard.available && g.guard.on && g.guard.armed);
+        const pf = () =>
+          did.filter((x) => x.cmd === 'pfctl').map((x) => x.args.filter((a) => !a.endsWith('.pf')).join(' '));
+        assert.deepEqual(
+          pf(),
+          ['-sr', '-a com.apple/umbra_guard -f', '-E', '-F states'],
+          'the rules first, then pf on, then what it knew is forgotten',
+        );
+        await m.run(upCmd());
+        assert.equal(pf().filter((x) => x === '-E').length, 1);
+        assert.ok(!did.some((x) => x.cmd === 'nft'));
+        g = await m.run({ op: 'down', disarm: true });
+        assert.ok(!g.guard.on && pf().slice(-2).join('|') === '-a com.apple/umbra_guard -F all|-X 4711');
+        const text = pfScript({
+          nodes: ['198.51.100.7:443'],
+          inbound: ['198.51.100.8:7447'],
+          endpoint: '127.0.0.1:4000',
+          address: '10.77.3.4',
+          ifname: 'utun7',
+        });
+        assert.ok(text.includes('pass out quick inet proto tcp from any to 198.51.100.7 port 443 no state'));
+        assert.ok(text.includes('pass out quick inet proto tcp from any port 7447 to 198.51.100.8 no state'));
+        assert.ok(
+          text.includes('pass out quick on utun7 inet all no state') &&
+            text.includes('block drop in quick on ! utun7 inet from any to 10.77.3.4'),
+        );
+        assert.ok(text.indexOf('port { 53, 853 }') < text.indexOf('10.0.0.0/8') && !text.includes('4000'));
+        assert.ok(!pfScript().includes('utun'));
+        for (const bad of [{ ifname: 'en0' }, { nodes: ['x'] }, { address: '1' }, { endpoint: 'a:1' }])
+          assert.throws(() => pfScript(bad), /invalid/);
+      }
       // without that note nothing is guessed: the change is refused, as a tunnel that is gone would be
       fs.renameSync(path.join(macDir, 'umbra0.name'), path.join(macDir, 'gone'));
       await assert.rejects(h.run({ op: 'clear-peer' }), /cannot find the tunnel interface/);
@@ -672,7 +734,7 @@ async function waitFor(fn, ms, what) {
       st.out = () => 'not json';
       s = await h.run({ op: 'stats' });
       assert.equal(s.counts, null, 'a figure with a part missing is not given');
-      assert.ok(s.up && s.version === 3);
+      assert.ok(s.up && s.version === 4);
       await h.run({ op: 'down', disarm: true });
       assert.ok(run.some((x) => x.line === 'nft -j list counters table inet umbra_guard'));
     }
@@ -2129,7 +2191,152 @@ async function waitFor(fn, ms, what) {
       "with the VPN up: every link of the wallet is outside the tunnel; a payment that shows the wallet's address goes on those links only, and is not sent at all when there is none; a node dialled now is routed around the tunnel first",
     );
   }
+  // each webhost hands out its own address: the interface has the one its webhost expects
+  // (with the kill switch it stayed the first one's until 1.10.0, and nothing came through)
+  {
+    const hosting = nodes.find((e) => e.wallet.address === lw.mesh.tunnel.hostAddr);
+    assert.equal(helper.state.address, hosting.vpnServer.peers.get(lw.mesh.tunnel.sid).ip);
+    assert.ok(
+      calls.some((x) => x.startsWith('wg set umbra0 private-key')) ||
+        lw.vpn.keys.publicKey === lw.mesh.tunnel.keys.publicKey,
+    );
+    ok(
+      'changing webhosts with the kill switch on: the interface takes the address the new webhost gave out, and a key of its own for each tunnel',
+    );
+  }
   lw.stop();
+  await lw.vpnStopping;
+
+  // 2c) two hops
+  {
+    calls.length = 0;
+    const two = new LightEngine(path.join(cdir, 'two'), {
+      network: { genesis, seeds: hosts.map((h) => h.url), lightPollMs: 500, meshTickMs: 300, routeSameHost: true },
+      vpnController: new VpnController({ helper, local: () => false }),
+    });
+    await two.init();
+    two.setup(PASS);
+    await waitFor(() => two.webhosts.size === 2 && two.p2p.peers.size >= 2, 30000, 'the wallet to know both webhosts');
+    await two.vpnEnable({ killSwitch: true, twoHop: true });
+    const said = nodes.map(() => []); // what each webhost is told about tunnels
+    nodes.forEach((e, i) =>
+      e.p2p.on('direct', (t, d, p) => /^(tun|hop)-/.test(t) && said[i].push({ t, d, from: p.id })),
+    );
+    const seen = new Set();
+    const up = () => two.mesh.tunnel && two.mesh.tunnel.ok && two.vpn.status.state === 'connected';
+    for (let k = 0; k < 14 && (k < 3 || seen.size < 2); k++) {
+      await waitFor(up, 60000, 'a tunnel over two webhosts');
+      const t = two.mesh.tunnel;
+      const entry = nodes.find((e) => e.wallet.address === t.hostAddr);
+      const exit = nodes.find((e) => e.wallet.address === t.exit.address);
+      assert.ok(entry && exit && entry !== exit);
+      seen.add(exit.wallet.address);
+      // the exit's WireGuard has the customer's key and address, the entry's has nothing of it
+      const rec = exit.vpnServer.peers.get(t.exit.sid);
+      assert.deepEqual([rec.pub, rec.ip], [t.keys.publicKey, helper.state.address]);
+      assert.ok(![...entry.vpnServer.peers.values()].some((x) => x.pub === t.keys.publicKey));
+      assert.equal(exit.mesh.hosting.get(t.exit.sid).peerId, entry.p2p.id, 'the exit knows the entry as its customer');
+      // packets go to the exit and come back
+      const s = dgram.createSocket('udp4');
+      const back = [];
+      s.on('message', (m) => back.push(String(m)));
+      await new Promise((res) => {
+        s.bind(0, '127.0.0.1', res);
+      });
+      for (let j = 0; j < 10 && !back.length; j++) {
+        s.send(Buffer.from('two'), t.relay.address().port, '127.0.0.1');
+        await sleep(150);
+      }
+      s.close();
+      assert.equal(back[0], `${'ABC'[nodes.indexOf(exit) - 1]}:two`);
+      const v = two.vpn.info();
+      assert.ok(v.twoHop && v.entry.address === t.hostAddr && v.webhostAddr === t.exit.address);
+      t.expires = Date.now() - 1;
+      await waitFor(() => two.mesh.tunnel !== t, 15000, 'that tunnel to end');
+      await waitFor(
+        () => !exit.vpnServer.peers.has(t.exit.sid) && !entry.mesh.hopBack.size,
+        5000,
+        'both webhosts to let go of it',
+      );
+    }
+    assert.equal(seen.size, 2, 'the exit changes');
+    // nothing the webhosts told each other names the customer; nothing the entry was told names the WireGuard key or the lifetime inside
+    for (const l of said)
+      for (const m of l) {
+        const text = JSON.stringify(m.d);
+        if (m.t.startsWith('hop-'))
+          assert.ok(!text.includes(two.p2p.id) && !text.includes(two.wallet.address) && m.from !== two.p2p.id);
+        if (m.t === 'tun-open' && m.from === two.p2p.id) {
+          // (one without "via" is a chance tunnel without the VPN, asked for just before it was turned on)
+          assert.ok(
+            !/wgPub/.test(text) &&
+              (m.d.via || (!m.d.relay && l.filter((x) => x.t === 'tun-open' && x.from === m.from).indexOf(m) === 0)),
+          );
+        }
+      }
+    // one webhost takes no more tunnels: no exit but it, or no entry. Never one hop instead
+    await waitFor(up, 60000, 'one more');
+    nodes[2].mesh.refuseTunnels = true;
+    two.mesh.tunnel.expires = Date.now() - 1;
+    await sleep(6000);
+    assert.ok(!up() && two.vpn.status.state === 'blocked', two.vpn.status.state);
+    // (the exit's record of an earlier tunnel may still be there: it goes when that tunnel's time is up)
+    const direct = [...nodes[1].vpnServer.peers.keys()].filter((sid) => {
+      const h = nodes[1].mesh.hosting.get(sid);
+      return h && h.peerId === two.p2p.id;
+    });
+    assert.deepEqual(direct, [], 'no tunnel with one hop from it');
+    for (const o of ops) two.mesh.badExits.set(o.address, Date.now()); // (no exit left at all: said)
+    await waitFor(() => /two hops need/.test(two.vpn.info().why || ''), 5000, 'the reason to be said');
+    nodes[2].mesh.refuseTunnels = false;
+    two.mesh.badExits.clear();
+    await waitFor(up, 60000, 'tunnels again');
+    // the exit goes away under a tunnel: the customer hears of it from the entry
+    const t = two.mesh.tunnel;
+    const entry = nodes.find((e) => e.wallet.address === t.hostAddr);
+    const link = [...entry.p2p.peers.values()].find((p) => p.wallet === t.exit.address);
+    link.close('test');
+    // (when the two are linked again at once, the tunnel goes on over the new link; when only the
+    // exit noticed the break, it says so at the next packet)
+    const exit = nodes.find((e) => e.wallet.address === t.exit.address);
+    await sleep(3000);
+    if (two.mesh.tunnel === t) {
+      if (exit.mesh.hosting.has(t.exit.sid)) exit.mesh._closeHosted(t.exit.sid, exit.mesh.hosting.get(t.exit.sid));
+      const s = dgram.createSocket('udp4');
+      await waitFor(
+        () => {
+          if (two.mesh.tunnel === t && t.relay)
+            s.send(Buffer.from('still there?'), t.relay.address().port, '127.0.0.1');
+          return two.mesh.tunnel !== t;
+        },
+        20000,
+        'the tunnel to end with its exit',
+      );
+      s.close();
+    }
+    // an entry that answers in the exit's place is found out
+    const fake = {
+      sid: 'cd'.repeat(16),
+      peerId: 'x',
+      exit: { sid: 'ab'.repeat(16), back: Buffer.alloc(32, 1) },
+      ok: false,
+    };
+    two.mesh.tunnel = fake;
+    await assert.rejects(
+      two.mesh._direct(
+        'tun-ok',
+        { sid: fake.sid, hop: C.aeadSeal(Buffer.alloc(32, 2), Buffer.from('{}'), fake.exit.sid) },
+        { id: 'x', send() {} },
+      ),
+      /not from the exit webhost/,
+    );
+    assert.equal(two.mesh.tunnel, null);
+    two.stop();
+    await two.vpnStopping;
+    ok(
+      "two hops: WireGuard runs to the second webhost and its packets go through the first and back; the exit knows only the entry, the entry has neither key nor address of the tunnel; both let go when it ends; with one webhost out no tunnel opens rather than one with one hop; an answer that is not the exit's own is refused",
+    );
+  }
 
   // 3) a staked validator registers as an Apache2 webhost from the CLI
   const reg = spawn(
