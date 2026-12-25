@@ -52,6 +52,7 @@ const { decodeBlock } = require('../storage/blockcodec');
 const { Mesh } = require('../network/mesh');
 const { NetMesh } = require('../network/net-mesh');
 const { PrivateRoute, routeOptions, ttlFor, CAP: ROUTE_CAP } = require('../network/route');
+const { Browsing } = require('../network/browsing');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
 const { linkLook } = require('../p2p/ws');
 const { ispView } = require('../network/isp-view');
@@ -449,7 +450,7 @@ class UmbraEngine extends EventEmitter {
     const signal = n.signal ?? this.opts.signal; // experimental upgrades this validator does vote for
     if (noSignal || signal) this.chain.setSignal(noSignal || 'none', signal || ''); // see core/upgrades.js
     const getSites = () => this._siteList();
-    this.cover = new CoverTraffic(getSites);
+    this.cover = new CoverTraffic(getSites, new Browsing(this.wallet.secretKey));
     this.cover.on('event', (e) => this._log(e.kind, e.text));
 
     if (this.mode === 'devnet') {
@@ -549,6 +550,15 @@ class UmbraEngine extends EventEmitter {
       region: n.region || null,
       getHeight: () => this.chain.height,
     });
+    // This node's wallet is shown to its peers only while it is a validator or a webhost, whose
+    // addresses are public anyway and who are looked for by them. (The first message of a link
+    // is not encrypted: anyone else's address in it told the whole path who runs this node.)
+    this.p2p.showWallet = () => {
+      const s = this.chain.state;
+      const a = this.wallet.address;
+      return s.stake(a) >= s.minStake || s.webhosts.has(a);
+    };
+    if (n.rekeyMs > 0) this.p2p.rekeyMs = +n.rekeyMs; // (tests)
     if (this.plain) this.p2p.quiet = true;
     if (n.plainGossip) this.p2p.lazyHoldMs = 0;
     this.traffic = new TrafficBook();
@@ -701,7 +711,15 @@ class UmbraEngine extends EventEmitter {
       vpnServer: this.vpnServer,
       tickMs: n.meshTickMs || 2500,
       lifeMs: n.meshLifeMs,
-      receiptInfo: () => ({ chainId: this.chainId, epoch: epochOf(this.chain.height + 1, this.chain.params) }),
+      receiptInfo: () => {
+        const s = this.chain.state;
+        const a = this.wallet.address;
+        return {
+          chainId: this.chainId,
+          epoch: epochOf(this.chain.height + 1, this.chain.params),
+          counts: s.bal(a) + s.stake(a) >= Math.round(this.chain.params.receiptMinBalanceUmb * DECIMALS),
+        };
+      },
       plain: !!n.plain,
       // (after the peers themselves: the seeds, then the webhosts it may turn to next)
       keepHosts: () =>
@@ -733,14 +751,18 @@ class UmbraEngine extends EventEmitter {
     });
     this.p2p.extra = (p) => this.route.wantsLink(p);
 
+    // a validator's node is back: this node's last proposal and votes go to it now, not
+    // after the half minute the waits may have grown to while the chain stood still
+    const validatorBack = (p) => {
+      if (p.wallet && this.consensus.vals && this.consensus.vals.has(p.wallet))
+        this.consensus.again((msg) => this.p2p.gossip('cons', this._compact(msg), (q) => q === p));
+    };
     this.p2p.on('peer', (p) => {
       this._log('net', `Connected to peer ${p.id.slice(0, 14)}... at ${p.remoteHost} (post-quantum handshake ok)`);
       p.send('status', { height: this.chain.height });
-      // a validator's node is back: this node's last proposal and votes go to it now, not
-      // after the half minute the waits may have grown to while the chain stood still
-      if (p.wallet && this.consensus.vals && this.consensus.vals.has(p.wallet))
-        this.consensus.again((msg) => this.p2p.gossip('cons', this._compact(msg), (q) => q === p));
+      validatorBack(p);
     });
+    this.p2p.on('peer-wallet', validatorBack);
     this.p2p.on('peer-gone', (p, why) => this._log('net', `Peer ${p.id.slice(0, 14)}... disconnected (${why})`));
     this.p2p.on('gossip', (kind, body, from) => {
       if (kind === 'cons') {
@@ -1243,6 +1265,7 @@ class UmbraEngine extends EventEmitter {
     else if (this.mode === 'network' && via === 'gossip')
       this.p2p.offer('block', this._compactBlock(block), this._notSigners(block));
     this._offerAgain(block.height);
+    if (this.p2p) this.p2p.tellWallet(); // (peers whose link is older than this node's stake)
     const mine = block.proposer === this.wallet.address;
     if (block.txs.length || mine)
       this._log(

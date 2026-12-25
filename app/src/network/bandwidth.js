@@ -107,7 +107,10 @@ class DailyBudget {
  *   - no chaff is sent and tunnels carry no filler frames;
  *   - and when it has stayed (nearly) used up for ten seconds, because customers use all
  *     the limit leaves or the chain's own traffic leaves nothing, new customer tunnels are
- *     refused, as at the daily limit.
+ *     refused, as at the daily limit. The ten seconds start again only when there has been
+ *     room for a whole second: the level a quarter full every time the node looked. A node
+ *     that was busy for a moment (a slow machine checking a block's signatures) finds its
+ *     level filled up meanwhile and sees it emptied at once by what waited; that is not room.
  * While the level for receiving is used up, no decoy website is visited.
  *
  * (A token bucket for the optional traffic, as the rate limits of routers and of Tor relays
@@ -117,6 +120,7 @@ const RATE_HOLDS_S = 1; // optional traffic may save up this many seconds of the
 const RATE_PAY_S = 60; // owed this many seconds of the limit, all of the limit's rate pays it off
 const RATE_OWED_S = 90; // never more than this many seconds of the limit are owed
 const STARVED_MS = 10_000;
+const ROOM_MS = 1000; // room has to last this long before the ten seconds start again
 const DIRS = ['in', 'out'];
 
 class RateBudget {
@@ -129,7 +133,9 @@ class RateBudget {
     this.owed = { in: 0, out: 0 };
     this.level = { in: this.cap, out: this.cap };
     this.at = now;
-    this.freeAt = now; // the last moment the level for sending was a quarter full
+    this.freeAt = now; // the last moment there was room for sending (see roomAt)
+    // since when the level for sending has been a quarter full at every look (null: it is not)
+    this.roomAt = now;
     this.onLink = 0; // optional bytes sent on peer links since the engine last counted the links
     this.total = { in: 0, out: 0 };
     this.mark = { at: now, in: 0, out: 0 }; // for the rates of the last seconds
@@ -169,7 +175,9 @@ class RateBudget {
         this.level[dir] = Math.min(this.cap, this.level[dir] + free);
       }
     }
-    if (this.level.out >= this.cap / 4) this.freeAt = now;
+    if (this.level.out < this.cap / 4) this.roomAt = null;
+    else if (this.roomAt === null) this.roomAt = now;
+    if (this.roomAt !== null && now - this.roomAt >= ROOM_MS) this.freeAt = now;
     if (now - this.mark.at >= 5000) {
       const sec = (now - this.mark.at) / 1000;
       this.was = { in: (this.total.in - this.mark.in) / sec, out: (this.total.out - this.mark.out) / sec };

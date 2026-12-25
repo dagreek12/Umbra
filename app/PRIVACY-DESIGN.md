@@ -959,8 +959,9 @@ them said.
 
 1. More independent webhosts and more wallets that stay online. Nothing below matters as
    much.
-2. A hello that does not name the wallet (an encrypted handshake), so that the first
-   webhost sees an address on the internet and not a wallet address.
+2. (Done in 1.10.0.) A hello that does not name the wallet, so that the first webhost sees
+   an address on the internet and not a wallet address. It learns the wallet from a receipt,
+   if the wallet holds enough for one to count: once per webhost and pay period.
 3. Receipts a webhost can claim without the chain learning which customer signed them
    (anonymous credentials), so that passing cells on can be paid for.
 4. Cover cells from webhosts as well as wallets, and loops by which a wallet notices

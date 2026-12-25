@@ -296,6 +296,7 @@ npx electron scripts/electron-smoke.js   # the same links, and a decoy visit, in
 UMBRA_SMOKE=1 npx electron .  # the app starts, loads its window and ends
 node scripts/traffictest.js   # traffic and cover reports
 node scripts/gossiptest.js    # votes and blocks passed on by telling who has them: IDs, bounds, peers that withhold, packed frames and what they may cost, telling held back, old and new nodes mixed (--old <app folder> runs an older release's own code)
+node scripts/privacytest.js   # what other nodes learn of a wallet: fresh keys on links, who shows a wallet address, spread and mixed lookups, receipts, decoy visits
 node scripts/ratetest.js      # the constant bandwidth limit (--rate-limit): the limiter by itself, and a limited webhost under a customer's flood
 node scripts/interoptest.js   # native and noble crypto agree (needs npm install)
 UMBRA_TEST_CRYPTO=1 node scripts/selftest.js   # fast stand-in crypto while developing
@@ -333,4 +334,4 @@ UMBRA_TEST_CRYPTO=1 node scripts/selftest.js   # fast stand-in crypto while deve
 **Safety scope.**
 
 * Nodes only dial peers that joined the overlay network; nothing scans the internet.
-* Decoy visits only go to sites on the on-chain registry, at most 12 an hour per site from one node.
+* Decoy visits only go to sites on the on-chain registry and on the list that comes with the app (`src/network/browsing.js`), at most 12 an hour per site from one node.

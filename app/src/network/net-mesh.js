@@ -36,7 +36,11 @@ class NetMesh extends EventEmitter {
    * vpn        : VpnController (client side), optional
    * vpnServer  : VpnServer (when this node is a webhost offering the system VPN), optional
    */
-  /** receiptInfo: () => ({chainId, epoch}) so customers can sign service receipts */
+  /**
+   * receiptInfo: () => ({chainId, epoch, counts}) so customers can sign service receipts.
+   * counts false: the chain would not count this wallet as a customer (it holds too little),
+   * so a receipt would show the webhost its address for nothing.
+   */
   /**
    * keepHosts(): hosts of other Umbra nodes whose links should stay outside the VPN.
    * prefer(peer): if set, VPN tunnels only open with peers it accepts (wallet --via).
@@ -75,6 +79,7 @@ class NetMesh extends EventEmitter {
     this.lifeMs =
       Array.isArray(lifeMs) && lifeMs.length === 2 && lifeMs[0] > 0 && lifeMs[1] >= lifeMs[0] ? lifeMs : [15e3, 45e3];
     if (this.plain) this.refuseTunnels = true;
+    this.receipted = new Map(); // webhost -> the pay period this wallet last signed it a receipt for
     this.closedSids = new Map(); // sid -> {peerId, at}: receipts may arrive just after close
     this.startedAt = Date.now();
     this.vpnMs = 0; // time all traffic was inside a tunnel
@@ -165,15 +170,25 @@ class NetMesh extends EventEmitter {
         // pay the webhost: sign a service receipt for a tunnel that actually carried traffic
         if (t.ok && this.receiptInfo && t.hostAddr && (t.bytes > 0 || now - t.opened > 10_000)) {
           try {
+            // A receipt is what shows a webhost, and later the chain, which wallet used it. A
+            // customer counts once per webhost and pay period, so it is signed once for that.
             const info = this.receiptInfo();
-            const r = signReceipt(this.wallet, {
-              chainId: info.chainId,
-              host: t.hostAddr,
-              sid: t.sid,
-              epoch: info.epoch,
-              bytes: t.bytes,
-            });
-            if (this.p2p.sendTo(t.peerId, 'tun-receipt', { receipt: r })) this.stats.receiptsSigned++;
+            const done = this.receipted.get(t.hostAddr) === info.epoch;
+            const r =
+              !done &&
+              info.counts !== false &&
+              signReceipt(this.wallet, {
+                chainId: info.chainId,
+                host: t.hostAddr,
+                sid: t.sid,
+                epoch: info.epoch,
+                bytes: t.bytes,
+              });
+            if (r && this.p2p.sendTo(t.peerId, 'tun-receipt', { receipt: r })) {
+              this.stats.receiptsSigned++;
+              if (this.receipted.size > 2000) this.receipted.clear();
+              this.receipted.set(t.hostAddr, info.epoch);
+            }
           } catch (_) {
             /* best effort */
           }
