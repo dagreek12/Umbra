@@ -248,7 +248,12 @@ async function network(
       for (let h = from; h <= to; h++) {
         const b = vals()[0].chain.getBlock(h);
         for (const e of vals()) assert.strictEqual(e.chain.getBlock(h).hash, b.hash, `${name}: block ${h} differs`);
-        assert.ok(b.commit.sigs.length * 3 > vals().length * 2, `${name}: block ${h} lacks signatures`);
+        // (by stake, as the chain counts it: one validator has the few units that do not divide,
+        // so with six of them four signatures can be enough)
+        const stake = new Map(genesis.bootstrap.map((x) => [x.address, x.stake]));
+        const all = [...stake.values()].reduce((x, y) => x + y, 0);
+        const part = b.commit.sigs.reduce((x, s) => x + (stake.get(s.v) || 0), 0);
+        assert.ok(part * 3 > all * 2, `${name}: block ${h} lacks signatures`);
       }
     },
   };
@@ -1722,6 +1727,8 @@ const sha = (pt) => nodeCrypto.createHash('sha256').update(pt).digest('base64');
       .filter((x) => x.kind === 'cons')
       .map((x) => JSON.parse(x.pt.toString()).d.body)
       .filter((v) => v.kind === 'vote' && v.type === 'precommit')
+      // (the newest may not have reached this node yet: a copy of one it lacks is another case)
+      .filter((v) => [...e.p2p.lazyStore.values()].some((x) => x.kind === 'cons' && x.pt.includes(v.sig)))
       .slice(-4)
       .map((v) => v.sig);
     const rubbish = {
