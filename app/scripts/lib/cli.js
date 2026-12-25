@@ -8,6 +8,7 @@ const SWITCHES = new Set([
   'json',
   'help',
   'no-wait',
+  'two-hop',
   'kill-switch',
   'light-terminal',
   'archive',

@@ -319,6 +319,33 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Where a payment comes from, two webhosts to a tunnel, macOS's firewall (1.11.0)
+
+- **Public payments by the private route** (`src/core/public-route.js`; Wallet > Send, or
+  `--route-public prefer|require`, or `"publicRoute"` in `network.json`; off by default). The
+  payment goes into a chance tunnel and is passed on by webhosts, so the nodes a wallet is
+  linked to do not see which internet address it came from. The ledger shows sender, recipient
+  and amount as before. It takes half a minute or more instead of a block or two. The last
+  webhost has to run 1.11.0. Validators, webhosts and the wallet RPC send the usual way.
+- **Two hops** (`src/network/net-mesh.js`; VPN page, or `vpn on --two-hop`). WireGuard runs to
+  a second webhost and the first passes its packets on. The first sees the customer and not the
+  traffic, the second the traffic and not the customer. While it is on, no tunnel with one hop
+  is opened: with no two webhosts at different places on 1.11.0 there is no tunnel.
+  **The second webhost is not paid for that customer**: a receipt would name the customer's
+  wallet. A webhost that wants no part in it sets `"twoHop": false` in its `network.json`.
+  Someone who runs both webhosts, or watches both, can still match the packets by time and size.
+- **Firewall and kill switch on macOS** (`scripts/vpn-helper.js`, pf). As on Linux: from the
+  moment the kill switch is on, only the tunnel, the local network and linked Umbra nodes (by
+  address and port) are reached. DNS outside the tunnel is refused, not redirected.
+- **A WireGuard key for each tunnel**, so that webhosts cannot tell a returning customer by it.
+
+**One fault put right, in every release with the kill switch: from the second tunnel on, nothing
+came through.** Each webhost gives a customer another address inside its tunnel. With the kill
+switch the interface stays up between tunnels, and it kept the first one's. The VPN helper has
+to be updated for this ("Update VPN helper" on the VPN page, or run the install script again);
+without the update the app makes the interface anew where the helper's firewall holds, and says
+what to do where there is none.
+
 ### What other nodes learn of a wallet (1.10.0)
 
 - **A wallet's address is no longer shown when a link opens.** Until 1.9.0 every node and

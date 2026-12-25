@@ -36,6 +36,8 @@ const PROTOCOL = 1;
 // absent1: proves missing state; notes1: serves the records of private payments to light wallets (both 0.6.0)
 // tip1: answers 'gettip', the newest block with what a light wallet needs to check it without the headers before it (0.6.2)
 // mix1: passes private payments on as cells when it is a registered webhost, and says which webhosts it is linked to do (1.7.0, network/route.js)
+// mix2: takes payments that show their sender off the private route too (1.11.0)
+// hop2: passes VPN tunnels on to another webhost, or takes them from one, when it is a registered webhost (1.11.0, network/net-mesh.js "Two hops")
 // lazy1: is told which votes, proposals and blocks a peer has and asks for the ones it lacks, instead of being sent them all (1.8.0, "Passing gossip on by telling" below)
 // pack1: takes gossip packed: deflated, and with the parts it already has given as copies from the messages it has them in (1.9.0, "Packed frames" below)
 const CAPS = [
@@ -49,6 +51,8 @@ const CAPS = [
   'tip1',
   'lightcp1',
   'mix1',
+  'mix2',
+  'hop2',
   'lazy1',
   'pack1',
   'rekey1',

@@ -1,0 +1,198 @@
+#!/usr/bin/env node
+'use strict';
+/*
+ * The VPN helper's firewall on a real Mac (macOS's pf). Needs root, and blocks this computer's
+ * internet for some seconds: made for a build machine.
+ *
+ *   sudo node scripts/pftest.js            with "brew install wireguard-tools" also the tunnel's part
+ *
+ * Every check is made by what gets out, not by what the rules say. A process of its own takes
+ * the rules away after two minutes, whatever happens to this one.
+ */
+const fs = require('fs');
+const os = require('os');
+const net = require('net');
+const path = require('path');
+const dgram = require('dgram');
+const assert = require('assert');
+const { spawn, execFileSync } = require('child_process');
+const { VpnHelper, ANCHOR } = require('./vpn-helper');
+const wg = require('../src/vpn/wireguard');
+
+if (process.platform !== 'darwin') {
+  console.log('This test is for macOS: nothing to do here.');
+  process.exit(0);
+}
+if (process.getuid() !== 0) {
+  console.error('Run it as root: sudo node scripts/pftest.js');
+  process.exit(1);
+}
+let n = 0;
+const ok = (m) => console.log(`  ✓ ${++n}. ${m}`);
+const sh = (cmd, args) => {
+  try {
+    return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) {
+    return String(e.stdout || '') + String(e.stderr || '');
+  }
+};
+/** 'open', 'refused' or 'silent' (nothing came back in time). */
+const tcp = (host, port, ms = 6000) =>
+  new Promise((res) => {
+    const s = net.connect({ host, port, family: host.includes(':') ? 6 : 4 });
+    const end = (r) => {
+      clearTimeout(t);
+      s.destroy();
+      res(r);
+    };
+    const t = setTimeout(() => end('silent'), ms);
+    s.on('connect', () => end('open'));
+    s.on('error', () => end('refused'));
+  });
+/** Whether a DNS server answers. */
+const dns = (host) =>
+  new Promise((res) => {
+    const q = Buffer.from('123401000001000000000000076578616d706c6503636f6d0000010001', 'hex');
+    const s = dgram.createSocket('udp4');
+    const end = (r) => {
+      clearTimeout(t);
+      try {
+        s.close();
+      } catch (_) {
+        /* closed */
+      }
+      res(r);
+    };
+    const t = setTimeout(() => end(false), 3000);
+    s.on('message', () => end(true));
+    s.on('error', () => end(false));
+    s.send(q, 53, host, (e) => e && end(false));
+  });
+
+(async () => {
+  spawn('/bin/sh', ['-c', `sleep 120; /sbin/pfctl -a ${ANCHOR} -F all`], { detached: true, stdio: 'ignore' }).unref();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-pf-'));
+  const stateFile = path.join(dir, 'state.json');
+  const mk = () => new VpnHelper({ confDir: path.join(dir, 'wg'), stateFile });
+  let h = mk();
+  const A = '1.1.1.1';
+  const B = '8.8.8.8';
+  const wasOn = /Status:\s*Enabled/.test(sh('pfctl', ['-si']));
+  assert.deepEqual(
+    [await tcp(A, 443), await tcp(B, 443), await tcp(A, 80), await dns(B)],
+    ['open', 'open', 'open', true],
+    'this computer is online',
+  );
+  try {
+    const st = await h.run({ op: 'status' });
+    assert.ok(st.guard.available, st.guard.reason);
+    // a connection that is there before the kill switch is turned on
+    const before = net.connect(80, '1.0.0.1');
+    await new Promise((r, j) => {
+      before.once('connect', r).once('error', j);
+    });
+    before.on('error', () => {});
+    let heard = 0;
+    before.on('data', () => heard++);
+
+    let r = await h.run({ op: 'guard', on: true, owner: 'aabbccdd00112233', nodes: [`${A}:443`] });
+    assert.ok(r.guard.on && r.guard.armed);
+    before.write('GET / HTTP/1.0\r\n\r\n');
+    assert.equal(await tcp(A, 443), 'open', 'an Umbra node is reached');
+    assert.equal(await tcp(A, 80), 'refused', 'its other ports are not');
+    assert.equal(await tcp(B, 443), 'refused', 'nor is anything else, and that is said at once');
+    assert.ok(!(await dns(B)) && !(await dns(A)), 'DNS does not leave');
+    assert.notEqual(await tcp('2606:4700:4700::1111', 443, 3000), 'open', 'nor does IPv6');
+    assert.equal(heard, 0, 'a connection from before does not go on');
+    before.destroy();
+    const srv = net.createServer((s) => s.end()).listen(0, '127.0.0.1');
+    await new Promise((res) => {
+      srv.once('listening', res);
+    });
+    assert.equal(await tcp('127.0.0.1', srv.address().port), 'open', 'this computer itself');
+    srv.close();
+    ok(
+      'the kill switch before any tunnel: only the Umbra node gets through, by address and port; DNS, IPv6, everything else and a connection from before are stopped',
+    );
+
+    await h.run({ op: 'nodes', nodes: [`${B}:443`] });
+    assert.deepEqual([await tcp(A, 443), await tcp(B, 443)], ['refused', 'open']);
+    ok('another node: the list changes, and only it gets through');
+
+    // someone clears the rules, or turns pf off
+    sh('pfctl', ['-a', ANCHOR, '-F', 'all']);
+    assert.equal(await tcp(A, 443), 'open');
+    r = await h.run({ op: 'status' });
+    assert.deepEqual([r.guard.on, r.guard.restored, await tcp(A, 443)], [true, 1, 'refused']);
+    sh('pfctl', ['-d']);
+    r = await h.run({ op: 'status' });
+    assert.deepEqual([r.guard.on, r.guard.restored, await tcp(A, 443)], [true, 2, 'refused']);
+    ok('rules taken away, and pf turned off, by someone else: noticed and put back');
+
+    // the helper is killed and starts again
+    h = mk();
+    await h.adopt();
+    r = await h.run({ op: 'status' });
+    assert.ok(r.guard.on && r.guard.armed && r.guard.adopted && r.owner === 'aabbccdd00112233');
+    assert.deepEqual([await tcp(A, 443), await tcp(B, 443)], ['refused', 'open']);
+    ok('a helper that was killed finds its kill switch again');
+
+    if (sh('/bin/sh', ['-c', 'command -v wg-quick && command -v wireguard-go']).trim().split('\n').length === 2) {
+      const me = wg.genKeypair();
+      const next = wg.genKeypair();
+      const peer = () => ({
+        publicKey: wg.genKeypair().publicKey,
+        psk: wg.genKeypair().publicKey,
+        endpoint: '127.0.0.1:40999',
+        allowed: wg.allowedExcludingAll([B]),
+      });
+      r = await h.run({
+        op: 'up',
+        privateKey: me.privateKey,
+        address: '10.77.0.2',
+        dns: '1.1.1.1',
+        peer: peer(),
+        killSwitch: true,
+      });
+      assert.ok(r.guard.on && !r.guard.error, JSON.stringify(r.guard));
+      const ifn = h._ifname();
+      const inet = () => (sh('ifconfig', [ifn]).match(/inet (\S+)/g) || []).join(',');
+      const shown = (what) => sh('wg', ['show', ifn, what]).trim();
+      assert.equal(inet(), 'inet 10.77.0.2');
+      // (there is no webhost at the other end: what goes into the tunnel stays there)
+      assert.equal(await tcp(A, 443, 3000), 'silent', 'into the tunnel, and nowhere else');
+      assert.equal(await tcp(B, 443), 'open', "the node's own link is outside");
+      const went = +shown('transfer').split(/\s+/)[2] || 0;
+      await h.run({ op: 'clear-peer' });
+      assert.notEqual(await tcp(A, 443, 3000), 'open', 'between two tunnels');
+      await h.run({ op: 'set-peer', peer: peer(), privateKey: next.privateKey, address: '10.77.0.9', dns: '1.1.1.1' });
+      assert.deepEqual(
+        [inet(), shown('public-key')],
+        ['inet 10.77.0.9', next.publicKey],
+        'the next webhost: its address, and a new key',
+      );
+      assert.equal(await tcp(A, 443, 3000), 'silent');
+      assert.equal(await tcp(B, 443), 'open');
+      r = await h.run({ op: 'down' });
+      assert.ok(r.guard.on && (await tcp(A, 443)) === 'refused');
+      ok(
+        `with a tunnel (${ifn}): traffic goes into it and nowhere else, also between tunnels; the next webhost's address and key are taken; the kill switch outlives the interface (${went} bytes sent)`,
+      );
+    } else console.log('  (wireguard-tools is not installed: the part with a tunnel is left out)');
+  } finally {
+    await h.run({ op: 'down', disarm: true }).catch((e) => console.error('down:', e.message));
+  }
+  assert.deepEqual([await tcp(A, 443), await tcp(B, 443), await dns(B)], ['open', 'open', true]);
+  assert.ok(!/quick/.test(sh('pfctl', ['-a', ANCHOR, '-sr'])));
+  assert.equal(/Status:\s*Enabled/.test(sh('pfctl', ['-si'])), wasOn, 'pf is as it was');
+  assert.ok(!fs.existsSync(stateFile));
+  ok('turned off: everything as it was');
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log(`\nAll ${n} macOS firewall checks passed.`);
+  process.exit(0);
+})().catch((e) => {
+  console.error('\nFAILED:', e.stack || e.message);
+  console.error(sh('pfctl', ['-a', ANCHOR, '-sr']));
+  sh('pfctl', ['-a', ANCHOR, '-F', 'all']);
+  process.exit(1);
+});

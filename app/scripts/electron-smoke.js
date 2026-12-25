@@ -112,7 +112,7 @@ async function run() {
       routing: false,
       helper: {
         handle: async () => ({
-          version: 3,
+          version: 4,
           up: true,
           ifname: 'umbra0',
           handshake: Math.floor(clock / 1000) - 9,
@@ -173,7 +173,7 @@ async function run() {
       method === 'vpnStats'
         ? { ok: true, data: meter.snapshot() }
         : method === 'vpnStatus'
-          ? { ok: true, data: { available: true, ...vpn.info(), probe: { helper: true, version: 3 } } }
+          ? { ok: true, data: { available: true, ...vpn.info(), probe: { helper: true, version: 4 } } }
           : { ok: false, error: 'smoke test' },
     );
     const win = new BrowserWindow({

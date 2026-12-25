@@ -34,6 +34,12 @@
  * once), and again after routing, on the interface the packet really leaves by. The second
  * one is what holds: an address rewrite can change the route after the first.
  *
+ * On macOS the same is done with pf, the system's own packet filter: rules in an anchor of
+ * their own (pfScript), so that no file of the system is changed. Two things differ. pf cannot
+ * point a program's DNS at another server, so DNS outside the tunnel is refused instead
+ * (wg-quick sets the system's DNS while the tunnel is up). And what goes through the tunnel is
+ * not counted by kind.
+ *
  * This file is self-contained (Node built-ins only) so the installer can copy it
  * to a root-owned folder where the unprivileged app cannot modify it.
  *
@@ -44,7 +50,7 @@ const net = require('net');
 const path = require('path');
 const { execFile } = require('child_process');
 
-const VERSION = 3; // 2: the firewall ("guard", "nodes"); 3: counts ("stats")
+const VERSION = 4; // 2: the firewall ("guard", "nodes"); 3: counts ("stats"); 4: "set-peer" takes a new address and key
 // What the firewall counts, for the app's VPN page: packets it stopped from leaving outside
 // the tunnel ("kept"), and what went into the tunnel and came out of it, by kind. Counts
 // only: no address and no port is kept, and nothing of a packet is looked at but its protocol
@@ -52,6 +58,8 @@ const VERSION = 3; // 2: the firewall ("guard", "nodes"); 3: counts ("stats")
 const COUNTERS = ['kept', 'out_tcp', 'out_udp', 'out_dns', 'out_other', 'in_tcp', 'in_udp', 'in_dns', 'in_other'];
 const IFACE = 'umbra0';
 const GUARD = 'umbra_guard';
+// (the main rules every Mac comes with evaluate every anchor below com.apple)
+const ANCHOR = 'com.apple/umbra_guard';
 const MAX_NODES = 256;
 const KEY_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$/;
 const IP_RE = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
@@ -69,10 +77,13 @@ const okNodes = (a) => a === undefined || (Array.isArray(a) && a.length <= MAX_N
 /** Which app asked: a short hex name it makes up for itself, so that it can tell its own leftovers from another app's. */
 const okOwner = (s) => s === undefined || s === null || (typeof s === 'string' && /^[0-9a-f]{8,64}$/.test(s));
 
-function realExec(cmd, args, input) {
+/** both: what the command printed as an error or a notice too (pfctl says some things only there). */
+function realExec(cmd, args, input, both = false) {
   return new Promise((resolve, reject) => {
     const p = execFile(cmd, args, { timeout: 20_000 }, (err, stdout, stderr) =>
-      err ? reject(new Error(`${cmd} ${args[0] || ''}: ${String(stderr || err.message).trim()}`)) : resolve(stdout),
+      err
+        ? reject(new Error(`${cmd} ${args[0] || ''}: ${String(stderr || err.message).trim()}`))
+        : resolve(both ? `${stdout}\n${stderr}` : stdout),
     );
     if (input !== undefined && p.stdin) {
       p.stdin.on('error', () => {}); // (a command that is not installed: the error comes through the callback)
@@ -212,6 +223,44 @@ function guardScript({ dns = null, nodes = [], inbound = [], endpoint = null, ad
   return lines.join('\n');
 }
 
+/**
+ * The same rules for macOS's pf, as the whole content of the anchor (pfctl replaces it in one
+ * step). ifname: the tunnel's utun, once it is there. No rule keeps state: every packet is
+ * judged by the rules as they are now, also one of a connection that was allowed a moment ago.
+ */
+function pfScript({ nodes = [], inbound = [], endpoint = null, address = null, ifname = null } = {}) {
+  if (address !== null && !okIp(address)) throw new Error('invalid tunnel address');
+  if (!okNodes(nodes) || !okNodes(inbound)) throw new Error('invalid node list');
+  if (endpoint !== null && !okEp(endpoint)) throw new Error('invalid endpoint');
+  if (ifname !== null && !/^utun\d{1,4}$/.test(ifname)) throw new Error('invalid tunnel interface');
+  const two = (e) => e.split(':');
+  const remote = endpoint && !endpoint.startsWith('127.') ? two(endpoint) : null;
+  const local =
+    '{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24, 239.0.0.0/8, 255.255.255.255 }';
+  return [
+    'pass out quick on lo0 all no state',
+    ...(ifname ? [`pass out quick on ${ifname} inet all no state`] : []),
+    ...[...new Set(nodes)]
+      .map(two)
+      .map(([ip, port]) => `pass out quick inet proto tcp from any to ${ip} port ${port} no state`),
+    ...[...new Set(inbound)]
+      .map(two)
+      .map(([ip, port]) => `pass out quick inet proto tcp from any port ${port} to ${ip} no state`),
+    ...(remote ? [`pass out quick inet proto udp from any to ${remote[0]} port ${remote[1]} no state`] : []),
+    'block return out quick proto { tcp, udp } from any to any port { 53, 853 } label "kept"',
+    `pass out quick inet from any to ${local} no state`,
+    'pass out quick inet proto udp from any port 68 to any port 67 no state',
+    'pass out quick inet6 proto icmp6 from any to { fe80::/10, ff02::/16 } icmp6-type { routersol, neighbrsol, neighbradv } no state',
+    'pass out quick inet6 proto udp from fe80::/10 port 546 to { fe80::/10, ff02::/16 } port 547 no state',
+    'block return out quick all label "kept"',
+    // (someone on the local network feeling for the tunnel's address from outside: see guardScript)
+    ...(ifname && address
+      ? ['pass in quick on lo0 all no state', `block drop in quick on ! ${ifname} inet from any to ${address}`]
+      : []),
+    '',
+  ].join('\n');
+}
+
 /** Only the two lists of nodes, replaced in one step (the rules stay as they are). */
 function nodesScript({ nodes = [], inbound = [] } = {}) {
   if (!okNodes(nodes) || !okNodes(inbound)) throw new Error('invalid node list');
@@ -257,8 +306,9 @@ class VpnHelper {
     // the firewall: whether it can be used here, whether it is loaded, whether it was asked to
     // stay without a tunnel (kill switch), and what is in it
     this.guard = {
-      available: platform === 'linux' && firewall !== false ? null : false, // null: not tried yet
-      reason: firewall === false ? 'turned off' : platform === 'linux' ? null : 'only on Linux in this version',
+      available: (platform === 'linux' || platform === 'darwin') && firewall !== false ? null : false, // null: not tried yet
+      reason: firewall === false ? 'turned off' : null,
+      token: null, // (macOS: pf stays on for as long as someone holds a token; this is ours)
       on: false,
       armed: false,
       adopted: false,
@@ -372,6 +422,36 @@ class VpnHelper {
     return this.guard.on && this.guard.dns ? 'firewall' : 'none';
   }
 
+  /**
+   * The next webhost gives this computer another address in its tunnel, and takes packets from
+   * that address only; and each tunnel has a WireGuard key of its own. (Until version 4 the
+   * address of the first tunnel stayed: with the kill switch, where the interface stays up
+   * between tunnels, nothing came through the ones after it.) Called with no peer on the
+   * interface, so nothing leaves it in between.
+   */
+  async _renew(cmd) {
+    if (cmd.privateKey)
+      await this.exec('wg', ['set', this._ifname(), 'private-key', '/dev/stdin'], cmd.privateKey + '\n');
+    const was = this.state.address;
+    if (cmd.address && cmd.address !== was) {
+      const ifn = this._ifname();
+      if (this.platform === 'darwin') {
+        await this.exec('ifconfig', [ifn, 'inet', `${cmd.address}/32`, cmd.address, 'alias']);
+        if (was) await this.exec('ifconfig', [ifn, 'inet', was, '-alias']).catch(() => {});
+      } else {
+        await this.exec('ip', ['-4', 'address', 'replace', `${cmd.address}/32`, 'dev', IFACE]);
+        if (was) await this.exec('ip', ['-4', 'address', 'del', `${was}/32`, 'dev', IFACE]).catch(() => {});
+      }
+      this.state.address = cmd.address;
+    }
+    if (cmd.dns && this.iface && cmd.dns !== this.iface.dns) {
+      this.iface.dns = cmd.dns;
+      this.state.dnsBy = await this._dns({ dns: cmd.dns });
+    }
+    if (this.iface)
+      Object.assign(this.iface, { address: this.state.address }, cmd.privateKey && { privateKey: cmd.privateKey });
+  }
+
   _checkPeer(p) {
     if (!p || !okKey(p.publicKey) || !okKey(p.psk) || !okEp(p.endpoint) || !okAllowed(p.allowed))
       throw new Error('invalid peer');
@@ -382,6 +462,19 @@ class VpnHelper {
   /** Whether the firewall can be used on this computer (asked once). */
   async _canGuard() {
     if (this.guard.available !== null) return this.guard.available;
+    if (this.platform === 'darwin') {
+      try {
+        const main = await this.exec('pfctl', ['-sr'], undefined, true);
+        this.guard.available = /^\s*anchor "com\.apple\/\*"/m.test(String(main));
+        // (a program that put its own main rules in place: an anchor of ours would never be looked at)
+        if (!this.guard.available)
+          this.guard.reason = "the system's main firewall rules were replaced by another program";
+      } catch (e) {
+        this.guard.available = false;
+        this.guard.reason = e.message;
+      }
+      return this.guard.available;
+    }
     try {
       await this.exec('nft', ['--version']);
       this.guard.available = true;
@@ -416,6 +509,7 @@ class VpnHelper {
    */
   async _countsNow() {
     const now = {};
+    if (this.platform === 'darwin') return this.guard.on ? null : now;
     if (!this.guard.on) return now;
     try {
       const j = JSON.parse(await this.exec('nft', ['-j', 'list', 'counters', 'table', 'inet', GUARD]));
@@ -456,12 +550,57 @@ class VpnHelper {
     return out;
   }
 
+  /**
+   * macOS: put the rules in the anchor, and see that pf is on. The first time, every
+   * connection pf knows is forgotten: one it had allowed before would go on past the rules.
+   */
+  async _pf(script) {
+    fs.mkdirSync(this.confDir, { recursive: true, mode: 0o700 });
+    const file = path.join(this.confDir, 'umbra-guard.pf');
+    fs.writeFileSync(file, script, { mode: 0o600 });
+    try {
+      await this.exec('pfctl', ['-a', ANCHOR, '-f', file]);
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+    if (this.guard.token) return;
+    const said = String(await this.exec('pfctl', ['-E'], undefined, true));
+    const m = /Token\s*:\s*(\d{1,20})/.exec(said);
+    if (!m) {
+      await this.exec('pfctl', ['-a', ANCHOR, '-F', 'all']).catch(() => {});
+      throw new Error('pf could not be turned on');
+    }
+    this.guard.token = m[1];
+    await this.exec('pfctl', ['-F', 'states']).catch(() => {});
+  }
+  async _pfOff() {
+    await this.exec('pfctl', ['-a', ANCHOR, '-F', 'all']);
+    if (this.guard.token) await this.exec('pfctl', ['-X', this.guard.token]).catch(() => {});
+    this.guard.token = null;
+  }
+  /** macOS: whether the rules are loaded and pf is on. */
+  async _pfThere() {
+    const rules = String(await this.exec('pfctl', ['-a', ANCHOR, '-sr']));
+    const info = String(await this.exec('pfctl', ['-si'], undefined, true));
+    return /block return out quick/.test(rules) && /Status:\s*Enabled/.test(info);
+  }
+
   /** Load the firewall, or change it to these settings. Throws if the system refuses it: what was loaded before then still is. */
   async _guardApply({ dns = null, endpoint = null, address = null } = {}) {
-    const script = guardScript({ dns, nodes: this.guard.nodes, inbound: this.guard.inbound, endpoint, address });
+    const mac = this.platform === 'darwin';
+    let ifname = null;
+    if (mac && address)
+      try {
+        ifname = this._ifname();
+      } catch (_) {
+        /* not up yet: written again once it is */
+      }
+    const script = mac
+      ? pfScript({ nodes: this.guard.nodes, inbound: this.guard.inbound, endpoint, address, ifname })
+      : guardScript({ dns, nodes: this.guard.nodes, inbound: this.guard.inbound, endpoint, address });
     if (this.guard.on && script === this.guard.script) return;
     const had = await this._countsNow();
-    await this._nft(script);
+    await (mac ? this._pf(script) : this._nft(script));
     this._carry(had);
     this.guard.on = true;
     this.guard.adopted = false;
@@ -475,7 +614,8 @@ class VpnHelper {
   async _guardOff() {
     if (this.guard.available === false && !this.guard.on) return;
     const had = await this._countsNow();
-    await this._nft(`table inet ${GUARD}\ndelete table inet ${GUARD}\n`);
+    if (this.platform === 'darwin') await this._pfOff();
+    else await this._nft(`table inet ${GUARD}\ndelete table inet ${GUARD}\n`);
     this._carry(had);
     this.guard.on = false;
     this.guard.adopted = false;
@@ -494,8 +634,12 @@ class VpnHelper {
   async _guardCheck() {
     if (!this.guard.on) return;
     try {
-      await this.exec('nft', ['list', 'table', 'inet', GUARD]);
-      return;
+      if (this.platform !== 'darwin') {
+        await this.exec('nft', ['list', 'table', 'inet', GUARD]);
+        return;
+      }
+      if (await this._pfThere()) return;
+      this.guard.token = null; // (pf was turned off, or our rules taken out: a new token)
     } catch (_) {
       /* gone */
     }
@@ -527,7 +671,7 @@ class VpnHelper {
   _guardInfo() {
     const g = this.guard;
     return {
-      available: g.available === null ? this.platform === 'linux' : g.available,
+      available: g.available === null ? this.platform === 'linux' || this.platform === 'darwin' : g.available,
       reason: g.available === false ? g.reason : null,
       on: g.on,
       armed: g.armed,
@@ -551,6 +695,7 @@ class VpnHelper {
             armed: this.guard.armed,
             guard: this.guard.on,
             up: this.state.up,
+            ...(this.guard.token ? { token: this.guard.token } : {}),
             nodes: this.guard.nodes,
             inbound: this.guard.inbound,
           }),
@@ -580,11 +725,16 @@ class VpnHelper {
       await this.exec('wg-quick', ['down', file]).catch(() => {});
       fs.rmSync(file, { force: true });
     }
-    if (this.platform !== 'linux' || this.guard.available === false) return;
+    if (!['linux', 'darwin'].includes(this.platform) || this.guard.available === false) return;
     let table = false;
     try {
-      await this.exec('nft', ['list', 'table', 'inet', GUARD]);
-      table = true;
+      if (this.platform === 'darwin') {
+        table = /block return out quick/.test(String(await this.exec('pfctl', ['-a', ANCHOR, '-sr'])));
+        if (table && /^\d{1,20}$/.test(saved.token || '')) this.guard.token = saved.token;
+      } else {
+        await this.exec('nft', ['list', 'table', 'inet', GUARD]);
+        table = true;
+      }
     } catch (_) {
       /* no table (or no nft: asked again when it is needed) */
     }
@@ -686,6 +836,13 @@ class VpnHelper {
           guard: cmd.guard,
         };
         this.allowed = allowedOf(cmd.peer);
+        // (macOS names the interface only now: until here the rules let nothing into it)
+        if (this.platform === 'darwin' && this.guard.on)
+          try {
+            await this._guardApply({ dns: cmd.dns || null, endpoint: cmd.peer.endpoint, address: cmd.address });
+          } catch (e) {
+            guardError = e.message;
+          }
         this.state.dnsBy = await this._dns(cmd);
         this._remember();
         return { ok: true, guard: { ...this._guardInfo(), error: guardError }, dnsBy: this.state.dnsBy };
@@ -693,19 +850,31 @@ class VpnHelper {
       case 'set-peer': {
         if (!this.state.up) throw new Error('interface is down');
         this._checkPeer(cmd.peer);
+        if (
+          (cmd.privateKey !== undefined && !okKey(cmd.privateKey)) ||
+          (cmd.address !== undefined && !okIp(cmd.address)) ||
+          (cmd.dns !== undefined && !okIp(cmd.dns))
+        )
+          throw new Error('invalid interface settings');
         this._takeNodes(cmd);
         const next = allowedOf(cmd.peer);
         const fullDefault = (l) => (l || []).includes('0.0.0.0/0');
         if (fullDefault(this.allowed) !== fullDefault(next)) {
           // direct-UDP webhost <-> disguised (relayed) webhost: wg-quick routes these two
           // differently, so restart the interface with the new peer
-          return this.handle({ op: 'up', ...this.iface, peer: cmd.peer });
+          const more = {};
+          for (const k of ['privateKey', 'address', 'dns']) if (cmd[k]) more[k] = cmd[k];
+          return this.handle({ op: 'up', ...this.iface, ...more, peer: cmd.peer });
         }
         if (!fullDefault(next)) await this._updateRoutes(this.allowed, next, 'add'); // new routes first
         // (the same webhost with other routes, as when one more address is left outside the
         // tunnel: changed in place, so the tunnel does not have to be set up again)
-        if (this.state.peer && this.state.peer.publicKey !== cmd.peer.publicKey)
+        const renew = !!(cmd.privateKey || cmd.address || cmd.dns);
+        if (this.state.peer && (renew || this.state.peer.publicKey !== cmd.peer.publicKey)) {
           await this.exec('wg', ['set', this._ifname(), 'peer', this.state.peer.publicKey, 'remove']);
+          this.state.peer = null;
+        }
+        if (renew) await this._renew(cmd);
         await this.exec(
           'wg',
           [
@@ -793,6 +962,7 @@ class VpnHelper {
         if (this.guard.on) {
           const lists = { nodes: this.guard.nodes, inbound: this.guard.inbound };
           try {
+            if (this.platform === 'darwin') throw new Error('written whole');
             await this._nft(nodesScript(lists));
             this.guard.script = null; // (the table no longer matches the script it was written from)
             this._remember();
@@ -814,7 +984,9 @@ class VpnHelper {
 }
 
 function serve(sockPath, group) {
-  const helper = new VpnHelper({ stateFile: process.platform === 'linux' ? '/run/umbra-vpn-helper.json' : null });
+  const helper = new VpnHelper({
+    stateFile: process.platform === 'darwin' ? '/var/run/umbra-vpn-helper.json' : '/run/umbra-vpn-helper.json',
+  });
   try {
     fs.rmSync(sockPath, { force: true });
   } catch (_) {
@@ -871,4 +1043,18 @@ if (require.main === module) {
   serve(sock, process.argv[3]);
 }
 
-module.exports = { VpnHelper, guardScript, nodesScript, okKey, okIp, okEp, IFACE, GUARD, VERSION, MAX_NODES, COUNTERS };
+module.exports = {
+  VpnHelper,
+  guardScript,
+  pfScript,
+  nodesScript,
+  ANCHOR,
+  okKey,
+  okIp,
+  okEp,
+  IFACE,
+  GUARD,
+  VERSION,
+  MAX_NODES,
+  COUNTERS,
+};

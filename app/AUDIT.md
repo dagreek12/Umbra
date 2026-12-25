@@ -790,6 +790,7 @@ node scripts/zktest.js             # private payments; --full also changes every
 node scripts/nettest.js && node scripts/vpntest.js && node scripts/traffictest.js
 node scripts/restarttest.js        # validators stopped and started in the middle of a block; --old <app folder> adds an older release as control and partner
 node scripts/gossiptest.js         # votes and blocks passed on by telling, packed frames; --old <app folder of an older release> runs its own code beside this one's (1.7.2 floods, 1.8.0 takes nothing packed)
+sudo node scripts/pftest.js         # macOS only: the VPN helper's firewall, by what gets out of a real Mac
 node scripts/privacytest.js        # fresh keys on links, wallet addresses shown, a light wallet's lookups, receipts, decoy visits
 node scripts/ratetest.js           # the constant bandwidth limit: the limiter, and a limited webhost under load
 node tools/gossip-cost.js 30 30 4000   # what a block costs each of 30 validators in traffic, and what --rate-limit leaves (five minutes)

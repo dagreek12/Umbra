@@ -136,6 +136,10 @@
             <label>Amount (UMB)<input name="amount" type="number" min="0" step="any" required></label>
             <button class="btn btn-gold">Send UMB</button>
             <p class="form-msg" role="status"></p>
+            <label class="sel" id="pub-route-pick" hidden>How payments and stakes leave
+              <select id="pub-route-mode"><option value="off">The usual way (fastest)</option><option value="prefer">By the private route when there is one</option><option value="require">By the private route only</option></select>
+            </label>
+            <p class="hint" id="pub-route" hidden></p>
           </form>
 
           <form class="panel" data-action="stake">
@@ -327,6 +331,10 @@
               <label class="vp-chip" title="Block the internet whenever no tunnel is up. Choose this before turning the VPN on.">
                 <input type="checkbox" id="vpn-kill"><i aria-hidden="true"></i>
                 <span>Kill switch<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
+              </label>
+              <label class="vp-chip" title="Go through two webhosts: the first sees you but not your traffic, the second sees the traffic but not you. Slower. Choose this before turning the VPN on.">
+                <input type="checkbox" id="vpn-two"><i aria-hidden="true"></i>
+                <span>Two hops<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
               </label>
               <label class="vp-power">
                 <input type="checkbox" id="vpn-on" aria-label="System-wide VPN: route this computer's traffic through tunnels">

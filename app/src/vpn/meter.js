@@ -408,6 +408,7 @@ class TunnelMeter extends EventEmitter {
             host: info.webhostHost || null,
             ip: info.webhostIp || null,
             hostAddr: info.webhostAddr || null,
+            ...(info.entry ? { entry: info.entry } : {}), // (two hops: ip and host above are the entry's, country and hostAddr the exit's)
             since: info.since || null,
             expires: info.expires || null,
             handshake: this.handshake,

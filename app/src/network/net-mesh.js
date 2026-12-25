@@ -11,6 +11,27 @@
  *   host   -> client: tun-busy {sid}                          at its daily bandwidth limit (1.4.6)
  *   both ways      : tun-frame / tun-back                      AES-256-GCM 1,024-byte frames
  *
+ * Two hops (1.11.0, ability "hop2"; the customer chooses it, vpn/controller.js twoHop)
+ *
+ *   customer ----> entry webhost ----> exit webhost ----> internet
+ *                  sees the customer,   sees the traffic and the entry,
+ *                  not the traffic      not the customer
+ *
+ *   client -> entry: tun-open  {..., via: {to, sid, salt, ct, box}}   ct and box: for the exit's
+ *                                 ON-CHAIN ML-KEM-768 key; box holds the WireGuard key and lifetime
+ *   entry  -> exit : hop-open  {sid, salt, ct, box}                   nothing about the customer
+ *   exit   -> entry: hop-ok    {sid, box}                             sealed for the customer: {wg, region}
+ *   entry  -> client: tun-ok   {sid, hop: box}
+ *   and hop-no / hop-close / tun-gone when it cannot, or the tunnel is over.
+ * WireGuard runs from the customer to the exit; the entry passes its packets on and holds no
+ * key to them. The entry cannot put itself in the exit's place: only the holder of the exit's
+ * on-chain key can open the box and answer it. Each tunnel has a WireGuard key of its own, so
+ * an exit cannot tell two tunnels of one customer apart from two customers'. While the
+ * customer asks for two hops no tunnel with one is opened for the VPN.
+ * What it does not do: two webhosts of one operator, or someone who watches both, can match
+ * the packets by time and size. And the exit is not paid for the customer: a receipt would name
+ * its wallet. The entry gets the receipt, as for any tunnel.
+ *
  * With the system-wide VPN on, the client also sends a WireGuard public key; the
  * webhost adds it as a peer whose pre-shared key both sides derive from the ML-KEM
  * secret, and the client's helper routes the computer's traffic through that webhost
@@ -27,6 +48,13 @@ const wg = require('../vpn/wireguard');
 const { signReceipt, verifyReceipt } = require('../core/chain');
 
 const FRAME_SIZE = 1024;
+const { sample } = require('../core/sample');
+const { hostOf } = require('../p2p/dns-cache');
+
+const CAP_HOP = 'hop2';
+const HOP_WAIT_MS = 10_000; // for the exit's answer, a link to it included
+const HOPS_PER_ENTRY = 64; // tunnels one webhost may pass on to this one at a time
+const EXIT_REST_MS = 10 * 60_000; // an exit that could not be reached is left alone for this long
 const WG_RELAY = 0x10; // binary channel: [0x10][16-byte session id][WireGuard UDP packet]
 const rand = (a, b) => a + random() * (b - a);
 
@@ -58,6 +86,9 @@ class NetMesh extends EventEmitter {
     prefer = null,
     plain = false,
     lifeMs = null,
+    hops = false,
+    sameHost = false,
+    region = null,
   }) {
     super();
     Object.assign(this, {
@@ -78,6 +109,13 @@ class NetMesh extends EventEmitter {
     // how long a tunnel without the VPN lasts: 15 to 45 seconds (tests on fast chains give their own)
     this.lifeMs =
       Array.isArray(lifeMs) && lifeMs.length === 2 && lifeMs[0] > 0 && lifeMs[1] >= lifeMs[0] ? lifeMs : [15e3, 45e3];
+    this.hops = !!hops && !this.plain; // passes tunnels on, as entry or exit (a webhost's choice: "twoHop" in network.json)
+    this.sameHost = !!sameHost; // entry and exit may be at one host (test networks on one machine)
+    this.region = region;
+    this.hopBack = new Map(); // exit's session id -> the customer's session here (as an entry)
+    this.badExits = new Map(); // address -> when it could not be reached
+    p2p.on('peer', (p) => this._hopLinked(p));
+    p2p.on('peer-wallet', (p) => this._hopLinked(p));
     if (this.plain) this.refuseTunnels = true;
     this.receipted = new Map(); // webhost -> the pay period this wallet last signed it a receipt for
     this.closedSids = new Map(); // sid -> {peerId, at}: receipts may arrive just after close
@@ -141,9 +179,16 @@ class NetMesh extends EventEmitter {
     const vpnHosts = eager
       ? peers.filter((x) => {
           const w = this._isWebhost(x.wallet) && this.getWebhosts().get(x.wallet);
+          if (this.vpn.twoHop) return w && (!this.prefer || this.prefer(x)) && !!this._pickExit(x);
           return w && w.wg && (!this.prefer || this.prefer(x));
         })
       : [];
+    if (eager && this.vpn.waitingFor)
+      this.vpn.waitingFor(
+        !this.vpn.twoHop || vpnHosts.length
+          ? null
+          : 'two hops need a linked webhost and another one, at a different place, that both run version 1.11.0 or later',
+      );
     const pool = eager && (vpnHosts.length || this.prefer) ? vpnHosts : peers;
     for (let k = 0; !this.plain && k < Math.max(1, Math.round(this.coverBoost)); k++) {
       if (!pool.length || random() >= (eager ? 1 : 0.6)) continue;
@@ -223,10 +268,11 @@ class NetMesh extends EventEmitter {
         this.stats.tunnelBytes += n * FRAME_SIZE;
       }
     }
-    for (const [sid, s] of this.hosting)
-      if (now > s.expires + 10_000) {
-        this._closeHosted(sid, s);
-      }
+    for (const [sid, s] of this.hosting) {
+      if (now > s.expires + 10_000) this._closeHosted(sid, s);
+      else if (s.hop && (s.hop.peerId ? !this.p2p.peers.has(s.hop.peerId) : now > s.hop.until)) this._hopFailed(sid, s);
+      else if (s.exit && !this.p2p.peers.has(s.peerId)) this._closeHosted(sid, s);
+    }
     for (const [sid, c] of this.closedSids) if (now - c.at > 600_000) this.closedSids.delete(sid);
     this.emit('tick', { contacts, snapshot: this.snapshot() });
   }
@@ -238,6 +284,9 @@ class NetMesh extends EventEmitter {
     const sid = nodeCrypto.randomBytes(16).toString('hex');
     const P = C.provider();
     const vpnOn = !!(this.vpn && this.vpn.enabled);
+    const two = vpnOn && this.vpn.twoHop;
+    const exit = two ? this._pickExit(peer) : null;
+    if (two && !exit) return; // (never one hop where two were asked for)
     const life = vpnOn ? rand(120e3, 360e3) : rand(this.lifeMs[0], this.lifeMs[1]);
     this.tunnel = {
       sid,
@@ -252,18 +301,169 @@ class NetMesh extends EventEmitter {
       vpn: false,
       c2s: P.hkdf(sharedSecret, salt, 'umbra/tunnel/c2s/' + sid, 32),
       s2c: P.hkdf(sharedSecret, salt, 'umbra/tunnel/s2c/' + sid, 32),
-      psk: vpnOn ? wg.pskFrom(sharedSecret, salt, sid) : null,
+      psk: vpnOn && !two ? wg.pskFrom(sharedSecret, salt, sid) : null,
+      keys: vpnOn ? wg.genKeypair() : null,
     };
     const msg = { sid, salt: salt.toString('hex'), ct: C.toHex(cipherText), life: Math.round(life) };
-    if (vpnOn) {
-      msg.wgPub = this.vpn.keys.publicKey;
+    if (two) msg.via = this._sealForExit(this.tunnel, exit, Math.round(life));
+    else if (vpnOn) {
+      msg.wgPub = this.tunnel.keys.publicKey;
       msg.relay = true;
     } // WireGuard rides inside this (disguised) link
     peer.send('tun-open', msg);
   }
 
+  /* ---------- two hops ---------- */
+
+  /** The exit for a tunnel that enters at this peer: a webhost that offers the VPN, at another place. */
+  _pickExit(entry) {
+    if (!entry.caps || !entry.caps.has(CAP_HOP)) return null;
+    const wh = this.getWebhosts();
+    const at = (w) => hostOf((w && w.endpoint) || '');
+    const first = at(wh.get(entry.wallet));
+    const now = Date.now();
+    const linked = new Map([...this.p2p.peers.values()].map((p) => [p.wallet, p]));
+    const fit = [...wh].filter(
+      ([a, w]) =>
+        a !== entry.wallet &&
+        a !== this.wallet.address &&
+        w &&
+        w.wg &&
+        w.kemPub &&
+        w.endpoint &&
+        now - (this.badExits.get(a) || 0) > EXIT_REST_MS &&
+        (this.sameHost || (at(w) !== first && at(w) !== entry.remoteHost)) &&
+        // (one this wallet is linked to says whether it can; of the others the entry finds out)
+        (!linked.has(a) || (linked.get(a).caps && linked.get(a).caps.has(CAP_HOP))),
+    );
+    // rather one this wallet has no link to: it does not even know that this computer exists
+    const apart = fit.filter(([a]) => !linked.has(a));
+    const [one] = sample(apart.length ? apart : fit, 1);
+    return one ? { address: one[0], ...one[1] } : null;
+  }
+
+  _hopKeys(ss, salt, sid) {
+    const P = C.provider();
+    return {
+      out: P.hkdf(ss, salt, 'umbra/tunnel/hop/' + sid, 32),
+      back: P.hkdf(ss, salt, 'umbra/tunnel/hop-back/' + sid, 32),
+      psk: wg.pskFrom(ss, salt, sid),
+    };
+  }
+
+  /** What the entry passes on to the exit unread. */
+  _sealForExit(tun, exit, life) {
+    const { cipherText, sharedSecret } = C.provider().kem.encapsulate(C.fromHex(exit.kemPub));
+    const salt = nodeCrypto.randomBytes(32);
+    const sid = nodeCrypto.randomBytes(16).toString('hex');
+    const k = this._hopKeys(sharedSecret, salt, sid);
+    tun.exit = { address: exit.address, endpoint: exit.endpoint, sid, back: k.back };
+    tun.psk = k.psk;
+    return {
+      to: exit.address,
+      sid,
+      salt: salt.toString('hex'),
+      ct: C.toHex(cipherText),
+      box: C.aeadSeal(k.out, Buffer.from(JSON.stringify({ wgPub: tun.keys.publicKey, life })), sid),
+    };
+  }
+
+  /** As an entry: pass a customer's request on to the exit it names. */
+  _hopOpen(sid, s, via) {
+    const hex = (v, n) => typeof v === 'string' && v.length <= n && /^([0-9a-f]{2})+$/.test(v);
+    const b = via && via.box;
+    const w = via && this.getWebhosts().get(via.to);
+    const fine =
+      this.hops &&
+      w &&
+      via.to !== this.wallet.address &&
+      hex(via.sid, 32) &&
+      via.sid.length === 32 &&
+      !this.hopBack.has(via.sid) &&
+      !this.hosting.has(via.sid) &&
+      hex(via.salt, 64) &&
+      hex(via.ct, 2176) &&
+      b &&
+      hex(b.iv, 24) &&
+      hex(b.tag, 32) &&
+      hex(b.ct, 1024);
+    if (!fine) return this._hopFailed(sid, s);
+    s.hop = {
+      sid: via.sid,
+      to: via.to,
+      peerId: null,
+      until: Date.now() + HOP_WAIT_MS,
+      msg: { sid: via.sid, salt: via.salt, ct: via.ct, box: { iv: b.iv, tag: b.tag, ct: b.ct } },
+    };
+    this.hopBack.set(via.sid, sid);
+    for (const p of this.p2p.peers.values()) if (p.ready && p.wallet === via.to) return this._hopLinked(p);
+    this.p2p.book.add(w.endpoint);
+    this.p2p.dial(w.endpoint);
+  }
+  /** A link to a webhost: requests that waited for it go out. */
+  _hopLinked(p) {
+    if (!p.wallet || !this.hopBack.size) return;
+    for (const sid of [...this.hopBack.values()]) {
+      const s = this.hosting.get(sid);
+      if (!s || !s.hop || !s.hop.msg || s.hop.to !== p.wallet) continue;
+      if (!p.caps || !p.caps.has(CAP_HOP)) {
+        this._hopFailed(sid, s);
+        continue;
+      }
+      s.hop.peerId = p.id;
+      p.send('hop-open', s.hop.msg);
+      s.hop.msg = null;
+    }
+  }
+  /** As an entry: the exit cannot be had (or is gone). */
+  _hopFailed(sid, s) {
+    this.p2p.sendTo(s.peerId, s.hop && s.hop.ok ? 'tun-gone' : 'tun-busy', { sid, why: 'exit' });
+    this._closeHosted(sid, s);
+  }
+  /** As an exit: a tunnel that another webhost passes on. Who its customer is, is not said. */
+  async _hopServe(d, peer) {
+    const no = () => peer.send('hop-no', { sid: d.sid });
+    if (typeof d.sid !== 'string' || !/^[0-9a-f]{32}$/.test(d.sid) || this.hosting.has(d.sid)) return;
+    if (!this.hops || !this._isWebhost(peer.wallet) || !this.wallet.kemSecretKey) return no();
+    if (this.refuseTunnels || !this.vpnServer || !this.vpnServer.up || this.hosting.size > 256) return no();
+    let from = 0;
+    for (const h of this.hosting.values()) if (h.exit && h.peerId === peer.id) from++;
+    if (from >= HOPS_PER_ENTRY) return no();
+    const s = { peerId: peer.id, exit: true, expires: Date.now() + 5000 };
+    this.hosting.set(d.sid, s);
+    try {
+      const ss = C.provider().kem.decapsulate(C.fromHex(d.ct), this.wallet.kemSecretKey);
+      const k = this._hopKeys(ss, Buffer.from(String(d.salt), 'hex'), d.sid);
+      const ask = JSON.parse(Buffer.from(C.aeadOpen(k.out, d.box, d.sid)).toString());
+      const life = Math.min(Math.max(+ask.life || 30_000, 5_000), 600_000);
+      s.expires = Date.now() + life;
+      const info = { ...(await this.vpnServer.addPeer(d.sid, ask.wgPub, k.psk, life)), relay: true };
+      if (!this.hosting.has(d.sid)) return void this.vpnServer.removePeer(d.sid); // (closed meanwhile)
+      this.stats.vpnSessions++;
+      this.stats.hosted++;
+      this.stats.exits = (this.stats.exits || 0) + 1;
+      peer.send('hop-ok', {
+        sid: d.sid,
+        box: C.aeadSeal(k.back, Buffer.from(JSON.stringify({ wg: info, region: this.region })), d.sid),
+      });
+    } catch (e) {
+      this._closeHosted(d.sid, s);
+      no();
+    }
+  }
+  /** Session here that this exit's message is about. */
+  _hopOf(d, peer) {
+    const sid = typeof d.sid === 'string' ? this.hopBack.get(d.sid) : null;
+    const s = sid && this.hosting.get(sid);
+    return s && s.hop && s.hop.peerId === peer.id ? [sid, s] : [null, null];
+  }
+
   _closeHosted(sid, s) {
     this.hosting.delete(sid);
+    if (s.hop) {
+      this.hopBack.delete(s.hop.sid);
+      if (s.hop.peerId) this.p2p.sendTo(s.hop.peerId, 'hop-close', { sid: s.hop.sid });
+    }
     if (s.udp) {
       try {
         s.udp.close();
@@ -329,6 +529,7 @@ class NetMesh extends EventEmitter {
         expires: Date.now() + life,
       };
       this.hosting.set(d.sid, session);
+      if (d.via) return void this._hopOpen(d.sid, session, d.via); // (answered when the exit has)
       const reply = { sid: d.sid };
       if (d.wgPub && this.vpnServer && this.vpnServer.up) {
         try {
@@ -353,14 +554,49 @@ class NetMesh extends EventEmitter {
     } else if (t === 'tun-busy') {
       const tun = this.tunnel;
       if (!tun || tun.sid !== d.sid || tun.peerId !== peer.id || tun.ok) return;
+      if (d.why === 'exit' && tun.exit) {
+        if (this.badExits.size > 1000) this.badExits.clear();
+        this.badExits.set(tun.exit.address, Date.now());
+      }
       this.tunnel = null; // that webhost is at its bandwidth limit today: the next meeting tries another
+    } else if (t === 'tun-gone') {
+      const tun = this.tunnel; // (the entry lost its link to the exit: this tunnel leads nowhere now)
+      if (tun && tun.sid === d.sid && tun.peerId === peer.id && tun.exit) tun.expires = 0;
+    } else if (t === 'hop-open') {
+      await this._hopServe(d, peer);
+    } else if (t === 'hop-ok') {
+      const [sid, s] = this._hopOf(d, peer);
+      if (!s || s.hop.ok || !d.box) return;
+      s.hop.ok = true;
+      this.stats.hosted++;
+      this.stats.passedOn = (this.stats.passedOn || 0) + 1;
+      this.p2p.sendTo(s.peerId, 'tun-ok', { sid, hop: d.box });
+    } else if (t === 'hop-no') {
+      const [sid, s] = this._hopOf(d, peer);
+      if (s) this._hopFailed(sid, s);
+    } else if (t === 'hop-close') {
+      const s = this.hosting.get(d.sid);
+      if (s && s.exit && s.peerId === peer.id) this._closeHosted(d.sid, s);
     } else if (t === 'tun-ok') {
       const tun = this.tunnel;
       if (!tun || tun.sid !== d.sid || tun.peerId !== peer.id || tun.ok) return;
+      let w = d.wg;
+      let region = peer.region || null;
+      if (tun.exit) {
+        // the exit's answer, which only the holder of its on-chain key can have written
+        try {
+          const a = JSON.parse(Buffer.from(C.aeadOpen(tun.exit.back, d.hop, tun.exit.sid)).toString());
+          w = a.wg;
+          region = typeof a.region === 'string' ? a.region : null;
+        } catch (_) {
+          this.tunnel = null;
+          peer.send('tun-close', { sid: tun.sid });
+          throw new Error('the answer is not from the exit webhost this wallet chose');
+        }
+      }
       tun.ok = true;
       this.sessions++;
       this.stats.tunnelsOpened++;
-      const w = d.wg;
       const wgOk =
         w &&
         wg.isKey(w.pub) &&
@@ -398,20 +634,33 @@ class NetMesh extends EventEmitter {
           ...(this.keepHosts ? this.keepHosts() : []),
         ].filter((h) => h && h !== tun.host);
         await this.vpn.onTunnel({
-          label: tun.label,
+          label: tun.exit ? `${tun.label} and ${tun.exit.address.slice(0, 12)}…` : tun.label,
+          keys: tun.keys,
           host: tun.host,
           wgInfo: w,
           psk: tun.psk,
           relayEndpoint,
           keep,
           // (shown on the app's VPN page: the country is what the webhost itself states)
-          about: { country: peer.region || null, address: tun.hostAddr, expires: tun.expires },
+          about: {
+            country: region,
+            address: tun.exit ? tun.exit.address : tun.hostAddr,
+            expires: tun.expires,
+            entry: tun.exit
+              ? {
+                  label: tun.label,
+                  address: tun.hostAddr,
+                  country: peer.region || null,
+                  exitIp: hostOf(tun.exit.endpoint), // (where it is a name it is not looked up: that would tell a DNS server)
+                }
+              : null,
+          },
         });
       }
       this.emit('event', {
         kind: 'tunnel-open',
         local: true,
-        text: `You met webhost ${tun.label} - ${tun.vpn ? "this computer's traffic now goes through it (WireGuard + ML-KEM key); Umbra's own links stay outside" : 'VPN tunnel opened (ML-KEM-768)'}, session ${d.sid.slice(0, 8)}`,
+        text: `You met webhost ${tun.label}${tun.exit ? `, which passes this tunnel on to webhost ${tun.exit.address.slice(0, 12)}…` : ''} - ${tun.vpn ? "this computer's traffic now goes through it (WireGuard + ML-KEM key); Umbra's own links stay outside" : 'VPN tunnel opened (ML-KEM-768)'}, session ${d.sid.slice(0, 8)}`,
       });
     } else if (t === 'tun-frame') {
       const s = this.hosting.get(d.sid);
@@ -430,7 +679,7 @@ class NetMesh extends EventEmitter {
     } else if (t === 'tun-receipt') {
       const r = d.receipt;
       const sess = r && (this.hosting.get(r.sid) || this.closedSids.get(r.sid));
-      if (!sess || sess.peerId !== peer.id || sess.receipted) return;
+      if (!sess || sess.peerId !== peer.id || sess.receipted || sess.exit) return;
       if (!this.receiptInfo || r.host !== this.wallet.address || !verifyReceipt(r, this.receiptInfo().chainId)) return;
       sess.receipted = true;
       this.stats.receiptsReceived++;
@@ -450,7 +699,28 @@ class NetMesh extends EventEmitter {
       this.stats.relayIn = (this.stats.relayIn || 0) + 1;
       return;
     }
+    const back = this.hopBack.get(sid); // entry: from the exit, to the customer
+    const c = back && this.hosting.get(back);
+    if (c) {
+      if (c.hop && c.hop.ok && c.hop.peerId === peer.id) this._passOn(c.peerId, back, pkt);
+      return;
+    }
     const s = this.hosting.get(sid); // webhost: hand to our WireGuard server
+    if (s && s.hop) {
+      // entry: from the customer, to the exit
+      if (s.peerId === peer.id && s.hop.ok) this._passOn(s.hop.peerId, s.hop.sid, pkt);
+      return;
+    }
+    if (!s && this.hops && this._isWebhost(peer.wallet)) {
+      // An entry still passes on a tunnel that is over here (their link broke for a moment, and
+      // only this side noticed): said, at most once a second, so that its customer gets another.
+      const now = Date.now();
+      if (now - (peer.hopNoAt || 0) >= 1000) {
+        peer.hopNoAt = now;
+        peer.send('hop-no', { sid });
+      }
+      return;
+    }
     if (!s || s.peerId !== peer.id || !this.vpnServer || !this.vpnServer.up) return;
     // Under --rate-limit (network/bandwidth.js) a customer's packets are passed on only while
     // the limit has room for this node to send them, out to the internet or back to the
@@ -477,6 +747,16 @@ class NetMesh extends EventEmitter {
     }
     s.udp.send(pkt, this.vpnServer.port, '127.0.0.1');
     this.stats.relayHosted = (this.stats.relayHosted || 0) + 1;
+  }
+
+  /** As an entry: one packet of a customer's tunnel on to the other side, as it is. */
+  _passOn(peerId, sid, pkt) {
+    const to = this.p2p.peers.get(peerId);
+    if (!to || (this.rate && !this.rate.mayForward())) return;
+    const before = this.p2p.netOut;
+    to.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(sid, 'hex'), pkt]));
+    if (this.rate) this.rate.usedOnLink(this.p2p.netOut - before);
+    this.stats.relayPassed = (this.stats.relayPassed || 0) + 1;
   }
 
   /** Share of time (since start) that the system VPN carried all traffic. */
@@ -535,4 +815,4 @@ class NetMesh extends EventEmitter {
   }
 }
 
-module.exports = { NetMesh };
+module.exports = { NetMesh, CAP_HOP };

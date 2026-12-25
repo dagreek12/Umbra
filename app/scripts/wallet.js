@@ -45,16 +45,19 @@
  *   add-site <url>                 add a decoy site (webhosts only)
  *   faucet                         ask the test network faucet for test UMB
  *   peers                          list connected nodes
- *   vpn on [--kill-switch] [--check] [--via <entrance>]
+ *   vpn on [--kill-switch] [--two-hop] [--check] [--via <entrance>]
  *                                  route this computer's traffic through webhost tunnels until
  *                                  Ctrl+C. Umbra's own links, and payments that show your
  *                                  address, stay outside them. Works through Apache2 webhosts:
  *                                  the tunnel then looks like an HTTPS visit to their website.
  *                                  --via wss://domain/secret uses only that webhost; without
  *                                  it, any VPN webhost can be met by chance.
+ *                                  --two-hop goes through two webhosts: the first sees you but
+ *                                  not your traffic, the second the traffic but not you (1.11.0;
+ *                                  slower; --via then names the first)
  *                                  --kill-switch blocks the internet whenever no tunnel is up:
- *                                  on Linux from this moment on (the helper's firewall),
- *                                  elsewhere between tunnels. --check looks for leaks once the
+ *                                  from this moment on where the helper has a firewall (Linux
+ *                                  with nftables, macOS), else between tunnels. --check looks for leaks once the
  *                                  first tunnel is up
  *   vpn check                      look for leaks now: where DNS goes, whether IPv6 gets out,
  *                                  which address websites see (also from a second terminal
@@ -105,6 +108,17 @@
  *                                  there or chosen in the app, is for a wallet that stays open: a
  *                                  command that pays and ends counts it as require.)
  *                                  Waiting for a chance tunnel can take up to a minute
+ *
+ * Where a public payment comes from
+ *   --route-public off|prefer|require
+ *                                  how send, send-many, stake, unstake, pay, shield and shared
+ *                                  account actions leave this wallet (1.11.0). The usual way (off, the
+ *                                  default) the nodes this wallet is linked to see which internet
+ *                                  address a payment comes from. By the private route they do not;
+ *                                  the ledger shows sender, recipient and amount either way. It takes
+ *                                  half a minute or more. prefer: by the route when there is one, else
+ *                                  the usual way. require: by the route or not at all. Can be set as
+ *                                  "publicRoute" in network.json
  *
  * Address book (stored encrypted with the wallet)
  *   contacts                       list contacts
@@ -510,7 +524,7 @@ async function waitFor(fn, ms, what) {
     'register-webhost':
       'register-webhost <host:port | wss://domain/secret> [--vpn-port <1-65535>]   (at most 100 characters)',
     'add-site': 'add-site <https://…>',
-    vpn: 'vpn on [--kill-switch] [--check] [--via wss://domain/secret]  |  vpn check',
+    vpn: 'vpn on [--kill-switch] [--two-hop] [--check] [--via wss://domain/secret]  |  vpn check',
     shield: 'shield <amount> [--to <uz1… private address>] [--note <text>]',
     'send-private': 'send-private <uz1… private address> <amount> [--note <text>]',
     unshield: 'unshield <amount> [--to <umb1… address>]',
@@ -551,6 +565,8 @@ async function waitFor(fn, ms, what) {
   if (!known.includes(cmd)) die(`unknown command "${cmd}". Run: node scripts/wallet.js help`);
   if (a.route !== undefined && !['prefer', 'require', 'off'].includes(a.route))
     die('--route takes one of: prefer, require, off');
+  if (a['route-public'] !== undefined && !['off', 'prefer', 'require'].includes(a['route-public']))
+    die('--route-public takes one of: off, prefer, require');
   if (need[cmd] && !need[cmd]()) die('usage: node scripts/wallet.js ' + usage[cmd]);
   {
     // a private address has a check built in: catch a typing mistake before connecting
@@ -567,6 +583,7 @@ async function waitFor(fn, ms, what) {
     ephemeralNodeKey: true,
     extraSeeds,
     privateRoute: a.route,
+    publicRoute: a['route-public'],
     // (the app or network.json may ask for "quiet" sending, where a payment waits for one of
     // the wallet's cover cells: that takes a wallet that stays open. A command that pays and
     // ends sends by the route at once instead, and never the usual way.)
@@ -579,6 +596,11 @@ async function waitFor(fn, ms, what) {
   const verbose = cmd === 'watch' || cmd === 'vpn';
   engine.on('event', (e) => {
     if (verbose && e.kind !== 'cover') console.log(`${new Date(e.t).toTimeString().slice(0, 8)}  ${e.text}`);
+    else if (
+      !json &&
+      /^Payment \S+ (waits for|went into|is sent the usual way|is not in a block yet|was not taken)/.test(e.text)
+    )
+      process.stderr.write(`\n${e.text}\n`);
     // a private payment can take a few steps (combining notes first, waiting for a chance tunnel,
     // going again by other webhosts): say what is happening
     else if (
@@ -677,18 +699,32 @@ async function waitFor(fn, ms, what) {
     const tx = async (fn, done) => {
       const before = engine.account.n;
       const r = fn();
-      if (a['no-wait']) return out(`Submitted ${r.id}`, { id: r.id, status: 'submitted' });
+      // (by the private route it waits for a chance tunnel first: it has left when this resolves)
+      const how = await engine.leftBy(r.id);
+      if (a['no-wait']) return out(`Submitted ${r.id}`, { id: r.id, status: 'submitted', via: how.via });
       if (!json) process.stderr.write(`Submitted ${r.id.slice(0, 16)}… waiting for a block`);
       await waitFor(
         () => {
-          engine._needProofs = true;
+          if (how.via === 'route') {
+            // (nothing is asked for on its account: see light/engine.js)
+            if (engine.route.stateOf(r.id) === 'lost')
+              throw new Error(
+                'this payment went into the private route and has not arrived. It was not sent another way. It may still arrive within a quarter of an hour; look at your balance then before you send it again',
+              );
+          } else engine._needProofs = true;
           return engine.account.n > before;
         },
-        120_000,
+        how.via === 'route' ? 900_000 : 120_000,
         'for the transaction to be included',
       );
       if (!json) process.stderr.write('\n');
-      out(done(), { id: r.id, status: 'included', balance: o().founder.balance, staked: o().founder.staked });
+      out(done(), {
+        id: r.id,
+        status: 'included',
+        via: how.via,
+        balance: o().founder.balance,
+        staked: o().founder.staked,
+      });
     };
 
     /** Read the private payments this wallet hasn't seen (each is checked against the chain), showing progress. */
@@ -975,11 +1011,11 @@ async function waitFor(fn, ms, what) {
       case 'vpn': {
         if (a._[1] !== 'on')
           die(
-            'usage: wallet.js vpn on [--kill-switch] [--check] [--via wss://domain/secret]   (stops when you press Ctrl+C)\n       wallet.js vpn check',
+            'usage: wallet.js vpn on [--kill-switch] [--two-hop] [--check] [--via wss://domain/secret]   (stops when you press Ctrl+C)\n       wallet.js vpn check',
           );
         const root = path.resolve(__dirname, '..');
         try {
-          await engine.vpnEnable({ killSwitch: !!a['kill-switch'] });
+          await engine.vpnEnable({ killSwitch: !!a['kill-switch'], twoHop: !!a['two-hop'] });
         } catch (e) {
           die(
             e.message === 'helper-missing'
@@ -1027,11 +1063,11 @@ async function waitFor(fn, ms, what) {
           }
           if (v.state === 'connected')
             console.log(
-              `${t()}  VPN: connected via ${v.via}, inside HTTPS to ${v.webhostIp} (looks like a website visit); Umbra's own links and the payments that show your address stay outside the tunnel`,
+              `${t()}  VPN: connected via ${v.via}${v.entry ? ' (two hops)' : ''}, inside HTTPS to ${v.webhostIp} (looks like a website visit); Umbra's own links and the payments that show your address stay outside the tunnel`,
             );
           else if (v.state === 'blocked')
             console.log(`${t()}  VPN: tunnel ended; kill switch is blocking traffic until the next one`);
-          else console.log(`${t()}  VPN: ${v.state}${v.error ? ' - ' + v.error : ''}`);
+          else console.log(`${t()}  VPN: ${v.state}${v.error ? ' - ' + v.error : v.why ? ' - ' + v.why : ''}`);
         });
         return; // keep running
       }

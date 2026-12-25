@@ -181,6 +181,8 @@ const METHODS = [
   'rescanShielded',
   // how payments between notes leave (network/route.js), and taking back one that has not left
   'setPrivateRoute',
+  // ...and how payments that show this wallet's address leave (core/public-route.js)
+  'setPublicRoute',
   'cancelShielded',
   // a light wallet that was away too long starts again from a checkpoint (src/light/client.js)
   'useCheckpoint',

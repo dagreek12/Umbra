@@ -50,8 +50,8 @@ const { Keystore, newKeypair, serializePlain, deserializePlain, loadNodeKey, wri
 const { BlockStore } = require('../storage/blockstore');
 const { decodeBlock } = require('../storage/blockcodec');
 const { Mesh } = require('../network/mesh');
-const { NetMesh } = require('../network/net-mesh');
-const { PrivateRoute, routeOptions, ttlFor, CAP: ROUTE_CAP } = require('../network/route');
+const { NetMesh, CAP_HOP } = require('../network/net-mesh');
+const { PrivateRoute, routeOptions, ttlFor, CAP: ROUTE_CAP, CAP_PUBLIC } = require('../network/route');
 const { Browsing } = require('../network/browsing');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
 const { linkLook } = require('../p2p/ws');
@@ -151,6 +151,7 @@ const DEFAULT_SITES = [
 const { fmt, toMicro, batchPayment, hoursOf, waitingView } = require('./amount');
 const { addWalletTools } = require('./wallet-tools');
 const { addShieldedWallet } = require('./shielded-wallet');
+const { addPublicRoute } = require('./public-route');
 const { addShieldedNode } = require('./shielded-node');
 const SH = require('./shielded');
 const HL = require('./htlc');
@@ -520,7 +521,7 @@ class UmbraEngine extends EventEmitter {
     // private payments are passed on by webhosts (network/route.js): a full node says it takes
     // part unless it is plain or was told not to ("routeRelay": false)
     // (how payments leave: the command line's --route, else what was chosen in the app, else network.json)
-    const routeSet = routeOptions(this._routeNet(n));
+    const routeSet = routeOptions(this._prNet(this._routeNet(n)));
     if (routeSet.ttlBlocks === undefined) routeSet.ttlBlocks = ttlFor(n.blockMs ?? this.opts.blockMs);
     const passesOn = !this.plain && n.routeRelay !== false;
     // ("floodGossip": true, --flood-gossip: this node sends and is sent every vote and block
@@ -536,7 +537,11 @@ class UmbraEngine extends EventEmitter {
       chainId: this.chainId,
       genesisHash: this.genesis.hash,
       identity: this._nodeKey(),
-      caps: passesOn ? [...caps, ROUTE_CAP] : caps,
+      caps: [
+        ...caps,
+        ...(passesOn ? [ROUTE_CAP, CAP_PUBLIC] : []),
+        ...(!this.plain && n.twoHop !== false ? [CAP_HOP] : []),
+      ],
       wallet: this.plain ? null : this.wallet,
       port: n.port ?? 7447,
       host: n.host || '0.0.0.0',
@@ -710,6 +715,10 @@ class UmbraEngine extends EventEmitter {
       vpn: this.vpn,
       vpnServer: this.vpnServer,
       tickMs: n.meshTickMs || 2500,
+      // ("twoHop": false in network.json: this webhost passes no VPN tunnel on and takes none from another)
+      hops: n.twoHop !== false,
+      sameHost: !!n.routeSameHost,
+      region: n.region || null,
       lifeMs: n.meshLifeMs,
       receiptInfo: () => {
         const s = this.chain.state;
@@ -740,14 +749,17 @@ class UmbraEngine extends EventEmitter {
       getWebhosts: () => this.chain.state.webhosts,
       getHeight: () => this.chain.height,
       // (back from the network: in this node's mempool because a peer sent it, or in a block)
-      isDone: (id) => this.chain.mempool.has(id) || this._shLanded(id),
+      // (a payment with a number: once its number is used it is in a block, as this wallet signs one with each)
+      isDone: (id, tx) =>
+        this.chain.mempool.has(id) ||
+        (tx && showsSender(tx) ? this.chain.state.nonce(tx.from) >= tx.nonce : this._shLanded(id)),
       deliver: (buf) => this._routeDeliver(buf),
       relay: passesOn,
       // (near the day's bandwidth limit, or no room under --rate-limit: no cover cells)
       sparing: () => !!this.p2p.quiet || !!(this.rate && !this.rate.room('out')),
       log: (k, t) => this._log(k, t),
       ...routeSet,
-      ...(this.plain ? { mode: 'off' } : {}),
+      ...(this.plain ? { mode: 'off', pubMode: 'off' } : {}),
     });
     this.p2p.extra = (p) => this.route.wantsLink(p);
 
@@ -1574,8 +1586,8 @@ class UmbraEngine extends EventEmitter {
   }
   /**
    * A payment that leaves the private route at this node (network/route.js): from here on it
-   * is a transaction like any that a peer sends, checked and announced the same way. Only
-   * payments that show no address travel that way; anything else is refused.
+   * is a transaction like any that a peer sends, checked and announced the same way. (Until
+   * 1.10.0 only payments that show no address travelled that way: see core/public-route.js.)
    */
   _routeDeliver(buf) {
     let tx;
@@ -1585,7 +1597,8 @@ class UmbraEngine extends EventEmitter {
     } catch (_) {
       return false;
     }
-    if (!tx || tx.type !== 'shielded' || showsSender(tx) || !txFieldsOk(tx) || SH.proofRemoved(tx)) return false;
+    if (!tx || !txFieldsOk(tx) || SH.proofRemoved(tx)) return false;
+    if (showsSender(tx) && checkTxSig(tx, (a) => this.chain.pubKeyOf(a)) === false) return false;
     if (!this._findTx(tx.id)) {
       this.routeOut.add(tx.id);
       if (this.routeOut.size > 1024) this.routeOut.delete(this.routeOut.values().next().value);
@@ -2414,6 +2427,8 @@ class UmbraEngine extends EventEmitter {
   /** Sign fields with a key pair (the wallet or one of its receive addresses) and send them. */
   _wtSubmitAs(signer, fields) {
     const tx = this.signAs(signer, fields);
+    if (this._prAfford(tx) && this._prSend(tx, () => this._prUsual(tx)))
+      return { id: tx.id, nonce: tx.nonce, routed: true };
     this.sendSigned(tx);
     return { id: tx.id, nonce: tx.nonce };
   }
@@ -2425,11 +2440,30 @@ class UmbraEngine extends EventEmitter {
    */
   signAs(signer, fields) {
     if (!this.running) throw new Error('wallet locked');
-    const nonce = this.chain.nextNonce(signer.address);
+    const nonce = this._nextNonce(signer.address);
     // (the least fee for its size, or the fee asked for if that is more: core/chain.js)
     return signTxWithFee({ ...fields, nonce }, signer, this.chainId, {
       withPubKey: !this.chain.knowsKey(signer.address),
     });
+  }
+  /** The number of an address's next payment, counting those in the mempool and those with the private route. */
+  _nextNonce(address) {
+    return Math.max(this.chain.nextNonce(address), this._prNonce(address) + 1);
+  }
+  /** The usual way after all. One whose predecessor is still with the route waits for it here (chain.js, early). */
+  _prUsual(tx) {
+    try {
+      this.sendSigned(tx);
+    } catch (e) {
+      if (!this.chain.early || !this.chain.early.has(tx.id)) throw e;
+    }
+  }
+  /** Whether a payment could be paid for (one that goes by the route is not tried on the mempool first, which would say). */
+  _prAfford(tx) {
+    const s = this.chain.state;
+    const out = tx.type === 'multi_transfer' ? tx.data.outputs.reduce((n, o) => n + (+o[1] || 0), 0) : +tx.amount || 0;
+    const need = (tx.type === 'unstake' ? 0 : out) + (tx.fee || 0);
+    return need <= s.bal(tx.from) - s.locked(tx.from, this.chain.height + 1);
   }
   /** Hand a transaction this wallet signed to the mempool and the network (throws if refused). */
   sendSigned(tx) {
@@ -2602,10 +2636,14 @@ class UmbraEngine extends EventEmitter {
       };
     return { available: true, ...this.vpn.info(), probe: await this.vpn.probe() };
   }
-  async vpnEnable({ killSwitch } = {}) {
+  async vpnEnable({ killSwitch, twoHop } = {}) {
     if (!this.vpn) throw new Error('the system VPN needs network mode');
     // (hosts: with the kill switch their names are looked up before the firewall closes)
-    return this.vpn.enable({ killSwitch, hosts: this.mesh && this.mesh.keepHosts ? this.mesh.keepHosts() : [] });
+    return this.vpn.enable({
+      killSwitch,
+      twoHop,
+      hosts: this.mesh && this.mesh.keepHosts ? this.mesh.keepHosts() : [],
+    });
   }
   async vpnDisable() {
     if (!this.vpn) return { enabled: false };
@@ -2705,6 +2743,7 @@ class UmbraEngine extends EventEmitter {
         [...s.sites.entries()].map(([url, m]) => ({ url, addedBy: m.addedBy, height: m.height })),
       ),
       mempool: this.chain.mempool.size,
+      publicRoute: this._prView(), // how payments that show this wallet's address leave
       // private payments: whether they are on, what the pool holds, and this wallet's share
       shielded: (() => {
         const v = this.shieldedOverview();
@@ -2880,6 +2919,7 @@ class UmbraEngine extends EventEmitter {
 addWalletTools(UmbraEngine);
 addShieldedWallet(UmbraEngine);
 addShieldedNode(UmbraEngine);
+addPublicRoute(UmbraEngine);
 require('./explorer').addExplorer(UmbraEngine); // public API views and the explorer index
 // "check for updates" (only when asked; see core/updates.js)
 UmbraEngine.prototype.checkForUpdate = function checkForUpdate() {
