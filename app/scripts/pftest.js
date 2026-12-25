@@ -28,6 +28,7 @@ if (process.getuid() !== 0) {
   process.exit(1);
 }
 let n = 0;
+let lastError = ''; // of the last connection that failed, for the report
 const ok = (m) => console.log(`  ✓ ${++n}. ${m}`);
 const sh = (cmd, args) => {
   try {
@@ -47,7 +48,10 @@ const tcp = (host, port, ms = 6000) =>
     };
     const t = setTimeout(() => end('silent'), ms);
     s.on('connect', () => end('open'));
-    s.on('error', () => end('refused'));
+    s.on('error', (e) => {
+      lastError = `${host}:${port} ${e.code || e.message}`;
+      end('refused');
+    });
   });
 /** Whether a DNS server answers. */
 const dns = (host) =>
@@ -171,6 +175,8 @@ const dns = (host) =>
         ['inet 10.77.0.9', next.publicKey],
         'the next webhost: its address, and a new key',
       );
+      const via = /interface: (\S+)/.exec(sh('route', ['-n', 'get', A]));
+      assert.equal(via && via[1], ifn, 'the routes still lead into the tunnel');
       assert.equal(await tcp(A, 443, 3000), 'silent');
       assert.equal(await tcp(B, 443), 'open');
       r = await h.run({ op: 'down' });
@@ -192,6 +198,7 @@ const dns = (host) =>
   process.exit(0);
 })().catch((e) => {
   console.error('\nFAILED:', e.stack || e.message);
+  console.error('last connection error:', lastError);
   console.error(sh('pfctl', ['-a', ANCHOR, '-sr']));
   sh('pfctl', ['-a', ANCHOR, '-F', 'all']);
   process.exit(1);

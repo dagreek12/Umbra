@@ -429,7 +429,7 @@ class VpnHelper {
    * between tunnels, nothing came through the ones after it.) Called with no peer on the
    * interface, so nothing leaves it in between.
    */
-  async _renew(cmd) {
+  async _renew(cmd, routes = []) {
     if (cmd.privateKey)
       await this.exec('wg', ['set', this._ifname(), 'private-key', '/dev/stdin'], cmd.privateKey + '\n');
     const was = this.state.address;
@@ -438,6 +438,12 @@ class VpnHelper {
       if (this.platform === 'darwin') {
         await this.exec('ifconfig', [ifn, 'inet', `${cmd.address}/32`, cmd.address, 'alias']);
         if (was) await this.exec('ifconfig', [ifn, 'inet', was, '-alias']).catch(() => {});
+        // (macOS takes an address's routes away with it: all of the tunnel's are set again.
+        // Until they are, the firewall stops what would leave by the default route.)
+        for (const c of routes)
+          await this.exec('route', ['-q', '-n', 'add', '-inet', c, '-interface', ifn]).catch(() =>
+            this.exec('route', ['-q', '-n', 'change', '-inet', c, '-interface', ifn]),
+          );
       } else {
         await this.exec('ip', ['-4', 'address', 'replace', `${cmd.address}/32`, 'dev', IFACE]);
         if (was) await this.exec('ip', ['-4', 'address', 'del', `${was}/32`, 'dev', IFACE]).catch(() => {});
@@ -874,7 +880,11 @@ class VpnHelper {
           await this.exec('wg', ['set', this._ifname(), 'peer', this.state.peer.publicKey, 'remove']);
           this.state.peer = null;
         }
-        if (renew) await this._renew(cmd);
+        if (renew)
+          await this._renew(
+            cmd,
+            [...new Set([...(this.allowed || []), ...next])].filter((c) => c !== '::/0'),
+          );
         await this.exec(
           'wg',
           [

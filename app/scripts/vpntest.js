@@ -642,6 +642,10 @@ async function waitFor(fn, ms, what) {
         run.filter((x) => x.cmd === 'ifconfig').map((x) => x.line),
         ['ifconfig utun7 inet 10.77.9.9/32 10.77.9.9 alias', `ifconfig utun7 inet ${upCmd().address} -alias`],
       );
+      const lines = run.map((x) => x.line);
+      const gone = lines.findIndex((x) => x.endsWith('-alias'));
+      const set = lines.slice(gone).filter((x) => /^route -q -n add -inet \S+ -interface utun7$/.test(x));
+      assert.ok(set.length >= 1, 'the routes that went with the old address are set again after it');
       // macOS's own firewall: the rules in an anchor, with the tunnel's name once there is one
       {
         const { h: m, run: did, st: say } = mk({ platform: 'darwin', nameDir: macDir });
