@@ -6,16 +6,18 @@
  * does: it loads the page, then fetches the page's own images, scripts and styles
  * (up to 40 of them, 6 at a time, about 4 MB at most). To your ISP a decoy visit
  * then looks like a real one in its connections and volume, not like a lone
- * request. Visits are spaced by random (Poisson) gaps so their timing has no
- * pattern; the rate is set by the chosen intensity.
+ * request. Which sites, which pages and when is browsing.js's part: habits of this
+ * wallet's own and sittings of a few pages, as a person has; the rate is set by the
+ * chosen intensity.
  *
- * It only ever starts from sites on the registry, and no site gets more than
+ * It only ever visits sites on the registry and on the list that comes with the app, and no site gets more than
  * PER_SITE_HOURLY decoy visits an hour from one machine, so even the "spam" level
  * (meant for webhosts that want to add a lot of cover) stays a polite browser-like
  * load spread over many sites, never a flood against any one of them.
  */
 const { random } = require('../core/rand');
 const { EventEmitter } = require('events');
+const { sameSiteLinks } = require('./browsing');
 
 const INTENSITY = { low: 30, medium: 120, high: 360, spam: 1800 }; // decoy page visits per hour
 const LOOPS = { low: 1, medium: 1, high: 1, spam: 3 }; // visits in progress at once
@@ -61,8 +63,10 @@ function subresources(html, base) {
 }
 
 class CoverTraffic extends EventEmitter {
-  constructor(getSites) {
+  /** browsing: a Browsing (network/browsing.js); without one, front pages at random, evenly. */
+  constructor(getSites, browsing = null) {
     super();
+    this.browsing = browsing;
     this.getSites = getSites;
     this.enabled = false;
     this.intensity = 'medium';
@@ -104,13 +108,14 @@ class CoverTraffic extends EventEmitter {
     };
   }
 
-  _schedule(ms, gen) {
+  _schedule(ms, gen, sitting = null) {
     const t = setTimeout(() => {
       this.timers = this.timers.filter((x) => x !== t);
-      this._visit().finally(() => {
+      this._visit(sitting).then((next) => {
         if (!this.enabled || gen !== this.loopGen) return;
         const mean = (3_600_000 / INTENSITY[this.intensity]) * LOOPS[this.intensity]; // each loop's share of the rate
-        this._schedule(Math.min(mean * 6, -Math.log(1 - random()) * mean), gen); // exponential gaps
+        if (this.browsing) this._schedule(this.browsing.gap(mean, !!next), gen, next);
+        else this._schedule(Math.min(mean * 6, -Math.log(1 - random()) * mean), gen); // exponential gaps
       });
     }, ms);
     t.unref?.();
@@ -118,10 +123,10 @@ class CoverTraffic extends EventEmitter {
   }
 
   /** A random registry site that hasn't had its hourly share of decoy visits yet. */
-  _pick(sites) {
+  _pick(sites, page = null) {
     const now = Date.now();
-    for (let tries = 0; tries < 12; tries++) {
-      const url = sites[Math.floor(random() * sites.length)];
+    for (let tries = 0; tries < (page ? 1 : 12); tries++) {
+      const url = page || (this.browsing ? this.browsing.site(sites) : sites[Math.floor(random() * sites.length)]);
       let host;
       try {
         host = new URL(url).host;
@@ -192,13 +197,15 @@ class CoverTraffic extends EventEmitter {
     };
   }
 
-  async _visit() {
+  /** One page. sitting {url, left}: the page to go on with. Returns the next of the sitting, or null at its end. */
+  async _visit(sitting = null) {
     // (gate: set by the engine under --rate-limit; no room at this moment, so not this visit)
-    if (this.gate && !this.gate()) return;
+    if (this.gate && !this.gate()) return null;
     const sites = this.getSites().filter((u) => /^https?:\/\//.test(u));
-    if (!sites.length) return;
-    const url = this._pick(sites);
-    if (!url) return;
+    if (!sites.length) return null;
+    const url = this._pick(sites, sitting && sitting.url);
+    if (!url) return null;
+    let next = null;
     const ctl = new AbortController();
     const to = setTimeout(() => ctl.abort(), TIMEOUT_MS * 3);
     const started = Date.now();
@@ -224,6 +231,11 @@ class CoverTraffic extends EventEmitter {
       };
       await Promise.all(Array.from({ length: PARALLEL }, worker));
       this.stats.loads++;
+      const left = this.browsing ? (sitting ? sitting.left - 1 : this.browsing.pages()) : 0;
+      if (left > 0 && page.html) {
+        const links = sameSiteLinks(page.html, page.url);
+        if (links.length) next = { url: links[Math.floor(random() * links.length)], left };
+      }
       this.stats.bytes += total;
       this.emit('event', {
         kind: 'cover-live',
@@ -238,6 +250,7 @@ class CoverTraffic extends EventEmitter {
     } finally {
       clearTimeout(to);
     }
+    return next;
   }
 }
 

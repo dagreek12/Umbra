@@ -136,9 +136,13 @@ const mbit = (bytes, seconds) => (bytes * 8) / seconds / 1e6;
     // ... and when the chain calms down, optional traffic is back in about half a minute
     assert.ok(!b.room('out', t + 60_000 + 29_000), 'nothing yet after 29 s');
     assert.ok(b.room('out', t + 60_000 + 32_000), 'room again after 32 s');
+    // (a node looks at its level ten times a second, and room counts once it has lasted a second)
+    assert.ok(b.starved(t + 60_000 + 32_000), 'tunnels are not taken the moment there is room');
+    let takenAfter = 0;
+    for (let ms = 32_100; ms <= 38_000 && !takenAfter; ms += 100) if (!b.starved(t + 60_000 + ms)) takenAfter = ms;
     assert.ok(
-      b.starved(t + 60_000 + 32_000) && !b.starved(t + 60_000 + 38_000),
-      'and new tunnels are taken soon after',
+      takenAfter >= 33_000 && takenAfter <= 38_000,
+      `and new tunnels are taken soon after (${takenAfter} ms after the chain calmed down)`,
     );
 
     // (d) a burst of the chain's own (a proposal to every peer): five seconds' worth at once.
@@ -200,8 +204,56 @@ const mbit = (bytes, seconds) => (bytes * 8) / seconds / 1e6;
     assert.strictEqual(b.owed.out, 0);
     assert.strictEqual(b.takeOnLink(), 300_000);
     assert.strictEqual(b.takeOnLink(), 0);
+
+    // (i) ten seconds without room are ten seconds without room on a slow machine too. A node
+    // that is busy for a moment (a block's signatures to check) does not look at its level
+    // meanwhile, finds it filled up afterwards, and sees it emptied at once by what waited.
+    // That is not room, however long the moment was. (It counted as room once: a node that
+    // was busy for a third of a second now and then never refused a tunnel.)
+    // `busy` of every `every` ms nothing looks at the limiter; the rest of the time customers
+    // want 6 MB a second, as in run().
+    const flooded = (lim, from, ms, every, busy) => {
+      for (let k = 0; k < ms; k++) {
+        if (k % every >= every - busy) continue;
+        for (let j = 0; j < 5; j++) take(lim, from + k);
+      }
+    };
+    for (const [every, busy] of [
+      [400, 300],
+      [1000, 600],
+      [3000, 2500],
+    ]) {
+      t += 1_000_000;
+      b = new RateBudget(8, t);
+      flooded(b, t, 9_900, every, busy);
+      assert.ok(!b.starved(t + 9_900), 'not before the ten seconds are over');
+      flooded(b, t + 9_900, 2_100, every, busy);
+      assert.ok(
+        b.starved(t + 12_000),
+        `customers want six times the limit and the node is busy ${busy} of every ${every} ms: no room for ten seconds`,
+      );
+      // the customers stop: tunnels are taken again once room has lasted a second
+      let back = 0;
+      for (let ms = 100; ms <= 5_000 && !back; ms += 100) if (!b.starved(t + 12_000 + ms)) back = ms;
+      assert.ok(back >= 1_000 && back <= 1_500, `room again a second after they stop (${back} ms)`);
+    }
+    // ... and a slow machine that has room is not taken for one without: busy six tenths of
+    // the time, its customers use a quarter of the limit; or nobody uses anything and it
+    // looks at its level only every 2.5 s
+    t += 1_000_000;
+    b = new RateBudget(8, t);
+    let wrongly = 0;
+    for (let k = 0; k < 60_000; k++) {
+      if (k % 1000 >= 400) continue;
+      if (k % 2 === 0) take(b, t + k);
+      if (b.starved(t + k)) wrongly++;
+    }
+    assert.ok(b.dropped === 0 && wrongly === 0, 'a busy machine with room never refuses a tunnel');
+    b = new RateBudget(8, t);
+    for (let k = 2_500; k <= 60_000; k += 2_500) if (b.starved(t + k)) wrongly++;
+    assert.strictEqual(wrongly, 0, 'nor one that looks at its level only now and then');
     ok(
-      `the limiter: optional traffic alone gets the limit; beside a steady chain it gets what the chain leaves and both add up to the limit (${total.toFixed(3)}); the chain is never refused; a burst of the chain's own slows optional traffic (to ${slowest.toFixed(2)} of the limit at the least) and is made up for, without a standstill; what is owed is bounded; a saved-up burst is one second`,
+      `the limiter: optional traffic alone gets the limit; beside a steady chain it gets what the chain leaves and both add up to the limit (${total.toFixed(3)}); the chain is never refused; a burst of the chain's own slows optional traffic (to ${slowest.toFixed(2)} of the limit at the least) and is made up for, without a standstill; what is owed is bounded; a saved-up burst is one second; ten seconds without room are counted the same on a machine that is busy for moments (a level that filled up meanwhile and is emptied at once is not room), and a busy machine with room refuses nobody`,
     );
   }
 

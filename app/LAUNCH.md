@@ -319,6 +319,36 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### What other nodes learn of a wallet (1.10.0)
+
+- **A wallet's address is no longer shown when a link opens.** Until 1.9.0 every node and
+  wallet proved its address in a link's first message, which is not encrypted: every peer, and
+  anyone on the way, could read which wallet was at which internet address. Now only
+  validators and webhosts show theirs; it is public already. A node that becomes one tells
+  its peers over the links it has (and opens those to older releases again, one at a time).
+- **The app's node ID is new each time it starts**, as the command line's was.
+- **Receipts are signed once per webhost and pay period**, and not at all by a wallet that
+  holds too little to count as a customer. A receipt does show the wallet to that webhost,
+  and to everyone once it is claimed on the chain: that is how webhosts are paid.
+- **A light wallet's lookups are spread and mixed** (`src/light/lookups.js`). Each of its
+  addresses is asked about at one node, among at least three that are not its own. Until 1.9.0
+  every node was asked about all of them together. The decoys are kept in `lookups.json` in the wallet's
+  folder, which does not name the wallet's addresses.
+- **Links change their keys every ten minutes or so** (`rekey1`), with a new ML-KEM exchange
+  mixed into the old secret. Keys copied out of a running machine open nothing sent before the
+  last change, and nothing after the next unless the thief also sits on the link then.
+- **Decoy visits look like one person's browsing** (`src/network/browsing.js`): 140 sites
+  besides the chain's list, 40 of them for each wallet, a few often and most seldom, a third
+  changed weekly, and sittings of a few pages.
+
+What these do not do. Nodes run by one person can put together what each was asked. A node
+still sees the wallet's internet address. One address in a few is the right one, not one in
+thousands. A public payment still shows its sender, and the nodes a wallet is linked to are
+the first to see it. Nothing on the chain changes, and older releases are spoken to as before.
+
+One fault put right: a node with `--rate-limit` on a machine that is busy for moments could go
+on taking tunnels when it had no room left (1.8.0 and 1.9.0). Blocks and votes were not affected.
+
 ### Nodes send each other a third of what they did: signatures as bytes, proposals as copies (1.9.0)
 
 **What was left after 1.8.0.** With 30 validators a node sent 671 KB for a block, 14.8 GB a day, and nearly all of it was signatures written out as text. A validator's signature is 3,309 bytes, and in a vote it travelled as 6,618 hexadecimal characters inside JSON. A proposal repeated the signature of every vote that decided the block before, 30 of them, which every node had been sent seconds earlier. And each node's traffic report for the website repeated the node's key and its wallet's signature every minute.

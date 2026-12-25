@@ -51,6 +51,8 @@ const CAPS = [
   'mix1',
   'lazy1',
   'pack1',
+  'rekey1',
+  'wallet1',
 ];
 /** What a full node announces unless told otherwise. */
 const DEFAULT_CAPS = Object.freeze([
@@ -64,10 +66,26 @@ const DEFAULT_CAPS = Object.freeze([
   'lightcp1',
   'lazy1',
   'pack1',
+  'rekey1',
+  'wallet1',
 ]);
 // Links beyond maxPeers that node.extra may let in (the engine: between webhosts that pass cells
 // on to each other, so that a cell's next webhost can be reached when both are full).
 const EXTRA_LINKS = 8;
+/*
+ * Fresh keys on long-lived links (rekey1, 1.10.0). A link's keys come from its handshake, and a
+ * link can last for weeks. Every ten minutes or so the side that opened the link sends a new
+ * ML-KEM public key inside it, the other side answers with a ciphertext, and both go over to
+ * keys made from that new secret together with a chain secret carried on from the handshake
+ * (HKDF; so the new keys are never weaker than the old). Each side starts using its new sending
+ * key straight after the message that says so: frames arrive in order, so the other side knows
+ * from which frame on. The keys before are overwritten. Someone who copies a link's keys out
+ * of a machine can read neither what was sent before the last change nor, unless they also
+ * stand in the middle of the link at the time, what is sent after the next.
+ */
+const REKEY_MS = 600_000; // on average; each wait is drawn anew, 0.75 to 1.25 of this
+const REKEY_LEAST_MS = 60_000; // an answering node takes no more than one in this time (scaled down with node.rekeyMs in tests)
+const REKEY_WAIT_MS = 60_000; // an answer that takes longer ends the link
 // Two links to one node that came up within this long of each other were opened at the same
 // moment, one from each side (P2PNode._onReady).
 const TWIN_LINK_MS = 10_000;
@@ -377,6 +395,17 @@ const dnsCache = require('./dns-cache');
 const REGION_RE = /^[A-Z]{2}$/; // ISO 3166 country code
 const cleanHost = (h) => String(h || '').replace(/^::ffff:/, '');
 
+/** The address a node proves is its wallet's ({wallet, walletPub, walletSig} over its node ID), or null. */
+function provenWallet(h, nodeId) {
+  return typeof h.wallet === 'string' &&
+    h.walletPub &&
+    h.walletSig &&
+    C.addressFromPub(C.fromHex(h.walletPub)) === h.wallet &&
+    C.provider().dsa.verify(C.fromHex(h.walletPub), C.hash('umbra-node-wallet:' + nodeId), C.fromHex(h.walletSig))
+    ? h.wallet
+    : null;
+}
+
 class Peer extends EventEmitter {
   constructor(node, socket, initiator, dialAddr) {
     super();
@@ -451,6 +480,7 @@ class Peer extends EventEmitter {
       return;
     }
     this.myHello = this.node._hello(this.eph.publicKey, this.nonce);
+    this.saidWallet = !!this.myHello.wallet;
     this._writeRaw(Buffer.from(JSON.stringify(this.myHello)));
   }
 
@@ -611,18 +641,10 @@ class Peer extends EventEmitter {
     this.caps = new Set(Array.isArray(h.caps) ? h.caps.filter((x) => typeof x === 'string' && CAPS.includes(x)) : []);
     this.height = h.height || 0;
     // wallet binding (optional): proves which on-chain address runs this node
-    this.wallet = null;
-    if (
-      h.wallet &&
-      h.walletPub &&
-      h.walletSig &&
-      C.addressFromPub(C.fromHex(h.walletPub)) === h.wallet &&
-      C.provider().dsa.verify(C.fromHex(h.walletPub), C.hash('umbra-node-wallet:' + h.nodeId), C.fromHex(h.walletSig))
-    ) {
-      this.wallet = h.wallet;
-    }
+    this.wallet = provenWallet(h, h.nodeId);
     const { cipherText, sharedSecret } = C.provider().kem.encapsulate(C.fromHex(h.kemPub));
     this.ssOut = sharedSecret;
+    this.kemSizes = [this.eph.publicKey.length, cipherText.length]; // (of key changes: rekey1)
     this.transcript = C.hash(canonical(this.initiator ? { i: this.myHello, r: h } : { i: h, r: this.myHello }));
     const role = this.initiator ? 'I' : 'R';
     const ctHex = C.toHex(cipherText);
@@ -651,9 +673,92 @@ class Peer extends EventEmitter {
     this.recvKey = this.initiator ? kRI : kIR;
     this.eph = null;
     this.ssOut = null; // forget ephemeral secrets
+    // (what the link's next keys are made from, together with a new secret: see REKEY_MS)
+    this.chainSecret = Buffer.from(
+      C.provider().hkdf(new Uint8Array([...ssIR, ...ssRI]), this.transcript, 'umbra-p2p-v1/next', 32),
+    );
+    this.rekeys = 0;
     clearTimeout(this.timer);
     this.ready = true;
     this.node._onReady(this);
+  }
+
+  /* ---------- fresh keys (rekey1, see REKEY_MS) ---------- */
+  _rekeyLater() {
+    if (this.closed || !this.initiator || !this.caps.has('rekey1') || !this.node.caps.includes('rekey1')) return;
+    this.rekeyTimer = setTimeout(() => this._rekey(), this.node.rekeyMs * (0.75 + random() / 2));
+    this.rekeyTimer.unref?.();
+  }
+  _rekey() {
+    if (this.closed || !this.ready || this.rekeyEph) return;
+    this.rekeyEph = C.provider().kem.keygen();
+    this.send('rk1', { k: Buffer.from(this.rekeyEph.publicKey).toString('base64') });
+    clearTimeout(this.rekeyTimer);
+    this.rekeyTimer = setTimeout(() => this.close('no answer to new keys'), REKEY_WAIT_MS);
+    this.rekeyTimer.unref?.();
+  }
+  /** The keys that follow, for both directions; the chain secret goes on with them. */
+  _nextKeys(secret, pub, ct) {
+    const salt = nodeCrypto.createHash('sha3-256').update(this.transcript).update(pub).update(ct).digest();
+    const ikm = Buffer.concat([Buffer.from(secret), this.chainSecret]);
+    const okm = Buffer.from(C.provider().hkdf(new Uint8Array(ikm), salt, 'umbra-p2p-rekey1', 96));
+    ikm.fill(0);
+    if (secret.fill) secret.fill(0);
+    this.chainSecret.fill(0);
+    this.chainSecret = Buffer.from(okm.subarray(64, 96));
+    const next = { ir: Buffer.from(okm.subarray(0, 32)), ri: Buffer.from(okm.subarray(32, 64)) };
+    okm.fill(0);
+    return next;
+  }
+  _useSend(key) {
+    this.sendKey.fill(0);
+    this.sendKey = key;
+    this.sendCtr = 0n;
+  }
+  _useRecv(key) {
+    this.recvKey.fill(0);
+    this.recvKey = key;
+    this.recvCtr = 0n;
+  }
+  /** rk1 (a new public key), rk2 (its answer, the last frame under that side's old key), rk3 (the same from the opener). */
+  _onRekey(t, d) {
+    if (!this.caps.has('rekey1') || !this.node.caps.includes('rekey1')) return;
+    const bytes = (v, n) => {
+      const b = typeof v === 'string' && v.length <= 4096 ? Buffer.from(v, 'base64') : null;
+      if (!b || b.length !== n) throw new Error('bad key change');
+      return b;
+    };
+    if (t === 'rk1') {
+      const now = Date.now();
+      const least = Math.min(REKEY_LEAST_MS, this.node.rekeyMs / 10);
+      if (this.initiator || this.nextRecv || now - (this.rekeyAt || 0) < least)
+        throw new Error('unexpected key change');
+      this.rekeyAt = now;
+      const pub = bytes(d && d.k, this.kemSizes[0]);
+      const { cipherText, sharedSecret } = C.provider().kem.encapsulate(new Uint8Array(pub));
+      const next = this._nextKeys(sharedSecret, pub, cipherText);
+      this.send('rk2', { c: Buffer.from(cipherText).toString('base64') });
+      this._useSend(next.ri);
+      this.nextRecv = next.ir; // from the opener's rk3 on
+    } else if (t === 'rk2') {
+      if (!this.rekeyEph) throw new Error('unexpected key change');
+      const ct = bytes(d && d.c, this.kemSizes[1]);
+      const secret = C.provider().kem.decapsulate(new Uint8Array(ct), this.rekeyEph.secretKey);
+      const next = this._nextKeys(secret, this.rekeyEph.publicKey, ct);
+      if (this.rekeyEph.secretKey.fill) this.rekeyEph.secretKey.fill(0);
+      this.rekeyEph = null;
+      this._useRecv(next.ri);
+      this.send('rk3', {});
+      this._useSend(next.ir);
+      this.rekeys++;
+      clearTimeout(this.rekeyTimer);
+      this._rekeyLater();
+    } else {
+      if (!this.nextRecv) throw new Error('unexpected key change');
+      this._useRecv(this.nextRecv);
+      this.nextRecv = null;
+      this.rekeys++;
+    }
   }
 
   /** Encrypt and send one frame: an optional kind byte, then the plaintext (in one or more pieces). */
@@ -936,6 +1041,7 @@ class Peer extends EventEmitter {
     if (this.closed) return;
     this.closed = true;
     clearTimeout(this.chaffTimer);
+    clearTimeout(this.rekeyTimer);
     clearTimeout(this.lazyTimer);
     clearTimeout(this.lazyHoldTimer);
     if (this.big) {
@@ -1049,6 +1155,8 @@ class P2PNode extends EventEmitter {
     this.allow = null; // see Peer._begin()
     this.extra = null; // (peer) -> true: this link may be one of EXTRA_LINKS beyond maxPeers
     this.book = new Set(seeds); // "host:port"
+    this.rekeyMs = REKEY_MS;
+    this.showWallet = null; // () -> false: links open without saying which wallet runs this node
     this.seen = new Map();
     this.timer = null;
   }
@@ -1069,12 +1177,37 @@ class P2PNode extends EventEmitter {
     if (this.publicUrl) h.url = this.publicUrl;
     if (this.region) h.region = this.region;
     h.caps = this.caps;
-    if (this.wallet) {
-      h.wallet = this.wallet.address;
-      h.walletPub = C.toHex(this.wallet.publicKey);
-      h.walletSig = C.toHex(C.provider().dsa.sign(this.wallet.secretKey, C.hash('umbra-node-wallet:' + this.id)));
-    }
+    if (this.wallet && (!this.showWallet || this.showWallet())) Object.assign(h, this._walletProof());
     return h;
+  }
+  _walletProof() {
+    return {
+      wallet: this.wallet.address,
+      walletPub: C.toHex(this.wallet.publicKey),
+      walletSig: C.toHex(C.provider().dsa.sign(this.wallet.secretKey, C.hash('umbra-node-wallet:' + this.id))),
+    };
+  }
+  /**
+   * This node's wallet has become one to show (showWallet: it is a validator or a webhost now):
+   * tell the peers whose link opened before. A release before 1.10.0 learns it only when a
+   * link opens, so one such link at a time is closed, to be opened again. Called now and then
+   * by the engine; does nothing once every peer knows.
+   */
+  tellWallet() {
+    if (!this.wallet || (this.showWallet && !this.showWallet())) return;
+    let proof = null;
+    let older = null;
+    for (const p of this.peers.values()) {
+      if (p.saidWallet || !p.ready) continue;
+      if (p.caps.has('wallet1')) {
+        p.saidWallet = true;
+        p.send('wallet', (proof = proof || this._walletProof()));
+      } else older = older || p;
+    }
+    if (older && Date.now() - (this.renewedAt || 0) > 10_000) {
+      this.renewedAt = Date.now();
+      older.close('opened again to show the validator it belongs to');
+    }
   }
 
   async start() {
@@ -1202,6 +1335,7 @@ class P2PNode extends EventEmitter {
       have.close('duplicate'); // (the other node closes the same one)
     }
     p.readyAt = Date.now();
+    p._rekeyLater();
     if (
       this.peers.size >= this.maxPeers &&
       !(!p.initiator && (p.local || this.openInbound)) &&
@@ -1239,6 +1373,15 @@ class P2PNode extends EventEmitter {
         for (const a of msg.d.slice(0, 30))
           if (typeof a === 'string' && (isWsUrl(a) || /^[\w.\-:[\]]+:\d+$/.test(a)) && this.book.size < 2000)
             this.book.add(a);
+      return;
+    }
+    if (msg.t === 'rk1' || msg.t === 'rk2' || msg.t === 'rk3') return p._onRekey(msg.t, msg.d);
+    if (msg.t === 'wallet') {
+      // (a node that became a validator or webhost after this link opened: see showWallet)
+      if (p.wallet || p.toldWallet || !msg.d) return;
+      p.toldWallet = true; // one signature check per link
+      p.wallet = provenWallet(msg.d, p.id);
+      if (p.wallet) this.emit('peer-wallet', p);
       return;
     }
     if (msg.t === 'gh') return this._onHave(p, msg.d);

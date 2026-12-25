@@ -1638,6 +1638,7 @@ const cellTo = (hops, payload, more = {}) =>
       bytesOut: 0,
       closedFor: null,
       _startShaping() {},
+      _rekeyLater() {},
       close(why) {
         if (this.closedFor) return;
         this.closedFor = why;
@@ -1793,7 +1794,7 @@ const cellTo = (hops, payload, more = {}) =>
           node: i,
           id: t && t.id,
           from: peer ? peer.id : null,
-          wallet: peer ? peer.wallet : null,
+          light: !!(peer && peer.caps && peer.caps.has('light')), // handed over by a wallet itself
           at: Date.now(),
         });
         return intake(t, peer);
@@ -1849,7 +1850,7 @@ const cellTo = (hops, payload, more = {}) =>
       await cust.shield({ amount: 100 }); // (a second note, so that two payments can be made one after the other)
       await waitFor(() => pv().balance === 400, 30000, 'the wallet to find its second note');
       assert.ok(
-        got.some((g) => g.id === r0.id && g.wallet === cust.wallet.address),
+        got.some((g) => g.id === r0.id && g.from === cust.p2p.id),
         'handed over by the wallet itself',
       );
       await waitFor(() => pv().route.ready, 20000, 'a route to be possible');
@@ -1887,11 +1888,7 @@ const cellTo = (hops, payload, more = {}) =>
       // one node took it off the route; every other node got it from a node, never from the wallet
       const exits = mine.filter((g) => g.from === null);
       assert.equal(exits.length, 1, 'it left the route at one webhost');
-      assert.equal(
-        mine.filter((g) => g.wallet === cust.wallet.address).length,
-        0,
-        'no node was handed it by the wallet',
-      );
+      assert.equal(mine.filter((g) => g.from === cust.p2p.id).length, 0, 'no node was handed it by the wallet');
       // (once, as a rule; a node that asks a second peer for it after two seconds gets it twice)
       assert.equal(new Set(mine.map((g) => g.node)).size, N + 1, 'and every node got it');
       assert.ok(
@@ -1914,9 +1911,7 @@ const cellTo = (hops, payload, more = {}) =>
       // the first webhost is one the wallet is linked to, and it never had the payment before the network did
       const entry = nodes.findIndex(
         (e, i) =>
-          d[i].taken === 1 &&
-          d[i].forwarded === 1 &&
-          [...e.p2p.peers.values()].some((p) => p.wallet === cust.wallet.address),
+          d[i].taken === 1 && d[i].forwarded === 1 && [...e.p2p.peers.values()].some((p) => p.id === cust.p2p.id),
       );
       assert.ok(entry >= 0 && entry <= 2);
       // nothing of a cell is counted with the tunnels' bytes that a webhost's public traffic
@@ -1975,7 +1970,7 @@ const cellTo = (hops, payload, more = {}) =>
       assert.deepEqual([r2.via, r3.via], ['route', 'route']);
       await waitFor(() => nodes[0].chain.state.bal(out) === 5 * DECIMALS, 30000, 'the coins to come out');
       await waitFor(() => nodes[2].shieldedOverview().balance === 7, 30000, 'the second payment');
-      assert.equal(got.filter((g) => (g.id === r2.id || g.id === r3.id) && g.wallet === cust.wallet.address).length, 0);
+      assert.equal(got.filter((g) => (g.id === r2.id || g.id === r3.id) && g.from === cust.p2p.id).length, 0);
       await settled();
       ok('coins moved out to a public address, and two payments one after the other, went by the route as well');
     }
@@ -2187,7 +2182,7 @@ const cellTo = (hops, payload, more = {}) =>
         ),
       );
       assert.ok(
-        got.some((g) => g.id === r6.id && g.wallet === strict.wallet.address),
+        got.some((g) => g.id === r6.id && g.from === strict.p2p.id),
         'handed over by the wallet itself',
       );
       strict.stop();
@@ -2280,11 +2275,7 @@ const cellTo = (hops, payload, more = {}) =>
       const mine = got.filter((g) => g.id === r.id);
       // (once, as a rule: a slow machine may see it go a second time and leave the route twice)
       assert.ok(mine.filter((g) => g.from === null).length >= 1, 'it left the route at a webhost');
-      assert.equal(
-        mine.filter((g) => g.wallet === hush.wallet.address).length,
-        0,
-        'no node was handed it by the wallet',
-      );
+      assert.equal(mine.filter((g) => g.from === hush.p2p.id).length, 0, 'no node was handed it by the wallet');
       const h1 = hv().history.find((x) => x.tx === r.id);
       assert.deepEqual([h1.height > 0, h1.waiting, !!h1.queued, h1.quiet, h1.hops], [true, false, false, true, 3]);
       assert.ok(hush.events.some((e) => /leaves at one of this wallet's cover times/.test(e.text)));
@@ -2378,10 +2369,7 @@ const cellTo = (hops, payload, more = {}) =>
         'its payment to arrive',
       );
       const mine = got.filter((g) => g.id === s2.id);
-      assert.deepEqual(
-        [mine.filter((g) => g.from === null).length, mine.filter((g) => g.wallet === made.address).length],
-        [1, 0],
-      );
+      assert.deepEqual([mine.filter((g) => g.from === null).length, mine.filter((g) => g.light).length], [1, 0]);
       // what it prints for a person: where the payment went, and how it left
       const said = await run(['send-private', to, '5'], false);
       assert.match(said.stderr, /went into the chance tunnel with webhost .*: 3 webhosts pass it on/);
@@ -2398,7 +2386,7 @@ const cellTo = (hops, payload, more = {}) =>
       got.length = 0;
       const s3 = await cli('send-private', to, '2', '--route', 'off');
       assert.deepEqual([s3.status, s3.via, s3.hops], ['included', 'direct', 0]);
-      assert.ok(got.some((g) => g.id === s3.id && g.wallet === made.address));
+      assert.ok(got.some((g) => g.id === s3.id && g.light));
       await assert.rejects(
         cli('send-private', to, '1', '--route', 'sometimes'),
         /--route takes one of: prefer, require, off/,

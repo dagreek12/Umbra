@@ -204,6 +204,7 @@ class PrivateRoute extends EventEmitter {
     p2p.on('cell', this._onCell);
     p2p.on('direct', this._onDirect);
     p2p.on('peer', this._onPeer);
+    p2p.on('peer-wallet', this._onPeer);
   }
 
   start() {
@@ -221,6 +222,7 @@ class PrivateRoute extends EventEmitter {
     this.p2p.off('cell', this._onCell);
     this.p2p.off('direct', this._onDirect);
     this.p2p.off('peer', this._onPeer);
+    this.p2p.off('peer-wallet', this._onPeer);
     for (const j of this.jobs.values()) if (j.settle) j.settle.reject(new Error('wallet locked'));
     this.jobs.clear();
     this.tags.clear();

@@ -243,7 +243,7 @@ async function enterApp() {
   if (S.status.mode === 'network') {
     $('#peers-wrap').hidden = false;
     $('#live-hint').textContent =
-      'Off: this device sends no decoy traffic. On: it really loads one listed site every 15–45 seconds and discards the page, so your own browsing blends in.';
+      'Off: this device sends no decoy traffic. On: it visits well-known sites a few pages at a time, as a person would, and discards the pages, so your own browsing blends in.';
   }
   renderSecurity();
   (await api('recentEvents')).forEach(addFeed);

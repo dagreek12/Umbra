@@ -116,8 +116,12 @@ async function rejects(p, code, what) {
   {
     await sleep(2500);
     const seen = [...v.p2p.peers.values()].map((p) => p.wallet);
-    assert.ok(seen.includes(N.address), 'an ordinary node tells peers its wallet');
-    assert.ok(!seen.includes(X.address), 'a --plain node does not');
+    // (nor, since 1.10.0, any node that is neither a validator nor a webhost)
+    assert.ok(!seen.includes(X.address) && !seen.includes(N.address), 'peers are not told whose nodes these are');
+    assert.ok(
+      [...x.p2p.peers.values()].some((p) => p.wallet === V.address),
+      "a validator's they are",
+    );
     assert.strictEqual(x.mesh.stats.dials, 0, 'no chance contacts');
     assert.strictEqual(x.mesh.stats.encounters, 0, 'no chance tunnels');
     assert.ok(o.mesh.stats.dials > 0, 'an ordinary node does make them');

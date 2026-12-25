@@ -1,7 +1,7 @@
 {
   "name": "umbra",
   "productName": "Umbra",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "Privacy-first proof-of-stake chain with post-quantum cryptography, cover traffic and encounter-triggered VPN tunnels.",
   "main": "main.js",
   "license": "UNLICENSED",
@@ -19,6 +19,7 @@
     "test:restart": "node scripts/restarttest.js",
     "test:gossip": "node scripts/gossiptest.js",
     "test:rate": "node scripts/ratetest.js",
+    "test:privacy": "node scripts/privacytest.js",
     "keygen": "node scripts/keygen.js",
     "genesis": "node scripts/make-genesis.js",
     "node": "node scripts/node.js",
