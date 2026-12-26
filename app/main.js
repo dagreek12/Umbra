@@ -266,7 +266,12 @@ function installVpnHelper() {
         execFile(
           path.join(sys, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
           ['-NoProfile', '-Command', outer],
-          { timeout: 180_000, windowsHide: true },
+          // (without the module folders of another PowerShell version, should Umbra have been started from one)
+          {
+            timeout: 180_000,
+            windowsHide: true,
+            env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath')),
+          },
           (e) => {
             let text = '';
             try {

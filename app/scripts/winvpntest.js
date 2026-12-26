@@ -30,7 +30,9 @@ const ROOT = path.resolve(__dirname, '..');
 const WIN = path.join(ROOT, 'deploy', 'vpn', 'windows');
 const WG = path.join(process.env.ProgramFiles, 'WireGuard', 'wireguard.exe');
 const PS = ['-NoProfile', '-ExecutionPolicy', 'Bypass'];
-const ps = (...a) => execFileSync('powershell.exe', [...PS, ...a], { encoding: 'utf8', timeout: 120_000 });
+// (started from PowerShell 7, Windows PowerShell would look for its modules in the other's folders)
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath'));
+const ps = (...a) => execFileSync('powershell.exe', [...PS, ...a], { encoding: 'utf8', timeout: 120_000, env });
 const ask = new SocketHelper();
 const h = (cmd) => ask.handle(cmd);
 let n = 0;
