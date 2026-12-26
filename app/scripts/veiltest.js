@@ -816,13 +816,16 @@ async function standin() {
   if (left) Object.assign(left, { like: false, expires: Date.now() + 300_000 });
   await waitFor(() => lw.mesh.stats.standIns > n0, 15_000, 'a stand-in once the VPN is off');
   // a data limit its user set is kept to
-  lw.net.dailyLimitGb = 0.001;
-  lw._startDataLimit();
+  assert.throws(() => lw.setDataLimit({ gb: '5' }), /number of GB/);
+  assert.deepEqual(lw.setDataLimit({ gb: 0.001 }), { limitGb: 0.001, usedGb: 0, held: false });
   lw.budget.add(1e6);
   await waitFor(() => !(lw.mesh.tunnel && lw.mesh.tunnel.like), 15_000, 'the limit to end them');
   const n1 = lw.mesh.stats.standIns;
   await sleep(1500);
   assert.ok(lw.mesh.stats.standIns <= n1 + 1 && !(lw.mesh.tunnel && lw.mesh.tunnel.like));
+  assert.equal(lw.dataView().held, true);
+  lw.setDataLimit({ gb: 0 });
+  await waitFor(() => lw.mesh.tunnel && lw.mesh.tunnel.like, 15_000, 'them to go on without a limit');
   lw.stop();
   for (const e of nodes) await e.stop();
   ok(

@@ -795,9 +795,30 @@ function renderVpnMore(v) {
         ? 'Your webhost sees no names; the DNS server sees them all, from your webhost’s address.'
         : `The first webhost knows who asks and not what, the second what and not who.${here && n.asked ? ` ${nf0.format(n.split)} asked that way, ${nf0.format(n.tunnel)} over HTTPS, ${nf0.format(n.remembered)} remembered.` : ''}`;
   $('#vpn-block-note').textContent =
-    n && n.block
-      ? `Known ad servers and trackers get no answer while the VPN is on, in every program.${here && n.blocked ? ` ${nf0.format(n.blocked)} refused so far.` : ''} If a page breaks, switch this off. Ads a site serves itself, as YouTube does, still show.`
-      : 'Ads and trackers load as usual.';
+    n && n.block && v.enabled && !here
+      ? `Not in use${v.dnsWhy ? `: ${v.dnsWhy}` : ' yet'}. Ads and trackers load as usual.`
+      : n && n.block
+        ? `Known ad servers and trackers get no answer while the VPN is on, in every program.${here && n.blocked ? ` ${nf0.format(n.blocked)} refused so far.` : ''} If a page breaks, switch this off. Ads a site serves itself, as YouTube does, still show.`
+        : 'Ads and trackers load as usual.';
+  const d = v.data;
+  $('#vpn-data-opt').hidden = !d;
+  if (d) {
+    const sel = $('#vpn-data');
+    if (![...sel.options].some((o) => +o.value === d.limitGb)) {
+      const o = document.createElement('option');
+      o.value = d.limitGb;
+      o.textContent = `${d.limitGb} GB`;
+      sel.append(o);
+    }
+    set('#vpn-data', String(d.limitGb));
+    $('#vpn-data-note').textContent =
+      'While the VPN is off, this wallet keeps up fake sessions that look like it, which makes it harder to tell from outside when you use the VPN. They use about 1.4 GB a day if the wallet is open all day.' +
+      (!d.limitGb
+        ? ''
+        : d.held
+          ? ` Near today's limit (${d.usedGb.toFixed(1)} GB used): they are paused until midnight UTC.`
+          : ` They pause near the limit; Umbra has used ${d.usedGb.toFixed(1)} GB today.`);
+  }
   const p = v.pay;
   if (!p) return;
   set('#vpn-pay', p.mode);
@@ -815,6 +836,7 @@ for (const [id, call] of [
   ['#vpn-dns', (x) => api('setVpnDns', { mode: x })],
   ['#vpn-block', (x) => api('setVpnDns', { block: x === 'yes' })],
   ['#vpn-pay', (x) => api('setVpnPay', { mode: x })],
+  ['#vpn-data', (x) => api('setDataLimit', { gb: +x })],
 ])
   $(id).addEventListener('change', async (e) => {
     const msg = $('#vpn-more-msg');

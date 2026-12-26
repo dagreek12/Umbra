@@ -1138,21 +1138,29 @@ class LightEngine extends EventEmitter {
     return { asked: true };
   }
   async vpnStatus() {
-    return { available: true, ...this.vpn.info(), pay: this.vpnPayView(), probe: await this.vpn.probe() };
+    return {
+      available: true,
+      ...this.vpn.info(),
+      pay: this.vpnPayView(),
+      data: this.dataView(),
+      probe: await this.vpn.probe(),
+    };
   }
   /**
-   * "dailyLimitGb" in network.json, for a line that is paid for by the gigabyte: from 85% of it
-   * on, this wallet's stand-in sessions stop until midnight UTC (network/bandwidth.js).
+   * A limit for the day's data, for a line that is paid for by the gigabyte (the VPN page, or
+   * "dailyLimitGb" in network.json): from 85% of it on, this wallet's stand-in sessions stop
+   * until midnight UTC (network/bandwidth.js). The chain's own traffic is never held back.
    */
   _startDataLimit() {
     clearInterval(this.bwTimer);
+    if (this.budget) this.budget.save();
     this.budget = null;
-    const gb = +this.net.dailyLimitGb;
-    if (!(gb > 0)) return;
+    this.mesh.standInOk = () => !this.budget || this.budget.level === 'ok';
+    const gb = this.dataLimit();
+    if (!gb) return;
     this.budget = new DailyBudget(gb * 1e9, path.join(this.dir, 'bandwidth.json'));
     const total = () => this.p2p.netIn + this.p2p.netOut + this.cover.stats.bytes;
     let last = total();
-    this.mesh.standInOk = () => this.budget.level === 'ok';
     this.bwTimer = setInterval(() => {
       const now = total();
       this.budget.add(now - last);
@@ -1160,6 +1168,28 @@ class LightEngine extends EventEmitter {
       this.budget.save();
     }, 10_000);
     this.bwTimer.unref?.();
+  }
+  /** GB a day, or 0 for none. */
+  dataLimit() {
+    const own = this.meta && this.meta.dataLimitGb;
+    const gb = +(own === undefined ? this.net.dailyLimitGb : own);
+    return gb > 0 ? gb : 0;
+  }
+  setDataLimit({ gb } = {}) {
+    if (!this.running) throw new Error('wallet locked');
+    if (typeof gb !== 'number' || !(gb >= 0 && gb <= 10_000))
+      throw new Error('the limit is a number of GB a day; 0 for none');
+    this.meta.dataLimitGb = gb;
+    this._wtSaveMeta();
+    this._startDataLimit();
+    return this.dataView();
+  }
+  dataView() {
+    return {
+      limitGb: this.dataLimit(),
+      usedGb: this.budget ? this.budget.used / 1e9 : null,
+      held: !!this.budget && this.budget.level !== 'ok',
+    };
   }
 
   vpnDisable() {

@@ -132,6 +132,7 @@ class NetMesh extends EventEmitter {
     this.standInOk = () => true; // (within the data limit its user set, if any: the engine says)
     this.standInHosts = null; // address -> whether that webhost is known to play the far end (the engine says)
     this.likeLife = Array.isArray(lifeMs) ? this.lifeMs : VPN_LIFE_MS;
+    this.pastLike = new Map(); // stand-in sessions just over -> whether this node was their customer: their last packets are still on the way
     this.visitor = new Visitor({ send: (pkt, asks) => this._likeSend(pkt, asks) });
     this.hops = !!hops && !this.plain; // passes tunnels on, as entry or exit (a webhost's choice: "twoHop" in network.json)
     this.sameHost = !!sameHost; // entry and exit may be at one host (test networks on one machine)
@@ -350,6 +351,7 @@ class NetMesh extends EventEmitter {
         local: true,
         text: `Your tunnel via ${t.label} closed after ${((now - t.opened) / 1000).toFixed(0)} s (${(t.bytes / 1024).toFixed(0)} KB)${why ? `: ${why}` : ''}`,
       });
+    if (t.like) this._likeOver(t.sid, true);
     if (t.like && t === this.tunnel && !this.next) this.visitor.stop();
     if (t.ok && t.vpn && this.vpn) {
       if (t === this.tunnel) this.vpn.onTunnelClosed();
@@ -445,6 +447,10 @@ class NetMesh extends EventEmitter {
     return null;
   }
 
+  _likeOver(sid, mine) {
+    if (this.pastLike.size >= 4096) this.pastLike.delete(this.pastLike.keys().next().value);
+    this.pastLike.set(sid, mine);
+  }
   /** A packet of the stand-in session into the tunnel that is open now. */
   _likeSend(pkt, asks) {
     const t = this.tunnel;
@@ -704,6 +710,7 @@ class NetMesh extends EventEmitter {
   _closeHosted(sid, s) {
     this.hosting.delete(sid);
     if (s.site) s.site.stop();
+    if (s.like) this._likeOver(sid, false);
     if (s.hop) {
       this.hopBack.delete(s.hop.sid);
       if (s.hop.peerId) this.p2p.sendTo(s.hop.peerId, 'hop-close', { sid: s.hop.sid });
@@ -974,6 +981,9 @@ class NetMesh extends EventEmitter {
       if (t === this.tunnel) this.visitor.got(pkt.length);
       return;
     }
+    const past = t ? undefined : this.pastLike.get(sid);
+    if (past !== undefined) this._coverIn(peer, buf.length);
+    if (past) return;
     if (t && t.relay) {
       if (isDummy(pkt)) return void this._padIn(peer, buf);
       t.heard = true;

@@ -356,8 +356,8 @@ web pages an hour moves, in packets of WireGuard's sizes. Nothing is fetched fro
 - Data, measured on a disguised link: about 1.4 GB a day for a wallet that is open all day, on top of
   what a wallet used before. About half of it is the pages and half the tunnel being open all the time.
   For the webhosts together it is about 2 GB a day per such wallet, since the first of two carries it in and out.
-- It stops for a data limit: `"dailyLimitGb"` in a wallet's network.json (from 85% of it until
-  midnight UTC), and a webhost's `--daily-limit` and `--rate-limit`. With them, and with webhosts older
+- It stops for a data limit: a wallet's for the day (VPN page, or `"dailyLimitGb"` in network.json;
+  from 85% of it until midnight UTC), and a webhost's `--daily-limit` and `--rate-limit`. With them, and with webhosts older
   than 1.13.0, a wallet has the short tunnels it had before.
 - Servers (`scripts/node.js`) and `--plain` nodes have none of their own.
 - What it does not hide: a film or a large download stands out against reading, and while the VPN is

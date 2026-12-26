@@ -416,7 +416,7 @@
           </section>
 
           <section class="vp-card vp-more" aria-labelledby="vp-more-h">
-            <h3 id="vp-more-h">What your webhosts learn</h3>
+            <h3 id="vp-more-h">Names, ads, pay and data</h3>
             <div class="vp-opt">
               <label for="vpn-dns">Names you look up</label>
               <select id="vpn-dns">
@@ -442,6 +442,17 @@
                 <option value="none">Nobody: webhosts are not paid for you</option>
               </select>
               <p class="vp-note" id="vpn-pay-note"></p>
+            </div>
+            <div class="vp-opt" id="vpn-data-opt" hidden>
+              <label for="vpn-data">Data limit for a day</label>
+              <select id="vpn-data">
+                <option value="0">None</option>
+                <option value="5">5 GB</option>
+                <option value="10">10 GB</option>
+                <option value="20">20 GB</option>
+                <option value="50">50 GB</option>
+              </select>
+              <p class="vp-note" id="vpn-data-note"></p>
             </div>
             <p class="form-msg" id="vpn-more-msg" role="status"></p>
           </section>

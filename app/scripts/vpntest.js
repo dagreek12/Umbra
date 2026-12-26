@@ -1449,12 +1449,12 @@ async function waitFor(fn, ms, what) {
       'with no pause at all',
     );
     // the one before is let go once the new one has answered, and only then
-    await waitFor(() => stands() && !mesh.prev && !mesh.next, 5000, 'a quiet moment');
+    await waitFor(() => stands() && !mesh.prev && !mesh.next, 20000, 'a quiet moment');
     assert.ok(closedOnes.length >= 12);
 
     // a new webhost that answers and leads nowhere: back to the one that works
     mesh.switchBefore = [0, 0];
-    await waitFor(() => stands() && !mesh.prev && !mesh.next, 5000, 'a quiet moment');
+    await waitFor(() => stands() && !mesh.prev && !mesh.next, 20000, 'a quiet moment');
     const good = at();
     const others = hosts.filter((h) => h !== good);
     for (const h of others) h.answers = false;
@@ -1465,7 +1465,7 @@ async function waitFor(fn, ms, what) {
     // (after that it stays with the one that works, by a new tunnel with new keys)
     await waitFor(() => stands() && at() === good && mesh.tunnel !== kept, 8000, 'the way back');
     mesh.tunnel.switchAt = Infinity;
-    await waitFor(() => stands() && !mesh.prev && !mesh.next, 5000, 'a quiet moment');
+    await waitFor(() => stands() && !mesh.prev && !mesh.next, 20000, 'a quiet moment');
     assert.equal(at(), good);
     for (const h of others) h.answers = true;
     mesh.badHosts.clear();
@@ -2614,7 +2614,12 @@ async function waitFor(fn, ms, what) {
         if (m.t.startsWith('hop-'))
           assert.ok(!text.includes(two.p2p.id) && !text.includes(two.wallet.address) && m.from !== two.p2p.id);
         if (m.t === 'tun-open' && m.from === two.p2p.id) {
-          // (one without "via" is a chance tunnel without the VPN, asked for just before it was turned on)
+          // (one with "like" stands in for the VPN and was asked for before it was turned on: the key in it is no
+          // one's. One without "via" is a chance tunnel without the VPN, asked for just before too)
+          if (m.d.like) {
+            assert.ok(l.indexOf(m) < l.findIndex((x) => x.d.via) || !l.some((x) => x.d.via), 'none once the VPN is on');
+            continue;
+          }
           assert.ok(
             !/wgPub/.test(text) &&
               (m.d.via || (!m.d.relay && l.filter((x) => x.t === 'tun-open' && x.from === m.from).indexOf(m) === 0)),

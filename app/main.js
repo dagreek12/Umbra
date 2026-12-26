@@ -136,6 +136,7 @@ const METHODS = [
   'vpnEnable',
   'setVpnDns',
   'setVpnPay',
+  'setDataLimit',
   'vpnDisable',
   'vpnInstallHelper',
   'vpnCheck',
