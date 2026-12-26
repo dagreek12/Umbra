@@ -984,6 +984,10 @@ them said.
    if the wallet holds enough for one to count: once per webhost and pay period.
 3. (In part since 1.13.0: a separate account can sign, core/pay-account.js.) Receipts a webhost can claim without the chain learning which customer signed them
    (anonymous credentials), so that passing cells on can be paid for.
+   What it takes with what is here: a proof, with the proof system the notes use, that the signer owns some
+   unspent note above the least amount, and a number made from the note's key, the webhost and the pay
+   period, so that nobody counts twice. It rests on nothing new, but it needs the pool of private notes:
+   it can only follow private payments, by a vote of its own, and the statement needs an audit too.
 4. Cover cells from webhosts as well as wallets, and loops by which a wallet notices
    webhosts that drop.
 5. (Fresh keys every twelve hours: done in 1.13.0.) Circuits with fresh keys for wallets that stay linked to a webhost

@@ -319,6 +319,76 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Browser profiles, own routes, a hidden wallet, always on, countries, less data (1.14.0)
+
+**Firefox profiles** (`src/app/firefox.js`, `src/app/vpn-gate.js`; Browser page). Umbra opens the
+Firefox installed on the computer, so its security updates stay Mozilla's. Each profile has its own
+sign-ins, history and tabs. By default a profile keeps them and works through the VPN only: its one
+way out is a small proxy in Umbra that passes connections on while the VPN is connected, and only to
+addresses inside the tunnel. With the VPN off, or Umbra closed, pages don't load.
+
+**A sandbox for each profile** (`src/app/sandbox.js`; on for every profile until it is switched off).
+On Linux the whole Firefox runs in one made with bubblewrap: the user's folder is empty but for
+the profile and its own download folder (`Downloads/Umbra/<name>`), no other program can be seen or
+asked, there is no camera, and a profile that goes through Umbra has no network at all, only a
+socket to its gate. Firefox's own sandbox works inside it as before. Without bubblewrap
+(`sudo apt install bubblewrap`), or where the system lets no program make namespaces, such a profile
+stays closed and says why. The limits: under X11 programs on one screen can watch each other (under
+Wayland they can't, and X11 is then left out), and the kernel is shared. A snap of Firefox has the
+snap's own sandbox. macOS allows no sandbox around a program that makes one itself, and Windows has
+none that Firefox runs in, so there Firefox's own does the work and the app says so. On every system
+pages can't start other programs, documents run no scripts, and add-ons that other programs
+put there stay off; a strict profile also has no just-in-time compiler.
+
+- A profile that doesn't keep sessions is deleted when its window closes, or when Umbra next starts.
+- "Strict" turns on Firefox's resistFingerprinting and turns video calls off. Some sites break.
+- Profiles aren't encrypted: whoever can read the user's files can read them. Two profiles open at
+  once share an internet address.
+- Tested with Firefox 153 ESR on Linux. A snap of Firefox (Ubuntu's default) keeps its profiles under
+  `~/snap/firefox/common/umbra`, the only place it can see.
+
+**Routes of their own** (`src/network/streams.js`, `src/app/own-route.js`). A browser profile can go through
+two webhosts of its own, with the VPN on or off, and each route ends at another webhost while there are
+enough. The second webhost opens the connections itself, so this needs no WireGuard, no VPN helper and no
+administrator. The same is there for single programs: the VPN page starts a SOCKS5 proxy on
+127.0.0.1:17891, and a program that is set to use it goes through two webhosts while the rest of the
+computer goes as before.
+
+- The first webhost sees this computer and nothing of what is inside. By the tunnel's length it can tell a
+  route from a VPN tunnel. The second one sees the sites' names and addresses, not whose they are.
+- A webhost does this where it runs 1.14.0 and offers the VPN; `"ownRoutes": false` in network.json turns it
+  off. It never connects to private networks, to itself, or to port 25.
+- What the VPN carries can't be chosen program by program: a program is either named the proxy or it isn't.
+
+**Stay signed in** (VPN page; per profile with a route of its own, where it is on by default). Websites end a
+session when they see another address every few minutes. With this on the tunnels change as before and end
+at the same webhost while it can be reached, also after a restart. Off by default for the VPN: that
+webhost sees more of what is opened, and websites can tell that the visits belong together. Cookies stay
+in the browser; Umbra never reads or copies them.
+
+**A hidden wallet** (`src/app/hidden-wallet.js`; Security page). For someone who could be made to open Umbra: the
+wallet moves behind its passphrase, out of sight, and an empty one with another passphrase takes its
+place. Every Umbra keeps an 8 MB file of random bytes, `spare.bin`; a hidden wallet is sealed in it and looks
+the same. While it is open its files are in memory only.
+
+- Umbra can't tell whether a wallet is hidden. Hiding another one replaces the first: back it up.
+- Not hidden: a change of `spare.bin` between two copies of it, what recovery tools find from before,
+  earlier backups, browser profiles, and payments between the two wallets.
+
+**Always on** (`src/app/always-on.js`; VPN page). Umbra can open at sign-in, and hold everything back
+from the moment it opens until the wallet is unlocked and the VPN is up. Not covered: the seconds
+before Umbra opens, and the time after it is closed. It needs the VPN helper's firewall.
+
+**The country websites see** (`src/vpn/exit-country.js`; VPN page). Webhosts say which country they are
+in (`--region`), and nodes from 1.14.0 on pass that on to wallets. Once a tunnel is up the wallet asks
+Cloudflare's trace page from inside it, and leaves a webhost that is somewhere else for a day. With no
+webhost in the chosen country the VPN waits.
+
+**Less data for an open wallet.** One node sends a wallet each block, not every node it is linked to;
+with its window not in use none does, and it catches up in one step about once a minute. On a test
+network of seven nodes with seven disguised links: 21.9 GB a day before, 9.3 while used, 6.2 while
+resting, most of that the links' cover traffic. Nodes older than 1.14.0 go on sending every block.
+
 ### Seven more things for privacy (1.13.0)
 
 **Private payments expire** (`private-expiry`, bit 17; a rule, voted in before private payments:

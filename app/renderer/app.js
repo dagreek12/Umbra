@@ -312,6 +312,7 @@ function go(view) {
   $$('.nav').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
   $$('.view').forEach((v) => v.classList.toggle('on', v.id === 'view-' + view));
   if (view === 'ledger') renderLedger();
+  if (view === 'browser' && window.browserPage) window.browserPage.show();
   if (view === 'mesh') {
     renderMesh();
     renderIsp();
@@ -319,6 +320,8 @@ function go(view) {
   // (the VPN page reads the tunnel's counters once a second, and only while it is open)
   if (window.vpnPage) {
     if (view === 'vpn') {
+      loadStartup();
+      loadProxy();
       refreshVpn();
       window.vpnPage.show();
     } else window.vpnPage.hide();
@@ -774,6 +777,76 @@ function renderVpn(v) {
   if (v.state === 'error') st.classList.add('bad');
 }
 
+/* ---------- the start of the session (src/app/always-on.js) ---------- */
+function renderStartup(v) {
+  $('#vpn-start-opt').hidden = !v;
+  $('#gate-hold').hidden = !(v && v.holding);
+  if (!v) return;
+  $('#start-login').checked = v.login;
+  $('#start-hold').checked = v.hold;
+  $('#start-note').textContent = !v.hold
+    ? 'With "always on", Umbra holds everything back as soon as it opens, and turns the VPN on by itself once you unlock it.'
+    : v.why
+      ? `Not working now: ${v.why}.`
+      : v.login
+        ? 'Not covered: the seconds until Umbra has opened, and the time after you close it.'
+        : 'This starts when Umbra opens. Tick "Open Umbra when you sign in" too, so that you don\'t have to think of it.';
+}
+function renderProxy(v) {
+  $('#prog-on').checked = v.on;
+  $('#prog-note').textContent = v.on
+    ? v.port
+      ? `In a program's settings choose a SOCKS5 proxy at 127.0.0.1, port ${v.port}, and "proxy DNS" if it has that. It then goes through two webhosts${v.region ? ` (seen in ${v.region})` : ''}; everything else goes as before.`
+      : 'Not running.'
+    : 'For when one program should go through webhosts and the rest of the computer should not.';
+}
+const loadProxy = () => api('programProxy').then(renderProxy, () => {});
+$('#prog-on').addEventListener('change', async (e) => {
+  try {
+    renderProxy(await api('setProgramProxy', { on: e.target.checked }));
+  } catch (err) {
+    $('#vpn-more-msg').className = 'form-msg err';
+    $('#vpn-more-msg').textContent = err.message;
+    loadProxy();
+  }
+});
+const loadStartup = () => api('startup').then(renderStartup, () => renderStartup(null));
+for (const [id, key] of [
+  ['#start-login', 'login'],
+  ['#start-hold', 'hold'],
+])
+  $(id).addEventListener('change', async (e) => {
+    const msg = $('#vpn-more-msg');
+    msg.className = 'form-msg';
+    msg.textContent = '';
+    try {
+      renderStartup(await api('setStartup', { [key]: e.target.checked }));
+    } catch (err) {
+      msg.className = 'form-msg err';
+      msg.textContent = err.message;
+      loadStartup();
+    }
+  });
+$('#gate-online').addEventListener('click', async () => {
+  try {
+    renderStartup(await api('letOnline'));
+  } catch (e) {
+    $('#gate-error').textContent = e.message;
+  }
+});
+$('#vpn-stay').addEventListener('change', async (e) => {
+  try {
+    await api('setVpnStay', { on: e.target.checked });
+  } catch (err) {
+    $('#vpn-more-msg').className = 'form-msg err';
+    $('#vpn-more-msg').textContent = err.message;
+  }
+  e.target.blur();
+  refreshVpn();
+});
+window.umbra.on('startup', renderStartup);
+loadStartup();
+
 /** The switches below the VPN: who learns which names are looked up, trackers, and who pays. */
 function renderVpnMore(v) {
   const set = (id, value) => {
@@ -800,6 +873,45 @@ function renderVpnMore(v) {
       : n && n.block
         ? `Known ad servers and trackers get no answer while the VPN is on, in every program.${here && n.blocked ? ` ${nf0.format(n.blocked)} refused so far.` : ''} If a page breaks, switch this off. Ads a site serves itself, as YouTube does, still show.`
         : 'Ads and trackers load as usual.';
+  const c = v.countries;
+  $('#vpn-cc-opt').hidden = !c;
+  if (c) {
+    const names = new Intl.DisplayNames(['en'], { type: 'region' });
+    const name = (cc) => {
+      try {
+        return names.of(cc) || cc;
+      } catch (_) {
+        return cc;
+      }
+    };
+    const sel = $('#vpn-cc');
+    if (document.activeElement !== sel) {
+      const list = c.want && !c.list.some((x) => x.cc === c.want) ? [...c.list, { cc: c.want, n: 0 }] : c.list;
+      sel.replaceChildren(
+        ...[{ cc: '', text: 'Any country' }, ...list.map((x) => ({ cc: x.cc, text: `${name(x.cc)} (${x.n})` }))].map(
+          (x) => {
+            const o = document.createElement('option');
+            o.value = x.cc;
+            o.textContent = x.text;
+            return o;
+          },
+        ),
+      );
+      sel.value = c.want || '';
+    }
+    $('#vpn-cc-note').textContent = !c.want
+      ? 'In brackets: how many webhosts say they are there.'
+      : c.seen === c.want
+        ? `Checked: websites see you in ${name(c.want)}.`
+        : v.enabled && v.why
+          ? `${v.why[0].toUpperCase()}${v.why.slice(1)}. The VPN waits rather than use another country.`
+          : 'Umbra checks this once a tunnel is up, by asking Cloudflare from inside it, and leaves a webhost that is somewhere else.';
+  }
+  $('#vpn-stay-opt').hidden = v.stay === undefined;
+  if (document.activeElement !== $('#vpn-stay')) $('#vpn-stay').checked = !!v.stay;
+  $('#vpn-stay-note').textContent = v.stay
+    ? 'Tunnels still change every few minutes, but end at the same webhost while it can be reached. It sees more of what you open, and websites can tell your visits belong together.'
+    : 'Websites see another address every few minutes. That says less about you, but some sign you out for it.';
   const d = v.data;
   $('#vpn-data-opt').hidden = !d;
   if (d) {
@@ -836,6 +948,7 @@ for (const [id, call] of [
   ['#vpn-dns', (x) => api('setVpnDns', { mode: x })],
   ['#vpn-block', (x) => api('setVpnDns', { block: x === 'yes' })],
   ['#vpn-pay', (x) => api('setVpnPay', { mode: x })],
+  ['#vpn-cc', (x) => api('setVpnCountry', { cc: x || null })],
   ['#vpn-data', (x) => api('setDataLimit', { gb: +x })],
 ])
   $(id).addEventListener('change', async (e) => {

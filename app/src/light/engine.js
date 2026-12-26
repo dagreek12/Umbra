@@ -22,6 +22,7 @@ const { NetMesh } = require('../network/net-mesh');
 const { PrivateRoute, routeOptions, ttlFor } = require('../network/route');
 const { Asker, MODES: ASK_MODES } = require('../network/ask');
 const { DailyBudget } = require('../network/bandwidth');
+const { addExitCountry } = require('../vpn/exit-country');
 const { FreshKeys } = require('../network/fresh-keys');
 const { hostOf } = require('../p2p/dns-cache');
 const { isWsUrl, linkLook } = require('../p2p/ws');
@@ -51,6 +52,11 @@ const U = require('../core/upgrades');
 // next 200 headers (see _askHeaders). A header with its two commits is about 13 KB per
 // validator, so a short gap is cheaper to read than the 28 KB per validator of one step.
 const SKIP_FROM = 20;
+// Following the chain (1.14.0). While the wallet is used, one node sends it every block, not all of
+// them. While nobody uses it, no node does: about once a minute it takes the newest block in one
+// step (LightClient.skipTo) and asks for its balance.
+const IDLE_MS = [45_000, 75_000];
+const IDLE_OPEN_MS = 25_000; // for that, at most
 const SAVE_EVERY_MS = 30_000; // the verified headers reach the disk at most this often (and when the wallet stops)
 
 class LightEngine extends EventEmitter {
@@ -198,7 +204,7 @@ class LightEngine extends EventEmitter {
       maxPeers: this.net.maxPeers || 8,
       getHeight: () => 0,
       ws: null,
-      caps: ['light', 'shape1', 'lightcp1', 'rekey1', 'wallet1'],
+      caps: ['light', 'shape1', 'lightcp1', 'rekey1', 'wallet1', 'quiet1'],
       relay: false,
     }); // a leaf: passes nothing on
     if (this.net.rekeyMs > 0) this.p2p.rekeyMs = +this.net.rekeyMs; // (tests)
@@ -210,7 +216,7 @@ class LightEngine extends EventEmitter {
         helper: this.opts.vpnHelper,
         // (vpnTidy names the kind of app, "desktop" or "cli": only one of a kind runs on a data
         // folder at a time, so what carries its name with no VPN turned on is a leftover)
-        owner: ownerOf(this.dir + (this.opts.vpnTidy ? ':' + this.opts.vpnTidy : '')),
+        owner: ownerOf((this.opts.ownerDir || this.dir) + (this.opts.vpnTidy ? ':' + this.opts.vpnTidy : '')),
         names: this._localNames(this.net),
         firewall: this.net.vpnFirewall !== false, // (network.json "vpnFirewall": false leaves the helper's firewall out)
       });
@@ -219,7 +225,9 @@ class LightEngine extends EventEmitter {
       if (s.state === 'error') this._log('error', `VPN: ${s.error}`);
     });
     // (an earlier run that ended with the VPN on: its tunnel or firewall would still be there)
-    if (this.opts.vpnTidy)
+    // (always on: what is held now is ours, and the VPN goes on with it: src/app/always-on.js)
+    if (this.opts.vpnHeld && this.opts.vpnHeld()) this.vpn.takeOver();
+    else if (this.opts.vpnTidy)
       this.vpn
         .tidy()
         .then((did) => did && this._log('net', 'Cleared the VPN tunnel and firewall an earlier run left behind'))
@@ -288,6 +296,9 @@ class LightEngine extends EventEmitter {
     });
     this.route.fresh = this.mesh.fresh = this.fresh;
     this.mesh.standInHosts = (a) => this.route.plays(a);
+    this.mesh.streamHosts = (a) => this.route.streams(a);
+    this.mesh.stay = this._staying();
+    this._ccStart();
     this._startDataLimit();
     this._payStart(this.net.vpnPay);
     this.fresh.start();
@@ -311,7 +322,11 @@ class LightEngine extends EventEmitter {
     });
     this.p2p.on('peer-gone', (p, why) => this._log('net', `Peer ${p.id.slice(0, 14)}... disconnected (${why})`));
     this.p2p.on('direct', (t, d, p) => this._direct(t, d, p));
-    this.p2p.on('gossip', (kind, body) => {
+    this.p2p.on('gossip', (kind, body, p) => {
+      if (kind === 'block' && body && Number.isInteger(body.height) && p) {
+        p.height = Math.max(p.height || 0, body.height);
+        if (p === this._leader) p.pushed = Math.max(p.pushed || 0, body.height); // (what it sends counts, not what it says)
+      }
       if (kind === 'block' && body && body.height === this.lc.height + 1)
         this._applyHeaders(
           [
@@ -344,9 +359,18 @@ class LightEngine extends EventEmitter {
         w.wg &&
         w.endpoint &&
         !have.has(a) &&
+        // (with one webhost only: the one this wallet links to is the one that websites see)
+        (!this.mesh.wants || this.vpn.twoHop || this.mesh.wants(a)) &&
         !have.has(w.endpoint) &&
         (isWsUrl(w.endpoint) || /^[A-Za-z0-9.-]+:\d{1,5}$/.test(w.endpoint)),
     );
+    // (first the one that websites are to go on seeing, where this wallet links to it itself)
+    const kept = this.mesh.stay && !this.vpn.twoHop && this.mesh.stay.get();
+    const w0 = kept && want.find(([a]) => a === kept);
+    if (w0) {
+      this.p2p.book.add(w0[1].endpoint);
+      this.p2p.dial(w0[1].endpoint);
+    }
     for (const [, w] of sample(want, Math.max(0, (this.net.maxPeers || 8) - this.p2p.peers.size))) {
       this.p2p.book.add(w.endpoint);
       this.p2p.dial(w.endpoint);
@@ -374,6 +398,7 @@ class LightEngine extends EventEmitter {
     if (this.route) this.route.stop();
     if (this.fresh) this.fresh.stop();
     this._payStop();
+    this._ccStop();
     clearInterval(this.bwTimer);
     if (this.budget) this.budget.save();
     if (this.cover) this.cover.setEnabled(false);
@@ -420,9 +445,62 @@ class LightEngine extends EventEmitter {
     return [...this.p2p.peers.values()].sort((a, b) => (b.height || 0) - (a.height || 0))[0];
   }
 
+  /** Whether nobody uses this wallet now and nothing is under way that waits for blocks. */
+  _resting() {
+    return !!(
+      this.opts.idle &&
+      this.opts.idle() &&
+      this.lc.height > 0 &&
+      this.accountHeight > 0 &&
+      !this.pendingTx.size
+    );
+  }
+  /** One node sends this wallet each new block; another takes over when that one is gone or falls behind. */
+  _follow(best, on) {
+    const able = [...this.p2p.peers.values()].filter((p) => p.ready && p.caps && p.caps.has('quiet1'));
+    let to = on ? this._leader : null;
+    if (on && (!to || to.closed || !able.includes(to) || (best.height || 0) > (to.pushed || 0) + 2)) {
+      const fit = able.filter((p) => p !== to && (p.height || 0) + 1 >= (best.height || 0));
+      [to] = sample(fit.length ? fit : able, 1);
+      if (to) to.pushed = best.height || 0; // (from here on)
+    }
+    this._leader = to || null;
+    for (const p of able)
+      if (!!p.following !== (p === to)) {
+        p.following = p === to;
+        p.send('follow', { on: p.following });
+      }
+  }
+  /**
+   * An answer about the state is for the newest block of the node that gives it. A wallet that no
+   * node sends its blocks to learns of one some seconds late: it asks at once when it has caught
+   * up, before the next block makes the answers useless.
+   */
+  _proofsNow() {
+    if (this._leader) return; // (a new block comes by itself, and the next look asks)
+    const peers = this._proofPeers(this.lc.height);
+    if (peers.length) this._askProofs(peers);
+  }
+  /** While resting: true when there is nothing to do until the next look. */
+  _rest(now) {
+    if (this._awakeUntil && (now > this._awakeUntil || this.accountHeight >= this._awakeFrom)) {
+      this._awakeUntil = 0;
+      this._nextLook = now + IDLE_MS[0] + random() * (IDLE_MS[1] - IDLE_MS[0]);
+    }
+    if (this._awakeUntil) return false;
+    if (now < (this._nextLook || 0)) return true;
+    this._awakeUntil = now + IDLE_OPEN_MS;
+    this._awakeFrom = this.lc.height + 1;
+    return false;
+  }
+
   _loop() {
     const best = this._best();
     if (!best) return;
+    const resting = this._resting();
+    if (!resting) this._awakeUntil = this._nextLook = 0;
+    this._follow(best, !resting);
+    if (resting && this._rest(Date.now())) return void this._lsTick();
     for (const p of this.p2p.peers.values()) p.send('getstatus', {});
     if ((best.height || 0) > this.lc.height) this._askHeaders(best);
     else if (this._needProofs || Date.now() - (this.lastProof || 0) > 6000) {
@@ -665,7 +743,12 @@ class LightEngine extends EventEmitter {
     } else if (this.lc.trust().expired) return this._needCheckpoint();
     const behind = (p.height || 0) - this.lc.height;
     if (behind <= 0) return;
-    if (behind > SKIP_FROM && p.caps && p.caps.has('tip1') && Date.now() >= (this._noSkipUntil || 0)) {
+    if (
+      behind > (this._awakeUntil ? 1 : SKIP_FROM) &&
+      p.caps &&
+      p.caps.has('tip1') &&
+      Date.now() >= (this._noSkipUntil || 0)
+    ) {
       this._tipAsked = p; // only an answer to this is looked at (_onTip)
       return void p.send('gettip', {});
     }
@@ -822,7 +905,8 @@ class LightEngine extends EventEmitter {
     this.emit('block', this._summary(this.lc.headers[this.lc.headers.length - 1]));
     this._needProofs = true;
     this._save(); // (a long way caught up in one step: worth keeping at once)
-    this._askHeaders(p); // the few blocks made meanwhile
+    if (this._awakeUntil) this._proofsNow();
+    else this._askHeaders(p); // the few blocks made meanwhile
     this._lsTick();
   }
 
@@ -850,6 +934,7 @@ class LightEngine extends EventEmitter {
     if (n) {
       this._saveSoon();
       this._needProofs = true;
+      if (from) this._proofsNow(); // (asked for, not sent by itself)
       this._lsTick(); // records that were waiting for this header
     }
     return n;
@@ -1143,6 +1228,8 @@ class LightEngine extends EventEmitter {
       ...this.vpn.info(),
       pay: this.vpnPayView(),
       data: this.dataView(),
+      countries: this.countryView(), // ("country" is where the tunnel comes out)
+      stay: !!(this.meta && this.meta.vpnStay),
       probe: await this.vpn.probe(),
     };
   }
@@ -1168,6 +1255,27 @@ class LightEngine extends EventEmitter {
       this.budget.save();
     }, 10_000);
     this.bwTimer.unref?.();
+  }
+  /** Keep the webhost that websites see (VPN page, "Stay signed in"). */
+  _staying() {
+    if (!this.meta || !this.meta.vpnStay) return null;
+    return {
+      get: () => (typeof this.meta.vpnStayAt === 'string' ? this.meta.vpnStayAt : null),
+      set: (a) => {
+        if (this.meta.vpnStayAt === a) return;
+        this.meta.vpnStayAt = a;
+        this._wtSaveMeta();
+      },
+    };
+  }
+  setVpnStay({ on } = {}) {
+    if (!this.running) throw new Error('wallet locked');
+    this.meta.vpnStay = !!on;
+    // (from the one in use now on)
+    this.meta.vpnStayAt = on ? this._ccExit() : null;
+    this._wtSaveMeta();
+    this.mesh.stay = this._staying();
+    return { on: !!on };
   }
   /** GB a day, or 0 for none. */
   dataLimit() {
@@ -1459,6 +1567,7 @@ addWalletTools(LightEngine);
 addPublicRoute(LightEngine);
 addShieldedWallet(LightEngine); // private payments: the wallet (core/shielded-wallet.js)...
 addOwnDns(LightEngine);
+addExitCountry(LightEngine);
 addPayAccount(LightEngine);
 addLightShielded(LightEngine); // ...and following them without the chain (light/shielded.js)
 // "check for updates" (only when asked; see core/updates.js)

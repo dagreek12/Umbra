@@ -298,6 +298,12 @@ UMBRA_SMOKE=1 npx electron .  # the app starts, loads its window and ends
 node scripts/traffictest.js   # traffic and cover reports
 node scripts/gossiptest.js    # votes and blocks passed on by telling who has them: IDs, bounds, peers that withhold, packed frames and what they may cost, telling held back, old and new nodes mixed (--old <app folder> runs an older release's own code)
 sudo node scripts/pftest.js    # macOS only: the VPN helper's firewall on a real Mac (blocks its internet for some seconds)
+node scripts/browsertest.js   # Firefox profiles and the VPN-only way out (UMBRA_FIREFOX=... for a real Firefox)
+node scripts/startuptest.js   # always on: nothing gets out between opening and the VPN
+node scripts/countrytest.js   # the chosen country, and a webhost that lies about its own
+node scripts/resttest.js      # one node sends a wallet its blocks, none while it rests
+node scripts/streamtest.js    # routes of their own for browser profiles and single programs
+node scripts/hiddentest.js    # a second wallet behind another passphrase
 node scripts/veiltest.js    # this app's DNS, trackers, names through two webhosts, webhosts' short-lived keys, padding, sessions that stand in for the VPN, who signs for webhosts' pay
 node scripts/privacytest.js   # what other nodes learn of a wallet: fresh keys on links, who shows a wallet address, spread and mixed lookups, receipts, decoy visits
 node scripts/ratetest.js      # the constant bandwidth limit (--rate-limit): the limiter by itself, and a limited webhost under a customer's flood

@@ -323,7 +323,8 @@ function keys() {
   h = make();
   h.tick();
   assert.equal(h.mine.get(1000).ann.k, first.k);
-  assert.equal(fs.statSync(path.join(dir, F.FILE)).mode & 0o777, 0o600);
+  // (Windows has no such modes: there the user's folder is closed to others)
+  if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(dir, F.FILE)).mode & 0o777, 0o600);
 
   // a wallet: takes it from anyone, but only what the webhost signed
   const w = make({ wallet: person(), serving: () => false, dir: null });
