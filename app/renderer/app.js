@@ -796,8 +796,8 @@ function renderVpnMore(v) {
         : `The first webhost knows who asks and not what, the second what and not who.${here && n.asked ? ` ${nf0.format(n.split)} asked that way, ${nf0.format(n.tunnel)} over HTTPS, ${nf0.format(n.remembered)} remembered.` : ''}`;
   $('#vpn-block-note').textContent =
     n && n.block
-      ? `Known trackers and ad servers get no answer while the VPN is on.${here && n.blocked ? ` ${nf0.format(n.blocked)} refused so far.` : ''} If a page breaks, allow them again.`
-      : 'Turn this on to have known trackers and ad servers refused on this computer. Some pages may break.';
+      ? `Known ad servers and trackers get no answer while the VPN is on, in every program.${here && n.blocked ? ` ${nf0.format(n.blocked)} refused so far.` : ''} If a page breaks, switch this off. Ads a site serves itself, as YouTube does, still show.`
+      : 'Ads and trackers load as usual.';
   const p = v.pay;
   if (!p) return;
   set('#vpn-pay', p.mode);

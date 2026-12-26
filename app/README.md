@@ -132,6 +132,7 @@ Every transaction is executed **once per node per block**. It is checked against
 | `src/p2p/browser-link.js`, `src/app/link-window.js`, `renderer/link.js` | Disguised links through the app's own browser engine, so their TLS is Chromium's: a hidden sandboxed page opens the WebSocket, and a local relay connects it to exactly the address the wallet chose, one connection per link asked for. `tls-hello.js` reads the greeting that goes out (JA3, JA4) for the leak check and the tests. |
 | `src/network/txrelay.js` | Announce-then-fetch relay: each node downloads each transaction about once. |
 | `src/network/net-mesh.js` | Random contacts, chance tunnels, WireGuard relay, service receipts. |
+| `src/network/standin.js` | Sessions that stand in for the VPN while it is off (1.13.0): as long as the VPN's, one webhost or two, with as much in them as reading web pages. |
 | `src/network/route.js`, `onion.js` | The private route (1.7.0): a payment between notes leaves through a chance tunnel as a cell wrapped once for each of three webhosts (ML-KEM-768, HKDF, AES-256-GCM), which pass it on and hand it to the network, so that no node sees both the wallet and the payment. The hold at the second webhost, cover cells, quiet sending (a payment in the place of a cover cell), limits, retries. PRIVACY-DESIGN.md section 9. |
 | `src/network/cover-traffic.js` | Decoy website visits (low to spam), with a per-site hourly cap. |
 | `src/network/bandwidth.js` | A server's bandwidth limits: per day (`--daily-limit`) and as a constant rate (`--rate-limit`). Both work on tunnels and cover traffic alone; blocks and votes are never held back. |
@@ -297,7 +298,7 @@ UMBRA_SMOKE=1 npx electron .  # the app starts, loads its window and ends
 node scripts/traffictest.js   # traffic and cover reports
 node scripts/gossiptest.js    # votes and blocks passed on by telling who has them: IDs, bounds, peers that withhold, packed frames and what they may cost, telling held back, old and new nodes mixed (--old <app folder> runs an older release's own code)
 sudo node scripts/pftest.js    # macOS only: the VPN helper's firewall on a real Mac (blocks its internet for some seconds)
-node scripts/veiltest.js    # this app's DNS, trackers, names through two webhosts, webhosts' short-lived keys, padding, who signs for webhosts' pay
+node scripts/veiltest.js    # this app's DNS, trackers, names through two webhosts, webhosts' short-lived keys, padding, sessions that stand in for the VPN, who signs for webhosts' pay
 node scripts/privacytest.js   # what other nodes learn of a wallet: fresh keys on links, who shows a wallet address, spread and mixed lookups, receipts, decoy visits
 node scripts/ratetest.js      # the constant bandwidth limit (--rate-limit): the limiter by itself, and a limited webhost under a customer's flood
 node scripts/interoptest.js   # native and noble crypto agree (needs npm install)

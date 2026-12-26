@@ -21,6 +21,7 @@ const { encodeTx, encodeBatch } = require('../core/txcodec');
 const { NetMesh } = require('../network/net-mesh');
 const { PrivateRoute, routeOptions, ttlFor } = require('../network/route');
 const { Asker, MODES: ASK_MODES } = require('../network/ask');
+const { DailyBudget } = require('../network/bandwidth');
 const { FreshKeys } = require('../network/fresh-keys');
 const { hostOf } = require('../p2p/dns-cache');
 const { isWsUrl, linkLook } = require('../p2p/ws');
@@ -245,6 +246,7 @@ class LightEngine extends EventEmitter {
       tickMs: this.net.meshTickMs || 2500,
       sameHost: !!this.net.routeSameHost,
       lifeMs: this.net.meshLifeMs,
+      standIn: this.opts.standIn !== false, // (every wallet; there is no setting: network/standin.js says why)
       receiptInfo: () => ({
         chainId: this.chainId,
         epoch: epochOf(this.lc.height + 1, params),
@@ -285,6 +287,8 @@ class LightEngine extends EventEmitter {
       log: (k, t) => this._log(k, t),
     });
     this.route.fresh = this.mesh.fresh = this.fresh;
+    this.mesh.standInHosts = (a) => this.route.plays(a);
+    this._startDataLimit();
     this._payStart(this.net.vpnPay);
     this.fresh.start();
     // what this wallet asks about its own addresses goes through one webhost to another (network/ask.js)
@@ -370,6 +374,8 @@ class LightEngine extends EventEmitter {
     if (this.route) this.route.stop();
     if (this.fresh) this.fresh.stop();
     this._payStop();
+    clearInterval(this.bwTimer);
+    if (this.budget) this.budget.save();
     if (this.cover) this.cover.setEnabled(false);
     if (this.p2p) this.p2p.stop();
     // (kept for whoever is about to end the process: the helper's answer is worth waiting for)
@@ -1134,6 +1140,28 @@ class LightEngine extends EventEmitter {
   async vpnStatus() {
     return { available: true, ...this.vpn.info(), pay: this.vpnPayView(), probe: await this.vpn.probe() };
   }
+  /**
+   * "dailyLimitGb" in network.json, for a line that is paid for by the gigabyte: from 85% of it
+   * on, this wallet's stand-in sessions stop until midnight UTC (network/bandwidth.js).
+   */
+  _startDataLimit() {
+    clearInterval(this.bwTimer);
+    this.budget = null;
+    const gb = +this.net.dailyLimitGb;
+    if (!(gb > 0)) return;
+    this.budget = new DailyBudget(gb * 1e9, path.join(this.dir, 'bandwidth.json'));
+    const total = () => this.p2p.netIn + this.p2p.netOut + this.cover.stats.bytes;
+    let last = total();
+    this.mesh.standInOk = () => this.budget.level === 'ok';
+    this.bwTimer = setInterval(() => {
+      const now = total();
+      this.budget.add(now - last);
+      last = now;
+      this.budget.save();
+    }, 10_000);
+    this.bwTimer.unref?.();
+  }
+
   vpnDisable() {
     return this.vpn.disable();
   }

@@ -42,6 +42,7 @@ const PROTOCOL = 1;
 // dns1: looks names up for light wallets' VPNs, asked as ask1 (1.13.0, vpn/dns.js)
 // fresh1: keeps and passes on the webhosts' signed short-lived keys (1.13.0, network/fresh-keys.js)
 // front1: pads VPN tunnels against traffic patterns when their customer asks for it (1.13.0, network/front.js)
+// like1: plays the far end of a wallet's stand-in VPN session (1.13.0, network/standin.js)
 // lazy1: is told which votes, proposals and blocks a peer has and asks for the ones it lacks, instead of being sent them all (1.8.0, "Passing gossip on by telling" below)
 // pack1: takes gossip packed: deflated, and with the parts it already has given as copies from the messages it has them in (1.9.0, "Packed frames" below)
 const CAPS = [
@@ -61,6 +62,7 @@ const CAPS = [
   'dns1',
   'fresh1',
   'front1',
+  'like1',
   'lazy1',
   'pack1',
   'rekey1',
@@ -434,6 +436,7 @@ class Peer extends EventEmitter {
     this.bytesIn = 0;
     this.bytesOut = 0;
     this.tunnelIn = 0;
+    this.binIn = 0; // what the binary frame being handled added to it
     this.tunnelOut = 0;
     // cells of the private route on this link: left out of what a node publishes about its
     // traffic (network/traffic.js), so that the report of a minute does not show a cell pass
@@ -599,7 +602,7 @@ class Peer extends EventEmitter {
     if (pt[0] === BIN_VPN) {
       // binary channel (VPN packets): no JSON
       if (++this.rate.bin > BINARY_RATE_MAX) throw new Error('binary rate limit');
-      this.tunnelIn += frame.length + 4;
+      this.tunnelIn += this.binIn = frame.length + 4; // (binIn: for a listener that finds it is cover)
       return this.node.emit('binary', this, pt.subarray(1));
     }
     if (pt[0] === BIN_TXS) {

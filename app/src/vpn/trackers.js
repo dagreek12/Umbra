@@ -1,7 +1,7 @@
 'use strict';
 /**
- * Names of trackers and ad servers that the app can refuse to look up (dns.js; off unless the
- * user switches it on).
+ * Names of trackers and ad servers that the app refuses to look up while the VPN is on (dns.js),
+ * with one webhost or two. The user can switch that off.
  *
  * The list is short and our own: well-known companies whose domains do nothing but measure
  * people, serve ads, or trade in both. A name on it covers every name below it. Domains that

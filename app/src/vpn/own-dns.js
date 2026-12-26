@@ -5,7 +5,7 @@
  *
  *   network.json  "vpnOwnDns": false     DNS goes through the tunnel as before 1.13.0
  *                 "splitDns"             "prefer" (default), "require" or "off": ask through two webhosts
- *                 "blockTrackers": true  refuse names of known trackers (off by default)
+ *                 "blockAds": false      look up ad servers and trackers too (refused by default)
  *                 "dnsServer"            the server asked over HTTPS (1.1.1.1)
  *   <folder>/dns-blocklist.txt           more names to refuse
  * What is chosen in the app is kept with the wallet's records and comes before network.json.
@@ -30,7 +30,7 @@ const methods = {
       viaTunnel: (ip) => this.vpn.inside(ip),
       server: n.dnsServer || undefined,
       mode: MODES.includes(saved.mode) ? saved.mode : n.splitDns || 'prefer',
-      block: typeof saved.block === 'boolean' ? saved.block : n.blockTrackers === true,
+      block: typeof saved.block === 'boolean' ? saved.block : n.blockAds !== false,
       own: ownList(path.join(this.dir, LIST)),
       ...(this.opts.dnsOptions || {}),
     });

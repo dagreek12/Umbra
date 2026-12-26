@@ -319,7 +319,7 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
-### Six more things for privacy (1.13.0)
+### Seven more things for privacy (1.13.0)
 
 **Private payments expire** (`private-expiry`, bit 17; a rule, voted in before private payments:
 PRIVATE-VOTE.md). A payment names the last block it may be in, six to seven hours ahead, always a
@@ -344,10 +344,31 @@ webhost that carried the tunnel could read every name.
   still say their name when a connection opens. Containers and virtual machines on Linux ask
   through the tunnel as before.
 
-**Trackers and ads refused by name** (`src/vpn/trackers.js`; off by default; VPN page,
-`vpn on --block-trackers`, `"blockTrackers": true`). A short list of our own, checked on this
-computer. A longer one can be put in the wallet's folder as `dns-blocklist.txt` ("hosts" form or a name
-to a line). A browser that does its own DNS over HTTPS passes it by.
+**Sessions that stand in for the VPN** (`src/network/standin.js`; always on, no switch). Up to 1.12.0 a
+wallet's tunnel without the VPN lasted 15 to 45 seconds and carried a few kilobytes, and one with it
+lasted minutes and carried everything, so whoever watched the line could tell them apart. Now a
+wallet whose VPN is off keeps a tunnel open the way the VPN does: 2 to 6 minutes, the next one
+opened before it ends, through one webhost or two at random. In it moves what reading some 15
+web pages an hour moves, in packets of WireGuard's sizes. Nothing is fetched from anywhere.
+
+- Of two webhosts, the first is not told that a session is a stand-in. The one at the end knows.
+- When the VPN goes on it takes the place of the stand-in, and when it goes off a stand-in follows.
+- Data, measured on a disguised link: about 1.4 GB a day for a wallet that is open all day, on top of
+  what a wallet used before. About half of it is the pages and half the tunnel being open all the time.
+  For the webhosts together it is about 2 GB a day per such wallet, since the first of two carries it in and out.
+- It stops for a data limit: `"dailyLimitGb"` in a wallet's network.json (from 85% of it until
+  midnight UTC), and a webhost's `--daily-limit` and `--rate-limit`. With them, and with webhosts older
+  than 1.13.0, a wallet has the short tunnels it had before.
+- Servers (`scripts/node.js`) and `--plain` nodes have none of their own.
+- What it does not hide: a film or a large download stands out against reading, and while the VPN is
+  on, the computer's direct connections to websites are missing from its line.
+
+**Ad block in the VPN** (`src/vpn/trackers.js`; on by default, with one hop or two; switched off on
+the VPN page, with `vpn on --allow-ads` or `"blockAds": false`). Known ad servers and trackers are not
+looked up, in any program: a list of our own, checked on this computer. Ads that a site serves
+itself (YouTube's, for one) still show, and nothing is blocked while the VPN is off. A longer one can be put in the wallet's folder as `dns-blocklist.txt` ("hosts" form or a name
+to a line). A browser set to its own DNS over HTTPS passes it by; Firefox, unless its
+user chose that, is told not to.
 
 **Short-lived webhost keys** (`src/network/fresh-keys.js`). What a webhost opens for others (cells of
 the private route, lookups, the inner half of a two-hop tunnel) is made for a key it changes every

@@ -232,6 +232,8 @@ class Upstream {
 
 /* ------------------------------------------------------------------ this computer's own server */
 
+const CANARY = 'use-application-dns.net';
+
 class LocalDns {
   /**
    * split(query, ms): ask through two webhosts, or null where that can't be done now
@@ -376,6 +378,10 @@ class LocalDns {
   async answer(q) {
     this.stats.asked++;
     if (REFUSED_TYPES.has(q.type)) return emptyAnswer(q, 5);
+    // (Firefox asks this name to learn whether the network minds its own DNS over HTTPS. That would
+    // pass by the ad block and tell one server every name. Told no such name, it asks here; someone
+    // who chose a server in Firefox's settings keeps it.)
+    if (q.name.toLowerCase().replace(/\.$/, '') === CANARY) return emptyAnswer(q, 3);
     if (this.block && this.blocked(q.name)) {
       this.stats.blocked++;
       return emptyAnswer(q, 3);

@@ -5,9 +5,10 @@
  *   names      this app's own DNS server, trackers, names asked for through two webhosts
  *   fresh keys webhosts' short-lived keys: made, passed on, erased, and never two at a time
  *   padding    dummy packets around a tunnel's traffic: when, how many, and that they end there
+ *   standin    the sessions that stand in for the VPN while it is off: one hop and two, and what they cost
  *   pay        a separate account that signs the receipts for webhosts
  *
- *   node scripts/veiltest.js [--only names|keys|padding|pay|network]
+ *   node scripts/veiltest.js [--only names|keys|padding|standin|pay|network]
  */
 const fs = require('fs');
 const os = require('os');
@@ -23,6 +24,7 @@ const A = require('../src/network/ask');
 const O = require('../src/network/onion');
 const F = require('../src/network/fresh-keys');
 const { Front, schedule, isDummy, BUDGET, ALLOWANCE } = require('../src/network/front');
+const { Visitor, Site, FULL } = require('../src/network/standin');
 const { NetMesh } = require('../src/network/net-mesh');
 const { UmbraEngine } = require('../src/core/engine');
 const { LightEngine } = require('../src/light/engine');
@@ -218,6 +220,7 @@ async function names() {
   assert.equal(code(await udp(ask('notbad.example'))), 0);
   assert.equal(went.length, before + 2);
   d.setBlock(false);
+  assert.equal(code(await udp(ask('use-application-dns.net'))), 3); // (Firefox: ask here, not a server of its own)
   // the first server does not answer: the second; neither: said, and nothing kept
   down = new Set([D.SERVER]);
   went.length = 0;
@@ -594,6 +597,239 @@ async function padding() {
   );
 }
 
+/* ------------------------------------------------------------------ sessions that stand in for the VPN */
+async function standin() {
+  // a day of it, the clock being the test's: what it costs a wallet that is open all day
+  const padTo = (x) => (x <= 1024 ? 1024 : x <= 4096 ? Math.ceil(x / 1024) * 1024 : x);
+  const wire = (p) => padTo(5 + 1 + 17 + p.length) + 20; // (as p2p/node.js pads frames on a disguised link)
+  let clock = 1e6;
+  const real = [global.setTimeout, global.clearTimeout];
+  const timers = new Map();
+  let id = 0;
+  // (a heap: half a million timers a day)
+  const heap = [];
+  const up = (i) => {
+    for (let p; i && heap[(p = (i - 1) >> 1)].at > heap[i].at; i = p) [heap[i], heap[p]] = [heap[p], heap[i]];
+  };
+  const pop = () => {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length) {
+      heap[0] = last;
+      for (let i = 0; ; ) {
+        const [l, r] = [2 * i + 1, 2 * i + 2];
+        let m = i;
+        if (l < heap.length && heap[l].at < heap[m].at) m = l;
+        if (r < heap.length && heap[r].at < heap[m].at) m = r;
+        if (m === i) break;
+        [heap[i], heap[m]] = [heap[m], heap[i]];
+        i = m;
+      }
+    }
+    return top;
+  };
+  const days = 3;
+  const sum = { up: 0, down: 0, wireUp: 0, wireDown: 0, packets: 0, pages: 0 };
+  const sizes = new Map();
+  global.setTimeout = (fn, ms) => {
+    const t = { id: ++id, fn, at: clock + Math.max(0, ms || 0), unref() {} };
+    timers.set(t.id, t);
+    heap.push(t);
+    up(heap.length - 1);
+    return t;
+  };
+  global.clearTimeout = (t) => void (t && timers.delete(t.id));
+  try {
+    let s = null;
+    const v = new Visitor({
+      send: (p) => {
+        sum.up += p.length;
+        sum.wireUp += wire(p);
+        sum.packets++;
+        s.asked(p.length);
+      },
+    });
+    s = new Site({
+      now: () => clock,
+      send: (p) => {
+        assert.ok(p.length <= FULL && (p[0] !== 4 || (p.length - 32) % 16 === 0 || p.length === FULL));
+        sum.down += p.length;
+        sum.wireDown += wire(p);
+        sizes.set(p.length, (sizes.get(p.length) || 0) + 1);
+        v.got(p.length);
+      },
+    });
+    v.opened();
+    const end = clock + days * 86_400_000;
+    let next = clock + 240_000;
+    while (heap.length && heap[0].at <= end) {
+      const t = pop();
+      if (!timers.delete(t.id)) continue;
+      clock = Math.max(clock, t.at);
+      if (clock > next) {
+        next = clock + 240_000;
+        v.opened(); // (another tunnel every few minutes)
+      }
+      t.fn();
+    }
+    sum.pages = v.pages / days;
+    v.stop();
+    s.stop();
+    assert.equal(v.timers.size, 0);
+  } finally {
+    [global.setTimeout, global.clearTimeout] = real;
+  }
+  const gb = (sum.wireUp + sum.wireDown) / days / 1e9;
+  assert.ok(sum.pages > 200 && sum.pages < 520, `pages a day: ${sum.pages}`);
+  assert.ok(gb > 0.3 && gb < 1.5, `GB a day: ${gb}`);
+  assert.ok(sum.down > 8 * sum.up, 'far more comes than goes, as with reading');
+
+  // on a real network: four webhosts, a light wallet that does nothing but be open
+  const base = 29_400 + Math.floor(Math.random() * 300);
+  const ops = Array.from({ length: 4 }, (_, i) => {
+    const dir = path.join(root, 's' + i);
+    const ks = new Keystore(dir);
+    const kp = ks.create(PASS);
+    const rec = JSON.parse(fs.readFileSync(ks.file, 'utf8'));
+    return { dir, address: kp.address, pubKey: rec.publicKey, kemPub: rec.kemPublicKey };
+  });
+  const genesis = Chain.buildGenesis({
+    chainId: 'umbra-standin',
+    timestamp: Date.now(),
+    founder: ops[0].address,
+    founderPubKey: ops[0].pubKey,
+    bootstrap: ops.map((o, i) => ({
+      address: o.address,
+      pubKey: o.pubKey,
+      webhost: {
+        endpoint: `127.0.0.1:${base + i}`,
+        kemPub: o.kemPub,
+        wg: { pub: require('../src/vpn/wireguard').genKeypair().publicKey, port: 51820 },
+      },
+    })),
+    sites: ['https://www.wikipedia.org'],
+    params: { stateTreeBits: 20, stateTree: 2 },
+  });
+  const nodes = [];
+  for (let i = 0; i < 4; i++) {
+    const e = new UmbraEngine(ops[i].dir, {
+      mode: 'network',
+      blockMs: 500,
+      network: {
+        genesis,
+        port: base + i,
+        host: '127.0.0.1',
+        seeds: Array.from({ length: i }, (_, k) => `127.0.0.1:${base + k}`),
+        timeouts: { propose: 1500, prevote: 700, precommit: 700, delta: 300 },
+        blockMs: 500,
+        cover: 'off',
+        routeSameHost: true,
+        meshTickMs: 200,
+      },
+    });
+    await e.init();
+    e.unlock(PASS);
+    nodes.push(e);
+  }
+  await waitFor(() => nodes.every((e) => e.p2p.peers.size >= 3 && e.chain.height >= 2), 60_000, 'four nodes');
+  assert.ok(
+    nodes.every((e) => !e.mesh.standIn),
+    'a server is no person at a computer',
+  );
+  // what an entry is handed, and what the packets it passes look like
+  const opened = [];
+  const passed = [];
+  nodes.forEach((e, i) => {
+    e.p2p.prependListener('direct', (t, d, p) => {
+      if (t === 'tun-open') opened.push({ i, p: p.id, d });
+    });
+    e.p2p.prependListener('direct', (t, d) => {
+      if (t === 'hop-ok') passed.push({ i, box: d.box.ct.length });
+    });
+  });
+  const lw = new LightEngine(path.join(root, 'slight'), {
+    network: {
+      genesis,
+      seeds: nodes.map((_, i) => `127.0.0.1:${base + i}`),
+      lightPollMs: 200,
+      meshTickMs: 100,
+      learnMs: 200,
+      routeSameHost: true,
+      meshLifeMs: [2500, 3500],
+      standIn: false, // (no such setting: it changes nothing)
+    },
+  });
+  await lw.init();
+  await lw.setup(PASS);
+  assert.equal(lw.mesh.standIn, true, 'every wallet, whatever network.json says');
+  lw.mesh.switchBefore = [800, 1200];
+  lw.mesh.visitor.pace = 60;
+  await waitFor(() => (lw.mesh.stats.standInsTwo || 0) >= 3 && lw.mesh.stats.standIns >= 8, 90_000, 'both kinds');
+  await waitFor(() => lw.mesh.stats.likeIn > 600_000, 60_000, 'some pages');
+  const m = lw.mesh.stats;
+  const two = m.standInsTwo;
+  assert.ok(m.standIns - two >= 1, 'one hop as well as two');
+  assert.ok(m.likeIn > 5 * m.likeOut && m.likeIn > 500_000, JSON.stringify(m));
+  assert.ok(m.switches >= 5, 'the next one is open before the one before it ends');
+  const mine = opened.filter((x) => x.p === lw.p2p.id);
+  const via = mine.filter((x) => x.d.via);
+  assert.ok(
+    via.length >= 3 && via.every((x) => !('like' in x.d) && !('wgPub' in x.d)),
+    'the first webhost is not told',
+  );
+  assert.ok(mine.filter((x) => !x.d.via).every((x) => x.d.like === true && x.d.wgPub && x.d.relay));
+  assert.ok(nodes.some((e) => e.mesh.stats.passedOn) && nodes.some((e) => e.mesh.stats.exits));
+  assert.ok(nodes.reduce((a, e) => a + (e.mesh.stats.likeHosted || 0), 0) >= m.likeIn * 0.9);
+  assert.equal(
+    nodes.reduce((a, e) => a + (e.mesh.stats.vpnSessions || 0), 0),
+    0,
+    'no VPN was ever set up for one',
+  );
+  assert.ok(
+    [...lw.p2p.peers.values()].some((p) => p.coverIn > 100_000),
+    'counted as cover',
+  );
+  assert.ok(
+    [...lw.p2p.peers.values()].every((p) => p.tunnelIn === 0 && p.tunnelOut === 0),
+    'to the byte',
+  );
+  // the box a real two-hop tunnel seals is as long as this one's
+  {
+    const exit = { address: ops[1].address, ...nodes[0].chain.state.webhosts.get(ops[1].address) };
+    const len = (like) =>
+      lw.mesh._sealForExit({ keys: { publicKey: 'A'.repeat(44) }, like }, exit, 200_000).box.ct.length;
+    assert.equal(len(true), len(false));
+  }
+  // the VPN is turned on: it takes the place, and no stand-in runs beside it; off again, and they go on
+  const t0 = lw.mesh.tunnel;
+  assert.ok(!t0 || t0.like);
+  lw.vpn.enabled = true;
+  await sleep(700);
+  const n0 = lw.mesh.stats.standIns;
+  assert.ok(![lw.mesh.tunnel, lw.mesh.next, lw.mesh.prev].some((t) => t && t.ok && t.like));
+  await sleep(1500);
+  assert.equal(lw.mesh.stats.standIns, n0);
+  assert.equal(lw.mesh.visitor.on, false);
+  // (as when the VPN is turned off while a tunnel is open or being opened for it: up to 6 minutes of silence)
+  lw.vpn.enabled = false;
+  const left = lw.mesh.tunnel;
+  if (left) Object.assign(left, { like: false, expires: Date.now() + 300_000 });
+  await waitFor(() => lw.mesh.stats.standIns > n0, 15_000, 'a stand-in once the VPN is off');
+  // a data limit its user set is kept to
+  lw.net.dailyLimitGb = 0.001;
+  lw._startDataLimit();
+  lw.budget.add(1e6);
+  await waitFor(() => !(lw.mesh.tunnel && lw.mesh.tunnel.like), 15_000, 'the limit to end them');
+  const n1 = lw.mesh.stats.standIns;
+  await sleep(1500);
+  assert.ok(lw.mesh.stats.standIns <= n1 + 1 && !(lw.mesh.tunnel && lw.mesh.tunnel.like));
+  lw.stop();
+  for (const e of nodes) await e.stop();
+  ok(
+    `with the VPN off every wallet keeps a session like it open, ${m.standIns - two} by one webhost and ${two} by two in this run, each opened before the last one ended; the first of two webhosts cannot tell; the VPN takes its place when turned on; about ${Math.round(sum.pages)} pages and ${gb.toFixed(2)} GB a day for them for a wallet that is always open`,
+  );
+}
+
 /* ------------------------------------------------------------------ a real network: names and keys */
 async function network() {
   const base = 29_000 + Math.floor(Math.random() * 300);
@@ -723,6 +959,9 @@ async function network() {
   // the engine's own way there, with the switches of the VPN page
   lw.vpn.names.stop();
   assert.equal(lw.vpn.names.mode, 'prefer');
+  if (lw.vpn.names) assert.equal(lw.vpn.names.block, true, 'the ad block is on unless switched off');
+  lw.setVpnDns({ mode: 'require', block: false });
+  assert.equal(lw.vpn.names.block, false);
   lw.setVpnDns({ mode: 'require', block: true });
   assert.throws(() => lw.setVpnDns({ mode: 'now and then' }), /prefer/);
   const own = lw.vpn.names;
@@ -810,7 +1049,8 @@ async function pay() {
 (async () => {
   await C.init();
   console.log(`crypto provider: ${C.provider().name}`);
-  for (const [name, f] of Object.entries({ names, keys, padding, network, pay })) if (!only || only === name) await f();
+  for (const [name, f] of Object.entries({ names, keys, padding, standin, network, pay }))
+    if (!only || only === name) await f();
   console.log(`\nAll ${n} checks passed.`);
   fs.rmSync(root, { recursive: true, force: true });
   setTimeout(() => process.exit(0), 200);

@@ -123,7 +123,7 @@ const methods = {
     let job = null;
     if (p.mode === 'separate') {
       const a = p.acct;
-      if (a && a.renewAt < now && this._payReady() && !(this.mesh && this.mesh.tunnel)) this._payRetire(p);
+      if (a && a.renewAt < now && this._payReady() && !(this.mesh && this.mesh.tunnel && this.mesh.tunnel.vpn)) this._payRetire(p);
       if (!p.acct) {
         const r = this.newReceiveAddress({ label: LABEL });
         p.acct = { i: r.index, renewAt: now + between(30 * DAY, 40 * DAY) };

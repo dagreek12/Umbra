@@ -1946,6 +1946,11 @@ const cellTo = (hops, payload, more = {}) =>
       // a payment between notes: by the route
       const tunnelBytes = () =>
         nodes.map((e) => [...e.p2p.peers.values()].reduce((a, p) => a + p.tunnelIn + p.tunnelOut, 0));
+      // (stand-ins for the VPN go through two webhosts now and then, and the first cannot tell one from
+      // a VPN tunnel, nor count it as anything else: none in this stretch, where bytes are compared)
+      cust.mesh.standInOk = () => false;
+      for (const t of [cust.mesh.next, cust.mesh.prev, cust.mesh.tunnel]) if (t && t.like) cust.mesh._end(t);
+      await sleep(1500);
       const tb0 = tunnelBytes();
       // what each webhost would publish about this stretch (network/traffic.js), and what its links really carried
       const reporters = nodes.map(
@@ -2022,6 +2027,7 @@ const cellTo = (hops, payload, more = {}) =>
         carried.map((c) => [c.up, c.down]),
         'no cell in any figure of a report',
       );
+      cust.mesh.standInOk = () => true;
       // on the chain: a one-time sender, and a time that says no more than the day
       const block = nodes[0].chain.getBlock(
         nodes[3].shieldedOverview().notes.find((x) => x.memo === 'by the private route').height,

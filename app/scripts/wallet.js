@@ -45,7 +45,7 @@
  *   add-site <url>                 add a decoy site (webhosts only)
  *   faucet                         ask the test network faucet for test UMB
  *   peers                          list connected nodes
- *   vpn on [--kill-switch] [--two-hop] [--pad] [--block-trackers] [--check] [--via <entrance>]
+ *   vpn on [--kill-switch] [--two-hop] [--pad] [--allow-ads] [--check] [--via <entrance>]
  *                                  route this computer's traffic through webhost tunnels until
  *                                  Ctrl+C. Umbra's own links, and payments that show your
  *                                  address, stay outside them. Works through Apache2 webhosts:
@@ -56,7 +56,8 @@
  *                                  not your traffic, the second the traffic but not you (1.11.0;
  *                                  slower; --via then names the first)
  *                                  --pad adds dummy packets against traffic patterns (more data)
- *                                  --block-trackers refuses names of known trackers and ad servers
+ *                                  known ad servers and trackers are not looked up;
+ *                                  --allow-ads lets them through
  *                                  --kill-switch blocks the internet whenever no tunnel is up:
  *                                  from this moment on where the helper has a firewall (Linux
  *                                  with nftables, macOS), else between tunnels. --check looks for leaks once the
@@ -539,7 +540,7 @@ async function waitFor(fn, ms, what) {
     'register-webhost':
       'register-webhost <host:port | wss://domain/secret> [--vpn-port <1-65535>]   (at most 100 characters)',
     'add-site': 'add-site <https://…>',
-    vpn: 'vpn on [--kill-switch] [--two-hop] [--pad] [--block-trackers] [--check] [--via wss://domain/secret]  |  vpn check',
+    vpn: 'vpn on [--kill-switch] [--two-hop] [--pad] [--allow-ads] [--check] [--via wss://domain/secret]  |  vpn check',
     shield: 'shield <amount> [--to <uz1… private address>] [--note <text>] | shield <amount> --parts [--over <hours>]',
     'send-private': 'send-private <uz1… private address> <amount> [--note <text>]',
     unshield: 'unshield <amount> [--parts [--over <hours>]] [--to <umb1… address> | --fresh]',
@@ -1169,11 +1170,11 @@ async function waitFor(fn, ms, what) {
       case 'vpn': {
         if (a._[1] !== 'on')
           die(
-            'usage: wallet.js vpn on [--kill-switch] [--two-hop] [--pad] [--block-trackers] [--check] [--via wss://domain/secret]   (stops when you press Ctrl+C)\n       wallet.js vpn check',
+            'usage: wallet.js vpn on [--kill-switch] [--two-hop] [--pad] [--allow-ads] [--check] [--via wss://domain/secret]   (stops when you press Ctrl+C)\n       wallet.js vpn check',
           );
         const root = path.resolve(__dirname, '..');
         try {
-          if (a['block-trackers'] && engine.vpn && engine.vpn.names) engine.vpn.names.setBlock(true);
+          if (a['allow-ads'] && engine.vpn && engine.vpn.names) engine.vpn.names.setBlock(false);
           await engine.vpnEnable({ killSwitch: !!a['kill-switch'], twoHop: !!a['two-hop'], pad: !!a.pad });
         } catch (e) {
           die(

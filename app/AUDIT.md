@@ -79,6 +79,7 @@ Umbra where a specialist's time is best spent, and it is switched off by default
 | `src/network/fresh-keys.js` | 330 | Webhosts' short-lived keys: when they are made and erased, whose signature counts, and what happens when a webhost gives out two (1.13.0) |
 | `src/vpn/dns.js` | 520 | The app's own DNS server: parsing what programs and servers send, what leaves the computer and which way (1.13.0) |
 | `src/network/front.js` | 130 | Padding of VPN tunnels (1.13.0) |
+| `src/network/standin.js` | 250 | Sessions that stand in for the VPN while it is off: that the first of two webhosts cannot tell one, and that they give way to the VPN and to data limits (1.13.0) |
 | `src/core/pay-account.js` | 230 | The separate account that signs webhost receipts (1.13.0) |
 | `src/network/ask.js` | 480 | A light wallet's questions through one webhost to another: the sealed boxes (RFC 9458's arrangement), what a webhost passes on and for whom (1.12.0) |
 | `deploy/vpn/windows/UmbraVpnHelper.cs` | 970 | The VPN helper for Windows: runs as SYSTEM. Look at what it checks before anything reaches a command line, who may open its pipe, and the order of the firewall's rules (1.12.0) |
@@ -802,7 +803,7 @@ node scripts/nettest.js && node scripts/vpntest.js && node scripts/traffictest.j
 node scripts/restarttest.js        # validators stopped and started in the middle of a block; --old <app folder> adds an older release as control and partner
 node scripts/gossiptest.js         # votes and blocks passed on by telling, packed frames; --old <app folder of an older release> runs its own code beside this one's (1.7.2 floods, 1.8.0 takes nothing packed)
 sudo node scripts/pftest.js         # macOS only: the VPN helper's firewall, by what gets out of a real Mac
-node scripts/veiltest.js         # this app's DNS, trackers, names through two webhosts, webhosts' short-lived keys, padding, who signs for webhosts' pay
+node scripts/veiltest.js         # this app's DNS, trackers, names through two webhosts, webhosts' short-lived keys, padding, sessions that stand in for the VPN, who signs for webhosts' pay
 node scripts/privacytest.js        # fresh keys on links, wallet addresses shown, a light wallet's lookups, receipts, decoy visits
 node scripts/ratetest.js           # the constant bandwidth limit: the limiter, and a limited webhost under load
 node tools/gossip-cost.js 30 30 4000   # what a block costs each of 30 validators in traffic, and what --rate-limit leaves (five minutes)

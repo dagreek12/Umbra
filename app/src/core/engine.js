@@ -54,6 +54,7 @@ const { NetMesh, CAP_HOP } = require('../network/net-mesh');
 const { PrivateRoute, routeOptions, ttlFor, CAP: ROUTE_CAP, CAP_PUBLIC } = require('../network/route');
 const { Asker, CAP: ASK_CAP, CAP_DNS } = require('../network/ask');
 const { CAP: CAP_FRONT } = require('../network/front');
+const { CAP: CAP_LIKE } = require('../network/standin');
 const { FreshKeys } = require('../network/fresh-keys');
 const { Browsing } = require('../network/browsing');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
@@ -556,6 +557,7 @@ class UmbraEngine extends EventEmitter {
         ...(passesOn && n.dnsForOthers !== false ? [CAP_DNS] : []),
         ...(!this.plain && n.twoHop !== false ? [CAP_HOP] : []),
         ...(!this.plain && n.vpnPadding !== false ? [CAP_FRONT] : []),
+        ...(!this.plain ? [CAP_LIKE] : []),
       ],
       wallet: this.plain ? null : this.wallet,
       port: n.port ?? 7447,
@@ -736,6 +738,7 @@ class UmbraEngine extends EventEmitter {
       sameHost: !!n.routeSameHost,
       region: n.region || null,
       lifeMs: n.meshLifeMs,
+      standIn: !!this.opts.standIn, // (a person's wallet, not a server: main.js says)
       receiptInfo: () => {
         const s = this.chain.state;
         const a = this.wallet.address;
@@ -790,6 +793,8 @@ class UmbraEngine extends EventEmitter {
       log: (k, t) => this._log(k, t),
     });
     this.route.fresh = this.mesh.fresh = this.fresh;
+    this.mesh.standInHosts = (a) => this.route.plays(a);
+    this.mesh.standInOk = () => !this.p2p.quiet;
     this._payStart(n.vpnPay);
     this.fresh.start();
     this.names = passesOn && n.dnsForOthers !== false ? new Upstream({ server: n.dnsServer || undefined }) : null;
