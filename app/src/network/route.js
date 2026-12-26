@@ -71,6 +71,8 @@ const C = require('../core/crypto');
 const O = require('./onion');
 
 const CAP = 'mix1';
+const CAP_LIKE = 'like1'; // plays the far end of a stand-in VPN session (1.13.0, network/standin.js)
+const CAP_DNS = 'dns1'; // looks names up for them too (1.13.0)
 const CAP_ASK = 'ask1'; // passes light wallets' questions on and answers them (1.12.0, network/ask.js)
 const CAP_PUBLIC = 'mix2'; // hands payments that show their sender to the network too (1.11.0)
 // A cell travels in a frame of its own kind (p2p/node.js, sendCell), with one byte in front:
@@ -148,6 +150,7 @@ class PrivateRoute extends EventEmitter {
     holdMs = 15_000,
     quietHoldMs = 120_000,
     ttlBlocks = 150,
+    fresh = null,
     handoverMs = 75_000,
     settleMs = 8_000,
     retryMs = 30_000,
@@ -161,6 +164,7 @@ class PrivateRoute extends EventEmitter {
     super();
     Object.assign(this, { p2p, mesh, wallet, chainId, getWebhosts, getHeight, isDone, deliver, sparing, log });
     this.asking = !!asking;
+    this.fresh = fresh; // webhosts' short-lived keys (network/fresh-keys.js)
     this.mode = MODES.includes(mode) ? mode : 'prefer';
     this.pubMode = MODES_PUBLIC.includes(pubMode) ? pubMode : 'off'; // payments that show their sender
     this.hops = Math.min(O.MAX_HOPS, Math.max(MIN_HOPS, hops | 0 || 3));
@@ -178,6 +182,8 @@ class PrivateRoute extends EventEmitter {
     this.jobs = new Map(); // payment id -> job (and 'cover:n' for a cover cell)
     this.relays = new Map(); // webhost address -> when a peer last said it passes cells on
     this.takesPublic = new Map(); // webhost address -> when a peer last said it takes payments that show their sender off the route
+    this.takesLike = new Map(); // ...and that it plays the far end of a stand-in VPN session
+    this.takesDns = new Map(); // ...and that it looks names up for them
     this.takesAsk = new Map(); // webhost address -> when a peer last said it answers light wallets' questions
     this.asked = new WeakMap(); // peer -> when it was last asked
     this.answered = new WeakSet(); // peers that have said who passes cells on
@@ -297,6 +303,17 @@ class PrivateRoute extends EventEmitter {
   answering() {
     const fresh = Date.now() - RELAY_FRESH_MS;
     return [...this.takesAsk].filter(([, at]) => at >= fresh).map(([a]) => a);
+  }
+
+  /** Webhosts that look names up for them. */
+  resolving() {
+    const fresh = Date.now() - RELAY_FRESH_MS;
+    return [...this.takesDns].filter(([, at]) => at >= fresh).map(([a]) => a);
+  }
+
+  /** Whether this webhost is said to play the far end of a stand-in VPN session. */
+  plays(a) {
+    return (this.takesLike.get(a) || 0) >= Date.now() - RELAY_FRESH_MS;
   }
 
   /** Whether peers that take part have still to say who else does. */
@@ -537,6 +554,15 @@ class PrivateRoute extends EventEmitter {
     return Promise.resolve(r);
   }
 
+  _arrived(job) {
+    this.jobs.delete(job.id);
+    this.stats.delivered++;
+    this.log(
+      'tx',
+      `${this._name(job)} reached the network by the private route${job.tries > 1 ? ` on try ${job.tries}` : ''}`,
+    );
+  }
+
   /**
    * A payment that went into the route and did not arrive. It is not sent the old way: a
    * webhost that wanted to see who sends a payment would then only have to drop it. Its
@@ -617,7 +643,10 @@ class PrivateRoute extends EventEmitter {
     let cell;
     try {
       cell = O.build({
-        hops: route.map((a) => ({ address: a, kemPub: C.fromHex(wh.get(a).kemPub) })),
+        hops: route.map((a) => ({
+          address: a,
+          kemPub: this.fresh ? this.fresh.pubFor(a, wh.get(a).kemPub) : C.fromHex(wh.get(a).kemPub),
+        })),
         chainId: this.chainId,
         payload: job.real ? job.bytes : null,
         cls,
@@ -722,12 +751,7 @@ class PrivateRoute extends EventEmitter {
       }
       if (job.state === 'sent') {
         if (this.isDone(job.id, job.tx)) {
-          this.jobs.delete(job.id);
-          this.stats.delivered++;
-          this.log(
-            'tx',
-            `${name} reached the network by the private route${job.tries > 1 ? ` on try ${job.tries}` : ''}`,
-          );
+          this._arrived(job);
         } else if (now - job.handAt > this._patience()) {
           if (job.tries >= this._triesOf(job)) this._giveUp(job, `not in a block after ${job.tries} tries`);
           else {
@@ -745,8 +769,7 @@ class PrivateRoute extends EventEmitter {
       }
       // waiting for a tunnel
       if (!job.settle && this.isDone(job.id, job.tx)) {
-        this.jobs.delete(job.id); // (an earlier try arrived after all)
-        this.stats.delivered++;
+        this._arrived(job); // (while it waited to be sent again)
         continue;
       }
       const p = this.possible(job.open);
@@ -865,11 +888,10 @@ class PrivateRoute extends EventEmitter {
   _accept(cell, no, peer = null, kind = 'hop') {
     let o;
     try {
-      o = O.open(cell, {
-        kemSecret: this.wallet.kemSecretKey,
-        kemPub: this.wallet.kemPublicKey,
-        chainId: this.chainId,
-      });
+      const own = (k) => O.open(cell, { ...k, chainId: this.chainId });
+      o = this.fresh
+        ? this.fresh.openWith(own)
+        : own({ kemSecret: this.wallet.kemSecretKey, kemPub: this.wallet.kemPublicKey });
     } catch (_) {
       return no('bad');
     }
@@ -1008,17 +1030,24 @@ class PrivateRoute extends EventEmitter {
       const wh = this.getWebhosts();
       const list = [];
       const ask = new Set(); // ...which of them answer light wallets' questions
+      const like = new Set(); // ...which play the far end of a stand-in VPN session
+      const dns = new Set(); // ...which look names up for them
       const pub = new Set(); // ...and which of them take payments that show their sender off it
       for (const p of this.p2p.peers.values())
         if (p !== peer && p.ready && p.caps && p.caps.has(CAP) && p.wallet && wh.has(p.wallet)) {
           list.push(p.wallet);
           if (p.caps.has(CAP_PUBLIC)) pub.add(p.wallet);
           if (p.caps.has(CAP_ASK)) ask.add(p.wallet);
+          if (p.caps.has(CAP_DNS)) dns.add(p.wallet);
+          if (p.caps.has(CAP_LIKE) && p.caps.has('hop2')) like.add(p.wallet);
         }
       if (this.relaying()) {
         list.push(this.wallet.address);
         pub.add(this.wallet.address);
         ask.add(this.wallet.address);
+        const own = this.p2p.caps || [];
+        if (own.includes(CAP_DNS)) dns.add(this.wallet.address);
+        if (own.includes(CAP_LIKE) && own.includes('hop2')) like.add(this.wallet.address);
       }
       const told = sample(list, 500);
       peer.send('relays', {
@@ -1026,6 +1055,8 @@ class PrivateRoute extends EventEmitter {
         list: told,
         pub: told.filter((a) => pub.has(a)),
         ask: told.filter((a) => ask.has(a)),
+        dns: told.filter((a) => dns.has(a)),
+        like: told.filter((a) => like.has(a)),
       });
     } else if (t === 'relays') {
       // (an answer to this node's own question only: a list nobody asked for is not taken)
@@ -1039,6 +1070,10 @@ class PrivateRoute extends EventEmitter {
         for (const a of d.pub.slice(0, 500)) if (typeof a === 'string') this._learn(a, now, this.takesPublic);
       if (Array.isArray(d.ask))
         for (const a of d.ask.slice(0, 500)) if (typeof a === 'string') this._learn(a, now, this.takesAsk);
+      if (Array.isArray(d.dns))
+        for (const a of d.dns.slice(0, 500)) if (typeof a === 'string') this._learn(a, now, this.takesDns);
+      if (Array.isArray(d.like))
+        for (const a of d.like.slice(0, 500)) if (typeof a === 'string') this._learn(a, now, this.takesLike);
     }
   }
 

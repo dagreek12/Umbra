@@ -630,6 +630,11 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
 
 - **Not audited.** Treat it as a test-network feature. The turnstile bounds the worst case
   for the money supply, not for the people using the pool.
+- **A last block, where a network votes for it (1.13.0).** With `private-expiry` on, a payment names
+  the last block it may be in (a multiple of 900, six to seven hours ahead), and its proof covers
+  that number. A payment that was lost or held back on its way can't arrive after its sender has
+  given it up. The number tells, to the hour, when a payment was made; the rings do already, by
+  how many notes they hold.
 - **A ceiling, where a network votes for it (1.12.0).** With `private-limit` on, the pool holds
   at most 1,000,000 UMB, which bounds what those people could lose together. It can be filled
   by one person, who then keeps others out for as long as the coins stay in. Operators can
@@ -880,15 +885,17 @@ Read this before relying on it.
 - **Someone who watches every wire** sees cell-sized messages move from link to link, and
   can follow them by time as the first and third webhost together can. Links are encrypted
   and, when disguised, padded; that hides what a message is, not that a large one passed.
-- **No forward secrecy for a cell.** A webhost's key is its on-chain key. A webhost on a
-  cell's way that kept the cell and later obtains the keys of the webhosts after it can
-  open it then. (Someone who only recorded the wire cannot: links use fresh keys.)
-- **Given up is not the same as gone.** A payment that was given up did not arrive in
-  time. A webhost that kept it can still hand it to the network later, for as long as
-  the notes it spends are unspent: a private payment carries no expiry of its own (a
-  cell does, and honest webhosts keep to it). The wallet puts its records right if that
-  happens. Until those notes have been spent on something else, do not take "not sent"
-  as a promise when you pay the same bill a second time by other means.
+- **Forward secrecy for a cell only since 1.13.0, and only by the half day.** A cell is made for
+  the keys its webhosts use for twelve hours, which they erase soon after
+  (`src/network/fresh-keys.js`). Someone who kept a cell and gets a webhost's key within those
+  hours can still open that webhost's layer, and for a webhost whose short-lived key the sender
+  doesn't know (an older release) the layer is made for its on-chain key, as all were before.
+- **Given up is not the same as gone, until it expires.** A payment that was given up did not
+  arrive in time. A webhost that kept it can still hand it to the network later. Where
+  `private-expiry` is on (1.13.0; a network votes for it before private payments), that ends with
+  the last block the payment names, six to seven hours after it was made: its notes are held
+  until then, and after it nothing can arrive. Without that rule it stays possible for as long
+  as the notes it spends are unspent.
 - **Dropping.** A webhost can drop cells. The wallet sends again by others, three times in
   all, and then reports the payment as not sent: an annoyance, not a leak. It never falls
   back to the usual way for a payment that has gone into the route, because the webhost
@@ -975,14 +982,14 @@ them said.
 2. (Done in 1.10.0.) A hello that does not name the wallet, so that the first webhost sees
    an address on the internet and not a wallet address. It learns the wallet from a receipt,
    if the wallet holds enough for one to count: once per webhost and pay period.
-3. Receipts a webhost can claim without the chain learning which customer signed them
+3. (In part since 1.13.0: a separate account can sign, core/pay-account.js.) Receipts a webhost can claim without the chain learning which customer signed them
    (anonymous credentials), so that passing cells on can be paid for.
 4. Cover cells from webhosts as well as wallets, and loops by which a wallet notices
    webhosts that drop.
-5. Circuits with fresh keys (forward secrecy) for wallets that stay linked to a webhost
+5. (Fresh keys every twelve hours: done in 1.13.0.) Circuits with fresh keys for wallets that stay linked to a webhost
    for long.
 6. Which webhosts pass cells on, written on the chain instead of asked of peers.
-7. An expiry height inside a private payment, checked by the chain, so that one that was
+7. (Done in 1.13.0, `private-expiry`.) An expiry height inside a private payment, checked by the chain, so that one that was
    given up can never arrive later (a change to the chain's rules).
 8. An outside audit of `network/onion.js` and `network/route.js`.
 

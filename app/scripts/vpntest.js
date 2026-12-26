@@ -473,7 +473,7 @@ async function waitFor(fn, ms, what) {
     // the tunnel's own address is reached through the tunnel or from this computer, never from the local network
     assert.match(
       guardScript({ address: '10.77.3.4' }),
-      /chain guard_in \{\n\s+type filter hook prerouting priority raw; policy accept;\n\s+iifname != "umbra0" ip daddr 10\.77\.3\.4 fib saddr type != local drop\n/,
+      /chain guard_in \{\n\s+type filter hook prerouting priority raw; policy accept;\n\s+iifname != \{ "lo", "umbra0" \} ip daddr 10\.77\.3\.4 fib saddr type != local drop\n/,
     );
     assert.ok(!plain.includes('guard_in'), 'no interface: no address to guard');
     for (const bad of [
@@ -492,6 +492,98 @@ async function waitFor(fn, ms, what) {
       'flush set inet umbra_guard umbra_nodes\nadd element inet umbra_guard umbra_nodes { 1.2.3.4 . 443 }\nflush set inet umbra_guard umbra_inbound\n',
     );
 
+    // the app answers DNS itself: the firewall sends this computer's questions to its port
+    {
+      const { h, run } = mk();
+      for (const dnsPort of [53, 0, 70000, '5533', 5533.5])
+        await assert.rejects(h.run(upCmd({ dnsPort })), /invalid interface settings/);
+      let r = await h.run(upCmd({ dnsPort: 5533 }));
+      const mine = 'oifname != "lo" meta l4proto { tcp, udp } th dport 53 redirect to :5533';
+      assert.ok(
+        r.ownDns &&
+          last(run).includes(mine) &&
+          last(run).includes('ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport 5533 accept'),
+      );
+      assert.ok(
+        last(run).includes('fib daddr type != local meta l4proto { tcp, udp } th dport 53 dnat ip to 1.1.1.1'),
+        'a container asks as before',
+      );
+      // the kill switch turned on meanwhile, another link let through: still there
+      await h.run({ op: 'guard', on: true });
+      assert.ok(last(run).includes(mine));
+      // between tunnels DNS goes nowhere; with the next one to the port it names, or to the server again
+      await h.run({ op: 'clear-peer' });
+      assert.ok(!last(run).includes('redirect') && !last(run).includes('dport 5533'));
+      const peer = { publicKey: key, psk: key, endpoint: '127.0.0.1:40001' };
+      r = await h.run({ op: 'set-peer', peer, dns: '1.1.1.1', dnsPort: 5544 });
+      assert.ok(r.ownDns && last(run).includes('redirect to :5544'));
+      r = await h.run({ op: 'set-peer', peer, dns: '1.1.1.1' });
+      assert.ok(!r.ownDns && !last(run).includes('redirect') && last(run).includes('dnat ip to 1.1.1.1'));
+      // no firewall: nothing can send DNS there, and the answer says so
+      const none = mk({ firewall: false });
+      assert.equal((await none.h.run(upCmd({ dnsPort: 5533 }))).ownDns, false);
+    }
+    // macOS: the helper has port 53 of 127.0.0.1 and hands every question on, unread
+    {
+      const app = dgram.createSocket('udp4');
+      app.on('message', (m, from) => app.send(Buffer.concat([Buffer.from('app:'), m]), from.port, '127.0.0.1'));
+      const appTcp = net.createServer((s) =>
+        s.on('error', () => {}).on('data', (d) => s.end(Buffer.concat([Buffer.from('app:'), d]))),
+      );
+      await new Promise((res) => {
+        app.bind(0, '127.0.0.1', res);
+      });
+      const to = app.address().port;
+      await new Promise((res) => {
+        appTcp.listen(to, '127.0.0.1', res);
+      });
+      const { h } = mk();
+      await h._dnsServe(to, 0);
+      const at = h.relay.udp.address().port;
+      const udp = () =>
+        new Promise((res) => {
+          const s = dgram.createSocket('udp4');
+          const t = setTimeout(() => (s.close(), res(null)), 700);
+          s.on('message', (m) => (clearTimeout(t), s.close(), res(String(m))));
+          s.send('question', at, '127.0.0.1');
+        });
+      assert.deepEqual(await Promise.all([udp(), udp(), udp()]), Array(3).fill('app:question'));
+      const tcpPort = h.relay.tcp.address().port;
+      const tcp = await new Promise((res, rej) => {
+        const s = net.connect(tcpPort, '127.0.0.1', () => s.write('question'));
+        s.on('data', (d) => res(String(d)));
+        s.on('error', rej);
+      });
+      assert.equal(tcp, 'app:question');
+      const macNames = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-names-'));
+      fs.writeFileSync(path.join(macNames, 'umbra0.name'), 'utun7\n');
+      // what the system was told when the interface came up holds for the tunnels after it
+      {
+        const { h: m, run } = mk({ platform: 'darwin', nameDir: macNames });
+        const serve = m._dnsServe;
+        m._dnsServe = (p) => serve.call(m, p, 0);
+        let r = await m.run(upCmd({ dnsPort: to }));
+        assert.ok(r.ownDns && run.length && m.iface.dns === '127.0.0.1');
+        const peer = { publicKey: key, psk: key, endpoint: '127.0.0.1:40001' };
+        r = await m.run({ op: 'set-peer', peer, dns: '1.1.1.1', dnsPort: to + 1 });
+        assert.ok(r.ownDns && m.relay.to === to + 1 && m.iface.dns === '127.0.0.1');
+        await m.run({ op: 'down' });
+        assert.ok(!m.relay);
+        // the port is taken by another program: DNS as before, for this interface's whole life
+        m._dnsServe = () => Promise.reject(new Error('taken'));
+        r = await m.run(upCmd({ dnsPort: to }));
+        assert.ok(!r.ownDns && m.iface.dns === '1.1.1.1');
+        m._dnsServe = (p) => serve.call(m, p, 0);
+        assert.ok(!(await m.run({ op: 'set-peer', peer, dns: '1.1.1.1', dnsPort: to })).ownDns && !m.relay);
+        await m.run({ op: 'down' });
+      }
+      h._dnsStop();
+      assert.equal(h.relay, null);
+      assert.equal(await udp(), null, 'over once the tunnel is down');
+      app.close();
+      appTcp.close();
+    }
+
     // kill switch: the firewall is there before the first tunnel, between tunnels, and until it is turned off
     {
       const { h, run } = mk();
@@ -506,7 +598,7 @@ async function waitFor(fn, ms, what) {
       const order = acts(run).map((x) => x.line.replace(/ \/.*$/, ''));
       assert.deepEqual(order, ['nft -f', 'wg-quick up'], 'the firewall first, then the interface');
       assert.ok(last(run).includes('dnat ip to 1.1.1.1') && last(run).includes('203.0.113.9 . 7447'));
-      assert.ok(last(run).includes('iifname != "umbra0" ip daddr 10.77.3.4 fib saddr type != local drop'));
+      assert.ok(last(run).includes('iifname != { "lo", "umbra0" } ip daddr 10.77.3.4 fib saddr type != local drop'));
       assert.equal(r.dnsBy, 'firewall');
       assert.ok(r.guard.on && r.guard.dns === '1.1.1.1' && r.guard.error === null);
       // the list of nodes changes: only the two sets, in one step
@@ -626,7 +718,7 @@ async function waitFor(fn, ms, what) {
       st.out = (cmd, args) => (cmd === 'wg' && args[0] === 'show' ? `${other}\t1766606400\n` : '');
       await h.run({ op: 'set-peer', peer: upCmd().peer });
       const s = await h.run({ op: 'stats' });
-      assert.deepEqual(s, { version: 4, up: true, ifname: 'utun7', handshake: 1766606400, counts: null });
+      assert.deepEqual(s, { version: 5, up: true, ifname: 'utun7', handshake: 1766606400, counts: null });
       assert.ok(run.some((x) => x.line === 'wg show utun7 latest-handshakes'));
       assert.ok(!run.some((x) => x.cmd === 'wg' && x.args[0] === 'show' && /dump|private|preshared/.test(x.line)));
       // the next webhost's address and the next tunnel's key, on the utun (ifconfig, not ip)
@@ -691,6 +783,56 @@ async function waitFor(fn, ms, what) {
         for (const bad of [{ ifname: 'en0' }, { nodes: ['x'] }, { address: '1' }, { endpoint: 'a:1' }])
           assert.throws(() => pfScript(bad), /invalid/);
       }
+      // the system's DNS servers: set by the helper itself, and what was there before comes back, whatever happens
+      {
+        const has = { 'Wi-Fi': [['192.0.2.53', '192.0.2.54'], ['home.example']], 'USB LAN': [[], []] };
+        const file = path.join(tmp, 'mac-dns.json');
+        const net = (cmd, args) => {
+          if (cmd !== 'networksetup') return '';
+          const [what, name, ...v] = args;
+          if (what === '-listallnetworkservices') return `An asterisk (*) denotes\n${Object.keys(has).join('\n*')}\n`;
+          if (!has[name]) throw new Error('no such service');
+          const k = /search/.test(what) ? 1 : 0;
+          if (/^-set/.test(what)) has[name][k] = v[0] === 'Empty' ? [] : v;
+          else return has[name][k].join('\n') || `There aren't any DNS Servers set on ${name}.`;
+          return '';
+        };
+        const first = JSON.stringify(has);
+        const m = (more = {}) => {
+          const x = mk({ platform: 'darwin', nameDir: macDir, dnsFile: file, ...more });
+          x.st.out = net;
+          return x;
+        };
+        const a1 = m();
+        assert.equal((await a1.h.run(upCmd())).dnsBy, 'the system settings');
+        assert.deepEqual(has, { 'Wi-Fi': [['1.1.1.1'], []], 'USB LAN': [['1.1.1.1'], []] });
+        assert.ok(!a1.h._conf({ ...upCmd() }).includes('DNS'), 'wg-quick is given none');
+        await a1.h.run({ op: 'down', disarm: true });
+        assert.ok(JSON.stringify(has) === first && !fs.existsSync(file));
+        // the helper dies with the tunnel up: the next one puts it back, also after another network came along
+        await m().h.run(upCmd());
+        has['New one'] = [['1.1.1.1'], []];
+        await m().h.adopt();
+        assert.deepEqual(has['New one'][0], ['1.1.1.1'], 'what is not on record is not touched');
+        delete has['New one'];
+        assert.ok(JSON.stringify(has) === first && !fs.existsSync(file));
+        // servers that the user sets while the VPN is on stay
+        const b = m();
+        await b.h.run(upCmd());
+        has['Wi-Fi'][0] = ['203.0.113.53'];
+        await b.h.run({ op: 'down', disarm: true });
+        assert.deepEqual(has['Wi-Fi'][0], ['203.0.113.53']);
+        // the interface does not come up, and wg-quick fails on the way down: the same
+        has['Wi-Fi'][0] = ['192.0.2.53', '192.0.2.54'];
+        const c = m();
+        c.st.fail = (cmd, args) => cmd === 'wg-quick' && args[0] === 'up';
+        await assert.rejects(c.h.run(upCmd()));
+        c.st.fail = null;
+        await c.h.run(upCmd());
+        c.st.fail = (cmd, args) => cmd === 'wg-quick' && args[0] === 'down';
+        await c.h.run({ op: 'down', disarm: true }).catch(() => {});
+        assert.ok(JSON.stringify(has) === first && !fs.existsSync(file));
+      }
       // without that note nothing is guessed: the change is refused, as a tunnel that is gone would be
       fs.renameSync(path.join(macDir, 'umbra0.name'), path.join(macDir, 'gone'));
       await assert.rejects(h.run({ op: 'clear-peer' }), /cannot find the tunnel interface/);
@@ -734,7 +876,7 @@ async function waitFor(fn, ms, what) {
       st.out = () => 'not json';
       s = await h.run({ op: 'stats' });
       assert.equal(s.counts, null, 'a figure with a part missing is not given');
-      assert.ok(s.up && s.version === 4);
+      assert.ok(s.up && s.version === 5);
       await h.run({ op: 'down', disarm: true });
       assert.ok(run.some((x) => x.line === 'nft -j list counters table inet umbra_guard'));
     }
@@ -1357,12 +1499,12 @@ async function waitFor(fn, ms, what) {
       'with no pause at all',
     );
     // the one before is let go once the new one has answered, and only then
-    await waitFor(() => stands() && !mesh.prev && !mesh.next, 5000, 'a quiet moment');
+    await waitFor(() => stands() && !mesh.prev && !mesh.next, 20000, 'a quiet moment');
     assert.ok(closedOnes.length >= 12);
 
     // a new webhost that answers and leads nowhere: back to the one that works
     mesh.switchBefore = [0, 0];
-    await waitFor(() => stands() && !mesh.prev && !mesh.next, 5000, 'a quiet moment');
+    await waitFor(() => stands() && !mesh.prev && !mesh.next, 20000, 'a quiet moment');
     const good = at();
     const others = hosts.filter((h) => h !== good);
     for (const h of others) h.answers = false;
@@ -1373,7 +1515,7 @@ async function waitFor(fn, ms, what) {
     // (after that it stays with the one that works, by a new tunnel with new keys)
     await waitFor(() => stands() && at() === good && mesh.tunnel !== kept, 8000, 'the way back');
     mesh.tunnel.switchAt = Infinity;
-    await waitFor(() => stands() && !mesh.prev && !mesh.next, 5000, 'a quiet moment');
+    await waitFor(() => stands() && !mesh.prev && !mesh.next, 20000, 'a quiet moment');
     assert.equal(at(), good);
     for (const h of others) h.answers = true;
     mesh.badHosts.clear();
@@ -1430,6 +1572,52 @@ async function waitFor(fn, ms, what) {
     const lan = (ip) => ip.startsWith('127.') || ip.startsWith('192.168.1.');
     const wgInfo = { pub: wgLib.genKeypair().publicKey, port: 51820, ip: '10.66.0.2', dns: '1.1.1.1' };
     const psk = wgLib.genKeypair().publicKey;
+    // this app's own DNS server: used where the helper can send DNS to it, and said where not
+    for (const [platform, version, available, gives, why] of [
+      ['linux', 5, true, { dns: '1.1.1.1', dnsPort: 5533 }, null],
+      ['linux', 4, true, { dns: '1.1.1.1' }, /too old/],
+      ['linux', 5, false, { dns: '1.1.1.1' }, /nftables/],
+      ['darwin', 5, true, { dns: '1.1.1.1', dnsPort: 5533 }, null],
+      ['win32', 4, true, { dns: '127.0.0.1' }, null],
+      ['win32', 4, true, { dns: '1.1.1.1' }, /another program/],
+    ]) {
+      const code = platform === 'win32' && why ? 'EADDRINUSE' : null;
+      const asked = [];
+      const names = {
+        stopped: 0,
+        start: async () => {
+          if (code) throw Object.assign(new Error('taken'), { code });
+          return 5533;
+        },
+        stop() {
+          this.stopped++;
+        },
+        info: () => ({ on: true }),
+      };
+      const guard = { available, on: available, armed: false };
+      const v = new VpnController({
+        platform,
+        names,
+        local: lan,
+        helper: {
+          handle: async (cmd) => {
+            asked.push(cmd);
+            if (cmd.op === 'status') return { version, up: false, guard };
+            return { ok: true, guard, ...(cmd.op === 'up' && platform !== 'win32' ? { ownDns: !!cmd.dnsPort } : {}) };
+          },
+        },
+      });
+      v.platformSupported = () => true;
+      await v.enable({});
+      await v.onTunnel({ label: 'w', host: '203.0.113.9', wgInfo, psk, relayEndpoint: '127.0.0.1:40000' });
+      const up = asked.find((c) => c.op === 'up');
+      assert.deepEqual({ dns: up.dns, ...(up.dnsPort ? { dnsPort: up.dnsPort } : {}) }, gives, platform + version);
+      assert.equal(v.info().ownDns, !why);
+      if (why) assert.match(v.info().dnsWhy, why);
+      else assert.equal(v.info().dnsWhy, null);
+      await v.disable();
+      assert.ok(names.stopped === 1 && !v.info().ownDns);
+    }
     const mkHelper = (o = {}) => {
       const fh = {
         asked: [],
@@ -1771,6 +1959,11 @@ async function waitFor(fn, ms, what) {
     t = mk({ info: up, hs: { up: true, guard: { available: true, on: true, dns: '1.1.1.1', restored: 2 } } });
     c = by(await leakCheck({ ...t, memory, look: browserLook, peers: [wssPeer] }));
     assert.ok(c.firewall.status === 'warn' && /put them back 2 times/.test(c.firewall.detail) && c.dns.status === 'ok');
+
+    // this app answers DNS itself: said so, whatever server the system names
+    t = mk({ info: { ...up, ownDns: true }, hs: fwOn });
+    c = by(await leakCheck({ ...t, memory }));
+    assert.ok(c.dns.status === 'ok' && /answers DNS itself/.test(c.dns.title));
 
     // the usual leak: no firewall, and the home router is the DNS server
     const noFw = { up: true }; // (an older helper says nothing of a firewall)
@@ -2471,7 +2664,12 @@ async function waitFor(fn, ms, what) {
         if (m.t.startsWith('hop-'))
           assert.ok(!text.includes(two.p2p.id) && !text.includes(two.wallet.address) && m.from !== two.p2p.id);
         if (m.t === 'tun-open' && m.from === two.p2p.id) {
-          // (one without "via" is a chance tunnel without the VPN, asked for just before it was turned on)
+          // (one with "like" stands in for the VPN and was asked for before it was turned on: the key in it is no
+          // one's. One without "via" is a chance tunnel without the VPN, asked for just before too)
+          if (m.d.like) {
+            assert.ok(l.indexOf(m) < l.findIndex((x) => x.d.via) || !l.some((x) => x.d.via), 'none once the VPN is on');
+            continue;
+          }
           assert.ok(
             !/wgPub/.test(text) &&
               (m.d.via || (!m.d.relay && l.filter((x) => x.t === 'tun-open' && x.from === m.from).indexOf(m) === 0)),

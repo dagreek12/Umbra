@@ -98,7 +98,7 @@ const b64 = (s) => {
   return s.length === 4 * Math.ceil(b.length / 3) && b.toString('base64') === s ? b : null;
 };
 const hexList = (a) => Array.isArray(a) && a.length <= 255 && a.every((x) => typeof x === 'string' && HEX64.test(x));
-const PRIVATE_KEYS = new Set(['cm', 'enc', 'nf', 'out', 'proof', 'ph', 'rings']);
+const PRIVATE_KEYS = new Set(['cm', 'enc', 'exp', 'nf', 'out', 'proof', 'ph', 'rings']);
 /** A private payment's data in exactly the shape that has a binary form, as the pieces to write, or null. */
 function privateData(tx) {
   const d = tx.data;
@@ -122,9 +122,11 @@ function privateData(tx) {
       return null;
   const hasOut = d.out !== undefined;
   if (hasOut && (!num(d.out) || Object.is(d.out, -0))) return null;
+  const hasExp = d.exp !== undefined; // (the last block it may be in: core/shielded.js "private-expiry")
+  if (hasExp && !(Number.isInteger(d.exp) && d.exp >= 0 && d.exp <= 0xffffffff && !Object.is(d.exp, -0))) return null;
   if (!Array.isArray(d.enc) || d.enc.length > 255) return null;
   const enc = [];
-  let size = 4 + 32 * (d.nf.length + d.cm.length) + 6 * d.rings.length + (hasOut ? 8 : 0) + 1;
+  let size = 4 + 32 * (d.nf.length + d.cm.length) + 6 * d.rings.length + (hasOut ? 8 : 0) + (hasExp ? 4 : 0) + 1;
   for (const e of d.enc) {
     const b = b64(e);
     if (!b || b.length > 0xffff) return null;
@@ -141,7 +143,7 @@ function privateData(tx) {
     if (typeof d.ph !== 'string' || !HEX64.test(d.ph)) return null;
     size += 32;
   }
-  return { d, hasOut, enc, proof, size };
+  return { d, hasOut, hasExp, enc, proof, size };
 }
 let CLAIMS = false;
 /** Write claims in their binary form from now on (the chain says when: "pay-leaves" is on). */
@@ -377,7 +379,7 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}, out = null) {
   }
   if (priv) {
     const d = priv.d;
-    b[o++] = (priv.hasOut ? 1 : 0) | (priv.proof ? 0 : 2);
+    b[o++] = (priv.hasOut ? 1 : 0) | (priv.proof ? 0 : 2) | (priv.hasExp ? 4 : 0);
     for (const list of [d.nf, d.cm]) {
       b[o++] = list.length;
       for (const x of list) {
@@ -394,6 +396,10 @@ function encodeTxFresh(tx, { allowNoSig = false } = {}, out = null) {
     if (priv.hasOut) {
       b.writeDoubleBE(d.out, o);
       o += 8;
+    }
+    if (priv.hasExp) {
+      b.writeUInt32BE(d.exp, o);
+      o += 4;
     }
     b[o++] = priv.enc.length;
     for (const e of priv.enc) {
@@ -526,7 +532,7 @@ function decodeTx(b, chainId, { allowNoSig = false, remember: keep = false } = {
     need(1);
     const marks = b[o++];
     // a removed proof is like a removed signature: only in stored or synced blocks
-    if (marks > 3 || (marks & 2 && !allowNoSig)) throw new Error('bad transaction encoding');
+    if (marks > 7 || (marks & 2 && !allowNoSig)) throw new Error('bad transaction encoding');
     const hexes = () => {
       need(1);
       const n = b[o++];
@@ -556,6 +562,12 @@ function decodeTx(b, chainId, { allowNoSig = false, remember: keep = false } = {
       // (the encoder writes neither, so bytes holding one are nobody's encoding)
       if (!Number.isFinite(out) || Object.is(out, -0)) throw new Error('bad transaction encoding');
     }
+    let exp;
+    if (marks & 4) {
+      need(4);
+      exp = b.readUInt32BE(o);
+      o += 4;
+    }
     need(1);
     const ne = b[o++];
     const enc = new Array(ne);
@@ -571,6 +583,7 @@ function decodeTx(b, chainId, { allowNoSig = false, remember: keep = false } = {
     const d = { cm, enc, nf };
     data = d;
     if (marks & 1) data.out = out;
+    if (marks & 4) data.exp = exp;
     if (marks & 2) {
       need(32);
       data.ph = b.toString('hex', o, o + 32);

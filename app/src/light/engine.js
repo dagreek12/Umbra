@@ -21,11 +21,15 @@ const { encodeTx, encodeBatch } = require('../core/txcodec');
 const { NetMesh } = require('../network/net-mesh');
 const { PrivateRoute, routeOptions, ttlFor } = require('../network/route');
 const { Asker, MODES: ASK_MODES } = require('../network/ask');
+const { DailyBudget } = require('../network/bandwidth');
+const { FreshKeys } = require('../network/fresh-keys');
 const { hostOf } = require('../p2p/dns-cache');
 const { isWsUrl, linkLook } = require('../p2p/ws');
 const { Browsing } = require('../network/browsing');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
 const { ispView } = require('../network/isp-view');
+const { addPayAccount } = require('../core/pay-account');
+const { addOwnDns } = require('../vpn/own-dns');
 const { VpnController, ownerOf } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
 const { leakCheck } = require('../vpn/leakcheck');
@@ -207,6 +211,7 @@ class LightEngine extends EventEmitter {
         // (vpnTidy names the kind of app, "desktop" or "cli": only one of a kind runs on a data
         // folder at a time, so what carries its name with no VPN turned on is a leftover)
         owner: ownerOf(this.dir + (this.opts.vpnTidy ? ':' + this.opts.vpnTidy : '')),
+        names: this._localNames(this.net),
         firewall: this.net.vpnFirewall !== false, // (network.json "vpnFirewall": false leaves the helper's firewall out)
       });
     this.vpn.on('status', (s) => {
@@ -241,10 +246,11 @@ class LightEngine extends EventEmitter {
       tickMs: this.net.meshTickMs || 2500,
       sameHost: !!this.net.routeSameHost,
       lifeMs: this.net.meshLifeMs,
+      standIn: this.opts.standIn !== false, // (every wallet; there is no setting: network/standin.js says why)
       receiptInfo: () => ({
         chainId: this.chainId,
         epoch: epochOf(this.lc.height + 1, params),
-        counts: this.account.b + this.account.s >= Math.round(params.receiptMinBalanceUmb * DECIMALS),
+        ...this._paySigner(this.account.b + this.account.s >= Math.round(params.receiptMinBalanceUmb * DECIMALS)),
       }),
       // (after the peers themselves: the seeds, then the webhosts it may turn to next)
       keepHosts: () =>
@@ -273,6 +279,18 @@ class LightEngine extends EventEmitter {
       asking: true,
       ...routeOptions(this._prNet(this._routeNet(this.net))),
     });
+    this.fresh = new FreshKeys({
+      p2p: this.p2p,
+      wallet: this.wallet,
+      chainId: this.chainId,
+      getWebhosts: () => this.webhosts,
+      log: (k, t) => this._log(k, t),
+    });
+    this.route.fresh = this.mesh.fresh = this.fresh;
+    this.mesh.standInHosts = (a) => this.route.plays(a);
+    this._startDataLimit();
+    this._payStart(this.net.vpnPay);
+    this.fresh.start();
     // what this wallet asks about its own addresses goes through one webhost to another (network/ask.js)
     if (this.net.privateLookups !== undefined && !ASK_MODES.includes(this.net.privateLookups))
       throw new Error('"privateLookups" in network.json is "prefer", "require" or "off"');
@@ -282,6 +300,7 @@ class LightEngine extends EventEmitter {
       chainId: this.chainId,
       route: this.route,
       getWebhosts: () => this.webhosts,
+      fresh: this.fresh,
       mode: this.opts.privateLookups || (this.meta && this.meta.privateLookups) || this.net.privateLookups || 'prefer',
       sameHost: !!this.net.routeSameHost,
     });
@@ -353,6 +372,10 @@ class LightEngine extends EventEmitter {
     if (this.mesh) this.mesh.stop();
     if (this.asker) this.asker.stop();
     if (this.route) this.route.stop();
+    if (this.fresh) this.fresh.stop();
+    this._payStop();
+    clearInterval(this.bwTimer);
+    if (this.budget) this.budget.save();
     if (this.cover) this.cover.setEnabled(false);
     if (this.p2p) this.p2p.stop();
     // (kept for whoever is about to end the process: the helper's answer is worth waiting for)
@@ -1072,11 +1095,12 @@ class LightEngine extends EventEmitter {
     if (wgPort !== undefined) data.wg = { port: +wgPort };
     return this._submit({ type: 'register_webhost', data });
   }
-  vpnEnable({ killSwitch, twoHop } = {}) {
+  vpnEnable({ killSwitch, twoHop, pad } = {}) {
     // (hosts: with the kill switch their names are looked up before the firewall closes)
     const r = this.vpn.enable({
       killSwitch,
       twoHop,
+      pad,
       hosts: this.mesh && this.mesh.keepHosts ? this.mesh.keepHosts() : [],
     });
     setTimeout(() => this._dialWebhosts(), 500);
@@ -1114,8 +1138,60 @@ class LightEngine extends EventEmitter {
     return { asked: true };
   }
   async vpnStatus() {
-    return { available: true, ...this.vpn.info(), probe: await this.vpn.probe() };
+    return {
+      available: true,
+      ...this.vpn.info(),
+      pay: this.vpnPayView(),
+      data: this.dataView(),
+      probe: await this.vpn.probe(),
+    };
   }
+  /**
+   * A limit for the day's data, for a line that is paid for by the gigabyte (the VPN page, or
+   * "dailyLimitGb" in network.json): from 85% of it on, this wallet's stand-in sessions stop
+   * until midnight UTC (network/bandwidth.js). The chain's own traffic is never held back.
+   */
+  _startDataLimit() {
+    clearInterval(this.bwTimer);
+    if (this.budget) this.budget.save();
+    this.budget = null;
+    this.mesh.standInOk = () => !this.budget || this.budget.level === 'ok';
+    const gb = this.dataLimit();
+    if (!gb) return;
+    this.budget = new DailyBudget(gb * 1e9, path.join(this.dir, 'bandwidth.json'));
+    const total = () => this.p2p.netIn + this.p2p.netOut + this.cover.stats.bytes;
+    let last = total();
+    this.bwTimer = setInterval(() => {
+      const now = total();
+      this.budget.add(now - last);
+      last = now;
+      this.budget.save();
+    }, 10_000);
+    this.bwTimer.unref?.();
+  }
+  /** GB a day, or 0 for none. */
+  dataLimit() {
+    const own = this.meta && this.meta.dataLimitGb;
+    const gb = +(own === undefined ? this.net.dailyLimitGb : own);
+    return gb > 0 ? gb : 0;
+  }
+  setDataLimit({ gb } = {}) {
+    if (!this.running) throw new Error('wallet locked');
+    if (typeof gb !== 'number' || !(gb >= 0 && gb <= 10_000))
+      throw new Error('the limit is a number of GB a day; 0 for none');
+    this.meta.dataLimitGb = gb;
+    this._wtSaveMeta();
+    this._startDataLimit();
+    return this.dataView();
+  }
+  dataView() {
+    return {
+      limitGb: this.dataLimit(),
+      usedGb: this.budget ? this.budget.used / 1e9 : null,
+      held: !!this.budget && this.budget.level !== 'ok',
+    };
+  }
+
   vpnDisable() {
     return this.vpn.disable();
   }
@@ -1382,6 +1458,8 @@ class LightEngine extends EventEmitter {
 addWalletTools(LightEngine);
 addPublicRoute(LightEngine);
 addShieldedWallet(LightEngine); // private payments: the wallet (core/shielded-wallet.js)...
+addOwnDns(LightEngine);
+addPayAccount(LightEngine);
 addLightShielded(LightEngine); // ...and following them without the chain (light/shielded.js)
 // "check for updates" (only when asked; see core/updates.js)
 LightEngine.prototype.checkForUpdate = function checkForUpdate() {

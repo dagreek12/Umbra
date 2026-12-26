@@ -539,6 +539,7 @@ const methods = {
       height: this.lc ? this.lc.height : 0,
       perBlock: (this.genesis.params || {}).maxShieldedPerBlock ?? SH.PER_BLOCK,
       limited: !!(this.upgradesLeaf && this.upgradesLeaf[SH.LIMIT] !== undefined),
+      expires: !!(this.upgradesLeaf && this.upgradesLeaf[SH.EXPIRY] !== undefined),
     };
   },
   /** More for the overview: where the wallet is with the network. */

@@ -1653,6 +1653,7 @@ class Toy {
       nonce,
       garbage,
       form = 1,
+      exp,
     },
   ) {
     const { ch, g } = t;
@@ -1693,6 +1694,9 @@ class Toy {
       ),
     };
     if (out) data.out = out;
+    // (as the rules want it, unless a test says otherwise; "none": left out)
+    const last = exp === undefined && ch.featureOn(SH.EXPIRY) ? SH.expiryFor(ch.height) : exp;
+    if (last !== undefined && last !== 'none') data.exp = last;
     const fields = { type: 'shielded', fee, nonce: txNonce, timestamp: clock++, data };
     if (amount) fields.amount = amount;
     if (out) fields.to = to;
@@ -2121,6 +2125,115 @@ class Toy {
     supplyOk(c);
     ok(
       'the ceiling on the private pool: a payment that would take it over 1,000,000 UMB is refused to the last unit, in the mempool and in a block, one that fills it exactly is not; payments between notes and coins going out always work; a paused validator leaves private payments out and holds back its vote, and still follows blocks that have them',
+    );
+  }
+  {
+    // payments that name their last block ("private-expiry")
+    const c = testChain({ features: ['shielded', 'private-expiry'] });
+    const [f] = c.ks;
+    const dep = (o = {}) =>
+      pay(c, { signer: f, nIn: 0, amount: UMB(9) + SH.minFee(0), outs: [{ w: alice, value: UMB(9) }], ...o });
+    const E = SH.expiryFor(0);
+    // (the same block for every payment of an hour, six to seven hours ahead)
+    assert.deepEqual([E, SH.expiryFor(1), SH.expiryFor(900), SH.expiryFor(901)], [5400, 6300, 6300, 7200]);
+    refused(c, dep({ garbage: true, exp: 'none' }).tx, /names the last block it may be in/);
+    for (const exp of [901, 0, -900, 900.5, '900', 2 ** 33 - (2 ** 33 % 900), null])
+      refused(c, dep({ garbage: true, exp }).tx, /is a multiple of 900/);
+    refused(c, dep({ garbage: true, exp: 22_500 }).tx, /expires within a day/);
+    const old = testChain({ features: ['shielded'] });
+    refused(
+      old,
+      pay(old, {
+        signer: old.ks[0],
+        nIn: 0,
+        amount: UMB(1) + SH.minFee(0),
+        outs: [{ w: alice, value: UMB(1) }],
+        garbage: true,
+        exp: 900,
+      }).tx,
+      /do not expire on this network yet/,
+    );
+    const one = dep({ exp: 900 });
+    // the proof covers it: nobody on the way can give a payment more time
+    const longer = resigned(c, one, (x) => ({ ...x, data: { ...x.data, exp: 1800 } }));
+    refused(c, longer, /invalid proof/);
+    // up to its last block, and in none after it
+    const at = (h) => {
+      const s2 = c.ch.state.clone();
+      SH.applyShielded(s2, one.tx, one.tx.id, h, c.g.chainId, (a) => s2.bal(a));
+      return s2.zk.count;
+    };
+    assert.equal(at(900), 2);
+    assert.throws(() => at(901), /has expired/);
+    // one that waits in a node's mempool past its last block leaves it
+    c.ch.submitTx(one.tx);
+    assert.ok(c.ch.mempool.has(one.tx.id));
+    const real = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(c.ch), 'height');
+    Object.defineProperty(c.ch, 'height', { configurable: true, get: () => 900 });
+    c.ch._rebuildPending();
+    assert.ok(!c.ch.mempool.has(one.tx.id));
+    delete c.ch.height;
+    assert.ok(real && c.ch.height === 0);
+    c.ch._pend = null;
+    // in a block, through the binary form and without its proof: the number stays and so does the ID
+    const { encodeTx, decodeTx } = require('../src/core/txcodec');
+    const { txId } = require('../src/core/chain');
+    const wire = encodeTx(one.tx);
+    const back = decodeTx(wire, c.g.chainId, { remember: true });
+    assert.deepEqual({ ...back, id: one.tx.id }, one.tx);
+    assert.ok(encodeTx(back).equals(wire) && wire.length < Buffer.from(one.tx.data.proof, 'base64').length + 12000);
+    const hollow = SH.withoutProof(one.tx);
+    assert.ok(hollow.data.exp === 900 && txId(hollow) === one.tx.id);
+    assert.deepEqual(decodeTx(encodeTx(hollow), c.g.chainId, { allowNoSig: true }).data, hollow.data);
+    assert.equal(SH.viewOf(one.tx, (n) => n).data.lastBlock, 900);
+    assert.equal(c.step([one.tx]).txs.length, 1);
+    supplyOk(c);
+
+    // the wallet: notes held until the last block has passed, the same payment sent again
+    // until then, and given up for good after it
+    const { addShieldedWallet } = require('../src/core/shielded-wallet');
+    class W {}
+    addShieldedWallet(W);
+    const w = new W();
+    const note = { nf: 'aa', v: 5, pend: 'p1', pendAt: 100, pendUntil: 900 };
+    const line = { tx: 'p1', at: 100, until: 900 };
+    const again = [];
+    let height = 104;
+    let holds = null;
+    Object.assign(w, {
+      _shKept: new Map([['p1', { tx: 'the payment', at: 100 }]]),
+      _shMeta: () => ({ notes: [note] }),
+      _shWaiting: () => new Map([['p1', line]]),
+      _shxView: () => ({ height }),
+      _shxSpent: () => null,
+      _shxPending: () => holds,
+      _shDirect: (tx) => again.push([height, tx]),
+      _log: () => {},
+    });
+    const tick = async (h) => {
+      height = h;
+      w._shExpire();
+      await new Promise((r) => {
+        setImmediate(r);
+      });
+    };
+    for (const h of [104, 115, 116, 117, 131, 132]) await tick(h); // (a light wallet can't see what nodes hold)
+    assert.deepEqual(again, [
+      [116, 'the payment'],
+      [132, 'the payment'],
+    ]);
+    holds = true; // (its node still has it)
+    await tick(400);
+    assert.equal(again.length, 2);
+    holds = false;
+    await tick(401);
+    assert.equal(again.length, 3);
+    await tick(900);
+    assert.ok(note.pend === 'p1' && !line.lost, 'it could still be in the last block');
+    await tick(916);
+    assert.ok(note.pend === undefined && note.pendUntil === undefined && line.lost === true && !w._shKept.size);
+    ok(
+      'payments that name their last block: required once the rule is on and refused before, a multiple of 900 and at most a day ahead; the proof covers it, so nobody can move it; good up to that block and in none after it, and dropped from the mempool then; the wallet holds the notes until it has passed and sends the very same payment again meanwhile',
     );
   }
   {

@@ -700,14 +700,16 @@ function renderVpn(v) {
   }
   if (v.supported === false) {
     on.disabled = true;
-    $('#vpn-kill').disabled = $('#vpn-two').disabled = true;
+    $('#vpn-kill').disabled = $('#vpn-two').disabled = $('#vpn-pad').disabled = true;
     st.textContent = 'Not available on this operating system yet';
     hint.textContent = 'The system-wide VPN works on Windows, macOS and Linux. Chance tunnels still run.';
     return;
   }
   on.disabled = false;
-  $('#vpn-kill').disabled = $('#vpn-two').disabled = !!v.enabled;
+  $('#vpn-kill').disabled = $('#vpn-two').disabled = $('#vpn-pad').disabled = !!v.enabled;
   if (v.enabled) $('#vpn-two').checked = !!v.twoHop;
+  if (v.enabled) $('#vpn-pad').checked = !!v.pad;
+  renderVpnMore(v);
   on.checked = !!v.enabled;
   if (v.enabled) $('#vpn-kill').checked = !!v.killSwitch; // (off: as it was chosen for the next time)
   const missing = v.probe && v.probe.helper === false;
@@ -739,7 +741,9 @@ function renderVpn(v) {
   fwLine.hidden = !fwText;
   // (S.vpnHelperOld: the helper cannot count yet what the VPN page shows, see vpn-page.js)
   // (helperVersion under 4: it cannot change webhosts with the kill switch on)
-  const stale = old || !!S.vpnHelperOld || (!missing && v.helperVersion && v.helperVersion < 4);
+  // (under 5: it cannot send DNS to this app's own server; Windows needs no help with that)
+  const needs = v.platform === 'win32' ? 4 : 5;
+  const stale = old || !!S.vpnHelperOld || (!missing && v.helperVersion && v.helperVersion < needs);
   inst.hidden = !missing && !stale;
   inst.textContent = stale && !missing ? 'Update VPN helper' : 'Install VPN helper';
   if (missing)
@@ -770,6 +774,84 @@ function renderVpn(v) {
   if (v.state === 'error') st.classList.add('bad');
 }
 
+/** The switches below the VPN: who learns which names are looked up, trackers, and who pays. */
+function renderVpnMore(v) {
+  const set = (id, value) => {
+    const el = $(id);
+    if (document.activeElement !== el && value !== undefined) el.value = value;
+  };
+  const n = v.names;
+  $('#vpn-dns').disabled = $('#vpn-block').disabled = !n;
+  if (n) {
+    set('#vpn-dns', n.mode);
+    set('#vpn-block', n.block ? 'yes' : 'no');
+  }
+  const here = v.enabled && v.ownDns;
+  $('#vpn-dns-note').textContent = !n
+    ? "This app's own DNS is switched off in network.json."
+    : v.enabled && !here && v.dnsWhy
+      ? `Not in use: ${v.dnsWhy}. Names are looked up through the tunnel instead, and your webhost can read them.`
+      : n.mode === 'off'
+        ? 'Your webhost sees no names; the DNS server sees them all, from your webhost’s address.'
+        : `The first webhost knows who asks and not what, the second what and not who.${here && n.asked ? ` ${nf0.format(n.split)} asked that way, ${nf0.format(n.tunnel)} over HTTPS, ${nf0.format(n.remembered)} remembered.` : ''}`;
+  $('#vpn-block-note').textContent =
+    n && n.block && v.enabled && !here
+      ? `Not in use${v.dnsWhy ? `: ${v.dnsWhy}` : ' yet'}. Ads and trackers load as usual.`
+      : n && n.block
+        ? `Known ad servers and trackers get no answer while the VPN is on, in every program.${here && n.blocked ? ` ${nf0.format(n.blocked)} refused so far.` : ''} If a page breaks, switch this off. Ads a site serves itself, as YouTube does, still show.`
+        : 'Ads and trackers load as usual.';
+  const d = v.data;
+  $('#vpn-data-opt').hidden = !d;
+  if (d) {
+    const sel = $('#vpn-data');
+    if (![...sel.options].some((o) => +o.value === d.limitGb)) {
+      const o = document.createElement('option');
+      o.value = d.limitGb;
+      o.textContent = `${d.limitGb} GB`;
+      sel.append(o);
+    }
+    set('#vpn-data', String(d.limitGb));
+    $('#vpn-data-note').textContent =
+      'While the VPN is off, this wallet keeps up fake sessions that look like it, which makes it harder to tell from outside when you use the VPN. They use about 1.4 GB a day if the wallet is open all day.' +
+      (!d.limitGb
+        ? ''
+        : d.held
+          ? ` Near today's limit (${d.usedGb.toFixed(1)} GB used): they are paused until midnight UTC.`
+          : ` They pause near the limit; Umbra has used ${d.usedGb.toFixed(1)} GB today.`);
+  }
+  const p = v.pay;
+  if (!p) return;
+  set('#vpn-pay', p.mode);
+  for (const o of $('#vpn-pay').options) if (o.value === 'separate') o.disabled = !p.possible && p.mode !== 'separate';
+  $('#vpn-pay-note').textContent =
+    p.mode === 'none'
+      ? 'Nothing about your tunnels goes on the chain, and webhosts earn nothing for carrying them.'
+      : p.mode === 'separate'
+        ? p.ready
+          ? `Receipts are signed by ${p.address.slice(0, 14)}…, which nothing on the chain ties to this wallet. Another one takes over about once a month.`
+          : `Not signing yet: ${p.why}.`
+        : `The chain shows which webhosts this wallet used, by the hour.${p.possible ? ` A separate account hides that: it keeps ${nf0.format(p.amount)} of your UMB.` : ' A separate account needs private payments, which this network has not voted in yet.'}`;
+}
+for (const [id, call] of [
+  ['#vpn-dns', (x) => api('setVpnDns', { mode: x })],
+  ['#vpn-block', (x) => api('setVpnDns', { block: x === 'yes' })],
+  ['#vpn-pay', (x) => api('setVpnPay', { mode: x })],
+  ['#vpn-data', (x) => api('setDataLimit', { gb: +x })],
+])
+  $(id).addEventListener('change', async (e) => {
+    const msg = $('#vpn-more-msg');
+    msg.className = 'form-msg';
+    msg.textContent = '';
+    try {
+      await call(e.target.value);
+    } catch (err) {
+      msg.className = 'form-msg err';
+      msg.textContent = err.message;
+    }
+    e.target.blur();
+    refreshVpn();
+  });
+
 $('#vpn-on').addEventListener('change', async (e) => {
   const msg = $('#vpn-msg');
   msg.className = 'form-msg';
@@ -777,7 +859,11 @@ $('#vpn-on').addEventListener('change', async (e) => {
   try {
     renderVpn(
       e.target.checked
-        ? await api('vpnEnable', { killSwitch: $('#vpn-kill').checked, twoHop: $('#vpn-two').checked })
+        ? await api('vpnEnable', {
+            killSwitch: $('#vpn-kill').checked,
+            twoHop: $('#vpn-two').checked,
+            pad: $('#vpn-pad').checked,
+          })
         : await api('vpnDisable'),
     );
     refreshVpn();

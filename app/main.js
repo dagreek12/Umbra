@@ -134,6 +134,9 @@ const METHODS = [
   'requestFaucet',
   'vpnStatus',
   'vpnEnable',
+  'setVpnDns',
+  'setVpnPay',
+  'setDataLimit',
   'vpnDisable',
   'vpnInstallHelper',
   'vpnCheck',
@@ -360,7 +363,7 @@ app.whenReady().then(async () => {
         : new UmbraEngine(
             dataDir,
             net
-              ? { edition: EDITION, mode: 'network', network: net, parts: true, ...VPN_TIDY }
+              ? { edition: EDITION, mode: 'network', network: net, parts: true, standIn: true, ...VPN_TIDY }
               : { edition: EDITION, parts: true },
           );
   } catch (err) {

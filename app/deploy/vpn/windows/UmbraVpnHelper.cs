@@ -423,7 +423,7 @@ namespace Umbra
     /* ------------------------------------------------------------------ the helper */
     class Helper
     {
-        public const int VERSION = 4; // of the commands: the same numbers as scripts/vpn-helper.js
+        public const int VERSION = 5; // of the commands: the same numbers as scripts/vpn-helper.js (5: "dnsPort", which no app sends on Windows: see src/vpn/dns.js)
         const string IFACE = "umbra0";
         const string TUNNEL_SERVICE = "WireGuardTunnel$" + IFACE;
         readonly string dir, wireguard, wg;

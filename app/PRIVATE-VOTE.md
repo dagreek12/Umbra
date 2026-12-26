@@ -2,7 +2,7 @@
 
 The plan for the vote on private payments (`shielded`) on umbra-5. What the payments are and
 how they work is in PRIVACY-DESIGN.md. Until validators are started with `--signal shielded`,
-nothing here happens: installing 1.12.0 votes for nothing new.
+nothing here happens: installing 1.13.0 votes for nothing new.
 
 ## What is being decided
 
@@ -14,6 +14,10 @@ nothing here happens: installing 1.12.0 votes for nothing new.
   a false proof can never make new UMB: at worst someone takes out what others put in. From
   1.12.0 the pool also holds at most **1,000,000 UMB** (`private-limit`, bit 16), 0.1% of the
   supply. Raising that takes another vote.
+- **Every private payment expires** (`private-expiry`, bit 17, 1.13.0). It names the last block it
+  may be in, six to seven hours ahead and rounded to 900 blocks. One that got lost, or that a
+  webhost held back, can then never turn up after its sender has paid again. This has to be a
+  rule from the first private payment on, so it is voted in before them.
 - **What a fault in the hiding would cost is not bounded.** Payments stay on the ledger. A
   weakness found later would apply to payments made before it was found.
 - **One person can fill the pool.** Whoever puts in 1,000,000 UMB leaves no room for others
@@ -21,16 +25,17 @@ nothing here happens: installing 1.12.0 votes for nothing new.
 
 ## Before the vote
 
-1. Every validator, webhost, seed, explorer and exchange node runs **1.12.0 or later**. A node
-   on an older release follows the chain until the ceiling switches on and stops there with
-   "UPDATE NEEDED" in its log from the day before.
+1. Every validator, webhost, seed, explorer and exchange node runs **1.13.0 or later**. A node
+   on an older release follows the chain until the first rule it doesn't know switches on (1.12.0:
+   the expiry; older ones: the ceiling) and stops there with "UPDATE NEEDED" in its log from the
+   day before.
 2. Validators have at least two cores, better four. A full block of private payments takes
    about 1.3 s of two cores to check (PRIVACY-DESIGN.md, section 3).
 3. Exchanges know the two block numbers in advance. Their deposits and withdrawals don't
    change; the node has to be updated.
 4. An outside review of `src/zk` and `src/core/shielded.js`, or a decision, said openly, to go
    ahead without one under the ceiling.
-5. The rehearsal passes: `node scripts/privatevotetest.js --old <folder of 1.11.0>/app`.
+5. The rehearsal passes: `node scripts/privatevotetest.js --old <folder of 1.12.0>/app`.
 6. Better still: the same vote on a public test network, left running for some weeks.
 
 ## The vote
@@ -44,13 +49,15 @@ Restart each validator with the flag added, one at a time, waiting until each si
 | When | What happens |
 |---|---|
 | The restart | The validator votes for the ceiling, in every block it proposes |
-| 80% of a 1,000-block window has the vote | The ceiling locks in; the validators go on to vote for private payments by themselves |
-| The next window, 67 minutes later | Private payments lock in |
-| 21,600 blocks (a day) after each lock-in | The ceiling switches on, then private payments |
+| 80% of a 1,000-block window has the vote | The ceiling locks in; the validators go on to vote for the expiry by themselves |
+| The next window, 67 minutes later | The expiry locks in; they go on to vote for private payments |
+| The one after | Private payments lock in |
+| 21,600 blocks (a day) after each lock-in | The ceiling switches on, then the expiry, then private payments |
 
 So it takes a little over a day from the last restart. Windows end at blocks that are
 multiples of 1,000. The order is fixed: a validator on this release doesn't vote for private
-payments before the ceiling has locked in.
+payments before the other two have locked in. (Validators on 1.12.0 would skip the expiry: another
+reason to update all of them first.)
 
 80% is of the stake that proposes blocks. Validators holding more than 20% can keep it from
 locking in by doing nothing.

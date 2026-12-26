@@ -566,6 +566,51 @@ process.on('exit', cleanup);
     ok('between tunnels DNS is refused like everything else, and sent into the tunnel again with the next one');
   }
 
+  /* 5b. the app answers DNS itself (src/vpn/dns.js): whoever is asked, the question ends at its port */
+  {
+    const own = spawn(
+      'nsenter',
+      [
+        '-t',
+        String(pc.pid),
+        '-n',
+        process.execPath,
+        '-e',
+        "const s = require('dgram').createSocket('udp4'); s.on('message', (m, f) => s.send('own udp', f.port, f.address)); s.bind(5533, '127.0.0.1');" +
+          "require('net').createServer((c) => { c.on('error', () => {}); c.end('own tcp'); }).listen(5533, '127.0.0.1')",
+      ],
+      { stdio: 'ignore' },
+    );
+    holders.push(own);
+    await new Promise((r) => {
+      setTimeout(r, 700);
+    });
+    const r5 = await helper.run({ op: 'set-peer', peer: upCmd().peer, dns: '1.1.1.1', dnsPort: 5533 });
+    assert.ok(r5.ownDns, JSON.stringify(r5));
+    around();
+    const r = await probe(
+      pc,
+      'udp:192.168.50.1:53',
+      'udp:8.8.8.8:53',
+      'udp:1.1.1.1:53',
+      'tcp:192.168.50.1:53',
+      'tcp:8.8.8.8:53',
+    );
+    for (const [spec, x] of Object.entries(r)) assert.equal(x.said, `own ${spec.slice(0, 3)}`, JSON.stringify(x));
+    const out = around();
+    assert.ok(!out.all.some((p) => p.port === 53) && !out.leaks.length, JSON.stringify(out.all));
+    // a container asks through the tunnel as before
+    reached((await probe(box, 'udp:8.8.8.8:53'))['udp:8.8.8.8:53'], '10.77.0.2', '1.1.1.1');
+    // and everything else goes into the tunnel
+    reached((await probe(pc, `tcp:${WORLD[2]}:443`))[`tcp:${WORLD[2]}:443`], '10.77.0.2');
+    around();
+    await helper.run({ op: 'set-peer', peer: upCmd().peer, dns: '1.1.1.1' });
+    reached((await probe(pc, 'udp:192.168.50.1:53'))['udp:192.168.50.1:53'], '10.77.0.2', '1.1.1.1');
+    ok(
+      'with the app answering DNS itself, no question of this computer leaves it, by UDP or TCP, whichever server a program asks',
+    );
+  }
+
   /* 6. the interface goes down with the kill switch on: still blocked; a restarted helper keeps it so */
   {
     const d = await helper.run({ op: 'down' });

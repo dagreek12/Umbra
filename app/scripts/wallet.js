@@ -45,7 +45,7 @@
  *   add-site <url>                 add a decoy site (webhosts only)
  *   faucet                         ask the test network faucet for test UMB
  *   peers                          list connected nodes
- *   vpn on [--kill-switch] [--two-hop] [--check] [--via <entrance>]
+ *   vpn on [--kill-switch] [--two-hop] [--pad] [--allow-ads] [--check] [--via <entrance>]
  *                                  route this computer's traffic through webhost tunnels until
  *                                  Ctrl+C. Umbra's own links, and payments that show your
  *                                  address, stay outside them. Works through Apache2 webhosts:
@@ -55,6 +55,9 @@
  *                                  --two-hop goes through two webhosts: the first sees you but
  *                                  not your traffic, the second the traffic but not you (1.11.0;
  *                                  slower; --via then names the first)
+ *                                  --pad adds dummy packets against traffic patterns (more data)
+ *                                  known ad servers and trackers are not looked up;
+ *                                  --allow-ads lets them through
  *                                  --kill-switch blocks the internet whenever no tunnel is up:
  *                                  from this moment on where the helper has a firewall (Linux
  *                                  with nftables, macOS), else between tunnels. --check looks for leaks once the
@@ -537,7 +540,7 @@ async function waitFor(fn, ms, what) {
     'register-webhost':
       'register-webhost <host:port | wss://domain/secret> [--vpn-port <1-65535>]   (at most 100 characters)',
     'add-site': 'add-site <https://…>',
-    vpn: 'vpn on [--kill-switch] [--two-hop] [--check] [--via wss://domain/secret]  |  vpn check',
+    vpn: 'vpn on [--kill-switch] [--two-hop] [--pad] [--allow-ads] [--check] [--via wss://domain/secret]  |  vpn check',
     shield: 'shield <amount> [--to <uz1… private address>] [--note <text>] | shield <amount> --parts [--over <hours>]',
     'send-private': 'send-private <uz1… private address> <amount> [--note <text>]',
     unshield: 'unshield <amount> [--parts [--over <hours>]] [--to <umb1… address> | --fresh]',
@@ -790,6 +793,21 @@ async function waitFor(fn, ms, what) {
             `    block ${String(e.h).padEnd(9)} ${e.kind.padEnd(16)} ${(e.amount === null ? '?' : nf(e.amount)).padStart(12)} UMB${e.to ? `   to ${e.to}` : ''}${e.memo ? `   "${e.memo}"` : ''}`,
         ),
     ];
+    /**
+     * The public balance is proven on its own: wait for one as new as the block the payment is
+     * in, so that what is printed is the balance after it. (Not asked for early on account of a
+     * payment that webhosts pass on: see privTx.)
+     */
+    const balanceAt = (height, ask) =>
+      waitFor(
+        () => {
+          if (engine.accountHeight >= height) return true;
+          if (ask) engine._needProofs = true;
+          return false;
+        },
+        20_000,
+        'for the balance',
+      ).catch(() => {});
     /** A private payment: catch up, make it (the proof takes a few seconds), wait for its block. */
     /** How a payment left this wallet, for the line that reports it. */
     const leftBy = (r) =>
@@ -823,7 +841,7 @@ async function waitFor(fn, ms, what) {
           if (h && h.lost) throw new Error('the network did not include this payment; nothing was spent');
           if (h && h.stuck)
             throw new Error(
-              'this payment went into the private route and has not arrived. It was not sent another way (a webhost that drops payments would otherwise learn who sends them). Its notes are held for up to a quarter of an hour in case it still arrives; if it does not, nothing was spent. Look with "private" in a while, then send it again',
+              `this payment went into the private route and has not arrived. It was not sent another way (a webhost that drops payments would otherwise learn who sends them). Its notes are held ${h.until ? `until block ${h.until.toLocaleString('en-US')}, the last one it can be in` : 'for up to a quarter of an hour in case it still arrives'}; if it does not arrive, nothing was spent. Look with "private" in a while, then send it again`,
             );
           return !!(h && h.height);
         },
@@ -831,11 +849,13 @@ async function waitFor(fn, ms, what) {
         'for the private payment to be included',
       );
       const v = await engine.shieldedSync({ timeoutMs: 30_000 }).catch(() => engine.shieldedOverview());
+      const { height } = v.history.find((x) => x.tx === r.id);
+      await balanceAt(height, r.via !== 'route');
       if (!json) process.stderr.write('\n');
       out(done(r, v) + leftBy(r), {
         ...r,
         status: 'included',
-        height: v.history.find((x) => x.tx === r.id).height,
+        height,
         privateBalance: v.balance,
         balance: o().founder.balance,
       });
@@ -878,6 +898,7 @@ async function waitFor(fn, ms, what) {
         why = p.why;
       }
       const end = engine.shieldedOverview();
+      await balanceAt(Math.max(0, ...end.history.map((x) => x.height || 0)), false);
       out(`All ${of.parts} parts have moved (${nf(of.amount)} UMB). Private balance now ${nf(end.balance)} UMB.`, {
         status: 'moved',
         parts: of.parts,
@@ -1149,11 +1170,12 @@ async function waitFor(fn, ms, what) {
       case 'vpn': {
         if (a._[1] !== 'on')
           die(
-            'usage: wallet.js vpn on [--kill-switch] [--two-hop] [--check] [--via wss://domain/secret]   (stops when you press Ctrl+C)\n       wallet.js vpn check',
+            'usage: wallet.js vpn on [--kill-switch] [--two-hop] [--pad] [--allow-ads] [--check] [--via wss://domain/secret]   (stops when you press Ctrl+C)\n       wallet.js vpn check',
           );
         const root = path.resolve(__dirname, '..');
         try {
-          await engine.vpnEnable({ killSwitch: !!a['kill-switch'], twoHop: !!a['two-hop'] });
+          if (a['allow-ads'] && engine.vpn && engine.vpn.names) engine.vpn.names.setBlock(false);
+          await engine.vpnEnable({ killSwitch: !!a['kill-switch'], twoHop: !!a['two-hop'], pad: !!a.pad });
         } catch (e) {
           die(
             e.message === 'helper-missing'
@@ -1206,7 +1228,9 @@ async function waitFor(fn, ms, what) {
               `${t()}  VPN: connected via ${v.via}${v.entry ? ' (two hops)' : ''}, inside HTTPS to ${v.webhostIp} (looks like a website visit); Umbra's own links and the payments that show your address stay outside the tunnel`,
             );
           else if (v.state === 'switching')
-            console.log('Between two webhosts: traffic waits for the next tunnel (a minute at most, without --kill-switch)');
+            console.log(
+              'Between two webhosts: traffic waits for the next tunnel (a minute at most, without --kill-switch)',
+            );
           else if (v.state === 'blocked')
             console.log(`${t()}  VPN: tunnel ended; kill switch is blocking traffic until the next one`);
           else console.log(`${t()}  VPN: ${v.state}${v.error ? ' - ' + v.error : v.why ? ' - ' + v.why : ''}`);

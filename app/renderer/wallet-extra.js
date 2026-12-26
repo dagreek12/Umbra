@@ -1035,7 +1035,7 @@ function historyState(h) {
     return h.takeable
       ? "has not left yet: it waits to leave in the place of one of this wallet's cover cells (keep the app open)"
       : "not in a block yet: it goes again in the place of this wallet's next cover cell";
-  return 'waiting for a block';
+  return h.until ? `waiting for a block (it can arrive until block ${nf0.format(h.until)})` : 'waiting for a block';
 }
 async function takeBack(id) {
   const msg = $('#p-msg');

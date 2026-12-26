@@ -109,24 +109,31 @@ function wholeVote() {
   assert.equal(of('private-limit').activatesAt, 25_600);
   assert.equal(of('shielded').state, 'signaling');
   to(5000);
-  assert.deepEqual([of('shielded').state, of('shielded').activatesAt], ['locked-in', 26_600]);
+  assert.deepEqual([of('private-expiry').state, of('private-expiry').activatesAt], ['locked-in', 26_600]);
+  assert.equal(of('shielded').state, 'signaling');
+  to(6000);
+  assert.deepEqual([of('shielded').state, of('shielded').activatesAt], ['locked-in', 27_600]);
   to(25_599);
   assert.ok(ch.state.upgrades.active['private-limit'] === undefined);
   step();
   assert.equal(ch.state.upgrades.active['private-limit'], 25_600);
   assert.ok(!ch.featureOn('shielded'));
-  to(26_599);
+  to(26_600);
+  assert.equal(ch.state.upgrades.active['private-expiry'], 26_600);
+  assert.ok(!ch.featureOn('shielded'));
+  to(27_599);
   assert.ok(ch.featureOn('shielded') && ch.state.upgrades.active.shielded === undefined, 'from the next block on');
   step();
-  assert.equal(ch.state.upgrades.active.shielded, 26_600);
+  assert.equal(ch.state.upgrades.active.shielded, 27_600);
   assert.equal(ch.state.totalSupply(), PARAMS.TOTAL_SUPPLY);
   ok(
-    `the vote on mainnet's own numbers, block by block (${ch.height.toLocaleString('en-US')} of them): 5 of 7 validators are not enough, 6 are; the ceiling locks in at the end of that window and private payments one window (67 minutes) later; each switches on 21,600 blocks (a day) after its lock-in, the ceiling first`,
+    `the vote on mainnet's own numbers, block by block (${ch.height.toLocaleString('en-US')} of them): 5 of 7 validators are not enough, 6 are; the ceiling locks in at the end of that window, the last block of a payment one window (67 minutes) later and private payments one more; each switches on 21,600 blocks (a day) after its lock-in, the ceiling first`,
   );
 }
 
 async function realNodes() {
   const { UmbraEngine: OldEngine } = OLD_APP ? require(path.join(OLD_APP, 'src/core/engine')) : {};
+  const OldU = OLD_APP ? require(path.join(OLD_APP, 'src/core/upgrades')) : null;
   if (OLD_APP) await require(path.join(OLD_APP, 'src/core/crypto')).init();
   const base = 28_600 + Math.floor(Math.random() * 300);
   const W = 20;
@@ -182,7 +189,7 @@ async function realNodes() {
   };
   const up = () => nodes.filter((e) => e && e.running);
   const height = () => Math.max(...up().map((e) => e.chain.height));
-  const passes = (h) => waitFor(() => height() >= h, (h - height()) * 8000 + 60_000, `block ${h}`);
+  const passes = (h) => waitFor(() => height() >= h, Math.max(0, h - height()) * 8000 + 60_000, `block ${h}`);
   const of = (name, i = 0) => nodes[i].upgrades().features.find((f) => f.name === name);
   const blocks = (from, to) => {
     const out = [];
@@ -203,7 +210,7 @@ async function realNodes() {
     assert.equal(of('private-limit').state, 'signaling', 'five of seven votes (71%) lock nothing in');
     assert.deepEqual(
       [of('private-limit').thisNodeSignals, of('shielded').thisNodeSignals, of('shielded').waitsFor],
-      [true, false, 'private-limit'],
+      [true, false, 'private-expiry'],
     );
     assert.throws(() => nodes[0].shield({ amount: '1' }), /not switched on|private payments/i);
     ok('five of seven validators vote (71%): nothing locks in, and wallets say that private payments are not on');
@@ -213,21 +220,30 @@ async function realNodes() {
     const limitAt = of('private-limit').activatesAt;
     await waitFor(() => of('shielded').state === 'locked-in', 120_000, 'private payments to lock in');
     const openAt = of('shielded').activatesAt;
-    assert.ok(openAt >= limitAt + W, 'and only after it');
+    const expiryAt = of('private-expiry').activatesAt;
+    assert.ok(expiryAt >= limitAt + W && openAt >= expiryAt + W, 'and only after it, and after payments expire');
     allAt(limitAt - DELAY);
-    ok(`a sixth validator votes (86%): the ceiling locks in for block ${limitAt}, then private payments for ${openAt}`);
+    ok(
+      `a sixth validator votes (86%): the ceiling locks in for block ${limitAt}, the expiry for ${expiryAt}, then private payments for ${openAt}`,
+    );
 
     if (OldEngine) {
       const seen = nodes[6].upgrades().unknownLockedIn;
-      assert.equal(seen.length, 1, 'the older release sees that a rule it does not know was agreed on');
-      assert.equal(seen[0].bit, U.FEATURES['private-limit'].bit);
-      await passes(limitAt + 2);
+      // (the first rule it does not know: 1.11.0 does not know the ceiling, 1.12.0 not the expiry)
+      const news = ['private-limit', 'private-expiry'].filter((f) => !OldU.FEATURES[f]);
+      const newAt = of(news[0]).activatesAt || of(news[0]).since;
+      assert.deepEqual(
+        seen.map((x) => x.bit).sort(),
+        news.map((f) => U.FEATURES[f].bit).sort(),
+        'the older release sees that rules it does not know were agreed on',
+      );
+      await passes(newAt + 2);
       await sleep(1500);
-      assert.equal(nodes[6].chain.height, limitAt - 1, 'and stops at the last block it can check');
-      allAt(limitAt - 1);
+      assert.equal(nodes[6].chain.height, newAt - 1, 'and stops at the last block it can check');
+      allAt(newAt - 1);
       await again(6, {});
-      await passes(limitAt + 4);
-      allAt(limitAt + 1);
+      await passes(newAt + 4);
+      allAt(newAt + 1);
       ok(
         'a validator on the release before follows until the first new rule, says so, stops there, and goes on updated',
       );
@@ -245,6 +261,11 @@ async function realNodes() {
     };
     await waitFor((await sent(120)).arrived, 60_000, 'a private payment');
     const o = nodes[1].shieldedOverview();
+    const inBlock = blocks(openAt, nodes[0].chain.height).flatMap((b) => b.txs.filter((t) => t.type === 'shielded'));
+    assert.ok(
+      inBlock.length >= 2 && inBlock.every((t) => t.data.exp === SH.expiryFor(openAt)),
+      'each names its last block',
+    );
     assert.deepEqual([o.pool.limit, o.proofForm], [SH.POOL_LIMIT / DECIMALS, 2]);
     assert.throws(
       () => nodes[0].shield({ amount: '1000000' }),

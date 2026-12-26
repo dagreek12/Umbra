@@ -601,3 +601,9 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 /* how payments leave (Wallet > Send): the choice under its label, as wide as the panel */
 #pub-route-pick:not([hidden]) { display: grid; gap: 6px; margin-top: 18px; align-items: stretch; }
 #pub-route-pick select { width: 100%; }
+
+/* the VPN page: what the webhosts learn */
+.vp-more{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:18px 24px;margin:0 0 20px}
+.vp-more h3,.vp-more .form-msg{grid-column:1/-1;margin:0}
+.vp-opt{display:flex;flex-direction:column;gap:6px;min-width:0}
+.vp-opt select{width:100%}

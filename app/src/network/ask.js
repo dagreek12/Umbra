@@ -28,6 +28,11 @@
  * about, with the decoys they always had. A sees that this wallet asks, and when. An answer is
  * proved like any other: B can refuse to answer, not lie.
  *
+ * Since 1.13.0 the same two steps carry the names this computer looks up while its VPN is on
+ * (vpn/dns.js): a question of the same size that holds one DNS question instead of Umbra
+ * addresses, which B looks up and answers. B's key is its key of the last twelve hours where
+ * the wallet knows it (network/fresh-keys.js), else the one on the chain.
+ *
  * "privateLookups" in network.json: "prefer" (the default: straight at a node, as before, when
  * there is no pair of webhosts or they do not answer), "require" (never straight), "off".
  */
@@ -38,6 +43,7 @@ const { hostOf } = require('../p2p/dns-cache');
 const { sample } = require('../core/sample');
 
 const CAP = 'ask1';
+const CAP_DNS = 'dns1'; // answers names too, and passes on as many questions as a web page needs (1.13.0)
 const MODES = Object.freeze(['off', 'prefer', 'require']);
 const LABEL = 'umbra/ask/v1';
 const KEM_ROOM = 1088;
@@ -60,7 +66,8 @@ const REST_MS = 10 * 60_000; // a webhost that answered wrongly, or three times 
 const SETTLE_MS = 8000;
 const MISSES = 3;
 const MAX_OPEN = 512; // questions a webhost has on their way for others
-const BUCKETS = { ask: { size: 40, perSec: 4 }, hop: { size: 400, perSec: 60 } };
+const BUCKETS = { ask: { size: 200, perSec: 15 }, hop: { size: 1000, perSec: 150 } };
+const MAX_DNS = 2048; // bytes of a DNS question
 
 const sha256 = (...p) => {
   const h = nodeCrypto.createHash('sha256');
@@ -92,10 +99,26 @@ function answerKeys(secret, question, salt, chainId) {
   return { key: okm.subarray(0, 32), iv: okm.subarray(32, 44) };
 }
 
+/** Seal a DNS question: the same, and open() gives the DNS answer's bytes. */
+function sealDns(kemPub, chainId, query) {
+  if (!Buffer.isBuffer(query) || !query.length || query.length > MAX_DNS) throw new Error('not a DNS question');
+  const q = sealText(kemPub, chainId, { v: 2, dns: query.toString('base64') });
+  return {
+    box: q.box,
+    open: (answer) => {
+      const a = q.open(answer);
+      if (!a || typeof a.dns !== 'string') throw new Error('that name could not be looked up');
+      return Buffer.from(a.dns, 'base64');
+    },
+  };
+}
 /** Seal a list of keys for the webhost with this public key: { box, open(answer) -> the answer's object }. */
 function sealQuestion(kemPub, chainId, keys) {
   if (!Array.isArray(keys) || !keys.length || keys.length > MAX_KEYS) throw new Error('1 to 64 keys at a time');
-  const text = Buffer.from(JSON.stringify({ v: 1, keys }));
+  return sealText(kemPub, chainId, { v: 1, keys });
+}
+function sealText(kemPub, chainId, what) {
+  const text = Buffer.from(JSON.stringify(what));
   if (text.length > ROOM - 4) throw new Error('this question does not fit');
   const e = C.provider().kem.encapsulate(kemPub);
   const ct = Buffer.from(e.cipherText);
@@ -120,7 +143,7 @@ function sealQuestion(kemPub, chainId, keys) {
   return { box, open };
 }
 
-/** Open a question made for this key: { keys, answer(object) -> the sealed answer }. Throws unless it is whole. */
+/** Open a question made for this key: { keys, or dns: a DNS question; answer(object) -> the sealed answer }. Throws unless it is whole. */
 function openQuestion(box, { kemSecret, kemPub, chainId }) {
   if (!Buffer.isBuffer(box) || box.length !== QUESTION) throw new Error('not a question');
   const head = box.subarray(0, HEAD);
@@ -133,11 +156,14 @@ function openQuestion(box, { kemSecret, kemPub, chainId }) {
   const len = plain.readUInt32BE(0);
   if (len < 2 || len > ROOM - 4) throw new Error('not a question');
   const q = JSON.parse(plain.subarray(4, 4 + len).toString('utf8'));
-  if (!q || q.v !== 1 || !Array.isArray(q.keys) || !q.keys.length || q.keys.length > MAX_KEYS)
-    throw new Error('not a question');
-  if (!q.keys.every((x) => typeof x === 'string' && x.length < 300)) throw new Error('not a question');
+  const dns = !!q && q.v === 2 && typeof q.dns === 'string' && q.dns.length <= 2 * MAX_DNS;
+  if (!dns) {
+    if (!q || q.v !== 1 || !Array.isArray(q.keys) || !q.keys.length || q.keys.length > MAX_KEYS)
+      throw new Error('not a question');
+    if (!q.keys.every((x) => typeof x === 'string' && x.length < 300)) throw new Error('not a question');
+  }
   return {
-    keys: [...new Set(q.keys)],
+    ...(dns ? { dns: Buffer.from(q.dns, 'base64') } : { keys: [...new Set(q.keys)] }),
     answer: (obj) => {
       const packed = zlib.deflateRawSync(Buffer.from(JSON.stringify(obj)));
       if (packed.length > MAX_ANSWER) throw new Error('this answer is too large');
@@ -155,10 +181,23 @@ class Asker {
   /**
    * p2p, wallet, chainId; route: the private route (it knows which webhosts take part)
    * getWebhosts(): verified webhosts; answer(keys): what this node answers (full nodes)
+   * lookup(DNS question): resolves to the DNS answer (webhosts that look names up)
+   * fresh: the webhosts' short-lived keys (network/fresh-keys.js), if this node keeps them
    * sameHost: A and B may be at one host (test networks on one machine)
    */
-  constructor({ p2p, wallet, chainId, route, getWebhosts, answer = null, mode = 'prefer', sameHost = false }) {
-    Object.assign(this, { p2p, wallet, chainId, route, getWebhosts, answer, sameHost });
+  constructor({
+    p2p,
+    wallet,
+    chainId,
+    route,
+    getWebhosts,
+    answer = null,
+    lookup = null,
+    fresh = null,
+    mode = 'prefer',
+    sameHost = false,
+  }) {
+    Object.assign(this, { p2p, wallet, chainId, route, getWebhosts, answer, lookup, fresh, sameHost });
     this.mode = MODES.includes(mode) ? mode : 'prefer';
     this.startedAt = Date.now();
     this.open = new Map(); // number -> { peer, back, open, resolve, reject, timer }: this wallet's own questions
@@ -169,7 +208,7 @@ class Asker {
     this.resting = new Map(); // webhost -> until when it is not asked
     this.missed = new Map(); // pair -> questions in a row that came to nothing
     this.entryMissed = new Map(); // the same for the webhost asked through, whichever it was for
-    this.stats = { asked: 0, answered: 0, failed: 0, passed: 0, served: 0, refused: 0 };
+    this.stats = { asked: 0, answered: 0, failed: 0, passed: 0, served: 0, refused: 0, names: 0 };
     this._onCell = (peer, buf) => this._take(peer, buf);
     this._onPeer = (p) => this._linked(p);
     this._onGone = (p) => this._gone(p);
@@ -209,10 +248,10 @@ class Asker {
     return false;
   }
   /** Webhosts this wallet could ask through: those it is linked to. */
-  _entries() {
+  _entries(cap = CAP) {
     const wh = this.getWebhosts();
     return [...this.p2p.peers.values()].filter(
-      (p) => p.ready && p.caps && p.caps.has(CAP) && p.wallet && wh.has(p.wallet) && !this._rests(p.wallet),
+      (p) => p.ready && p.caps && p.caps.has(cap) && p.wallet && wh.has(p.wallet) && !this._rests(p.wallet),
     );
   }
   /** Webhosts that could answer, each with an entry at another host: [{ id: its address }]. */
@@ -245,18 +284,47 @@ class Asker {
    * the answer, or rejects. entryFor(peers): which of the entries to use.
    */
   ask(to, keys, entryFor = (l) => sample(l, 1)[0]) {
+    return this._ask(to, (pub) => sealQuestion(pub, this.chainId, sample(keys, keys.length)), entryFor);
+  }
+
+  /**
+   * Look a name up through two webhosts, the second none of `not` (the ones that carry this
+   * computer's traffic). Null when there are no two; else resolves to the DNS answer's bytes.
+   */
+  askDns(query, { not = [], timeoutMs = TIMEOUT_MS } = {}) {
+    const wh = this.getWebhosts();
+    const entries = this._entries(CAP_DNS).map((p) => [p.wallet, hostOf(wh.get(p.wallet).endpoint)]);
+    const hosts = new Set(not.filter((a) => wh.has(a)).map((a) => hostOf(wh.get(a).endpoint)));
+    const all = this.route.resolving().filter((a) => {
+      const w = wh.get(a);
+      if (!w || !w.kemPub || a === this.wallet.address || not.includes(a) || this._rests(a)) return false;
+      const host = hostOf(w.endpoint);
+      if (!this.sameHost && hosts.has(host)) return false;
+      return entries.some(([e, h]) => e !== a && (this.sameHost || h !== host));
+    });
+    if (!all.length) return null;
+    return this._ask(
+      sample(all, 1)[0],
+      (pub) => sealDns(pub, this.chainId, query),
+      (l) => sample(l, 1)[0],
+      CAP_DNS,
+      timeoutMs,
+    );
+  }
+
+  _ask(to, seal_, entryFor, cap = CAP, timeoutMs = TIMEOUT_MS) {
     const wh = this.getWebhosts();
     const b = wh.get(to);
     if (!b || !b.kemPub) return Promise.reject(new Error('no such webhost'));
     const host = hostOf(b.endpoint);
-    const entries = this._entries().filter(
+    const entries = this._entries(cap).filter(
       (p) => p.wallet !== to && (this.sameHost || hostOf(wh.get(p.wallet).endpoint) !== host),
     );
     const via = entries.length ? entryFor(entries) : null;
     if (!via) return Promise.reject(new Error('no webhost to ask through'));
     let q;
     try {
-      q = sealQuestion(C.fromHex(b.kemPub), this.chainId, sample(keys, keys.length));
+      q = seal_(this.fresh ? this.fresh.pubFor(to, b.kemPub) : C.fromHex(b.kemPub));
     } catch (e) {
       return Promise.reject(e);
     }
@@ -283,7 +351,7 @@ class Asker {
         reject(new Error(why));
       };
       const o = { peer: via, resolve, reject, fail, unseal: q.open, to, pair: `${via.wallet}|${to}` };
-      o.timer = setTimeout(() => fail('no answer'), TIMEOUT_MS);
+      o.timer = setTimeout(() => fail('no answer'), timeoutMs);
       o.timer.unref?.();
       this.open.set(id, o);
       via.sendCell(Buffer.concat([this._head(ASK, id), Buffer.from(to.slice(4), 'hex'), q.box]));
@@ -345,11 +413,25 @@ class Asker {
     if (!peer.wallet || !this.getWebhosts().has(peer.wallet)) return;
     if (buf.length !== 5 + QUESTION || !this._spend(peer, 'hop')) return refuse();
     try {
-      const q = openQuestion(buf.subarray(5), {
-        kemSecret: this.wallet.kemSecretKey,
-        kemPub: this.wallet.kemPublicKey,
-        chainId: this.chainId,
-      });
+      const own = (k) => openQuestion(buf.subarray(5), { ...k, chainId: this.chainId });
+      const q = this.fresh
+        ? this.fresh.openWith(own)
+        : own({ kemSecret: this.wallet.kemSecretKey, kemPub: this.wallet.kemPublicKey });
+      if (q.dns) {
+        if (!this.lookup) return refuse();
+        // (what could not be looked up is said inside the sealed answer: the webhost before
+        // this one is not told that the question was a name, let alone that there is none)
+        return void this.lookup(q.dns)
+          .then(
+            (a) => ({ dns: Buffer.from(a).toString('base64') }),
+            () => ({ no: 1 }),
+          )
+          .then((a) => {
+            this._back(peer, id, q.answer(a));
+            this.stats.names++;
+          })
+          .catch(refuse);
+      }
       this._back(peer, id, q.answer(this.answer(q.keys)));
       this.stats.served++;
     } catch (_) {
@@ -436,4 +518,18 @@ class Asker {
   }
 }
 
-module.exports = { Asker, sealQuestion, openQuestion, CAP, MODES, QUESTION, ASK, HOP, ANSWER, STEP, MAX_ANSWER };
+module.exports = {
+  Asker,
+  sealQuestion,
+  sealDns,
+  openQuestion,
+  CAP,
+  CAP_DNS,
+  MODES,
+  QUESTION,
+  ASK,
+  HOP,
+  ANSWER,
+  STEP,
+  MAX_ANSWER,
+};
