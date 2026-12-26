@@ -783,6 +783,56 @@ async function waitFor(fn, ms, what) {
         for (const bad of [{ ifname: 'en0' }, { nodes: ['x'] }, { address: '1' }, { endpoint: 'a:1' }])
           assert.throws(() => pfScript(bad), /invalid/);
       }
+      // the system's DNS servers: set by the helper itself, and what was there before comes back, whatever happens
+      {
+        const has = { 'Wi-Fi': [['192.0.2.53', '192.0.2.54'], ['home.example']], 'USB LAN': [[], []] };
+        const file = path.join(tmp, 'mac-dns.json');
+        const net = (cmd, args) => {
+          if (cmd !== 'networksetup') return '';
+          const [what, name, ...v] = args;
+          if (what === '-listallnetworkservices') return `An asterisk (*) denotes\n${Object.keys(has).join('\n*')}\n`;
+          if (!has[name]) throw new Error('no such service');
+          const k = /search/.test(what) ? 1 : 0;
+          if (/^-set/.test(what)) has[name][k] = v[0] === 'Empty' ? [] : v;
+          else return has[name][k].join('\n') || `There aren't any DNS Servers set on ${name}.`;
+          return '';
+        };
+        const first = JSON.stringify(has);
+        const m = (more = {}) => {
+          const x = mk({ platform: 'darwin', nameDir: macDir, dnsFile: file, ...more });
+          x.st.out = net;
+          return x;
+        };
+        const a1 = m();
+        assert.equal((await a1.h.run(upCmd())).dnsBy, 'the system settings');
+        assert.deepEqual(has, { 'Wi-Fi': [['1.1.1.1'], []], 'USB LAN': [['1.1.1.1'], []] });
+        assert.ok(!a1.h._conf({ ...upCmd() }).includes('DNS'), 'wg-quick is given none');
+        await a1.h.run({ op: 'down', disarm: true });
+        assert.ok(JSON.stringify(has) === first && !fs.existsSync(file));
+        // the helper dies with the tunnel up: the next one puts it back, also after another network came along
+        await m().h.run(upCmd());
+        has['New one'] = [['1.1.1.1'], []];
+        await m().h.adopt();
+        assert.deepEqual(has['New one'][0], ['1.1.1.1'], 'what is not on record is not touched');
+        delete has['New one'];
+        assert.ok(JSON.stringify(has) === first && !fs.existsSync(file));
+        // servers that the user sets while the VPN is on stay
+        const b = m();
+        await b.h.run(upCmd());
+        has['Wi-Fi'][0] = ['203.0.113.53'];
+        await b.h.run({ op: 'down', disarm: true });
+        assert.deepEqual(has['Wi-Fi'][0], ['203.0.113.53']);
+        // the interface does not come up, and wg-quick fails on the way down: the same
+        has['Wi-Fi'][0] = ['192.0.2.53', '192.0.2.54'];
+        const c = m();
+        c.st.fail = (cmd, args) => cmd === 'wg-quick' && args[0] === 'up';
+        await assert.rejects(c.h.run(upCmd()));
+        c.st.fail = null;
+        await c.h.run(upCmd());
+        c.st.fail = (cmd, args) => cmd === 'wg-quick' && args[0] === 'down';
+        await c.h.run({ op: 'down', disarm: true }).catch(() => {});
+        assert.ok(JSON.stringify(has) === first && !fs.existsSync(file));
+      }
       // without that note nothing is guessed: the change is refused, as a tunnel that is gone would be
       fs.renameSync(path.join(macDir, 'umbra0.name'), path.join(macDir, 'gone'));
       await assert.rejects(h.run({ op: 'clear-peer' }), /cannot find the tunnel interface/);

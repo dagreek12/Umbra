@@ -37,7 +37,7 @@
  * On macOS the same is done with pf, the system's own packet filter: rules in an anchor of
  * their own (pfScript), so that no file of the system is changed. Two things differ. pf cannot
  * point a program's DNS at another server, so DNS outside the tunnel is refused instead
- * (wg-quick sets the system's DNS while the tunnel is up). And what goes through the tunnel is
+ * (this helper sets the system's DNS while the tunnel is up). And what goes through the tunnel is
  * not counted by kind.
  *
  * The app may answer DNS itself (src/vpn/dns.js): it then gives the port of its server on
@@ -311,9 +311,11 @@ class VpnHelper {
     has = installed,
     firewall = true,
     nameDir = '/var/run/wireguard',
+    dnsFile = '/var/db/umbra-vpn-dns.json',
   } = {}) {
     this.confDir = confDir;
     this.nameDir = nameDir; // (macOS: where wg-quick notes which utun stands for the tunnel)
+    this.dnsFile = dnsFile; // (macOS: the DNS servers to go back to)
     this.exec = exec;
     this.platform = platform;
     this.stateFile = stateFile;
@@ -400,9 +402,100 @@ class VpnHelper {
     }
   }
 
-  /** wg-quick sets DNS through resolvconf on Linux; only ask for it where it will work. */
+  /**
+   * wg-quick sets DNS through resolvconf on Linux; only ask for it where it will work. On macOS
+   * this helper does it itself (_macDns): there wg-quick sets the system's servers again two
+   * seconds after every change of a route, also when it has just put the old ones back because
+   * the tunnel ended. What then stayed was a server that nobody runs any more, for good.
+   */
   _quickDns() {
-    return this.platform === 'darwin' || this.has('resolvconf');
+    return this.platform !== 'darwin' && this.has('resolvconf');
+  }
+
+  /* ---------- macOS: the system's DNS servers ---------- */
+
+  /** What the system used before: on disk, so that a crash or a power cut does not lose it. */
+  _dnsRecord() {
+    try {
+      const j = JSON.parse(fs.readFileSync(this.dnsFile, 'utf8'));
+      const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
+      if (j && Array.isArray(j.services))
+        return {
+          ours: list(j.ours),
+          services: j.services
+            .filter((s) => s && typeof s.name === 'string')
+            .map((s) => ({ name: s.name, dns: list(s.dns), search: list(s.search) })),
+        };
+    } catch (_) {
+      /* none */
+    }
+    return { ours: [], services: [] };
+  }
+  /** One setting of a network service: [] when it has none ("There aren't any ... set on Wi-Fi."). */
+  async _netGet(what, name) {
+    const out = String(await this.exec('networksetup', [what, name])).trim();
+    return out && !out.includes(' ') ? out.split(/\s*\n\s*/) : [];
+  }
+  /** Point every network service at this server; whether any is. */
+  async _macDns(server) {
+    const rec = this._dnsRecord();
+    const names = String(await this.exec('networksetup', ['-listallnetworkservices']))
+      .split('\n')
+      .slice(1) // (a line that explains the asterisk)
+      .map((l) => l.replace(/^\*/, '').trim())
+      .filter(Boolean);
+    if (!names.length) return false;
+    if (!rec.ours.includes(server)) rec.ours.push(server);
+    for (const name of names)
+      if (!rec.services.some((s) => s.name === name))
+        try {
+          let dns = await this._netGet('-getdnsservers', name);
+          // (this helper holds port 53 of 127.0.0.1 now: whoever left that here is gone)
+          if (server === '127.0.0.1' && dns.join() === server) dns = [];
+          rec.services.push({ name, dns, search: await this._netGet('-getsearchdomains', name) });
+        } catch (_) {
+          /* a service that cannot be asked is left as it is */
+        }
+    fs.mkdirSync(path.dirname(this.dnsFile), { recursive: true });
+    fs.writeFileSync(this.dnsFile, JSON.stringify(rec), { mode: 0o600 }); // (first: no change that is not on record)
+    let done = 0;
+    for (const s of rec.services)
+      if (names.includes(s.name))
+        try {
+          await this.exec('networksetup', ['-setdnsservers', s.name, server]);
+          await this.exec('networksetup', ['-setsearchdomains', s.name, 'Empty']);
+          done++;
+        } catch (_) {
+          /* the others count */
+        }
+    return done > 0;
+  }
+  /** Put back what the system used before, where it still has what this helper set; and look that it is so. */
+  async _macDnsBack() {
+    if (this.platform !== 'darwin' || !fs.existsSync(this.dnsFile)) return;
+    const rec = this._dnsRecord();
+    const left = [];
+    for (const s of rec.services) {
+      const orNone = (v) => (v.length ? v : ['Empty']);
+      try {
+        // (servers that the user has set meanwhile stay)
+        for (let i = 0; i < 3 && rec.ours.includes((await this._netGet('-getdnsservers', s.name)).join()); i++) {
+          await this.exec('networksetup', ['-setdnsservers', s.name, ...orNone(s.dns)]);
+          if (rec.ours.includes(s.dns.join())) break; // (the same before as while the VPN was on)
+        }
+        if (s.search.length && !(await this._netGet('-getsearchdomains', s.name)).length)
+          await this.exec('networksetup', ['-setsearchdomains', s.name, ...s.search]);
+      } catch (_) {
+        left.push(s); // (tried again when the helper starts next, or the VPN ends next)
+      }
+    }
+    // (a service that is no longer there cannot be asked: it does not keep the record for ever)
+    const names = left.length
+      ? String(await this.exec('networksetup', ['-listallnetworkservices']).catch(() => '')).split('\n')
+      : [];
+    const again = left.filter((s) => names.some((l) => l.replace(/^\*/, '').trim() === s.name));
+    if (again.length) fs.writeFileSync(this.dnsFile, JSON.stringify({ ...rec, services: again }), { mode: 0o600 });
+    else fs.rmSync(this.dnsFile, { force: true });
   }
 
   _conf(c) {
@@ -431,6 +524,12 @@ class VpnHelper {
   async _dns(c) {
     if (!c.dns) return null;
     if (this._quickDns()) return 'wg-quick';
+    if (this.platform === 'darwin')
+      try {
+        if (await this._macDns(c.dns)) return 'the system settings';
+      } catch (_) {
+        /* the firewall, if there is one, still refuses every other server */
+      }
     if (this.platform === 'linux' && this.has('resolvectl'))
       try {
         await this.exec('resolvectl', ['dns', IFACE, c.dns]);
@@ -764,6 +863,7 @@ class VpnHelper {
       await this.exec('wg-quick', ['down', file]).catch(() => {});
       fs.rmSync(file, { force: true });
     }
+    await this._macDnsBack().catch(() => {});
     if (!['linux', 'darwin'].includes(this.platform) || this.guard.available === false) return;
     let table = false;
     try {
@@ -880,6 +980,7 @@ class VpnHelper {
       await this.exec('wg-quick', ['down', path.join(this.confDir, IFACE + '.conf')]);
     } finally {
       fs.rmSync(path.join(this.confDir, IFACE + '.conf'), { force: true });
+      await this._macDnsBack().catch(() => {});
     }
     this.state = { up: false, peer: null, killSwitch: false, address: null, dnsBy: null };
     this.allowed = null;
@@ -947,6 +1048,8 @@ class VpnHelper {
         try {
           await this.exec('wg-quick', ['up', file]);
         } catch (e) {
+          this._dnsStop();
+          await this._macDnsBack().catch(() => {});
           await this._guardSettle().catch(() => {});
           throw e;
         }
@@ -1003,8 +1106,7 @@ class VpnHelper {
           return this.handle({ op: 'up', ...this.iface, ...more, peer: cmd.peer });
         }
         if (cmd.dns !== undefined) {
-          // (macOS: wg-quick sets the system's DNS when the interface comes up and not again, so
-          // whether questions end at the app was decided then)
+          // (macOS: whether questions end at the app is decided when the interface comes up)
           if (this.platform !== 'darwin') {
             if (this.iface) this.iface.dnsPort = cmd.dnsPort || null;
           } else if (this.relay) {

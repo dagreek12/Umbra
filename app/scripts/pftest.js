@@ -28,6 +28,7 @@ if (process.getuid() !== 0) {
   process.exit(1);
 }
 let n = 0;
+let asked0 = []; // the DNS servers this Mac had
 const seen = []; // the tunnel's interface and routes along the way, for the report
 let lastError = ''; // of the last connection that failed, for the report
 const ok = (m) => console.log(`  ✓ ${++n}. ${m}`);
@@ -110,10 +111,18 @@ async function tryAll(host, port, during) {
   const stateFile = path.join(dir, 'state.json');
   const { LocalDns } = require('../src/vpn/dns');
   const names = new LocalDns({ port: 0, viaTunnel: () => true, ask: madeUp });
-  const mk = () => new VpnHelper({ confDir: path.join(dir, 'wg'), stateFile });
+  const mk = () => new VpnHelper({ confDir: path.join(dir, 'wg'), stateFile, dnsFile: path.join(dir, 'dns.json') });
   let h = mk();
   const A = '1.1.1.1';
   const B = '8.8.8.8';
+  // the system's own DNS servers, service by service: they must be back at the end, and stay
+  const services = sh('networksetup', ['-listallnetworkservices'])
+    .split('\n')
+    .slice(1)
+    .map((l) => l.replace(/^\*/, '').trim())
+    .filter(Boolean);
+  const asks = () => services.map((s) => [s, sh('networksetup', ['-getdnsservers', s]).trim()]);
+  asked0 = asks();
   const wasOn = /Status:\s*Enabled/.test(sh('pfctl', ['-si']));
   assert.deepEqual(
     [await tcp(A, 443), await tcp(B, 443), await tcp(A, 80), await dns(B)],
@@ -201,6 +210,10 @@ async function tryAll(host, port, during) {
       assert.equal(await tcp(A, 443, 3000), 'silent', 'into the tunnel, and nowhere else');
       // what programs look up ends at the app's own DNS server, through the helper
       assert.ok(r.ownDns, JSON.stringify(r));
+      assert.ok(
+        asks().some(([, d]) => d === '127.0.0.1') && fs.existsSync(path.join(dir, 'dns.json')),
+        JSON.stringify(asks()),
+      );
       const name = `check-${Date.now()}.example`;
       const got = await require('dns').promises.lookup(name, { family: 4 });
       assert.ok(got.address === '192.0.2.7' && names.stats.tunnel > 0, JSON.stringify([got, names.info()]));
@@ -253,6 +266,40 @@ async function tryAll(host, port, during) {
   assert.equal(/Status:\s*Enabled/.test(sh('pfctl', ['-si'])), wasOn, 'pf is as it was');
   assert.ok(!fs.existsSync(stateFile));
   ok('turned off: everything as it was');
+  // (wg-quick's own way put the tunnel's server back two seconds after the tunnel had ended)
+  await new Promise((r) => {
+    setTimeout(r, 6000);
+  });
+  assert.deepEqual(asks(), asked0, 'the DNS servers of before, and they stay');
+  const real = async () => (await require('dns').promises.lookup('github.com', { family: 4 })).address;
+  assert.ok(net.isIPv4(await real()) && (await real()) !== '192.0.2.7', 'names are found again');
+  ok(`the DNS servers of before are back, and stay (${services.length} network services)`);
+  // a helper that dies with the tunnel up, and the next one
+  if (sh('/bin/sh', ['-c', 'command -v wg-quick && command -v wireguard-go']).trim().split('\n').length === 2) {
+    const dead = mk();
+    await dead.run({
+      op: 'up',
+      privateKey: wg.genKeypair().privateKey,
+      address: '10.77.0.2',
+      dns: '1.1.1.1',
+      dnsPort: await names.start(),
+      peer: {
+        publicKey: wg.genKeypair().publicKey,
+        psk: wg.genKeypair().publicKey,
+        endpoint: '127.0.0.1:40999',
+        allowed: wg.allowedExcludingAll([B]),
+      },
+    });
+    assert.notDeepEqual(asks(), asked0);
+    dead._dnsStop(); // (its port goes with it)
+    await mk().adopt();
+    await new Promise((r) => {
+      setTimeout(r, 4000);
+    });
+    assert.deepEqual(asks(), asked0);
+    assert.ok(net.isIPv4(await real()));
+    ok('a helper that died with the tunnel up: the next one gives this Mac its DNS servers back');
+  }
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(`\nAll ${n} macOS firewall checks passed.`);
   process.exit(0);
@@ -262,5 +309,10 @@ async function tryAll(host, port, during) {
   for (const x of seen) console.error(x);
   console.error(sh('pfctl', ['-a', ANCHOR, '-sr']));
   sh('pfctl', ['-a', ANCHOR, '-F', 'all']);
+  // (or the build machine could not even say that this failed)
+  for (const [s, d] of asked0) {
+    console.error(s, 'had', d, 'and has', sh('networksetup', ['-getdnsservers', s]).trim());
+    sh('networksetup', ['-setdnsservers', s, ...(d.includes(' ') ? ['Empty'] : d.split('\n'))]);
+  }
   process.exit(1);
 });

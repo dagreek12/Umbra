@@ -801,11 +801,20 @@ async function standin() {
     assert.equal(len(true), len(false));
   }
   // the VPN is turned on: it takes the place, and no stand-in runs beside it; off again, and they go on
+  // (turned on in the very moment in which one stand-in takes over from another: both must go)
+  const held = () => nodes.flatMap((e) => [...e.mesh.hosting.values()].filter((h) => h.peerId === lw.p2p.id));
+  lw.mesh._watchTunnel = () => {};
+  await waitFor(() => lw.mesh.prev && lw.mesh.tunnel && lw.mesh.tunnel.ok, 20_000, 'one to take over from another');
+  const both = [lw.mesh.prev.sid, lw.mesh.tunnel.sid];
   const t0 = lw.mesh.tunnel;
   assert.ok(!t0 || t0.like);
   lw.vpn.enabled = true;
+  await waitFor(() => lw.mesh.tunnel !== t0, 5000, 'the one in use to end');
+  delete lw.mesh._watchTunnel;
   await sleep(700);
   const n0 = lw.mesh.stats.standIns;
+  assert.ok(!nodes.some((e) => both.some((sid) => e.mesh.hosting.has(sid))), 'no webhost still keeps either');
+  assert.ok(!held().some((h) => h.like), 'nor any other');
   assert.ok(![lw.mesh.tunnel, lw.mesh.next, lw.mesh.prev].some((t) => t && t.ok && t.like));
   await sleep(1500);
   assert.equal(lw.mesh.stats.standIns, n0);

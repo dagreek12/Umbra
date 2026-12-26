@@ -364,7 +364,11 @@ class NetMesh extends EventEmitter {
         /* closed */
       }
     }
+    const used = this.tunnel === t;
     for (const k of ['tunnel', 'next', 'prev']) if (this[k] === t) this[k] = null;
+    // (the one before was kept only in case this one proved no good: with this one gone nobody
+    // would close it, and its webhosts would keep it for minutes)
+    if (used && this.prev) this._end(this.prev);
   }
 
   /** A tunnel that leads nowhere any more: given up at once, and the next one looked for now, not at the next tick. */
