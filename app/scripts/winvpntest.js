@@ -113,7 +113,7 @@ async function tryAll(host, port, during) {
 }
 
 const servers = [];
-function webhost(i) {
+async function webhost(i) {
   const keys = wg.genKeypair();
   const client = wg.genKeypair();
   const psk = Buffer.alloc(32, 7 + i).toString('base64');
@@ -126,6 +126,16 @@ function webhost(i) {
   );
   execFileSync(WG, ['/installtunnelservice', file], { timeout: 60_000 });
   servers.push({ name, file });
+  // (the command returns before the interface is there: it has to listen, on an interface that is up)
+  const at = Date.now();
+  await waitFor(
+    () =>
+      new RegExp(`:${port}\\s`).test(execFileSync('netstat.exe', ['-ano', '-p', 'udp'], { encoding: 'utf8' })) &&
+      Object.keys(os.networkInterfaces()).includes(name),
+    60_000,
+    `webhost ${i} to listen`,
+  );
+  console.log(`    (webhost ${i} was listening ${Date.now() - at} ms after it was started)`);
   return { client, address: `10.77.${i}.2`, peer: { publicKey: keys.publicKey, psk, endpoint: `127.0.0.1:${port}` } };
 }
 
@@ -145,7 +155,7 @@ function webhost(i) {
     assert.ok(!/Users|Everyone/i.test(acl), acl);
     ok('installed as the app does it: compiled here, runs as a service, answers the user it was installed for');
 
-    const good = webhost(1);
+    const good = await webhost(1);
     const all = wg.allowedExcludingAll([node]);
     const up = {
       op: 'up',
@@ -240,7 +250,7 @@ function webhost(i) {
     ok('a tunnel: the handshake is made, routes lead into it, a node stays outside, other traffic goes in');
 
     // the next webhost: another key, another address, another DNS server
-    const next = webhost(2);
+    const next = await webhost(2);
     const allowed = wg.allowedExcludingAll([node, elsewhere]);
     const began = Date.now();
     await h({
@@ -276,6 +286,28 @@ function webhost(i) {
     ).trim();
     assert.equal(servers4, '9.9.9.9');
     ok('the next webhost: the interface stays, with a new key, address, DNS server and routes, and the tunnel stands');
+
+    // how soon a tunnel stands after a move, move by move
+    const soon = [];
+    for (let i = 0; i < 10; i++) {
+      const w = i % 2 ? next : good;
+      await h({
+        op: 'set-peer',
+        privateKey: w.client.privateKey,
+        address: w.address,
+        peer: { ...w.peer, allowed },
+      });
+      const at = Date.now();
+      await waitFor(
+        async () => (await h({ op: 'stats' })).handshake > 0,
+        30_000,
+        `a handshake after move ${i + 1} (${soon})`,
+      );
+      soon.push(Date.now() - at);
+    }
+    console.log(`    (handshakes came ${soon.join(', ')} ms after each move)`);
+    assert.ok(Math.max(...soon) < 8000, 'sooner than the app gives a new tunnel up');
+    ok('ten moves between the two webhosts: a tunnel stands after each, before the app would give it up');
 
     // back and forth between the two, as the app does by itself, while connections are tried
     const times = [];
