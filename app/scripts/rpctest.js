@@ -184,7 +184,10 @@ async function rejects(p, code, what) {
     const info = await X1.call('getblockchaininfo');
     assert.strictEqual(info.chain, 'umbra-rpctest');
     assert.ok(info.blocks >= 3 && info.bestblockhash.length === 64);
-    assert.strictEqual(await X1.call('getblockcount'), x.chain.height);
+    // (a block may arrive while the answer is on its way)
+    const from = x.chain.height;
+    const count = await X1.call('getblockcount');
+    assert.ok(count >= from && count <= x.chain.height, `${from} <= ${count} <= ${x.chain.height}`);
     const w = await X1.call('getwalletinfo');
     assert.strictEqual(w.main_address, X.address);
     assert.strictEqual(w.watch_only, false);
