@@ -1241,6 +1241,189 @@ async function waitFor(fn, ms, what) {
     );
   }
 
+  // moving from one webhost to the next by itself: at every instant a packet goes into a tunnel or
+  // nowhere, never around it. The mesh and the controller are the real ones; the system and the
+  // webhosts are stand-ins that say, at every step, where a packet would go.
+  for (const killSwitch of [true, false]) {
+    const { NetMesh } = require('../src/network/net-mesh');
+    const { newKeypair } = require('../src/core/wallet');
+    const sys = { up: false, peer: null, trail: [], ops: [] };
+    const leads = () => (!sys.up ? (sys.guard ? 'nowhere' : 'around') : sys.peer ? 'tunnel' : 'nowhere');
+    const note = () => {
+      const w = leads();
+      if (sys.trail[sys.trail.length - 1] !== w) sys.trail.push(w);
+    };
+    const helper = {
+      handle: async (c) => {
+        sys.ops.push(c.op);
+        const pause = () => sleep(5);
+        if (c.op === 'guard') sys.guard = !!c.on;
+        if (c.op === 'up') {
+          sys.guard = true;
+          note();
+          await pause();
+          sys.up = true;
+          sys.peer = c.peer;
+        }
+        if (c.op === 'set-peer') {
+          if (sys.refuse) throw new Error('wg: no');
+          if (sys.peer && sys.peer.publicKey !== c.peer.publicKey) sys.peer = null;
+          note();
+          await pause();
+          sys.peer = c.peer;
+        }
+        if (c.op === 'clear-peer') sys.peer = null;
+        if (c.op === 'down') {
+          sys.up = false;
+          sys.peer = null;
+          if (c.disarm) sys.guard = false;
+        }
+        note();
+        return {
+          version: 4,
+          up: sys.up,
+          address: '10.77.0.2',
+          guard: { available: true, on: !!sys.guard, armed: true },
+        };
+      },
+    };
+    const vpn = new VpnController({ helper, local: () => false });
+    vpn.platformSupported = () => true;
+    const p2p = Object.assign(new EventEmitter(), {
+      peers: new Map(),
+      peerList: () => [...p2p.peers.values()].map((x) => ({ id: x.id, host: x.remoteHost, wallet: x.wallet })),
+      netOut: 0,
+      sendTo: (id, t, d) => (p2p.peers.has(id) ? (p2p.peers.get(id).send(t, d), true) : false),
+    });
+    const webhosts = new Map();
+    const closedOnes = [];
+    const mesh = new NetMesh({ p2p, getWebhosts: () => webhosts, wallet: newKeypair(), vpn, tickMs: 20 });
+    mesh.proveMs = 250;
+    mesh.silentMs = 400;
+    mesh.switchBefore = [1e9, 1e9]; // (a new one is looked for as soon as the last has proved itself)
+    const hosts = [1, 2, 3].map((i) => {
+      const kem = C.provider().kem.keygen();
+      const h = {
+        id: `umb1host${i}`,
+        remoteHost: `203.0.113.${i}`,
+        wallet: 'umb1' + String(i).repeat(40),
+        ready: true,
+        caps: new Set(),
+        answers: true, // is there anything behind its tunnel?
+        opened: 0,
+        send: (t, d) => {
+          if (t === 'tun-close') closedOnes.push([h, d.sid]);
+          if (t !== 'tun-open' || h.busy) return;
+          h.opened++;
+          const wgHere = { pub: h.wg, port: 51820, ip: '10.77.0.' + (h.opened % 200), dns: '1.1.1.1', relay: true };
+          setTimeout(() => mesh._direct('tun-ok', { sid: d.sid, wg: wgHere }, h).catch(() => {}), 5);
+        },
+        sendBinary: (buf) => {
+          const sid = buf.subarray(1, 17);
+          if (h.answers)
+            setTimeout(() => mesh._binary(h, Buffer.concat([Buffer.from([0x10]), sid, Buffer.alloc(148)])), 3);
+        },
+        wg: wgLib.genKeypair().publicKey,
+      };
+      webhosts.set(h.wallet, { kemPub: C.toHex(kem.publicKey), endpoint: `203.0.113.${i}:7447`, wg: true });
+      p2p.peers.set(h.id, h);
+      return h;
+    });
+    // WireGuard, as far as it matters here: it sends to whatever endpoint its peer has
+    const wgSock = dgram.createSocket('udp4');
+    await new Promise((res) => {
+      wgSock.bind(0, '127.0.0.1', res);
+    });
+    let talking = true;
+    const talk = setInterval(() => {
+      if (talking && sys.up && sys.peer) wgSock.send(Buffer.alloc(148), +sys.peer.endpoint.split(':')[1], '127.0.0.1');
+    }, 10);
+    const at = () => hosts.find((h) => mesh.tunnel && mesh.tunnel.hostAddr === h.wallet);
+    const stands = () => mesh.tunnel && mesh.tunnel.ok && mesh.tunnel.heard && vpn.status.state === 'connected';
+
+    await vpn.enable({ killSwitch });
+    note();
+    mesh.start();
+    await waitFor(stands, 5000, 'a first tunnel');
+    const start = sys.trail.length - 1; // (from here on nothing may ever go around it)
+    // by itself, from webhost to webhost, many times
+    await waitFor(() => mesh.stats.switches >= 12, 20000, 'twelve switches');
+    assert.ok(
+      hosts.every((h) => h.opened >= 2),
+      'all of them have their turn',
+    );
+    assert.ok(
+      !sys.ops.includes('clear-peer') && sys.ops.filter((o) => o === 'up').length === 1,
+      'with no pause at all',
+    );
+    // the one before is let go once the new one has answered, and only then
+    await waitFor(() => stands() && !mesh.prev && !mesh.next, 5000, 'a quiet moment');
+    assert.ok(closedOnes.length >= 12);
+
+    // a new webhost that answers and leads nowhere: back to the one that works
+    mesh.switchBefore = [0, 0];
+    await waitFor(() => stands() && !mesh.prev && !mesh.next, 5000, 'a quiet moment');
+    const good = at();
+    const others = hosts.filter((h) => h !== good);
+    for (const h of others) h.answers = false;
+    const kept = mesh.tunnel;
+    kept.expires = Date.now() + 60_000;
+    kept.switchAt = 0;
+    await waitFor(() => others.every((h) => mesh.badHosts.has(h.wallet)), 8000, 'both of the others to be found out');
+    // (after that it stays with the one that works, by a new tunnel with new keys)
+    await waitFor(() => stands() && at() === good && mesh.tunnel !== kept, 8000, 'the way back');
+    mesh.tunnel.switchAt = Infinity;
+    await waitFor(() => stands() && !mesh.prev && !mesh.next, 5000, 'a quiet moment');
+    assert.equal(at(), good);
+    for (const h of others) h.answers = true;
+    mesh.badHosts.clear();
+    mesh.tunnel.switchAt = Infinity;
+
+    // the webhost goes quiet in the middle: noticed, and the next one takes over
+    const sid = mesh.tunnel.sid;
+    good.answers = false;
+    await waitFor(() => stands() && mesh.tunnel.sid !== sid && at() !== good, 8000, 'another webhost');
+    good.answers = true;
+    // the link breaks: at once
+    const lost = at();
+    const lostSid = mesh.tunnel.sid;
+    const t0 = Date.now();
+    p2p.peers.delete(lost.id);
+    p2p.emit('peer-gone', lost);
+    await waitFor(() => stands() && mesh.tunnel.sid !== lostSid, 5000, 'the next one after a broken link');
+    const took = Date.now() - t0;
+    p2p.peers.set(lost.id, lost);
+    // the system refuses the change: traffic waits, and it is tried again
+    sys.refuse = true;
+    mesh.tunnel.switchAt = 0;
+    const st = [];
+    vpn.on('status', (x) => st.push(x.state));
+    await sleep(400);
+    sys.refuse = false;
+    mesh.badHosts.clear();
+    await waitFor(stands, 8000, 'a tunnel once the system takes it again');
+    assert.ok(st.includes('error'));
+
+    const trail = sys.trail.slice(start);
+    assert.ok(!trail.includes('around'), `never around the tunnel: ${trail.join(' ')}`);
+    // no webhost is left at all: with the kill switch nothing leaves; without it, only after the wait
+    vpn.holdMs = 300;
+    for (const h of hosts) h.busy = true;
+    mesh.tunnel.expires = 0;
+    await waitFor(() => vpn.status.state === (killSwitch ? 'blocked' : 'switching'), 3000, 'the wait');
+    assert.equal(leads(), 'nowhere');
+    await sleep(600);
+    assert.equal(leads(), killSwitch ? 'nowhere' : 'around');
+    talking = false;
+    clearInterval(talk);
+    mesh.stop();
+    await vpn.disable();
+    wgSock.close();
+    ok(
+      `the VPN moves on by itself (kill switch ${killSwitch ? 'on' : 'off'}): ${mesh.stats.switches} switches between three webhosts, one that led nowhere, one that went quiet, a broken link (${took} ms), a change the system refused, and no instant in which a packet would have gone around the tunnel`,
+    );
+  }
+
   // ... and the app's side of it: the kill switch from the moment it is turned on, the list of
   // links kept for the firewall, an older helper, and what an earlier run left behind
   {
@@ -1385,7 +1568,8 @@ async function waitFor(fn, ms, what) {
     assert.deepEqual(ops(fh)[1], { op: 'down', disarm: true });
     assert.ok(!v.guarded && !v.armed && !fh.on && v.info().firewall.on === false);
 
-    // no kill switch: nothing before the tunnel, the firewall with it, and gone with it
+    // no kill switch: nothing before the tunnel, the firewall with it; between two tunnels
+    // traffic waits, and goes out directly only when none has come for a while
     fh.asked.length = 0;
     await v.enable({ killSwitch: false });
     assert.deepEqual(ops(fh), []);
@@ -1394,9 +1578,27 @@ async function waitFor(fn, ms, what) {
     assert.ok(v.guarded && !v.armed);
     fh.asked.length = 0;
     await v.onTunnelClosed();
-    assert.deepEqual(ops(fh), [{ op: 'down', disarm: true }]);
-    assert.ok(!v.guarded && v.status.state === 'waiting');
+    assert.deepEqual(ops(fh), [{ op: 'clear-peer' }]);
+    assert.ok(v.guarded && v.routing && v.status.state === 'switching');
+    // (the next one comes in time: nothing was ever open)
+    v.holdMs = 150;
+    await v.onTunnel({ label: 'w2', host: '203.0.113.9', wgInfo, psk, relayEndpoint: '127.0.0.1:40003' });
+    await sleep(300);
+    assert.ok(v.guarded && v.status.state === 'connected');
+    assert.ok(!ops(fh).some((c) => c.op === 'down'));
+    await v.onTunnelClosed();
+    await waitFor(() => v.status.state === 'waiting', 3000, 'the wait to be over');
+    assert.deepEqual(ops(fh)[ops(fh).length - 1], { op: 'down', disarm: true });
+    assert.ok(!v.guarded && !v.routing);
     await v.disable();
+    // turned off while it waits: off, and nothing happens later
+    await v.enable({ killSwitch: false });
+    await v.onTunnel({ label: 'w', host: '203.0.113.9', wgInfo, psk, relayEndpoint: '127.0.0.1:40000' });
+    await v.onTunnelClosed();
+    await v.disable();
+    fh.asked.length = 0;
+    await sleep(300);
+    assert.deepEqual([ops(fh), v.status.state], [[], 'off']);
 
     // a helper from before the firewall: everything as it was, and the app knows why
     {
@@ -2044,6 +2246,7 @@ async function waitFor(fn, ms, what) {
   lw.on('vpn', (v) => lwLog.push('vpn ' + JSON.stringify(v)));
   await lw.init();
   lw.unlock(PASS);
+  lw.mesh.proveMs = lw.mesh.silentMs = 1e9; // (no WireGuard here that would answer through a tunnel)
   process.on('exit', (code) => {
     if (!code || !process.env.VPNTEST_DEBUG) return;
     console.log(
@@ -2216,6 +2419,7 @@ async function waitFor(fn, ms, what) {
     });
     await two.init();
     two.setup(PASS);
+    two.mesh.proveMs = two.mesh.silentMs = 1e9;
     await waitFor(() => two.webhosts.size === 2 && two.p2p.peers.size >= 2, 30000, 'the wallet to know both webhosts');
     await two.vpnEnable({ killSwitch: true, twoHop: true });
     const said = nodes.map(() => []); // what each webhost is told about tunnels

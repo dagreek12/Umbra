@@ -1,5 +1,5 @@
 'use strict';
-/* global $, $$, api, nf, nf0, short, toast, S, FormData */
+/* global $, $$, api, copyText, nf, nf0, short, toast, S, FormData */
 /*
  * Wallet screens added in 0.6.0: receiving privately (fresh addresses, payment requests,
  * QR codes, private notes), paying a request, contacts, shared accounts, the recovery
@@ -69,7 +69,7 @@ $('#toggle-qr').addEventListener('click', () => {
 });
 $('#copy-request').addEventListener('click', async () => {
   try {
-    await navigator.clipboard.writeText($('#request-uri').value);
+    await copyText($('#request-uri').value);
     toast('Payment request copied.');
   } catch (_) {
     $('#request-uri').select();
@@ -450,7 +450,115 @@ $('#phrase-hide').addEventListener('click', () => {
   $('#phrase-words').hidden = true;
   $('#phrase-hide').hidden = true;
   say($('#phrase-msg'), '');
+  if (!S.locked) api('phraseHidden').catch(() => {});
 });
+
+/* ---------- view keys, and how balances are asked for (Security) ---------- */
+function hideViewKey() {
+  $('#view-key').value = '';
+  $('#view-out').hidden = true;
+}
+$('#view-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    const r = await api('viewKey', { password: f.password.value, address: f.address.value || undefined });
+    f.password.value = '';
+    $('#view-key').value = r.key;
+    $('#view-out').hidden = false;
+    say($('#view-msg'), 'Give it only to the person it is for.', 'ok');
+  } catch (e) {
+    hideViewKey();
+    say(
+      $('#view-msg'),
+      e.message === 'wrong passphrase' ? "That passphrase doesn't unlock this wallet." : sentence(e.message),
+      'err',
+    );
+  }
+});
+$('#view-hide').addEventListener('click', () => {
+  hideViewKey();
+  say($('#view-msg'), '');
+});
+$('#view-copy').addEventListener('click', async () => {
+  try {
+    await copyText($('#view-key').value);
+    toast('View key copied.');
+  } catch (_) {
+    $('#view-key').select();
+  }
+});
+async function renderViewChoices() {
+  const list = $('#view-form').address;
+  if (document.activeElement === list) return;
+  try {
+    const v = await api('shieldedOverview');
+    const was = list.value;
+    list.replaceChildren(
+      el('option', { value: '', text: 'Everything: payments in and out, and the balance' }),
+      ...(v.addresses || [])
+        .filter((x) => x.index)
+        .map((x) =>
+          el('option', { value: x.index, text: `Only what comes in on the address for ${x.label || x.index}` }),
+        ),
+    );
+    list.value = [...list.options].some((o) => o.value === was) ? was : '';
+  } catch (_) {
+    /* shown next time */
+  }
+}
+function renderLookups() {
+  const l = S.overview && S.overview.lookups;
+  $('#lookups-block').hidden = !l;
+  if (!l) return;
+  if (document.activeElement !== $('#lookups-mode')) $('#lookups-mode').value = l.mode;
+  $('#lookups-now').textContent =
+    l.mode === 'off'
+      ? 'The nodes this wallet is linked to see your internet address with your addresses, mixed with a few that are not yours.'
+      : l.ready
+        ? `Now: through webhosts (${nf0.format(l.answered)} questions answered since Umbra was opened).`
+        : l.mode === 'require'
+          ? 'No two webhosts that do this are within reach right now, so your balance is not being updated.'
+          : 'No two webhosts that do this are within reach right now, so a node is asked directly.';
+}
+$('#lookups-mode').addEventListener('change', async (ev) => {
+  const mode = ev.target.value;
+  ev.target.blur();
+  try {
+    await api('setPrivateLookups', { mode });
+    if (S.overview && S.overview.lookups) S.overview.lookups.mode = mode;
+  } catch (e) {
+    toast(sentence(e.message));
+  }
+  renderLookups();
+});
+
+/* ---------- privacy on this computer (Security) ---------- */
+async function renderPrivacy() {
+  try {
+    const v = await api('privacy');
+    if (document.activeElement !== $('#lock-minutes')) $('#lock-minutes').value = String(v.lockMinutes);
+    $('#lock-clip').checked = v.clearClipboard;
+    $('#lock-hide').checked = v.hideWindow;
+  } catch (_) {
+    /* shown next time */
+  }
+}
+const setPrivacy = async (change) => {
+  try {
+    await api('setPrivacy', change);
+    say($('#lock-msg'), 'Saved.', 'ok');
+  } catch (e) {
+    say($('#lock-msg'), sentence(e.message), 'err');
+  }
+  renderPrivacy();
+};
+$('#lock-minutes').addEventListener('change', (ev) => setPrivacy({ lockMinutes: +ev.target.value }));
+$('#lock-clip').addEventListener('change', (ev) => setPrivacy({ clearClipboard: ev.target.checked }));
+$('#lock-hide').addEventListener('change', (ev) => setPrivacy({ hideWindow: ev.target.checked }));
+$('#lock-now').addEventListener('click', () =>
+  api('lockScreen').catch((e) => say($('#lock-msg'), sentence(e.message), 'err')),
+);
 
 async function renderUpgrades() {
   let u;
@@ -470,7 +578,7 @@ async function renderUpgrades() {
               : f.state === 'locked-in'
                 ? `Agreed; switches on at block ${nf0.format(f.activatesAt)}`
                 : f.window
-                  ? `${f.experimental && !f.thisNodeSignals ? 'Experimental: this node does not vote for it. ' : 'Being voted on: '}${f.window.signaled} of ${f.window.seen} blocks so far (needs ${f.window.needed} of ${u.window})`
+                  ? `${f.waitsFor ? 'This node votes for it once the one it depends on is agreed: ' : f.experimental && !f.thisNodeSignals ? 'Experimental: this node does not vote for it. ' : 'Being voted on: '}${f.window.signaled} of ${f.window.seen} blocks so far (needs ${f.window.needed} of ${u.window})`
                   : 'Not on',
         }),
       ]),
@@ -680,8 +788,10 @@ async function renderPrivate() {
       ? 'Few notes exist yet, so a payment stands out. This grows as the network is used.'
       : `Each spend points at a set of up to ${nf0.format(v.ringSize)} notes without saying which.`;
   $('#p-pool').textContent = umb(v.pool.coins);
-  $('#p-pool-notes').textContent = `${nf0.format(v.pool.notes)} notes made so far`;
-  if ($('#p-address').value !== v.address) $('#p-address').value = v.address;
+  $('#p-pool-notes').textContent =
+    `${nf0.format(v.pool.notes)} notes made so far${v.pool.limit ? `; at most ${umb(v.pool.limit)} for now` : ''}`;
+  renderAddresses(v);
+  renderWatched(v);
   // how payments between notes leave this wallet (the private route; none in a preview network)
   const rt = v.route;
   $('#p-route').hidden = !rt;
@@ -689,6 +799,8 @@ async function renderPrivate() {
   // the choice of how payments leave: shown as the wallet has it, unless it is being changed right now
   $('#p-route-pick').hidden = !rt;
   if (rt && document.activeElement !== $('#p-route-mode')) $('#p-route-mode').value = rt.mode;
+  renderPlan(v);
+  lastPrivate = v;
   const list = (xs) => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}` : xs.join(''));
   $('#p-fee').textContent =
     `Moving coins into private notes costs ${v.fees[0].fee} UMB. A private payment costs ${list(v.fees.slice(1).map((f, i) => (f.notes === 1 ? `${f.fee} UMB when one of your notes covers it` : `${f.fee} UMB${i > 1 ? '' : ' when it spends'} up to ${f.notes}`)))}. The proofs are ${list(v.fees.map((f) => nf0.format(Math.round(f.proofBytes / 1000))))} KB and take validators far longer to check than a signature, so a block has room for ${v.perBlock} two-note payments (more of the smaller ones), beside its ordinary payments. A payment that needs more than ${v.maxNotes} notes combines them first, by itself, a block at a time. Making a proof takes this computer about a second, often less. Moving coins in or out of private notes is visible on the ledger with its amount; what happens between notes is not, apart from how many notes a payment could spend.` +
@@ -701,7 +813,7 @@ async function renderPrivate() {
       el('tr', {}, [
         el('td', { cls: 'num', text: umb(x.value) }),
         el('td', { text: `block ${nf0.format(x.height)}` }),
-        el('td', { text: x.memo || '' }),
+        el('td', { text: [x.address ? `for ${addressName(v, x.address)}` : '', x.memo].filter(Boolean).join(': ') }),
         el('td', { cls: 'num', text: nf0.format(x.hiddenAmong) }),
         el('td', { cls: 'muted', text: x.pending ? 'being spent' : '' }),
       ]),
@@ -736,6 +848,182 @@ async function renderPrivate() {
     ),
   );
 }
+let lastPrivate = null;
+/** Other wallets, by the view keys they gave (core/shielded-view.js). */
+function renderWatched(v) {
+  $('#p-watched').replaceChildren(
+    ...v.watched.map((w) =>
+      el('section', { cls: 'watched' }, [
+        el('p', { cls: 'kicker', text: w.label }),
+        el('p', {
+          text: w.all
+            ? `${umb(w.balance)} in private notes, by what its owner's wallet wrote down`
+            : `${umb(w.received)} came in on this address. What was spent isn't shown.`,
+        }),
+        el(
+          'ul',
+          {},
+          w.payments.slice(0, 20).map((e) =>
+            el('li', {
+              text: `${sentence(e.kind).slice(0, -1)}: ${e.amount === null ? 'amount not shown' : umb(e.amount)}${e.to ? ' to ' + short(e.to, 14) : ''}, block ${nf0.format(e.h)}${e.memo ? ` · "${e.memo}"` : ''}`,
+            }),
+          ),
+        ),
+        el('button', {
+          cls: 'btn-link',
+          type: 'button',
+          text: 'Stop showing this wallet',
+          onclick: async () => {
+            await api('unwatchWallet', { id: w.id }).catch(() => {});
+            renderPrivate();
+          },
+        }),
+      ]),
+    ),
+  );
+}
+$('#p-watch').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    await api('watchWallet', { key: f.key.value, label: f.label.value });
+    f.reset();
+    say($('#p-msg'), 'Reading every private payment for theirs. The list fills in as they are found.', 'ok');
+  } catch (e) {
+    say($('#p-msg'), sentence(e.message), 'err');
+  }
+  renderPrivate();
+});
+
+let showAddress = 0; // which of the wallet's private addresses is on the screen
+const addressName = (v, i) => (v.addresses.find((x) => x.index === i) || {}).label || `address ${i}`;
+function renderAddresses(v) {
+  const list = v.addresses;
+  const shown = list.find((x) => x.index === showAddress) || list[0];
+  if ($('#p-address').value !== shown.address) $('#p-address').value = shown.address;
+  $('#p-which-wrap').hidden = list.length < 2;
+  const pick = $('#p-which');
+  if (document.activeElement === pick) return;
+  pick.replaceChildren(
+    ...list.map((x) =>
+      el('option', { value: x.index, text: x.index ? x.label || `address ${x.index}` : 'anyone (main address)' }),
+    ),
+  );
+  pick.value = String(shown.index);
+}
+$('#p-which').addEventListener('change', (ev) => {
+  showAddress = +ev.target.value;
+  ev.target.blur();
+  renderPrivate();
+});
+$('#p-new-address').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    const r = await api('newPrivateAddress', { label: f.label.value });
+    showAddress = r.index;
+    f.reset();
+    say($('#p-msg'), `A new private address for ${r.label}. Copy it and give it only to them.`, 'ok');
+  } catch (e) {
+    say($('#p-msg'), sentence(e.message), 'err');
+  }
+  renderPrivate();
+});
+/** Coins on their way in or out in standard parts (core/shielded-parts.js). */
+function renderPlan(v) {
+  const p = v.plan;
+  $('#p-plan').hidden = !p;
+  for (const f of [$('#p-shield'), $('#p-unshield')])
+    for (const o of f.how.options) o.disabled = !!p && o.value !== '0'; // one at a time
+  if (!p) return;
+  for (const f of [$('#p-shield'), $('#p-unshield')]) f.how.value = '0';
+  const way =
+    p.dir === 'in'
+      ? 'into your private balance'
+      : p.fresh
+        ? 'to new receive addresses'
+        : p.to
+          ? `to ${short(p.to, 14)}`
+          : 'to your public balance';
+  $('#p-plan-title').textContent = `Moving ${umb(p.amount)} ${way}`;
+  $('#p-plan-bar').value = p.parts ? p.done / p.parts : 0;
+  $('#p-plan-text').textContent =
+    `${p.done} of ${p.parts} parts have moved. The rest go at random times, the last by about ${new Date(p.last).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })}. Umbra has to be open for them.` +
+    (p.why ? ` One waits for another moment: ${sentence(p.why)}` : '');
+}
+$('#p-plan-stop').addEventListener('click', async () => {
+  try {
+    const r = await api('stopParts');
+    say(
+      $('#p-msg'),
+      `Stopped. ${r.left} part${r.left === 1 ? ' stays' : 's stay'} where ${r.left === 1 ? 'it is' : 'they are'}.`,
+      'ok',
+    );
+  } catch (e) {
+    say($('#p-msg'), sentence(e.message), 'err');
+  }
+  renderPrivate();
+});
+/** Under the forms: what the chosen way comes to for this amount. */
+async function partsHint(form, dir) {
+  const hint = $('.parts-hint', form);
+  const amount = String(form.amount.value || '').trim();
+  const parts = form.how.value !== '0';
+  if (dir === 'out') $('#p-fresh-wrap').hidden = !parts || !!String(form.to.value || '').trim();
+  if (!parts) {
+    hint.textContent =
+      dir === 'in'
+        ? 'The ledger shows this exact amount. Taking the same amount out later ties the two together.'
+        : amount && putIn(+amount)
+          ? 'You put in this same amount before. Taking it out ties the two together on the ledger: standard amounts avoid that.'
+          : '';
+    return;
+  }
+  if (!amount) {
+    hint.textContent =
+      'Sizes everyone uses (10, 100, 1,000 UMB and so on), at random times, so the amount says nothing about you.';
+    return;
+  }
+  try {
+    const p = await api('partsPlan', { dir, amount });
+    if (String(form.amount.value).trim() !== amount) return; // typed on meanwhile
+    const count = new Map();
+    for (const x of p.parts) count.set(x, (count.get(x) || 0) + 1);
+    hint.textContent = `${[...count].map(([x, k]) => `${k} × ${nf0.format(x)}`).join(', ')} UMB${p.rest ? `; ${umb(p.rest)} stays where it is` : ''}. Fees about ${umb(p.fee)}.`;
+  } catch (e) {
+    hint.textContent = sentence(e.message);
+  }
+}
+const putIn = (x) =>
+  !!lastPrivate &&
+  lastPrivate.history.some(
+    (h) => h.kind === 'made private' && !h.lost && Math.abs(h.amount - x) < 0.001 * Math.max(1, x),
+  );
+for (const [id, dir] of [
+  ['#p-shield', 'in'],
+  ['#p-unshield', 'out'],
+]) {
+  $(id).addEventListener('input', () => partsHint($(id), dir));
+  $(id).addEventListener('reset', () => setTimeout(() => partsHint($(id), dir), 0));
+  partsHint($(id), dir);
+}
+/** Start moving in parts; true when it has begun. */
+async function startParts(form, args) {
+  const msg = $('#p-msg');
+  try {
+    const r = await api('startParts', { ...args, hours: +form.how.value });
+    say(
+      msg,
+      `Started: ${r.parts.length} part${r.parts.length === 1 ? '' : 's'} will move at random times. Keep Umbra open; closed and opened again, it goes on.`,
+      'ok',
+    );
+    form.reset();
+  } catch (e) {
+    say(msg, sentence(e.message), 'err');
+  }
+  renderPrivate();
+}
+
 /** Where a private payment of this wallet stands, in a few words. */
 function historyState(h) {
   if (h.height) return 'in block ' + nf0.format(h.height);
@@ -808,6 +1096,7 @@ $('#p-shield').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const f = new FormData(ev.target);
   const amount = f.get('amount');
+  if (f.get('how') !== '0') return startParts(ev.target, { dir: 'in', amount });
   if (
     await privatePay(
       'shield',
@@ -835,6 +1124,8 @@ $('#p-unshield').addEventListener('submit', async (ev) => {
   const f = new FormData(ev.target);
   const amount = f.get('amount');
   const to = String(f.get('to') || '').trim() || undefined;
+  if (f.get('how') !== '0')
+    return startParts(ev.target, { dir: 'out', amount, to, fresh: !to && f.get('fresh') === 'on' });
   if (
     await privatePay(
       'unshield',
@@ -885,7 +1176,7 @@ $('#p-rescan').addEventListener('click', async () => {
 });
 $('#p-copy').addEventListener('click', async () => {
   try {
-    await navigator.clipboard.writeText($('#p-address').value);
+    await copyText($('#p-address').value);
     toast('Private address copied.');
   } catch (_) {
     $('#p-address').select();
@@ -901,7 +1192,9 @@ async function refreshExtras(force) {
   try {
     if (S.view === 'wallet' || force)
       await Promise.all([renderReceive(), renderShared(), renderContacts(), privateBusy ? null : renderPrivate()]);
-    if (S.view === 'security' || force) await Promise.all([renderUpgrades(), renderWalletFile()]);
+    if (S.view === 'security' || force) renderLookups();
+    if (S.view === 'security' || force)
+      await Promise.all([renderViewChoices(), renderPrivacy(), renderUpgrades(), renderWalletFile()]);
   } finally {
     extraBusy = false;
   }

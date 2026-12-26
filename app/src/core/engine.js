@@ -52,6 +52,7 @@ const { decodeBlock } = require('../storage/blockcodec');
 const { Mesh } = require('../network/mesh');
 const { NetMesh, CAP_HOP } = require('../network/net-mesh');
 const { PrivateRoute, routeOptions, ttlFor, CAP: ROUTE_CAP, CAP_PUBLIC } = require('../network/route');
+const { Asker, CAP: ASK_CAP } = require('../network/ask');
 const { Browsing } = require('../network/browsing');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
 const { linkLook } = require('../p2p/ws');
@@ -272,6 +273,7 @@ class UmbraEngine extends EventEmitter {
     const { seed, algs } = fromPhrase(words);
     const owner = this.keystore.restore(password, seed, chooseAlg(algs, sig));
     if (this.mode === 'devnet') this._makeDevnet(owner);
+    this._fromPhrase = true; // (core/shielded-wallet.js looks for private addresses that were given out)
     const st = this.unlock(password);
     if (this.mode === 'devnet') this._previewFaucet();
     return st;
@@ -450,6 +452,12 @@ class UmbraEngine extends EventEmitter {
     const noSignal = n.noSignal ?? this.opts.noSignal;
     const signal = n.signal ?? this.opts.signal; // experimental upgrades this validator does vote for
     if (noSignal || signal) this.chain.setSignal(noSignal || 'none', signal || ''); // see core/upgrades.js
+    this.chain.pausePrivate = !!(n.pausePrivate ?? this.opts.pausePrivate); // see core/chain.js
+    if (this.chain.pausePrivate)
+      this._log(
+        'node',
+        'Private payments are paused here: this validator puts none in its blocks and does not vote for a block that has any (--pause-private)',
+      );
     const getSites = () => this._siteList();
     this.cover = new CoverTraffic(getSites, new Browsing(this.wallet.secretKey));
     this.cover.on('event', (e) => this._log(e.kind, e.text));
@@ -539,7 +547,7 @@ class UmbraEngine extends EventEmitter {
       identity: this._nodeKey(),
       caps: [
         ...caps,
-        ...(passesOn ? [ROUTE_CAP, CAP_PUBLIC] : []),
+        ...(passesOn ? [ROUTE_CAP, CAP_PUBLIC, ASK_CAP] : []),
         ...(!this.plain && n.twoHop !== false ? [CAP_HOP] : []),
       ],
       wallet: this.plain ? null : this.wallet,
@@ -762,6 +770,16 @@ class UmbraEngine extends EventEmitter {
       ...(this.plain ? { mode: 'off', pubMode: 'off' } : {}),
     });
     this.p2p.extra = (p) => this.route.wantsLink(p);
+    // light wallets' questions, passed on to another webhost or answered (network/ask.js)
+    this.asker = new Asker({
+      p2p: this.p2p,
+      wallet: this.wallet,
+      chainId: this.chainId,
+      route: this.route,
+      getWebhosts: () => this.chain.state.webhosts,
+      answer: (keys) => this._proofReply(keys),
+      mode: 'off', // (a full node has the chain: it asks nobody)
+    });
 
     // a validator's node is back: this node's last proposal and votes go to it now, not
     // after the half minute the waits may have grown to while the chain stood still
@@ -1068,6 +1086,7 @@ class UmbraEngine extends EventEmitter {
     clearInterval(this.blockTimer);
     clearInterval(this.statusTimer);
     if (this.mesh) this.mesh.stop();
+    if (this.asker) this.asker.stop();
     if (this.route) this.route.stop();
     if (this.cover) this.cover.setEnabled(false);
     if (this.consensus) this.consensus.stop();
@@ -1420,7 +1439,7 @@ class UmbraEngine extends EventEmitter {
       } catch (_) {
         return void this._forget(tx);
       }
-      SH.precheck(p.state, tx, tx.id, (a) => p.state.bal(a) - p.state.locked(a, p.height));
+      SH.precheck(p.state, tx, tx.id, (a) => p.state.bal(a) - p.state.locked(a, p.height), p.height);
     } catch (_) {
       return;
     }
@@ -2248,9 +2267,7 @@ class UmbraEngine extends EventEmitter {
       const keys = Array.isArray(d.keys)
         ? [...new Set(d.keys.filter((k) => typeof k === 'string' && k.length < 300))].slice(0, 64)
         : [];
-      const st = this.chain.state;
-      // a key with no leaf comes with proof of that (its bucket), within a budget per reply
-      p.send('proof', { id: d.id, height: st.height, absentProofs: !!st.treeV2, items: this._proofItems(keys) });
+      p.send('proof', { id: d.id, ...this._proofReply(keys) });
     } else if (t === 'getsnapshot') {
       this._serveSnapshot(p, d);
     } else if (t === 'getsites') {
@@ -2281,6 +2298,12 @@ class UmbraEngine extends EventEmitter {
       }
       p.send('block', { id: d.id, block: out });
     }
+  }
+
+  /** The answer to "getproof": a key with no leaf comes with proof of that (its bucket), within a budget per reply. */
+  _proofReply(keys) {
+    const st = this.chain.state;
+    return { height: st.height, absentProofs: !!st.treeV2, items: this._proofItems(keys) };
   }
 
   /**

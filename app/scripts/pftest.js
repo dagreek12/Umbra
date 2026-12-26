@@ -74,6 +74,25 @@ const dns = (host) =>
     s.send(q, 53, host, (e) => e && end(false));
   });
 
+/** Connections tried one after another, every 25 ms, for as long as `during` takes; how many opened. */
+async function tryAll(host, port, during) {
+  const all = [];
+  const run = { on: true };
+  const loop = (async () => {
+    while (run.on) {
+      all.push(tcp(host, port, 2500));
+      await new Promise((r) => {
+        setTimeout(r, 25);
+      });
+    }
+  })();
+  await during();
+  run.on = false;
+  await loop;
+  const said = await Promise.all(all);
+  return { tried: said.length, open: said.filter((x) => x === 'open').length };
+}
+
 (async () => {
   spawn('/bin/sh', ['-c', `sleep 120; /sbin/pfctl -a ${ANCHOR} -F all`], { detached: true, stdio: 'ignore' }).unref();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-pf-'));
@@ -167,6 +186,21 @@ const dns = (host) =>
       // (there is no webhost at the other end: what goes into the tunnel stays there)
       assert.equal(await tcp(A, 443, 3000), 'silent', 'into the tunnel, and nowhere else');
       assert.equal(await tcp(B, 443), 'open', "the node's own link is outside");
+      // moved to another webhost again and again, as the app does by itself, while connections are tried
+      const moved = await tryAll(A, 443, async () => {
+        for (let i = 0; i < 12; i++)
+          await h.run({
+            op: 'set-peer',
+            peer: peer(),
+            privateKey: wg.genKeypair().privateKey,
+            address: `10.77.1.${i + 2}`,
+            dns: '1.1.1.1',
+          });
+      });
+      assert.ok(moved.tried > 20 && moved.open === 0, JSON.stringify(moved));
+      ok(
+        `moved to another webhost 12 times: of ${moved.tried} connections tried meanwhile none got out around the tunnel`,
+      );
       const went = +shown('transfer').split(/\s+/)[2] || 0;
       await h.run({ op: 'clear-peer' });
       assert.notEqual(await tcp(A, 443, 3000), 'open', 'between two tunnels');

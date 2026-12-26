@@ -95,6 +95,16 @@ const SPEND_SHAPES = Object.freeze(SHAPES.filter((n) => n > 0)); // the shapes t
  */
 const MIN_FEE = DECIMALS / 10; // 0.1 UMB: a proof takes about 500 times a signature's work to check
 const PER_BLOCK = 32; // of the two-note payments with first-form proofs: 8 a second at 4 s blocks (12 of the one-note ones, 32 of coins moved in)
+/*
+ * With "private-limit" on (core/upgrades.js) the private pool holds at most this much: a
+ * payment that adds to it is refused when the pool would hold more afterwards. The pool's
+ * own count already keeps a fault in the proof system from making new money: at worst,
+ * someone takes out what others put in. The ceiling says how much that can be. Payments
+ * between notes and coins going out are never refused for it, also if the pool held more
+ * than this when the rule switched on.
+ */
+const LIMIT = 'private-limit';
+const POOL_LIMIT = 1_000_000 * DECIMALS;
 const NOTE_PAGE = 256; // payments whose encrypted notes a node sends a light wallet per reply (650 KB)
 const hashesOf = (nIn) => 3 * nIn + 2;
 /*
@@ -366,6 +376,12 @@ function markProof(state, id, ok) {
 }
 const proofKnown = (state, id) => (state._zkc.ok.has(id) ? true : state._zkc.bad.has(id) ? false : null);
 
+/** Why coins can't be moved in when the pool holds `pool` (wallets say the same before they make a proof). */
+const overLimit = (pool) => {
+  const left = Math.max(0, POOL_LIMIT - pool);
+  return `private notes hold at most ${(POOL_LIMIT / DECIMALS).toLocaleString('en-US')} UMB on this network for now, and there is room for ${(left / DECIMALS).toLocaleString('en-US', { maximumFractionDigits: 6 })} UMB more`;
+};
+
 /**
  * Every rule for a private payment except its proof: cheap, so it runs first, and a node
  * runs it before a worker spends 0.08 s or more on the proof of a payment it has just been
@@ -373,8 +389,9 @@ const proofKnown = (state, id) => (state._zkc.ok.has(id) ? true : state._zkc.bad
  * the proof's bytes and what the private pool would hold afterwards.
  * allowPruned: the payment is in a block that is final, and its proof may have been removed
  * (the bytes are then null). Never set for a new payment or a proposal.
+ * height: the block it is for, which says which rules apply.
  */
-function precheck(state, tx, id, unlocked, allowPruned = false) {
+function precheck(state, tx, id, unlocked, height, allowPruned = false) {
   const { proof } = checkShape(tx, id);
   if (!proof && !allowPruned) throw new Error('a private payment needs its proof');
   const d = tx.data;
@@ -388,6 +405,7 @@ function precheck(state, tx, id, unlocked, allowPruned = false) {
     if (state.nullifiers.has(nf)) throw new Error('a note in this private payment was already spent');
   const pool = z.pool + amt - (d.out || 0) - tx.fee;
   if (pool < 0) throw new Error('more would leave the private pool than it holds');
+  if (pool > POOL_LIMIT && pool > z.pool && U.isOn(state.upgrades, LIMIT, height)) throw new Error(overLimit(z.pool));
   return { proof, pool };
 }
 
@@ -439,7 +457,7 @@ const chunkNext = (acc, r) => Buffer.from(C.hash(Buffer.concat([acc, recordBytes
  * Returns true when the sender is a one-time address that should leave no account behind.
  */
 function applyShielded(state, tx, id, height, chainId, unlocked, allowPruned = false) {
-  const { proof, pool } = precheck(state, tx, id, unlocked, allowPruned);
+  const { proof, pool } = precheck(state, tx, id, unlocked, height, allowPruned);
   const form = proof ? checkShape(tx, id).form : 0;
   if (form === 2 && formAt(state.upgrades, height) !== 2)
     throw new Error('this network does not take proofs of the second form yet ("faster-proofs" is not on)');
@@ -577,6 +595,9 @@ module.exports = {
   formAt,
   COST2,
   FAST,
+  LIMIT,
+  POOL_LIMIT,
+  overLimit,
   UNIT,
   MIN_UNITS,
   PER_BLOCK,

@@ -319,6 +319,91 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Private payments made ready for a vote (1.12.0)
+
+Nothing switches on by installing this release. PRIVATE-VOTE.md has the plan for mainnet.
+
+- **A ceiling on the private pool** (`private-limit`, bit 16): with it on, private notes hold
+  at most 1,000,000 UMB together. A payment that would add more is refused; payments between
+  notes and coins going out never are. Only a further vote raises it.
+- **The two switch on in order.** `--signal shielded` votes for the ceiling until it has
+  locked in, and only then for private payments.
+- **`--pause-private`, an operators' stop** (`"pausePrivate": true` in network.json): the
+  validator leaves private payments out of its blocks and withholds its vote from a new block
+  that has any. With a third of the stake doing so, none gets into a block. No rule changes,
+  so nobody parts ways, and it ends when the flag is left out again. A validator that is
+  already locked on a block, or sees one that 2/3 have voted for, votes as consensus requires.
+- **`scripts/privatevotetest.js` rehearses the vote:** once at full length on mainnet's own
+  numbers (26,600 blocks), and once on seven running validators, one of them on 1.11.0.
+- Nodes on 1.11.0 and older follow the chain until the ceiling switches on, and stop there.
+
+For wallets (the first two need private payments to be on; none changes a rule):
+
+- **Coins in and out in standard amounts** (`src/core/shielded-parts.js`; Wallet > Private
+  payments, or `shield 1234 --parts --over 24`): parts of 10 to 100,000 UMB at random times, in
+  random order, one at a time. The list is kept in the wallet's sealed records and goes on when
+  the wallet is opened again, at new random times.
+- **A private address for each payer** (`private --new-address <label>`): two people can't tell
+  that they pay the same wallet. They come back from the 24 words: a restored wallet tries the
+  next five past the last one it found.
+- **View keys** (`src/core/shielded-view.js`; Security > View key, or `view-key`): whoever has one
+  sees a wallet's private payments and cannot spend. A spend can't be read from the chain
+  without the spending key, so the wallet writes itself a line about each payment into the note
+  that brings its change back; the reader takes that part on the wallet's word. A key for one
+  private address shows only what came in on it. A key can't be taken back.
+- **The app's screen locks** after 15 minutes without use (Security > Privacy on this computer;
+  1 minute to an hour, or never), and with the computer's own screen. The node, the VPN and
+  payments go on behind it, and the keys stay in memory: close the app to clear them.
+- **A copied address is cleared** from the clipboard after two minutes. A clipboard manager that
+  keeps a history has its own copy.
+- **The window can be left out of screenshots** on Windows and macOS, and always is while the
+  recovery phrase shows. Linux offers programs no way to do this.
+
+### Balances asked for through webhosts, and the VPN on Windows (1.12.0)
+
+**Private lookups** (`src/network/ask.js`). A light wallet asks a webhost it is linked to, which
+passes the sealed question on to a second webhost, which answers it. The first sees where the
+question comes from, the second what it is. This is the arrangement of Oblivious HTTP (RFC 9458)
+with ML-KEM-768.
+
+- On by default in light wallets. `"privateLookups"` in network.json, or Security > How your
+  balance is asked for: `"prefer"` (a node is asked straight when no two webhosts answer),
+  `"require"` (never straight), `"off"`.
+- It needs two webhosts at different hosts on 1.12.0. A webhost needs no setting; one that runs
+  `--plain` or has `"routeRelay": false` takes no part.
+- A webhost passes questions to registered webhosts only, and so many a second for each peer.
+- A question about the main address is about 30 KB with its answer, less than before (49 KB): it
+  is packed. Passing it on costs webhosts the same again.
+- What it doesn't hide: two webhosts of one owner can put the halves together, and a payment
+  still shows its sender.
+
+**The VPN moves on by itself** (`src/network/net-mesh.js`, `src/vpn/controller.js`).
+
+- The next tunnel is opened 25 to 40 seconds before the one in use ends, through another webhost
+  where there is one, and traffic moves over in one step. The old tunnel is let go once something
+  has come back through the new one; if nothing does within 8 seconds, it is taken up again.
+- A tunnel whose link breaks is given up at once, and one through which nothing comes back after
+  15 seconds; the next is looked for right away.
+- While it moves, a packet goes into a tunnel or nowhere. With the kill switch, traffic waits for
+  as long as it takes. Without it, a minute at most, and then goes out directly: until 1.12.0 it
+  did so at the end of every tunnel. The app now has the kill switch on unless it is turned off.
+- What it can't do: a website sees another address after a move, so a download or a call that
+  is under way can break and has to be started again.
+
+**The VPN on Windows** (`deploy/vpn/windows`). The person installs WireGuard for Windows from
+wireguard.com, then the app installs the helper.
+
+- The helper is one C# file. The installer compiles it with the compiler that is part of Windows,
+  so no program without readable source runs as administrator. It is a Windows service, and takes
+  orders over a pipe that only the installing user and administrators can open.
+- Its firewall is the Windows Filtering Platform: with a tunnel up, or the kill switch on, only the
+  tunnel, the local network (never DNS) and the Umbra nodes this app is linked to can be reached.
+  Internet for virtual machines and WSL is refused meanwhile, not tunnelled.
+- By hand, in an administrator PowerShell:
+  `powershell -ExecutionPolicy Bypass -File deploy\vpn\windows\install-helper-windows.ps1 <SID>`
+  (the SID that `whoami /user` shows); `uninstall-helper-windows.ps1` removes it.
+- Checked by `scripts/winvpntest.js`, with real packets, on a Windows build machine.
+
 ### Where a payment comes from, two webhosts to a tunnel, macOS's firewall (1.11.0)
 
 - **Public payments by the private route** (`src/core/public-route.js`; Wallet > Send, or
@@ -877,7 +962,7 @@ Before activation nothing changes in the state root, so 0.5.0 nodes keep agreein
 
 - **See where each upgrade stands:** the node log (`upgrades` line every minute), the app (Security > Network upgrades), `node scripts/wallet.js upgrades`, or `umbra_upgrade_state` in the metrics.
 - **Decline an upgrade:** start the validator with `--no-signal shared-accounts` (or several names, or `all`). With more than 20% of stake declining, an upgrade never locks in.
-- **Experimental upgrades are the other way round:** a validator votes for one only when started with `--signal <name>` (today that is `shielded`, private payments).
+- **Experimental upgrades are the other way round:** a validator votes for one only when started with `--signal <name>` (today: `shielded`, private payments, which votes for `private-limit` first; and `hash-locks`).
 - **When a newer release's upgrade locks in,** older 0.6.x nodes log `UPDATE NEEDED` with the activation height.
 
 The network rules, then, are: every validator runs 0.6.0 or later; operators who agree keep the default; and the upgrade takes effect a day after 80% of stake signals.
@@ -920,7 +1005,7 @@ A payment can hide its sender, recipient and amount. Coins move into "notes"; sp
 
 - **It is off unless you switch it on.** The proof system follows published constructions, but this implementation has had no outside audit.
   - A new network: add `"shielded"` to `params.features` in the ceremony file (`make-genesis.js` prints which upgrades are on from block 0), and set `params.maxShieldedPerBlock` if the default room of 32 a block doesn't suit its validators ("Throughput" above says how to choose).
-  - A running network: each validator that wants it starts with `--signal shielded`. It then locks in and activates like any upgrade (next section). Without that flag a validator never votes for it.
+  - A running network: each validator that wants it starts with `--signal shielded`. It then locks in and activates like any upgrade (next section). Without that flag a validator never votes for it. From 1.12.0 the same flag votes for a ceiling on the private pool first (PRIVATE-VOTE.md).
   - The local devnet has it on, so you can try it in the app (Wallet > Private payments).
 - **Who can use it.** Every kind of wallet: the app as a full node, the app as a light wallet, and the command-line wallet (`wallet.js private`, `shield`, `send-private`, `unshield`, `combine`). A light wallet reads the records of private payments from nodes and checks each against the state the validators signed, so a node can keep it waiting but can't mislead it.
 - **What it costs.** A payment that spends up to 2 notes is 150 KB on the wire (its proof is 143 KB), takes a wallet 0.3 s to make and a validator 0.08 s to check, on a worker thread; the fee is at least 0.1 UMB and a block has room for 32, beside its ordinary payments. Up to 4 notes: 251 KB, 0.175 UMB, 18 a block. Up to 8 notes: 455 KB, 0.325 UMB, 9 a block. A payment that one note covers: 99 KB, 0.0625 UMB, 51 a block. Coins moved in from a public balance: 48 KB, 0.025 UMB, 128 a block. A wallet picks the smallest that fits, and combines notes first when a payment needs more than eight. A node keeps three blocks' worth of private payments waiting, counted by the room they would take, and refuses more.

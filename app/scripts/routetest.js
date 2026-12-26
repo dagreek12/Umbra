@@ -1986,7 +1986,8 @@ const cellTo = (hops, payload, more = {}) =>
         (e, i) =>
           d[i].taken === 1 && d[i].forwarded === 1 && [...e.p2p.peers.values()].some((p) => p.id === cust.p2p.id),
       );
-      assert.ok(entry >= 0 && entry <= 2);
+      // (any that passes cells on: a wallet with room for more links soon has one to each of them)
+      assert.ok(entry >= 0 && entry < N);
       // nothing of a cell is counted with the tunnels' bytes that a webhost's public traffic
       // report shows, and nothing with the link's bytes either: three webhosts took a cell in,
       // two sent one on, and each one's report reads as if its links had carried no cell

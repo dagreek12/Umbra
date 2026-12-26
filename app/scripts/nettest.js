@@ -913,7 +913,122 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
     assert.deepEqual([s4.status, s4.notes, micro(s4.privateBalance)], ['included', 2, 23_775_000]);
     const p1 = await cli('private');
     assert.deepEqual([micro(p1.balance), p1.notes.length, p1.history.length], [23_775_000, 1, 5]);
+    // a separate address for one payer: nothing in common with the main one, one balance
+    const forAnn = await cli('private', '--new-address', 'Ann');
+    assert.deepEqual([forAnn.index, forAnn.label], [1, 'Ann']);
+    {
+      const { decodeAddress } = require('../src/core/shielded-wallet');
+      const [x, y] = [decodeAddress(p1.address), decodeAddress(forAnn.address)];
+      assert.ok(!x.owner.equals(y.owner) && !Buffer.from(x.kemPub).equals(Buffer.from(y.kemPub)));
+    }
+    await cust.sendShielded({ to: forAnn.address, amount: 7, memo: 'from Ann' });
+    let withAnn;
+    for (let k = 0; k < 20; k++) {
+      withAnn = await cli('private');
+      if (withAnn.notes.some((x) => x.address === 1)) break;
+      await sleep(500);
+    }
+    assert.equal(micro(withAnn.balance), micro(p1.balance + 7));
+    assert.deepEqual(
+      withAnn.addresses.map((x) => [x.index, x.label, x.notes]),
+      [
+        [0, '', withAnn.addresses[0].notes],
+        [1, 'Ann', 1],
+      ],
+    );
+    // (a payment that needs notes that came in on both addresses at once)
+    const both = await cli('send-private', v.address, String(withAnn.balance - 1));
+    assert.deepEqual([both.status, both.notes], ['included', 2]);
+    await cli('shield', '25');
+    // in standard parts: 20 and 3 left where it is, in; then out, each part to an address of its own
+    const inBefore = await cli('private');
+    const q1 = await cli('shield', '23', '--parts', '--over', '0.003');
+    assert.deepEqual([q1.status, q1.parts, q1.amount], ['moved', 2, 20]);
+    assert.equal(micro(q1.privateBalance), micro(inBefore.balance + 20));
+    const q2 = await cli('unshield', '20', '--parts', '--over', '0.003', '--fresh');
+    assert.deepEqual([q2.status, q2.parts, q2.amount], ['moved', 2, 20]);
+    const book = nodes[0].chain;
+    const outs = [];
+    for (let h = book.height; h > 0 && outs.length < 2; h--)
+      for (const x of (book.getBlock(h) || { txs: [] }).txs) if (x.type === 'shielded' && x.data.out) outs.push(x);
+    assert.deepEqual(
+      outs.map((x) => x.data.out / DECIMALS),
+      [10, 10],
+    );
+    assert.ok(outs[0].to !== outs[1].to && outs.every((x) => x.to !== made.address));
+    await assert.rejects(cli('shield', '5', '--parts'), /smallest standard amount/);
     await assert.rejects(cli('send-private', v.address, '500'), /not enough private balance/);
+    {
+      // a view key: another wallet (a full node here) sees all of it, with what was spent, and can't spend
+      const { makeLine } = require('../src/core/shielded-view');
+      const mineNow = await cli('private');
+      const vk = await cli('view-key');
+      assert.ok(vk.all && vk.key.startsWith('uv1') && vk.addresses === 2);
+      const eye = nodes[2];
+      assert.throws(() => eye.watchWallet({ key: vk.key.slice(0, -2) + 'AA' }), /mistake|incomplete/);
+      const ownBefore = eye.shieldedOverview();
+      const w0 = eye.watchWallet({ key: vk.key, label: 'the command line' });
+      const look = () => eye.shieldedOverview().watched.find((x) => x.id === w0.id);
+      await waitFor(
+        () => micro(look().balance) === micro(mineNow.balance),
+        30000,
+        'the other wallet to see the same balance',
+      );
+      const kinds = look().payments.map((x) => x.kind);
+      for (const k of ['received', 'sent privately', 'made public', 'combined notes', 'made private'])
+        assert.ok(kinds.includes(k), k);
+      // each payment as the wallet itself remembers it
+      const own = new Map(mineNow.history.map((h) => [h.tx, h]));
+      let same = 0;
+      for (const e of look().payments) {
+        const h = own.get(e.tx);
+        if (!h) continue;
+        same++;
+        assert.deepEqual([e.kind, micro(e.amount), e.h], [h.kind, micro(h.amount), h.height]);
+        if (e.kind === 'made public') assert.equal(e.to, h.to);
+      }
+      assert.equal(same, mineNow.history.length);
+      assert.ok(look().payments.some((x) => x.memo === 'from Ann' && x.amount === 7));
+      // its own balance is what it was, and nothing in it can pay with what it sees
+      assert.equal(eye.shieldedOverview().balance, ownBefore.balance);
+      assert.ok(!JSON.stringify(eye.meta.watch).includes('spend'));
+      assert.ok(
+        eye._watched().every((w) => w.keys.every((k) => !k.sk)),
+        'no spending secret anywhere',
+      );
+      // one address: what came in on it, and no balance
+      const one = await cli('view-key', '--address', '1');
+      const w1 = eye.watchWallet({ key: one.key, label: 'Ann' });
+      const at = () => eye.shieldedOverview().watched.find((x) => x.id === w1.id);
+      await waitFor(() => at().received === 7, 30000, 'what came in on one address');
+      assert.deepEqual([at().all, at().balance, at().payments.length], [false, null, 1]);
+      // a line that someone else writes into a note they send is a message like any other
+      const before = look().balance;
+      await nodes[1].sendShielded({
+        to: mineNow.address,
+        amount: 2,
+        memo: makeLine(new Uint8Array(64), Buffer.alloc(32), { kind: 'sent privately', spends: [1, 2, 3] }).slice(
+          0,
+          119,
+        ),
+      });
+      await waitFor(() => micro(look().balance) === micro(before + 2), 30000, 'a payment with a false line');
+      assert.equal(look().payments[0].kind, 'received');
+      // and it goes on by itself: a payment made after the key was given
+      await cli('send-private', v.address, '1');
+      await waitFor(() => look().payments[0].kind === 'sent privately', 30000, 'a payment made later');
+      assert.equal(look().payments[0].amount, 1);
+      assert.equal(micro(look().balance), micro((await cli('private')).balance));
+      eye.unwatchWallet({ id: w1.id });
+      eye.unwatchWallet({ id: w0.id });
+      assert.deepEqual(eye.shieldedOverview().watched, []);
+      assert.throws(() => nodes[1].viewKey({ password: 'not the passphrase' }), /wrong passphrase/);
+      // the command line can look as well
+      const theirs = nodes[1].viewKey({ password: PASS });
+      const seen = await cli('watch-wallet', theirs.key, '--name', 'node one');
+      assert.equal(micro(seen.balance), micro(nodes[1].shieldedOverview().balance));
+      await cli('unwatch-wallet', '1');
+    }
     await assert.rejects(cli('send-private', 'uz1notanaddress', '1'), /incomplete|mistake|usage/);
     {
       // A recovery phrase that fits both kinds of wallet (one in 256 does): restore shows both
@@ -957,7 +1072,7 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
       assert.deepEqual([shown.address, shown.sig, shown.fitsBoth], [mine, 'ML-DSA-65', true]);
     }
     ok(
-      'the command-line wallet: private, shield, send-private (with a note the recipient read), unshield and combine, each waiting for its block; a payment it cannot cover is refused with the reason; a recovery phrase that fits both kinds of wallet is restored once the kind is named, with both addresses shown first',
+      'the command-line wallet: private, shield, send-private (with a note the recipient read), unshield and combine, each waiting for its block; a payment it cannot cover is refused with the reason; a view key shows another wallet all of it, with what was spent, and nothing to spend with; a recovery phrase that fits both kinds of wallet is restored once the kind is named, with both addresses shown first',
     );
   }
 

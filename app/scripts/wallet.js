@@ -84,6 +84,19 @@
  *                                  private payments made since last time first, checking each against
  *                                  the chain. --rescan looks through all of them again
  *   shield <amount> [--to <uz1... address>] [--note <text>]
+ *   shield <amount> --parts [--over <hours>]       in standard amounts (10, 100, 1,000 ... UMB) at random
+ *                                  times over that many hours (24 unless said), so that the amount doesn't tie
+ *                                  what goes in to what comes out. The command runs until all have moved;
+ *                                  stopped and started again it goes on where it was
+ *   unshield <amount> --parts [--over <hours>] [--to <umb1... address> | --fresh]   the same way out;
+ *                                  --fresh: a new receive address of this wallet for each part
+ *   private --new-address <label>  another private address, for one person or purpose: two people with
+ *                                  different ones can't tell that they pay the same wallet
+ *   view-key [--address <number>]    a key that shows this wallet's private payments and can't spend (or what
+ *                                  comes in on one private address). It can't be taken back once given
+ *   watch-wallet <uv1... key> [--name <text>]      look at someone's private payments with their view key;
+ *                                  "private" shows them. unwatch-wallet <number> stops it
+ *   private --stop-parts           leave the parts that have not moved where they are
  *                                  move coins from your public balance into a private note: your own,
  *                                  or someone's private address. This step and its amount are public;
  *                                  what happens to the note afterwards is not
@@ -525,9 +538,9 @@ async function waitFor(fn, ms, what) {
       'register-webhost <host:port | wss://domain/secret> [--vpn-port <1-65535>]   (at most 100 characters)',
     'add-site': 'add-site <https://…>',
     vpn: 'vpn on [--kill-switch] [--two-hop] [--check] [--via wss://domain/secret]  |  vpn check',
-    shield: 'shield <amount> [--to <uz1… private address>] [--note <text>]',
+    shield: 'shield <amount> [--to <uz1… private address>] [--note <text>] | shield <amount> --parts [--over <hours>]',
     'send-private': 'send-private <uz1… private address> <amount> [--note <text>]',
-    unshield: 'unshield <amount> [--to <umb1… address>]',
+    unshield: 'unshield <amount> [--parts [--over <hours>]] [--to <umb1… address> | --fresh]',
   };
   const known = [
     'balance',
@@ -560,8 +573,20 @@ async function waitFor(fn, ms, what) {
     'send-private',
     'unshield',
     'combine',
+    'view-key',
+    'watch-wallet',
+    'unwatch-wallet',
   ];
-  const PRIVATE = ['private', 'shield', 'send-private', 'unshield', 'combine'];
+  const PRIVATE = [
+    'watch-wallet',
+    'unwatch-wallet',
+    'view-key',
+    'private',
+    'shield',
+    'send-private',
+    'unshield',
+    'combine',
+  ];
   if (!known.includes(cmd)) die(`unknown command "${cmd}". Run: node scripts/wallet.js help`);
   if (a.route !== undefined && !['prefer', 'require', 'off'].includes(a.route))
     die('--route takes one of: prefer, require, off');
@@ -579,6 +604,7 @@ async function waitFor(fn, ms, what) {
       }
   }
   const engine = new LightEngine(dataDir, {
+    parts: !!a.parts,
     network: { ...net, lightPollMs: 700, ...(typeof a.checkpoint === 'string' ? { checkpoint: a.checkpoint } : {}) },
     ephemeralNodeKey: true,
     extraSeeds,
@@ -754,6 +780,16 @@ async function waitFor(fn, ms, what) {
       if (!json) process.stderr.write(' up to date\n');
       return engine.shieldedOverview();
     };
+    /** Someone else's private payments, by the view key they gave. */
+    const watchedText = (w) => [
+      `${w.label}: ${w.all ? `${nf(w.balance)} UMB in private notes, as its owner wrote it down` : `${nf(w.received)} UMB came in on this address (what was spent is not shown)`}`,
+      ...w.payments
+        .slice(0, 20)
+        .map(
+          (e) =>
+            `    block ${String(e.h).padEnd(9)} ${e.kind.padEnd(16)} ${(e.amount === null ? '?' : nf(e.amount)).padStart(12)} UMB${e.to ? `   to ${e.to}` : ''}${e.memo ? `   "${e.memo}"` : ''}`,
+        ),
+    ];
     /** A private payment: catch up, make it (the proof takes a few seconds), wait for its block. */
     /** How a payment left this wallet, for the line that reports it. */
     const leftBy = (r) =>
@@ -804,6 +840,52 @@ async function waitFor(fn, ms, what) {
         balance: o().founder.balance,
       });
     };
+    /** Coins in or out in standard parts: started, or gone on with, and followed until all have moved. */
+    const inParts = async (dir) => {
+      const v = await privSync();
+      const cmdOf = (d) => (d === 'in' ? 'shield' : 'unshield');
+      if (v.plan && v.plan.dir !== dir)
+        throw new Error(
+          `this wallet is still moving ${nf(v.plan.amount)} UMB in parts the other way: go on with "${cmdOf(v.plan.dir)} ${v.plan.amount} --parts", or stop it with "private --stop-parts"`,
+        );
+      let of = v.plan;
+      if (!of) {
+        const p = engine.startParts({
+          dir,
+          amount: a._[1],
+          hours: a.over === undefined ? 24 : +a.over,
+          to: a.to,
+          fresh: !!a.fresh,
+        });
+        of = p.plan;
+        if (!json)
+          console.error(
+            `${p.parts.length} parts will move at random times: ${p.parts.map(nf).join(', ')} UMB${p.rest ? `; ${nf(p.rest)} UMB stays where it is` : ''}. Fees about ${nf(p.fee)} UMB. Leave this running.`,
+          );
+      } else if (!json) console.error(`Going on: ${of.done} of ${of.parts} parts have moved.`);
+      let done = of.done;
+      let why = '';
+      for (;;) {
+        await new Promise((r) => {
+          setTimeout(r, 500);
+        });
+        const p = engine.shieldedOverview().plan;
+        if (!p) break;
+        if (!json && p.done > done)
+          console.error(`${new Date().toTimeString().slice(0, 8)}  ${p.done} of ${p.parts} have moved`);
+        done = p.done;
+        if (!json && p.why && p.why !== why) console.error(`A part waits for another moment: ${p.why}`);
+        why = p.why;
+      }
+      const end = engine.shieldedOverview();
+      out(`All ${of.parts} parts have moved (${nf(of.amount)} UMB). Private balance now ${nf(end.balance)} UMB.`, {
+        status: 'moved',
+        parts: of.parts,
+        amount: of.amount,
+        privateBalance: end.balance,
+        balance: o().founder.balance,
+      });
+    };
     const note = a.note === true || a.note === undefined ? undefined : String(a.note);
 
     switch (cmd) {
@@ -818,11 +900,24 @@ async function waitFor(fn, ms, what) {
           if (!json) console.error('Looking through every private payment again.');
         }
         const v = await privSync();
+        if (a['new-address'] !== undefined) {
+          const r = engine.newPrivateAddress({ label: a['new-address'] === true ? '' : String(a['new-address']) });
+          out(`${r.label ? `For ${r.label}: ` : ''}${r.address}`, r);
+          break;
+        }
+        if (a['stop-parts']) {
+          const r = engine.stopParts();
+          out(`Stopped. ${r.left} part(s) stay where they are.`, r);
+          break;
+        }
         const hidden = (x) =>
           x.hiddenAmong ? `hidden among ${nf(x.hiddenAmong)} notes` : 'spendable from the next block';
         out(
           [
             `Private address  ${v.address}`,
+            ...v.addresses
+              .slice(1)
+              .map((x) => `  ${(x.label || `number ${x.index}`).slice(0, 14).padEnd(14)} ${x.address}`),
             `Private balance  ${nf(v.balance)} UMB${v.pending ? `   (${nf(v.pending)} UMB more is in a payment not yet in a block)` : ''}`,
             `Notes            ${v.notes.length}${v.notes.length > v.maxNotes ? `   (a payment spends up to ${v.maxNotes} at once and combines more by itself)` : ''}`,
             ...v.notes.map(
@@ -841,6 +936,12 @@ async function waitFor(fn, ms, what) {
                   }`,
                 ]
               : []),
+            ...(v.plan
+              ? [
+                  `In parts         ${v.plan.done} of ${v.plan.parts} have moved ${v.plan.dir === 'in' ? 'in' : 'out'}; run "${v.plan.dir === 'in' ? 'shield' : 'unshield'} ${v.plan.amount} --parts" to go on, or "private --stop-parts"`,
+                ]
+              : []),
+            ...v.watched.flatMap((w, i) => [`Looking at (${i + 1})`, ...watchedText(w).map((l) => '  ' + l)]),
             `Fees             ${v.fees.map((f) => (f.notes === 0 ? `${f.fee} UMB to move coins in` : f.notes === 1 ? `${f.fee} UMB when one note covers a payment` : `${f.fee} UMB up to ${f.notes} notes`)).join(', ')}`,
             ...(v.history.length
               ? [
@@ -859,7 +960,40 @@ async function waitFor(fn, ms, what) {
         );
         break;
       }
+      case 'view-key': {
+        const r = engine.viewKey({
+          password: await passphrase(a, 'Passphrase again, to make a view key: '),
+          address: a.address === undefined ? undefined : +a.address,
+        });
+        if (!json)
+          console.error(
+            r.all
+              ? `Whoever has this key sees every private payment of this wallet, past and future, on its ${r.addresses} private address(es). They can't spend. It can't be taken back.`
+              : 'Whoever has this key sees what comes in on this private address, past and future. They cannot spend. It cannot be taken back.',
+          );
+        out(r.key, r);
+        break;
+      }
+      case 'watch-wallet': {
+        await privSync();
+        const r = engine.watchWallet({ key: a._[1], label: a.name });
+        const v = await privSync();
+        const w = v.watched.find((x) => x.id === r.id);
+        out(watchedText(w).join('\n'), w);
+        break;
+      }
+      case 'unwatch-wallet': {
+        const w = engine.shieldedOverview().watched[+a._[1] - 1];
+        if (!w) die('usage: wallet.js unwatch-wallet <its number in "private">');
+        engine.unwatchWallet({ id: w.id });
+        out(`No longer looking at ${w.label}.`, { removed: w.id });
+        break;
+      }
       case 'shield':
+        if (a.parts) {
+          await inParts('in');
+          break;
+        }
         await privTx(
           () => engine.shield({ amount: a._[1], to: a.to, memo: note }),
           (r, v) =>
@@ -876,6 +1010,10 @@ async function waitFor(fn, ms, what) {
         );
         break;
       case 'unshield':
+        if (a.parts) {
+          await inParts('out');
+          break;
+        }
         await privTx(
           () => engine.unshield({ amount: a._[1], to: a.to }),
           (r, v) =>
@@ -1019,7 +1157,9 @@ async function waitFor(fn, ms, what) {
         } catch (e) {
           die(
             e.message === 'helper-missing'
-              ? `the VPN helper is not installed. Install it once with:\n  sudo bash "${root}/deploy/vpn/install-helper-${process.platform === 'darwin' ? 'macos' : 'linux'}.sh" "$(command -v node)" "${root}/scripts/vpn-helper.js" "$USER"`
+              ? process.platform === 'win32'
+                ? `the VPN helper is not installed. Install WireGuard for Windows (wireguard.com/install), then once, in an administrator PowerShell:\n  powershell -ExecutionPolicy Bypass -File "${path.join(root, 'deploy', 'vpn', 'windows', 'install-helper-windows.ps1')}" <the SID that "whoami /user" shows>`
+                : `the VPN helper is not installed. Install it once with:\n  sudo bash "${root}/deploy/vpn/install-helper-${process.platform === 'darwin' ? 'macos' : 'linux'}.sh" "$(command -v node)" "${root}/scripts/vpn-helper.js" "$USER"`
               : e.message,
           );
         }
@@ -1065,6 +1205,8 @@ async function waitFor(fn, ms, what) {
             console.log(
               `${t()}  VPN: connected via ${v.via}${v.entry ? ' (two hops)' : ''}, inside HTTPS to ${v.webhostIp} (looks like a website visit); Umbra's own links and the payments that show your address stay outside the tunnel`,
             );
+          else if (v.state === 'switching')
+            console.log('Between two webhosts: traffic waits for the next tunnel (a minute at most, without --kill-switch)');
           else if (v.state === 'blocked')
             console.log(`${t()}  VPN: tunnel ended; kill switch is blocking traffic until the next one`);
           else console.log(`${t()}  VPN: ${v.state}${v.error ? ' - ' + v.error : v.why ? ' - ' + v.why : ''}`);

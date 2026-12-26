@@ -5,7 +5,7 @@ if (!process.env.UV_THREADPOOL_SIZE)
   process.env.UV_THREADPOOL_SIZE = String(
     Math.max(2, Math.min(64, (require('os').availableParallelism?.() ?? require('os').cpus().length) - 1)),
   );
-const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, clipboard, powerMonitor } = require('electron');
 const os = require('os');
 const { execFile } = require('child_process');
 const path = require('path');
@@ -17,6 +17,7 @@ const { BrowserLinks, MODES: LINK_MODES } = require('./src/p2p/browser-link');
 const { setBrowserLinks } = require('./src/p2p/ws');
 const { setBrowserFetch } = require('./src/network/cover-traffic');
 const linkWindow = require('./src/app/link-window');
+const { PrivacyLock } = require('./src/app/privacy-lock');
 
 // edition.json decides which app this is: "founder" (owner wallet with the 100M
 // allocation) or "customer" (personal wallet on a preview network).
@@ -48,6 +49,7 @@ function loadNetworkConfig() {
 let win = null;
 let engine = null;
 let initError = null;
+let guard = null; // the screen lock (src/app/privacy-lock.js)
 let linkPage = null; // the hidden page that opens disguised links (src/app/link-window.js)
 // UMBRA_SMOKE=1 is for the build machines: the app starts as it always does, in a new, empty
 // data folder of its own, says that its window has loaded, and ends. Nothing else differs.
@@ -174,11 +176,28 @@ const METHODS = [
   'restoreBackup',
   // private payments (experimental; core/shielded-wallet.js)
   'shieldedOverview',
+  'newPrivateAddress',
+  // view keys (core/shielded-view.js), and how balances are asked for (network/ask.js)
+  'viewKey',
+  'watchWallet',
+  'unwatchWallet',
+  'setPrivateLookups',
   'shield',
   'sendShielded',
   'unshield',
   'combineShielded',
   'rescanShielded',
+  // moving coins in and out in standard parts at random times (core/shielded-parts.js)
+  'partsPlan',
+  'startParts',
+  'stopParts',
+  // the screen lock, the clipboard and screenshots (src/app/privacy-lock.js; answered here)
+  'privacy',
+  'setPrivacy',
+  'lockScreen',
+  'unlockScreen',
+  'copyText',
+  'phraseHidden',
   // how payments between notes leave (network/route.js), and taking back one that has not left
   'setPrivateRoute',
   // ...and how payments that show this wallet's address leave (core/public-route.js)
@@ -231,14 +250,49 @@ function installVpnHelper() {
         { timeout: 180_000 },
         done,
       );
+    } else if (process.platform === 'win32') {
+      // Windows asks for an administrator; the helper then takes orders from the user who is
+      // signed in here, whoever that administrator is
+      const sys = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+      execFile(path.join(sys, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { timeout: 10_000 }, (err, said) => {
+        const sid = /"(S-1-5-21(?:-\d{1,10}){4})"/.exec(String(said));
+        if (err || !sid) return reject(new Error('could not tell which Windows user this is'));
+        const script = path.join(base, 'windows', 'install-helper-windows.ps1');
+        const log = path.join(app.getPath('temp'), `umbra-vpn-install-${process.pid}.txt`);
+        const q = (x) => "'" + String(x).replace(/'/g, "''") + "'";
+        // (what the elevated window says goes to a file: it cannot be read from here directly)
+        const inner = `& { try { & ${q(script)} ${sid[1]} *>&1 | Out-File -Encoding utf8 ${q(log)}; exit $LASTEXITCODE } catch { $_ | Out-File -Append -Encoding utf8 ${q(log)}; exit 1 } }`;
+        const outer = `$p = Start-Process -FilePath ${q(path.join(sys, 'WindowsPowerShell\\v1.0\\powershell.exe'))} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','${Buffer.from(inner, 'utf16le').toString('base64')}'; exit $p.ExitCode`;
+        execFile(
+          path.join(sys, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+          ['-NoProfile', '-Command', outer],
+          // (without the module folders of another PowerShell version, should Umbra have been started from one)
+          {
+            timeout: 180_000,
+            windowsHide: true,
+            env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath')),
+          },
+          (e) => {
+            let text = '';
+            try {
+              text = fs.readFileSync(log, 'utf8').replace(/^\ufeff/, '');
+              fs.rmSync(log, { force: true });
+            } catch (_) {
+              /* the question for an administrator was answered with no */
+            }
+            done(e, '', text || 'the helper was not installed');
+          },
+        );
+      });
     } else {
-      reject(new Error('The system-wide VPN works on Linux and macOS in this version'));
+      reject(new Error('The system-wide VPN works on Windows, macOS and Linux'));
     }
   });
 }
 
 function send(channel, payload) {
   if (!win || win.isDestroyed()) return;
+  if (guard && guard.locked && channel !== 'umbra:lock') return; // a locked screen is told nothing
   // the mesh picture's ticks (several a second on a test network) are of no use to a window
   // nobody can see: the next one after it is shown again brings the picture up to date
   if (channel === 'umbra:mesh' && (win.isMinimized() || !win.isVisible())) return;
@@ -263,6 +317,8 @@ function createWindow() {
       sandbox: true,
     },
   });
+  if (guard) guard.shield();
+  win.webContents.on('input-event', () => guard && !guard.locked && guard.used());
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   if (SMOKE) {
     win.webContents.once('did-fail-load', (_e, code, text) => {
@@ -300,15 +356,33 @@ app.whenReady().then(async () => {
       : path.join(app.getPath('userData'), EDITION === 'customer' ? 'umbra-wallet' : 'umbra-data');
     engine =
       net && net.light
-        ? new LightEngine(dataDir, { edition: EDITION, network: net, ...VPN_TIDY })
+        ? new LightEngine(dataDir, { edition: EDITION, network: net, parts: true, ...VPN_TIDY })
         : new UmbraEngine(
             dataDir,
-            net ? { edition: EDITION, mode: 'network', network: net, ...VPN_TIDY } : { edition: EDITION },
+            net
+              ? { edition: EDITION, mode: 'network', network: net, parts: true, ...VPN_TIDY }
+              : { edition: EDITION, parts: true },
           );
   } catch (err) {
     initError = 'Could not read network settings: ' + err.message;
     engine = new UmbraEngine(path.join(app.getPath('userData'), 'umbra-data'), { edition: EDITION });
   }
+  guard = new PrivacyLock({
+    file: path.join(app.getPath('userData'), 'privacy.json'),
+    check: (pass) => void engine.keystore.unlock(pass),
+    clipboard,
+    protect: (on) => {
+      if (win && !win.isDestroyed()) win.setContentProtection(on);
+    },
+    onChange: (locked) => send('umbra:lock', { locked }),
+  });
+  setInterval(() => {
+    if (engine && engine.running) guard.tick(false); // (in use: a key, a click or the mouse in the window, createWindow)
+  }, 5000).unref();
+  for (const ev of ['lock-screen', 'suspend'])
+    powerMonitor.on(ev, () => {
+      if (engine && engine.running && guard.set.lockMinutes > 0) guard.lock();
+    });
   engine.on('block', (b) => send('umbra:block', b));
   engine.on('vpn', (v) => send('umbra:vpn', v));
   engine.on('event', (e) => send('umbra:event', e));
@@ -342,6 +416,19 @@ app.whenReady().then(async () => {
         !engine.running
       )
         throw new Error('wallet locked');
+      if (method === 'privacy') return { ok: true, data: guard.view() };
+      if (method === 'unlockScreen') return { ok: true, data: guard.unlock((args || {}).password) };
+      if (guard.locked && method === 'status') return { ok: true, data: { phase: 'running', locked: true } };
+      if (guard.locked) throw new Error('screen locked');
+      if (method === 'setPrivacy') return { ok: true, data: guard.change(args) };
+      if (method === 'lockScreen') return { ok: true, data: (guard.lock(), guard.view()) };
+      if (method === 'copyText') return { ok: true, data: guard.copy((args || {}).text) };
+      if (method === 'phraseHidden') return { ok: true, data: (guard.showing(false), guard.view()) };
+      if (method === 'recoveryPhrase') {
+        const words = await engine.recoveryPhrase(args || {});
+        guard.showing(true); // (left out of screenshots before the page has the words)
+        return { ok: true, data: words };
+      }
       if (method === 'vpnInstallHelper') return { ok: true, data: await installVpnHelper() };
       if (method === 'walletShelf') {
         // the wallet in use and the others used here before (by address only: no paths go to the page)
@@ -515,6 +602,7 @@ app.on('window-all-closed', () => {
 // Quitting with the VPN on waits for the helper to take it down (see vpnOff).
 let leaving = false;
 app.on('before-quit', (e) => {
+  if (guard) guard.wipe(); // what was copied here does not outlive the app
   if (leaving) return;
   const off = vpnOff();
   if (!off) return;

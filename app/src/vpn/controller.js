@@ -5,8 +5,12 @@
  *
  *  enable(): turn the system VPN mode on; tunnels from now on carry all traffic
  *  onTunnel(): a chance tunnel opened - route traffic through that webhost
- *  onTunnelClosed(): with the kill switch, block traffic until the next tunnel;
- *                    without it, take the interface down so traffic goes direct
+ *  onTunnelClosed(): block traffic until the next tunnel; without the kill switch for a
+ *                    minute at most, then take the interface down so traffic goes direct
+ *
+ * While a tunnel is exchanged for the next one, nothing leaves around them: the interface, its
+ * routes and the firewall stay, and only the peer behind the interface changes. In the moment
+ * without a peer a packet is dropped, not sent another way.
  *
  * What stays outside the tunnel: Umbra's own links. The tunnel is for the computer's other
  * traffic. A node shows its peers which wallet runs it, and a public payment shows its
@@ -24,7 +28,8 @@
  * The answers lean one way. While a change of routes is being made, or after one has failed
  * partway, an address counts as outside only if it is outside both before and after.
  *
- * The firewall (Linux: nftables; macOS from helper version 4: pf). Routes decide where a packet
+ * The firewall (Linux: nftables; macOS from helper version 4: pf; Windows: the Windows Filtering
+ * Platform, deploy/vpn/windows). Routes decide where a packet
  * goes; the helper's firewall decides whether it may leave at all (scripts/vpn-helper.js):
  * into the tunnel, to the local network, or to an Umbra node this node is linked to, by
  * address and port. It goes on with the tunnel, and with the kill switch it goes on at once
@@ -47,8 +52,10 @@ const { EventEmitter } = require('events');
 const wg = require('./wireguard');
 const { resolve4, known } = require('../p2p/dns-cache');
 
-const DEFAULT_SOCK =
-  process.env.UMBRA_VPN_SOCK || (process.platform === 'darwin' ? '/var/run/umbra-vpn.sock' : '/run/umbra-vpn.sock');
+const SOCKS = { darwin: '/var/run/umbra-vpn.sock', win32: '\\\\.\\pipe\\umbra-vpn' }; // (Windows: a named pipe)
+const DEFAULT_SOCK = process.env.UMBRA_VPN_SOCK || SOCKS[process.platform] || '/run/umbra-vpn.sock';
+
+const HOLD_MS = 60_000; // without the kill switch: how long traffic waits for the next tunnel before it goes out directly
 
 class SocketHelper {
   constructor(sockPath = DEFAULT_SOCK) {
@@ -131,6 +138,7 @@ class VpnController extends EventEmitter {
     local = attached,
     owner = null,
     firewall = true,
+    holdMs = HOLD_MS,
   } = {}) {
     super();
     this.helper = helper;
@@ -148,6 +156,9 @@ class VpnController extends EventEmitter {
     this.permitted = null; // the lists the helper has, as text
     /** @type {Promise<boolean>|null} */
     this.tidying = null; // tidy() under way
+    this.holdMs = holdMs;
+    this.holding = null; // the timer of that wait
+    this.stood = false; // the interface is up, with a tunnel behind it or between two
     this.enabled = false;
     this.killSwitch = false;
     this.keys = wg.genKeypair(); // the tunnel's WireGuard key: a new one for each tunnel (onTunnel)
@@ -295,7 +306,7 @@ class VpnController extends EventEmitter {
   }
 
   platformSupported() {
-    return process.platform === 'linux' || process.platform === 'darwin';
+    return ['linux', 'darwin', 'win32'].includes(process.platform);
   }
 
   async probe() {
@@ -306,7 +317,8 @@ class VpnController extends EventEmitter {
       if (st.guard) this._note(st);
       // (a helper from before the firewall: it works as it always did, and can be installed again for the rest)
       else this.fw = { available: false, on: false, reason: 'old-helper', dnsBy: null };
-      return { helper: true, version: st.version || 1 };
+      // (Windows: the helper is there, and WireGuard, which the person installs, is not)
+      return { helper: true, version: st.version || 1, ...(st.wireguard === false ? { wireguard: false } : {}) };
     } catch (e) {
       return { helper: false, reason: e.message };
     }
@@ -319,10 +331,14 @@ class VpnController extends EventEmitter {
    * the addresses it remembers (p2p/dns-cache.js).
    */
   async enable({ killSwitch = false, twoHop = false, hosts = [] } = {}) {
-    if (!this.platformSupported()) throw new Error('The system-wide VPN works on Linux and macOS in this version');
+    if (!this.platformSupported()) throw new Error('The system-wide VPN works on Windows, macOS and Linux');
     if (this.tidying) await this.tidying.catch(() => {});
     const p = await this.probe();
     if (!p.helper) throw new Error('helper-missing');
+    if (p.wireguard === false)
+      throw new Error(
+        'WireGuard for Windows is not installed. Get it from wireguard.com/install, then turn the VPN on again',
+      );
     this.enabled = true;
     this.killSwitch = !!killSwitch;
     this.twoHop = !!twoHop;
@@ -356,6 +372,7 @@ class VpnController extends EventEmitter {
     try {
       this._note(await this.helper.handle({ op: 'down', disarm }));
       this.routing = false;
+      this.stood = false;
       if (disarm) this.armed = false;
     } catch (e) {
       try {
@@ -371,6 +388,7 @@ class VpnController extends EventEmitter {
 
   async disable() {
     this.enabled = false;
+    this._release();
     await this.changing;
     try {
       await this._down();
@@ -394,6 +412,7 @@ class VpnController extends EventEmitter {
    */
   async onTunnel({ label, host, wgInfo, psk, relayEndpoint, keep = [], about = {}, keys = null }) {
     if (!this.enabled) return;
+    this._release();
     try {
       // Only a tunnel that rides inside the link to the webhost: its routes can leave Umbra's
       // own links outside, and to the internet provider it is the same HTTPS as before. (A
@@ -460,6 +479,7 @@ class VpnController extends EventEmitter {
         });
       this.excluded = exclude;
       this.peer = peer;
+      this.stood = true;
       this.keys = pair;
       this.why = null;
       this._set({
@@ -494,22 +514,47 @@ class VpnController extends EventEmitter {
     try {
       await this.changing;
       this.peer = null;
-      // (with the kill switch the interface and its routes stay: what was outside still is)
-      if (this.killSwitch) this._note(await this.helper.handle({ op: 'clear-peer' }));
-      else await this._down();
-      this._set({ state: this.killSwitch ? 'blocked' : 'waiting', via: null, since: null, error: null });
+      if (!this.routing) return void this._set({ state: 'waiting', via: null, since: null, error: null });
+      // (the interface and its routes stay: what was outside still is, and nothing else gets out)
+      this._note(await this.helper.handle({ op: 'clear-peer' }));
+      if (!this.killSwitch) this._hold();
+      this._set({ state: this.killSwitch ? 'blocked' : 'switching', via: null, since: null, error: null });
     } catch (e) {
       await this._failed(e);
     }
   }
 
+  /** Without the kill switch: traffic waits for the next tunnel, but not for ever. */
+  _hold() {
+    this._release();
+    this.holding = setTimeout(async () => {
+      this.holding = null;
+      if (!this.enabled || this.killSwitch || this.status.state === 'connected') return;
+      try {
+        await this.changing;
+        if (this.status.state === 'connected' || this.peer) return;
+        await this._down();
+        this._set({ state: 'waiting', via: null, since: null, error: null });
+      } catch (e) {
+        this._set({ state: 'error', via: null, since: null, error: e.message });
+      }
+    }, this.holdMs);
+    this.holding.unref?.();
+  }
+  _release() {
+    clearTimeout(this.holding);
+    this.holding = null;
+  }
+
   /**
-   * A change did not go through. Without the kill switch the interface is taken down, so
-   * that traffic flows as it did before the VPN; with it the interface stays as it is
-   * (blocked rather than open), and the next tunnel sets it right.
+   * A change did not go through. The interface stays as it is (blocked rather than open) and the
+   * next tunnel sets it right: with the kill switch however long that takes, without it for as
+   * long as between any two tunnels. A first tunnel that never came up without the kill switch
+   * is cleared away at once, and traffic flows as it did before the VPN.
    */
   async _failed(e) {
-    if (!this.killSwitch && this.routing)
+    if (!this.killSwitch && this.routing && this.stood) this._hold();
+    else if (!this.killSwitch && this.routing)
       try {
         await this._down();
       } catch (_) {
@@ -522,7 +567,8 @@ class VpnController extends EventEmitter {
   waitingFor(why) {
     if (!this.enabled || this.why === why) return;
     this.why = why;
-    if (this.status.state === 'waiting' || this.status.state === 'blocked') this._set(this.status);
+    if (this.status.state === 'waiting' || this.status.state === 'blocked' || this.status.state === 'switching')
+      this._set(this.status);
   }
 
   _set(s) {
@@ -537,6 +583,7 @@ class VpnController extends EventEmitter {
       why: this.why,
       helperVersion: this.helperVersion,
       supported: this.platformSupported(),
+      platform: process.platform, // (for what the app says about installing the helper)
       publicKey: this.keys.publicKey,
       // the firewall next to the tunnel: on (it decides what may leave), or why there is none
       firewall: { available: this.fw.available, on: this.fw.on, reason: this.fw.reason, armed: this.armed },

@@ -212,6 +212,7 @@ const methods = {
       pool: z.pool,
       height: ch.height,
       perBlock: ch.maxShieldedPerBlock,
+      limited: ch.featureOn(SH.LIMIT),
     };
   },
   _shxReady() {
@@ -269,8 +270,10 @@ const methods = {
     return this.chain.state.nullifiers.has(nf);
   },
   /** Look through every private payment again (if a note should be there and isn't). */
-  rescanShielded() {
+  rescanShielded({ look = true } = {}) {
     this._shNeed();
+    if (look) this.meta.privateLook = true; // and for private addresses this copy of the wallet doesn't know of
+    this._shKeyList = null;
     this._shReset();
     this._shSave();
     this._shSync();

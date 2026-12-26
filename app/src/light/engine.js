@@ -20,6 +20,7 @@ const { P2PNode } = require('../p2p/node');
 const { encodeTx, encodeBatch } = require('../core/txcodec');
 const { NetMesh } = require('../network/net-mesh');
 const { PrivateRoute, routeOptions, ttlFor } = require('../network/route');
+const { Asker, MODES: ASK_MODES } = require('../network/ask');
 const { hostOf } = require('../p2p/dns-cache');
 const { isWsUrl, linkLook } = require('../p2p/ws');
 const { Browsing } = require('../network/browsing');
@@ -131,6 +132,7 @@ class LightEngine extends EventEmitter {
     if (this.keystore.exists()) throw new Error('already set up');
     const { seed, algs } = fromPhrase(words);
     this.keystore.restore(password, seed, chooseAlg(algs, sig));
+    this._fromPhrase = true; // (core/shielded-wallet.js looks for private addresses that were given out)
     return this.unlock(password);
   }
 
@@ -268,7 +270,20 @@ class LightEngine extends EventEmitter {
       ttlBlocks: ttlFor(this.net.blockMs),
       // (how payments leave: the command line's --route for this run, else what was chosen in
       // the app, else network.json)
+      asking: true,
       ...routeOptions(this._prNet(this._routeNet(this.net))),
+    });
+    // what this wallet asks about its own addresses goes through one webhost to another (network/ask.js)
+    if (this.net.privateLookups !== undefined && !ASK_MODES.includes(this.net.privateLookups))
+      throw new Error('"privateLookups" in network.json is "prefer", "require" or "off"');
+    this.asker = new Asker({
+      p2p: this.p2p,
+      wallet: this.wallet,
+      chainId: this.chainId,
+      route: this.route,
+      getWebhosts: () => this.webhosts,
+      mode: this.opts.privateLookups || (this.meta && this.meta.privateLookups) || this.net.privateLookups || 'prefer',
+      sameHost: !!this.net.routeSameHost,
     });
     this.p2p.on('peer', (p) => {
       this._log('net', `Connected to full node ${p.id.slice(0, 14)}... at ${p.remoteHost} (post-quantum handshake ok)`);
@@ -336,6 +351,7 @@ class LightEngine extends EventEmitter {
     clearTimeout(this.saveTimer);
     this.saveTimer = null;
     if (this.mesh) this.mesh.stop();
+    if (this.asker) this.asker.stop();
     if (this.route) this.route.stop();
     if (this.cover) this.cover.setEnabled(false);
     if (this.p2p) this.p2p.stop();
@@ -465,16 +481,21 @@ class LightEngine extends EventEmitter {
     if (this.whKnown.size > 2 * all.length + 64) this.whKnown = new Set(all.filter((k) => this.whKnown.has(k)));
 
     // this wallet's own addresses: each at its node, with its decoys
+    // (by way of a webhost where there is one to ask through: _askOwn)
     const ask = new Map(); // node -> keys
-    const put = (p, ks) => ask.set(p, [...(ask.get(p) || []), ...ks]);
+    const put = (address, ks) => {
+      if (this._askOwn(address, ks)) return;
+      const p = this.lookups.nodeFor(address, peers);
+      ask.set(p, [...(ask.get(p) || []), ...ks]);
+    };
     const mine = this._wtAddresses();
     const own = new Set([me, ...mine, RESERVE_ADDRESS]);
     const spare = this.lc.trusted.valList.map(([a]) => a);
     // (its own waiting coins are a small leaf of their own with the unstake-wait rule: asked every time)
     const form = (a) => (big ? ['a:' + a, 'u:' + a, 'w:' + a] : ['a:' + a, 'u:' + a]);
-    put(this.lookups.nodeFor(me, peers), [me, ...this.lookups.decoysFor(me, { used: true, own, spare })].flatMap(form));
+    put(me, [me, ...this.lookups.decoysFor(me, { used: true, own, spare })].flatMap(form));
     // addresses being looked for (after a restore) first
-    if (this._probe) for (const a of this._probe) put(this.lookups.nodeFor(a, peers), ['a:' + a]);
+    if (this._probe) for (const a of this._probe) put(a, ['a:' + a]);
     // receive addresses and followed shared accounts in turn, up to 24 keys a time (or one address)
     let n = 0;
     // (not all of them at the first node to answer: they wait a few seconds for two more to connect)
@@ -491,12 +512,77 @@ class LightEngine extends EventEmitter {
         const used = !!x && !!(x.b || x.s || x.n || x.k);
         ks = [a, ...this.lookups.decoysFor(a, { used, own, spare })].map((y) => 'a:' + y);
       }
-      put(this.lookups.nodeFor(a, peers), ks);
+      put(a, ks);
       n += ks.length;
     }
     this._getProof(peers[Math.floor(random() * peers.length)], keys);
     for (const [p, ks] of ask) this._getProof(p, ks);
     this._learnAccounts();
+  }
+
+  /**
+   * Ask about one of this wallet's own addresses through a webhost, at another that does not see
+   * where the question comes from (network/ask.js). False: it is to be asked straight at a node.
+   */
+  _askOwn(address, keys) {
+    const ask = this.asker;
+    if (ask.mode === 'off') return false;
+    const pairs = ask.pairs();
+    const strict = ask.mode === 'require';
+    if (!pairs.length) {
+      const known =
+        this.whKnown.size > 0 &&
+        this.whHints.every((a) => this.whKnown.has('w:' + a)) &&
+        this.lc.trusted.valList.every(([a]) => this.whKnown.has('w:' + a));
+      const wait = ask.settling(known);
+      if (wait) this._needProofs = true; // (just opened: a few seconds to find out)
+      return strict || wait;
+    }
+    // three questions about this address in a row came to nothing: straight for two minutes
+    const miss = this._askMiss || (this._askMiss = new Map());
+    const m = miss.get(address);
+    if (m && m.n >= 3 && !strict) {
+      if (Date.now() - m.at < 120_000) return false;
+      miss.delete(address);
+    }
+    if (!this._asking) this._asking = new Set();
+    if (this._asking.has(address)) return true; // still on its way
+    this._asking.add(address);
+    // each address at a webhost of its own for as long as that one is there, and each of those
+    // through the same entry; questions apart in time, so that two about one wallet's addresses
+    // do not arrive together
+    const to = this.lookups.nodeFor(address, pairs).id;
+    const go = async () => {
+      await new Promise((r) => {
+        setTimeout(r, address === this.wallet.address ? 0 : Math.floor(random() * 1500));
+      });
+      if (!this.running) return;
+      const a = await ask.ask(to, keys, (l) => this.lookups.entryFor(to, l));
+      if (!this.running) return;
+      if (!a || typeof a !== 'object' || !this._onProof(a, new Set(keys), true)) {
+        ask.rest(to);
+        throw new Error('an answer that proves nothing');
+      }
+      miss.delete(address);
+    };
+    go()
+      .catch(() => {
+        const x = miss.get(address) || { n: 0 };
+        miss.set(address, { n: x.n + 1, at: Date.now() });
+        this._needProofs = true;
+      })
+      .finally(() => this._asking.delete(address));
+    return true;
+  }
+  /** How this wallet asks about its addresses from now on (kept with the wallet): "prefer", "require" or "off". */
+  setPrivateLookups({ mode } = {}) {
+    if (!this.running) throw new Error('wallet locked');
+    this.asker.setMode(mode);
+    this.meta.privateLookups = mode;
+    this._askMiss = new Map();
+    this._wtSaveMeta();
+    this._needProofs = true;
+    return this.asker.status();
   }
 
   /** One request per 64 keys, in no order that says anything. Only what was asked for is taken from the answer. */
@@ -759,65 +845,11 @@ class LightEngine extends EventEmitter {
     } else if (t === 'lightcp') {
       this._onCheckpoint(d, p);
     } else if (t === 'proof') {
-      if (d.height !== this.lc.height) {
-        this._needProofs = true;
-        return;
-      } // headers will catch up first
-      let m;
-      let askedMe = false;
-      try {
-        // peers that can prove absence must: then nobody can hide an account by denying it exists
-        // (and only what this wallet asked that node for)
-        const asked = p.asked && p.asked.get(d.id);
-        if (!asked) return;
-        p.asked.delete(d.id);
-        askedMe = asked.has('a:' + this.wallet.address);
-        const bundle = { height: d.height, items: (d.items || []).filter((it) => it && asked.has(it.key)) };
-        m = this.lc.verifyProofs(bundle, { strict: !!(p.caps && p.caps.has('absent1')) && this._treeV2 });
-      } catch (e) {
-        this._log('error', `Invalid proof from ${p.id.slice(0, 12)}: ${e.message}`);
-        return p.close('sent an invalid proof');
-      }
-      if (m.has('a:' + this.wallet.address)) {
-        const a = m.get('a:' + this.wallet.address) || {};
-        this.account = { b: a.b || 0, s: a.s || 0, n: a.n || 0, p: a.p || 0, j: a.j, m: a.m || 0, k: !!a.k };
-        this.accountHeight = d.height;
-      } else if (askedMe) this._needProofs = true; // not proven either way: ask again
-      const r = m.get('a:' + RESERVE_ADDRESS);
-      if (r) this.reserve = r.b || 0;
-      // the network-wide leaves come every minute or so (see _askProofs): keep the last ones
-      if (m.has('x:service')) {
-        this.serviceLeaf = m.get('x:service') || {};
-        this._svcCount = null; // (counted again when next asked for)
-      }
-      const ep = epochOf(d.height, this.params);
-      if (m.has('q:' + ep))
-        this.payCounts = { ep, all: m.get('q:' + ep) || 0, own: m.get(`q:${ep}:#${this.wallet.address}`) || 0 };
-      if (m.has('x:unbonding')) {
-        const ub = m.get('x:unbonding');
-        this.unbonding = Array.isArray(ub) ? ub.filter((u) => u.address === this.wallet.address) : [];
-      }
-      if (m.has('u:' + this.wallet.address)) {
-        const ub = m.get('u:' + this.wallet.address);
-        const whole = (x) => Number.isSafeInteger(x) && x >= 0;
-        this.unbonds = Array.isArray(ub) ? ub.filter((e) => Array.isArray(e) && e.length === 4 && e.every(whole)) : [];
-      }
-      if (m.has('x:upgrades')) this.upgradesLeaf = m.get('x:upgrades') || {};
-      if (m.has('x:shielded')) this._lsSeen(d.height, m.get('x:shielded'));
-      const mine = new Set([...this._wtAddresses(), ...(this._probe || [])]); // (the rest were decoys)
-      for (const [k, v] of m)
-        if (k.startsWith('w:')) {
-          this.whKnown.add(k); // (answered, whether it is a webhost or not)
-          if (v) this.webhosts.set(k.slice(2), v);
-          else this.webhosts.delete(k.slice(2));
-        } else if (k.startsWith('a:') && mine.has(k.slice(2))) {
-          const x = v || {};
-          this.others.set(k.slice(2), { b: x.b || 0, s: x.s || 0, n: x.n || 0, k: !!x.k });
-        } else if (k.startsWith('m:')) this.sharedRecs.set(k.slice(2), v || null);
-      for (const [id, x] of this.pendingTx) {
-        const acct = !x.from || x.from === this.wallet.address ? this.account : this.others.get(x.from);
-        if (acct && x.nonce <= acct.n) this.pendingTx.delete(id);
-      }
+      // (only what this wallet asked that node for)
+      const asked = p.asked && p.asked.get(d.id);
+      if (!asked) return;
+      if (d.height === this.lc.height) p.asked.delete(d.id);
+      if (!this._onProof(d, asked, !!(p.caps && p.caps.has('absent1')))) p.close('sent an invalid proof');
     } else if (t === 'notes') {
       this._lsOnNotes(d, p);
     } else if (t === 'noteenc') {
@@ -834,6 +866,71 @@ class LightEngine extends EventEmitter {
         w(d.block);
       }
     }
+  }
+
+  /**
+   * An answer about the state, from a node (or a webhost it was asked at privately). asked: the
+   * keys the question was about. absent: it must also prove what does not exist, so that nobody
+   * can hide an account by denying it. False when a proof in it is wrong.
+   */
+  _onProof(d, asked, absent) {
+    if (d.height !== this.lc.height) {
+      this._needProofs = true;
+      return true;
+    } // headers will catch up first
+    let m;
+    const askedMe = asked.has('a:' + this.wallet.address);
+    try {
+      const bundle = {
+        height: d.height,
+        items: (Array.isArray(d.items) ? d.items : []).filter((it) => it && asked.has(it.key)),
+      };
+      m = this.lc.verifyProofs(bundle, { strict: absent && this._treeV2 });
+    } catch (e) {
+      this._log('error', `Invalid proof from a node: ${e.message}`);
+      return false;
+    }
+    if (m.has('a:' + this.wallet.address)) {
+      const a = m.get('a:' + this.wallet.address) || {};
+      this.account = { b: a.b || 0, s: a.s || 0, n: a.n || 0, p: a.p || 0, j: a.j, m: a.m || 0, k: !!a.k };
+      this.accountHeight = d.height;
+    } else if (askedMe) this._needProofs = true; // not proven either way: ask again
+    const r = m.get('a:' + RESERVE_ADDRESS);
+    if (r) this.reserve = r.b || 0;
+    // the network-wide leaves come every minute or so (see _askProofs): keep the last ones
+    if (m.has('x:service')) {
+      this.serviceLeaf = m.get('x:service') || {};
+      this._svcCount = null; // (counted again when next asked for)
+    }
+    const ep = epochOf(d.height, this.params);
+    if (m.has('q:' + ep))
+      this.payCounts = { ep, all: m.get('q:' + ep) || 0, own: m.get(`q:${ep}:#${this.wallet.address}`) || 0 };
+    if (m.has('x:unbonding')) {
+      const ub = m.get('x:unbonding');
+      this.unbonding = Array.isArray(ub) ? ub.filter((u) => u.address === this.wallet.address) : [];
+    }
+    if (m.has('u:' + this.wallet.address)) {
+      const ub = m.get('u:' + this.wallet.address);
+      const whole = (x) => Number.isSafeInteger(x) && x >= 0;
+      this.unbonds = Array.isArray(ub) ? ub.filter((e) => Array.isArray(e) && e.length === 4 && e.every(whole)) : [];
+    }
+    if (m.has('x:upgrades')) this.upgradesLeaf = m.get('x:upgrades') || {};
+    if (m.has('x:shielded')) this._lsSeen(d.height, m.get('x:shielded'));
+    const mine = new Set([...this._wtAddresses(), ...(this._probe || [])]); // (the rest were decoys)
+    for (const [k, v] of m)
+      if (k.startsWith('w:')) {
+        this.whKnown.add(k); // (answered, whether it is a webhost or not)
+        if (v) this.webhosts.set(k.slice(2), v);
+        else this.webhosts.delete(k.slice(2));
+      } else if (k.startsWith('a:') && mine.has(k.slice(2))) {
+        const x = v || {};
+        this.others.set(k.slice(2), { b: x.b || 0, s: x.s || 0, n: x.n || 0, k: !!x.k });
+      } else if (k.startsWith('m:')) this.sharedRecs.set(k.slice(2), v || null);
+    for (const [id, x] of this.pendingTx) {
+      const acct = !x.from || x.from === this.wallet.address ? this.account : this.others.get(x.from);
+      if (acct && x.nonce <= acct.n) this.pendingTx.delete(id);
+    }
+    return true;
   }
 
   /* ---------- wallet actions ---------- */
@@ -1112,6 +1209,7 @@ class LightEngine extends EventEmitter {
       sites: this.sites.map((url) => ({ url, addedBy: 'network', height: 0 })),
       mempool: this.pendingTx.size,
       publicRoute: this._prView(), // how payments that show this wallet's address leave
+      lookups: this.asker.status(), // how this wallet asks about its addresses (network/ask.js)
       shielded: (() => {
         const v = this.shieldedOverview();
         return { on: v.on, available: v.available, balance: v.balance || 0, pending: v.pending || 0, pool: v.pool };

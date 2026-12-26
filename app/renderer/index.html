@@ -40,6 +40,22 @@
     </div>
   </section>
 
+  <!-- ============ locked screen ============ -->
+  <section id="screenlock" class="gate" hidden>
+    <div class="gate-inner">
+      <img src="../assets/logo.svg" alt="" class="gate-logo">
+      <h1 class="wordmark">Umbra</h1>
+      <p class="gate-lede">Locked</p>
+      <form id="screenlock-form" class="gate-form" autocomplete="off">
+        <label for="screenlock-pass">Passphrase</label>
+        <input id="screenlock-pass" type="password" required>
+        <p class="form-error" id="screenlock-error" role="alert"></p>
+        <button type="submit" class="btn btn-gold" id="screenlock-btn">Unlock</button>
+      </form>
+      <p class="gate-note">Umbra is still running: your connections, the VPN and payments on their way go on.</p>
+    </div>
+  </section>
+
   <!-- ============ app shell ============ -->
   <div id="app" class="shell" hidden>
     <nav class="rail" aria-label="Main">
@@ -174,14 +190,31 @@
                 <textarea id="p-address" rows="3" readonly spellcheck="false"></textarea>
               </label>
               <div class="btn-row"><button class="btn btn-quiet" type="button" id="p-copy">Copy private address</button></div>
+              <label class="sel" id="p-which-wrap" hidden>Showing the address for
+                <select id="p-which"></select>
+              </label>
+              <form class="inline-form" id="p-new-address">
+                <label>A separate address for someone, so nobody can tell it is the same wallet<input name="label" maxlength="60" placeholder="Who or what it is for" required></label>
+                <div class="btn-row"><button class="btn btn-quiet">Make an address</button></div>
+              </form>
               <p class="hint" id="p-route" hidden></p>
               <label class="sel" id="p-route-pick" hidden>How payments between notes leave
                 <select id="p-route-mode"><option value="prefer">By the private route when there is one</option><option value="require">By the private route only</option><option value="quiet">Quiet: only in the place of a cover cell</option><option value="off">The usual way, without the route</option></select>
               </label>
+              <div class="parts" id="p-plan" hidden>
+                <p class="kicker" id="p-plan-title"></p>
+                <progress id="p-plan-bar" max="1" value="0"></progress>
+                <p class="muted" id="p-plan-text"></p>
+                <button class="btn-link" type="button" id="p-plan-stop">Stop moving the rest</button>
+              </div>
               <div class="private-forms">
                 <form id="p-shield">
                   <p class="kicker">Make coins private</p>
                   <label>Amount (UMB)<input name="amount" type="number" min="0" step="any" required></label>
+                  <label>How
+                    <select name="how"><option value="24">In standard amounts over a day</option><option value="6">In standard amounts over 6 hours</option><option value="72">In standard amounts over 3 days</option><option value="0">Now, in one go</option></select>
+                  </label>
+                  <p class="hint parts-hint"></p>
                   <button class="btn btn-gold">Make private</button>
                 </form>
                 <form id="p-send">
@@ -195,6 +228,11 @@
                   <p class="kicker">Make coins public again</p>
                   <label>Amount (UMB)<input name="amount" type="number" min="0" step="any" required></label>
                   <label>To (leave empty for your own address)<input name="to" placeholder="umb1…" spellcheck="false"></label>
+                  <label>How
+                    <select name="how"><option value="0">Now, in one go</option><option value="6">In standard amounts over 6 hours</option><option value="24">In standard amounts over a day</option><option value="72">In standard amounts over 3 days</option></select>
+                  </label>
+                  <label class="lock-check" id="p-fresh-wrap" hidden><input type="checkbox" name="fresh" checked><span>A new receive address for each part, so the parts don't add up again on one</span></label>
+                  <p class="hint parts-hint"></p>
                   <button class="btn btn-quiet">Make public</button>
                 </form>
               </div>
@@ -202,6 +240,15 @@
               <p class="hint" id="p-fee"></p>
               <table class="tbl" id="p-notes"><thead><tr><th class="num">Note</th><th>Received</th><th>Message</th><th class="num">Hides among</th><th></th></tr></thead><tbody></tbody></table>
               <div class="btn-row"><button class="btn btn-quiet" type="button" id="p-combine" hidden>Combine my smallest notes</button><button class="btn btn-quiet" type="button" id="p-rescan" title="Reads every private payment again and checks each for notes of this wallet. Use it if a payment you expect is not showing.">Look for my notes again</button></div>
+              <details class="watch">
+                <summary>Look at someone's private payments with their view key</summary>
+                <form class="inline-form rows" id="p-watch">
+                  <label>View key<textarea name="key" rows="2" placeholder="uv1…" spellcheck="false" required></textarea></label>
+                  <label>Name<input name="label" maxlength="60" placeholder="Whose it is"></label>
+                  <div class="btn-row"><button class="btn btn-quiet">Show their payments</button></div>
+                </form>
+                <div id="p-watched"></div>
+              </details>
               <div id="p-history-box" hidden>
                 <h4>Private payments you made</h4>
                 <ul class="notes" id="p-history"></ul>
@@ -329,7 +376,7 @@
             </div>
             <div class="vp-actions">
               <label class="vp-chip" title="Block the internet whenever no tunnel is up. Choose this before turning the VPN on.">
-                <input type="checkbox" id="vpn-kill"><i aria-hidden="true"></i>
+                <input type="checkbox" id="vpn-kill" checked><i aria-hidden="true"></i>
                 <span>Kill switch<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
               </label>
               <label class="vp-chip" title="Go through two webhosts: the first sees you but not your traffic, the second sees the traffic but not you. Slower. Choose this before turning the VPN on.">
@@ -545,6 +592,41 @@
             </form>
             <ol class="phrase" id="phrase-words" hidden></ol>
             <p class="form-msg" role="status" id="phrase-msg"></p>
+          </section>
+          <section class="sec-block" aria-labelledby="lock-title">
+            <h3 id="lock-title">Privacy on this computer</h3>
+            <p>A locked screen shows nothing until the passphrase is typed. Umbra goes on running behind it, so your keys stay in its memory: to clear them, close the app.</p>
+            <div class="lock-choices">
+              <label class="sel">Lock the screen when Umbra hasn't been used for
+                <select id="lock-minutes"><option value="1">1 minute</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="0">never</option></select>
+              </label>
+              <label class="lock-check"><input type="checkbox" id="lock-clip"><span>Clear a copied address from the clipboard after two minutes</span></label>
+              <label class="lock-check"><input type="checkbox" id="lock-hide"><span>Hide this window from screenshots and shared screens (Windows and macOS). While your recovery phrase shows, it is always hidden.</span></label>
+            </div>
+            <div class="btn-row"><button class="btn btn-quiet" type="button" id="lock-now">Lock now</button></div>
+            <p class="form-msg" role="status" id="lock-msg"></p>
+          </section>
+          <section class="sec-block" id="lookups-block" aria-labelledby="lookups-title" hidden>
+            <h3 id="lookups-title">How your balance is asked for</h3>
+            <p>This wallet keeps no blocks, so it asks the network what its addresses hold. Asked through a webhost, no one node sees both your internet address and your Umbra addresses.</p>
+            <label class="sel">Ask
+              <select id="lookups-mode"><option value="prefer">through webhosts, or a node when none answer</option><option value="require">through webhosts only</option><option value="off">a node directly</option></select>
+            </label>
+            <p class="hint" id="lookups-now"></p>
+          </section>
+          <section class="sec-block" aria-labelledby="view-title">
+            <h3 id="view-title">View key</h3>
+            <p>A view key lets someone see your private payments, for example an accountant or an exchange. They can't spend. It can't be taken back: they also see what comes later.</p>
+            <form class="inline-form rows" id="view-form">
+              <label>What it shows<select name="address"><option value="">Everything: payments in and out, and the balance</option></select></label>
+              <label>Type your passphrase to make it<input type="password" name="password" required minlength="10" autocomplete="off"></label>
+              <div class="btn-row"><button class="btn btn-quiet">Make a view key</button></div>
+            </form>
+            <div id="view-out" hidden>
+              <textarea id="view-key" rows="3" readonly spellcheck="false"></textarea>
+              <div class="btn-row"><button class="btn btn-quiet" type="button" id="view-copy">Copy view key</button><button class="btn btn-quiet" type="button" id="view-hide">Hide</button></div>
+            </div>
+            <p class="form-msg" role="status" id="view-msg"></p>
           </section>
           <section class="sec-block" aria-labelledby="backup-title">
             <h3 id="backup-title">Backup</h3>

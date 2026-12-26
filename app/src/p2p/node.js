@@ -38,6 +38,7 @@ const PROTOCOL = 1;
 // mix1: passes private payments on as cells when it is a registered webhost, and says which webhosts it is linked to do (1.7.0, network/route.js)
 // mix2: takes payments that show their sender off the private route too (1.11.0)
 // hop2: passes VPN tunnels on to another webhost, or takes them from one, when it is a registered webhost (1.11.0, network/net-mesh.js "Two hops")
+// ask1: passes sealed questions of light wallets on to another webhost, and answers those passed to it, when it is a registered webhost (1.12.0, network/ask.js)
 // lazy1: is told which votes, proposals and blocks a peer has and asks for the ones it lacks, instead of being sent them all (1.8.0, "Passing gossip on by telling" below)
 // pack1: takes gossip packed: deflated, and with the parts it already has given as copies from the messages it has them in (1.9.0, "Packed frames" below)
 const CAPS = [
@@ -53,6 +54,7 @@ const CAPS = [
   'mix1',
   'mix2',
   'hop2',
+  'ask1',
   'lazy1',
   'pack1',
   'rekey1',
@@ -607,8 +609,10 @@ class Peer extends EventEmitter {
       return this.node.emit('blockpart', this, pt.subarray(1));
     }
     if (pt[0] === BIN_CELL) {
-      // a cell of the private route: only nodes that said they pass cells on are sent any
-      if (!this.node.caps.includes('mix1')) throw new Error('unexpected binary frame');
+      // a cell of the private route: only nodes that said they pass cells on are sent any; and
+      // answers to questions this node asked through a webhost (network/ask.js; 5: an answer)
+      if (!this.node.caps.includes('mix1') && !(this.node.asks && pt[1] === 5))
+        throw new Error('unexpected binary frame');
       this.rate.n++;
       this.cellIn += frame.length + 4;
       return this.node.emit('cell', this, pt.subarray(1));

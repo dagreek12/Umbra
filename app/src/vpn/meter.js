@@ -104,6 +104,19 @@ function readDarwin(name) {
   });
 }
 
+async function readWindows(vpn, name) {
+  if (!vpn.routing) return null;
+  try {
+    const { iface: f } = await vpn.helper.handle({ op: 'stats' });
+    if (!f || f.name !== name) return null;
+    const out = { name, mtu: count(f.mtu) };
+    for (const k of FIELDS) out[k] = count(f[k]);
+    return FIELDS.some((k) => out[k] === null) ? null : out;
+  } catch (_) {
+    return null;
+  }
+}
+
 const zero = () => ({
   down: 0,
   up: 0,
@@ -123,7 +136,7 @@ const pair = () => ({ bytes: 0, packets: 0 });
 function leavesBy(info, routing) {
   if (!info || !info.enabled) return info && info.state === 'error' && routing ? 'nowhere' : 'direct';
   if (info.state === 'connected') return 'tunnel';
-  if (info.state === 'blocked') return 'nowhere';
+  if (info.state === 'blocked' || info.state === 'switching') return 'nowhere';
   // waiting for the first tunnel, or after a change that failed: blocked where the firewall
   // or the tunnel's routes still hold it, open otherwise
   return (info.firewall && info.firewall.on) || routing ? 'nowhere' : 'direct';
@@ -142,7 +155,10 @@ class TunnelMeter extends EventEmitter {
     this.vpn = vpn;
     this.now = now;
     this.platform = platform;
-    this.read = read || (platform === 'darwin' ? readDarwin : readLinux);
+    // (Windows: the helper gives the interface's figures with its own answer)
+    this.read =
+      read ||
+      (platform === 'darwin' ? readDarwin : platform === 'win32' ? (name) => readWindows(vpn, name) : readLinux);
     this.timer = null;
     this.busy = false;
     this.asked = 0; // when the page last asked

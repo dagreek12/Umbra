@@ -697,6 +697,22 @@ class Tendermint extends EventEmitter {
     return this.valid.get(block.hash);
   }
 
+  /**
+   * A valid block this validator's operator does not want to vote for (chain.pausePrivate).
+   * Asked only for a block that is proposed for the first time while this validator is not
+   * locked on one: a block that 2/3 of the stake has voted for already is not held up, so
+   * the rules that keep validators from parting ways are untouched, and the round ends like
+   * any other in which a proposal did not get enough votes.
+   */
+  _heldBack(block) {
+    if (!this.chain.heldBack || !this.chain.heldBack(block)) return false;
+    this.emit(
+      'log',
+      `not voting for ${String(block.hash).slice(0, 10)}: private payments are paused on this validator`,
+    );
+    return true;
+  }
+
   _once(key) {
     if (this.fired.has(key)) return false;
     this.fired.add(key);
@@ -723,7 +739,9 @@ class Tendermint extends EventEmitter {
     if (p && this.step === 'propose' && p.validRound === -1) {
       const ok =
         this._isValid(p.block) &&
-        (this.lockedRound === -1 || (this.lockedValue && this.lockedValue.hash === p.block.hash));
+        (this.lockedRound === -1
+          ? !this._heldBack(p.block)
+          : !!this.lockedValue && this.lockedValue.hash === p.block.hash);
       this._prevote(ok ? p.block.hash : null);
       return;
     }

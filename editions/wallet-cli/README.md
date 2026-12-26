@@ -164,7 +164,7 @@ It holds no coins and no history (any node gives those back), so an old backup s
 sudo bash deploy/vpn/install-helper-linux.sh "$(command -v node)" "$PWD/scripts/vpn-helper.js" "$USER"
 ```
 
-(On macOS use `deploy/vpn/install-helper-macos.sh`. If the helper is missing, `vpn on` prints the exact command for your folder.)
+(On macOS use `deploy/vpn/install-helper-macos.sh`; on Windows install WireGuard for Windows first, then run `deploy\vpn\windows\install-helper-windows.ps1` with the SID that `whoami /user` shows, as administrator. If the helper is missing, `vpn on` prints the exact command for your folder.)
 
 On Linux the helper keeps a firewall next to the tunnel (it needs `nftables`; run the installer again if your helper is from before 1.6.0, `vpn on` says so). With it:
 

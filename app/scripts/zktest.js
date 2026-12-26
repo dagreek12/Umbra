@@ -1744,13 +1744,14 @@ class Toy {
     );
     // experimental: validators don't vote for it unless their operator says so
     assert.equal(U.signalFor(off.ch.state.upgrades, new Set()), 0b111111110100111);
-    assert.equal(U.signalFor(off.ch.state.upgrades, new Set(), U.alsoSet('shielded')), 0b111111111100111);
+    // (asked to, they vote for the ceiling on the private pool first: bit 16, see featuretest.js)
+    assert.equal(U.signalFor(off.ch.state.upgrades, new Set(), U.alsoSet('shielded')), 0b10111111110100111);
     assert.ok(!U.standardFeatures().includes('shielded') && U.FEATURES.shielded.experimental);
     // (bits 3 and 4 were this feature in 0.6.0 and 0.6.1, under other rules: no feature may use them again)
     assert.ok(!Object.values(U.FEATURES).some((f) => f.bit === 3 || f.bit === 4));
     assert.equal(new Set(Object.values(U.FEATURES).map((f) => f.bit)).size, Object.keys(U.FEATURES).length);
     off.ch.setSignal('none', 'shielded');
-    assert.equal(off.step().signal, 0b111111111100111);
+    assert.equal(off.step().signal, 0b10111111110100111);
     assert.throws(() => off.ch.setSignal('none', 'nonsense'), /unknown feature/);
 
     // public coins become a private note
@@ -2036,9 +2037,90 @@ class Toy {
       to: poor.address,
       garbage: true,
     }).tx;
-    assert.throws(() => SH.precheck(s2, drain, drain.id, () => 0), /more would leave the private pool than it holds/);
+    assert.throws(
+      () => SH.precheck(s2, drain, drain.id, () => 0, 9),
+      /more would leave the private pool than it holds/,
+    );
     ok(
       'malformed private payments are refused before their proof is looked at: low fee, unknown or missing fields, three nullifiers, four nullifiers with two rings, the fee or the proof of a smaller shape, wrong sizes, a proof written in a second encoding, public amounts without a recipient or the reverse; deposits need the public coins; the pool can never pay out more than it holds',
+    );
+  }
+  {
+    // the ceiling on the pool ("private-limit"), and an operator's stop
+    const c = testChain({ features: ['shielded', 'private-limit'] });
+    const [f] = c.ks;
+    const dep = (x, o = {}) =>
+      pay(c, { signer: f, nIn: 0, amount: x + SH.minFee(0), outs: [{ w: alice, value: x }], ...o });
+    const first = dep(UMB(100));
+    c.step([first.tx]);
+    // as if others had filled the pool to 10 UMB below its ceiling
+    const fill = SH.POOL_LIMIT - UMB(10) - c.ch.state.zk.pool;
+    c.ch.state.add(f.address, -fill);
+    c.ch.state.zk = { ...c.ch.state.zk, pool: SH.POOL_LIMIT - UMB(10) };
+    c.ch._pend = null; // (the mempool's own copy of the state was made before)
+    supplyOk(c);
+    refused(
+      c,
+      dep(UMB(10) + 1, { garbage: true }).tx,
+      /hold at most 1,000,000 UMB on this network for now, and there is room for 10 UMB more/,
+    );
+    // (a proposer that puts one in its block anyway: no validator takes the block)
+    {
+      const over = dep(UMB(10) + 1).tx;
+      const s2 = c.ch.state.clone();
+      assert.throws(
+        () => SH.applyShielded(s2, over, over.id, c.ch.height + 1, c.g.chainId, (a) => s2.bal(a)),
+        /hold at most 1,000,000 UMB/,
+      );
+      assert.equal(s2.zk.pool, c.ch.state.zk.pool, 'nothing changed');
+      const free = c.ch.state.clone(); // the same payment where the rule is not on
+      free.upgrades = { ...free.upgrades, active: { shielded: 0 } };
+      SH.applyShielded(free, over, over.id, c.ch.height + 1, c.g.chainId, (a) => free.bal(a));
+      assert.equal(free.zk.pool, SH.POOL_LIMIT + 1);
+    }
+    c.step([dep(UMB(10)).tx]);
+    assert.equal(c.ch.state.zk.pool, SH.POOL_LIMIT, 'exactly full is allowed');
+    refused(c, dep(1, { garbage: true }).tx, /room for 0 UMB more/);
+    // full, or over it (the rule can switch on above a pool that holds more): between notes and out still work
+    c.ch.state.add(f.address, -UMB(5));
+    c.ch.state.zk = { ...c.ch.state.zk, pool: SH.POOL_LIMIT + UMB(5) };
+    c.ch._pend = null;
+    const between = pay(c, { nIn: 1, ins: [first.made[0]], outs: [{ w: bob, value: UMB(100) - SH.minFee(1) }] });
+    c.step([between.tx]);
+    const leaves = pay(c, {
+      nIn: 1,
+      ins: [between.made[0]],
+      out: between.made[0].value - SH.minFee(1),
+      to: f.address,
+    });
+
+    // paused: a validator leaves private payments out of its blocks; others still put them in,
+    // it follows those blocks, and only its vote on a new one is held back
+    c.ch.submitTx(leaves.tx);
+    c.ch.pausePrivate = true;
+    assert.equal(c.step().txs.length, 0, 'left out');
+    assert.ok(c.ch.mempool.has(leaves.tx.id), 'and still waiting');
+    c.ch.pausePrivate = false;
+    const signer = () => c.ks.find((k) => k.address === c.ch.expectedProposer(0));
+    const b = c.ch.buildProposal(signer(), 0, c.ch.tip.timestamp + 1000);
+    assert.equal(b.txs.length, 1);
+    assert.equal(c.ch.heldBack(b), false);
+    c.ch.pausePrivate = true;
+    assert.equal(c.ch.heldBack(b), true);
+    assert.equal(c.ch.heldBack({ ...b, txs: [] }), false);
+    c.ch.validateProposal(b); // (valid all the same)
+    b.commit = {
+      round: 0,
+      sigs: c.ks.map((k) => ({
+        v: k.address,
+        s: signVote(k, c.g.chainId, b.height, 0, 'precommit', b.hash).sig,
+      })),
+    };
+    c.ch.addBlock(b);
+    assert.ok(c.ch.state.zk.pool < SH.POOL_LIMIT, 'coins left the full pool');
+    supplyOk(c);
+    ok(
+      'the ceiling on the private pool: a payment that would take it over 1,000,000 UMB is refused to the last unit, in the mempool and in a block, one that fills it exactly is not; payments between notes and coins going out always work; a paused validator leaves private payments out and holds back its vote, and still follows blocks that have them',
     );
   }
   {

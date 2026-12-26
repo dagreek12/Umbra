@@ -71,6 +71,7 @@ const C = require('../core/crypto');
 const O = require('./onion');
 
 const CAP = 'mix1';
+const CAP_ASK = 'ask1'; // passes light wallets' questions on and answers them (1.12.0, network/ask.js)
 const CAP_PUBLIC = 'mix2'; // hands payments that show their sender to the network too (1.11.0)
 // A cell travels in a frame of its own kind (p2p/node.js, sendCell), with one byte in front:
 const CELL_IN = 1; // [1][16-byte tunnel session][4-byte tag][cell]: a customer's cell, through its tunnel
@@ -153,11 +154,13 @@ class PrivateRoute extends EventEmitter {
     tries = 3,
     tunnelGapMs = [4000, 9000],
     tickMs = 1000,
+    asking = false, // (a light wallet: it wants to know who answers questions, whatever its modes)
     sparing = () => false,
     log = () => {},
   }) {
     super();
     Object.assign(this, { p2p, mesh, wallet, chainId, getWebhosts, getHeight, isDone, deliver, sparing, log });
+    this.asking = !!asking;
     this.mode = MODES.includes(mode) ? mode : 'prefer';
     this.pubMode = MODES_PUBLIC.includes(pubMode) ? pubMode : 'off'; // payments that show their sender
     this.hops = Math.min(O.MAX_HOPS, Math.max(MIN_HOPS, hops | 0 || 3));
@@ -175,6 +178,7 @@ class PrivateRoute extends EventEmitter {
     this.jobs = new Map(); // payment id -> job (and 'cover:n' for a cover cell)
     this.relays = new Map(); // webhost address -> when a peer last said it passes cells on
     this.takesPublic = new Map(); // webhost address -> when a peer last said it takes payments that show their sender off the route
+    this.takesAsk = new Map(); // webhost address -> when a peer last said it answers light wallets' questions
     this.asked = new WeakMap(); // peer -> when it was last asked
     this.answered = new WeakSet(); // peers that have said who passes cells on
     this.open = new WeakSet(); // peers that were asked and have not answered yet
@@ -275,7 +279,7 @@ class PrivateRoute extends EventEmitter {
 
   /** The peers' word on who passes cells on, and what this node sees itself. */
   _ask(p) {
-    if (!this._on() || !p || !p.ready || !p.caps || !p.caps.has(CAP)) return;
+    if (!(this._on() || this.asking) || !p || !p.ready || !p.caps || !p.caps.has(CAP)) return;
     const now = Date.now();
     if (now - (this.asked.get(p) || 0) < ASK_MS / 2) return;
     this.asked.set(p, now);
@@ -287,6 +291,17 @@ class PrivateRoute extends EventEmitter {
     map.delete(addr);
     map.set(addr, now);
     if (map.size > RELAYS_MAX) map.delete(map.keys().next().value);
+  }
+
+  /** Webhosts that answer light wallets' questions, as far as this node knows now (network/ask.js). */
+  answering() {
+    const fresh = Date.now() - RELAY_FRESH_MS;
+    return [...this.takesAsk].filter(([, at]) => at >= fresh).map(([a]) => a);
+  }
+
+  /** Whether peers that take part have still to say who else does. */
+  learning() {
+    return !this.p2p.peers.size || this._learning();
   }
 
   /** Still waiting to hear who passes cells on (a peer was asked a moment ago and has not answered)? */
@@ -992,21 +1007,29 @@ class PrivateRoute extends EventEmitter {
       if (!this.relayOn || !peer.heavyOk || !peer.heavyOk()) return;
       const wh = this.getWebhosts();
       const list = [];
+      const ask = new Set(); // ...which of them answer light wallets' questions
       const pub = new Set(); // ...and which of them take payments that show their sender off it
       for (const p of this.p2p.peers.values())
         if (p !== peer && p.ready && p.caps && p.caps.has(CAP) && p.wallet && wh.has(p.wallet)) {
           list.push(p.wallet);
           if (p.caps.has(CAP_PUBLIC)) pub.add(p.wallet);
+          if (p.caps.has(CAP_ASK)) ask.add(p.wallet);
         }
       if (this.relaying()) {
         list.push(this.wallet.address);
         pub.add(this.wallet.address);
+        ask.add(this.wallet.address);
       }
       const told = sample(list, 500);
-      peer.send('relays', { v: 1, list: told, pub: told.filter((a) => pub.has(a)) });
+      peer.send('relays', {
+        v: 1,
+        list: told,
+        pub: told.filter((a) => pub.has(a)),
+        ask: told.filter((a) => ask.has(a)),
+      });
     } else if (t === 'relays') {
       // (an answer to this node's own question only: a list nobody asked for is not taken)
-      if (!this._on() || !this.open.has(peer) || !d || !Array.isArray(d.list)) return;
+      if (!(this._on() || this.asking) || !this.open.has(peer) || !d || !Array.isArray(d.list)) return;
       this.open.delete(peer);
       this.answered.add(peer);
       const now = Date.now();
@@ -1014,6 +1037,8 @@ class PrivateRoute extends EventEmitter {
       for (const a of d.list.slice(0, 500)) if (typeof a === 'string') this._learn(a, now);
       if (Array.isArray(d.pub))
         for (const a of d.pub.slice(0, 500)) if (typeof a === 'string') this._learn(a, now, this.takesPublic);
+      if (Array.isArray(d.ask))
+        for (const a of d.ask.slice(0, 500)) if (typeof a === 'string') this._learn(a, now, this.takesAsk);
     }
   }
 

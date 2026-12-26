@@ -128,6 +128,19 @@ jobs:
           mkdir -p /tmp/umbra-1.8.0 && git -C .. archive "${LAST}" app | tar -x -C /tmp/umbra-1.8.0
           (cd /tmp/umbra-1.8.0/app && npm install --omit=dev --no-audit --no-fund)
           node scripts/gossiptest.js --old /tmp/umbra-1.8.0/app --only 13
+      # The vote that switches private payments on: once at full length on mainnet's own numbers,
+      # once on seven validators, one of them running the release before the ceiling's own code.
+      - name: A rehearsal of the vote on private payments (26,600 blocks; seven validators, one on 1.11.0)
+        if: matrix.node == 24
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          LAST: v1.11.0
+        run: |
+          git -C .. fetch -q --depth 1 "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${LAST}:refs/tags/${LAST}"
+          mkdir -p /tmp/umbra-1.11.0 && git -C .. archive "${LAST}" app | tar -x -C /tmp/umbra-1.11.0
+          (cd /tmp/umbra-1.11.0/app && npm install --omit=dev --no-audit --no-fund)
+          node scripts/privatevotetest.js --old /tmp/umbra-1.11.0/app
       - name: What other nodes learn of a wallet (link keys, wallet addresses, lookups, receipts, decoy visits)
         run: node scripts/privacytest.js
       - name: The constant bandwidth limit (the limiter by itself; a limited webhost under a customer's flood)
@@ -188,6 +201,35 @@ jobs:
         run: |
           UMBRA_SMOKE=1 xvfb-run -a npx electron . 2>&1 | tee "$RUNNER_TEMP/smoke.log"
           grep -q "SMOKE: app started (.*init ok)" "$RUNNER_TEMP/smoke.log"
+
+  # The Windows helper: compiled by the installer as on a customer's computer, then its firewall,
+  # routes and tunnels with real packets. It blocks the machine's internet for seconds at a time.
+  winvpn:
+    name: The VPN on Windows
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Check out
+        working-directory: .
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 50 origin "${GITHUB_REF}"
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git checkout -q "${GITHUB_SHA}" 2>/dev/null || git checkout -q FETCH_HEAD
+          git log -1 --oneline
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --omit=dev --no-audit --no-fund
+      - run: choco install wireguard -y --no-progress
+      - run: node scripts/winvpntest.js
 
   # The VPN helper's firewall on a real Mac: judged by what gets out, with wireguard-tools for
   # the part that needs a tunnel. The test takes its rules away again after two minutes at most.

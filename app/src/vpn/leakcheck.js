@@ -167,7 +167,11 @@ async function leakCheck({
   const fwOn = !!(fw.on || guard.on);
   // the kill switch is holding everything back: no tunnel, and it was asked to block
   const blocked =
-    !connected && (info.state === 'blocked' || (info.enabled && info.killSwitch && fwOn) || (!info.enabled && fwOn));
+    !connected &&
+    (info.state === 'blocked' ||
+      info.state === 'switching' ||
+      (info.enabled && info.killSwitch && fwOn) ||
+      (!info.enabled && fwOn));
   const checks = [];
   const add = (id, status, title, detail, fix = null) => {
     if (!skip.includes(id)) checks.push({ id, status, title, detail, fix });

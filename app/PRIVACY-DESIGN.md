@@ -630,6 +630,10 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
 
 - **Not audited.** Treat it as a test-network feature. The turnstile bounds the worst case
   for the money supply, not for the people using the pool.
+- **A ceiling, where a network votes for it (1.12.0).** With `private-limit` on, the pool holds
+  at most 1,000,000 UMB, which bounds what those people could lose together. It can be filled
+  by one person, who then keeps others out for as long as the coins stay in. Operators can
+  also stop private payments at once with `--pause-private` (PRIVATE-VOTE.md).
 - **128-bit level,** as above.
 - **Eight notes at once, two new notes.** A payment that needs more than eight notes takes
   one extra transaction, block and fee (0.325 UMB) for every seven notes beyond eight. The
@@ -646,7 +650,16 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
 - **Without absence proofs, a node can hide.** On a network that runs the older state tree
   (`stateTree` 1), a node can tell a light wallet that no private payment exists. It still
   can't show it a false one.
-- **One private address per wallet,** and no separate view-only key yet.
+- **A view key is taken on trust for what went out.** What came in is proved by the chain; what
+  was spent is what the wallet wrote down (`core/shielded-view.js`), so a wallet changed to leave
+  lines out shows more than it holds. A key can't be taken back. (A wallet can have a private address for each payer since 1.12.0:
+  independent keys from the same seed, `shielded/spend/<i>` and `shielded/kem/<i>`. Every
+  payment on the chain is then tried on each of them, so a wallet has at most 50 more.)
+- **Amounts at the edge.** Coins going in and out show their amounts. Since 1.12.0 a wallet can
+  move them in parts of 10, 100, 1,000, 10,000 and 100,000 UMB at random times
+  (`core/shielded-parts.js`), and out to a new receive address for each part. That hides them
+  among others who move the same sizes at about the same time, not better: on a quiet network
+  every payment stands out, and spending the parts together later joins them again.
 - **Size, for an hour or two.** A payment is 48 to 455 KB while its block is among a
   node's newest 1,000 to 2,000, and about 4 KB afterwards (section 2.7): a chain whose every
   block were full of private payments keeps about 10 GB of recent blocks and grows by 3 GB a
@@ -685,7 +698,8 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
 - A new network: add `"shielded"` to `params.features` in the genesis ceremony file, and
   set `maxShieldedPerBlock` there if 32 a block doesn't suit its validators.
 - A running network: validators that want it start with `--signal shielded`. It locks in
-  and activates like every upgrade (LAUNCH.md, "Network upgrades").
+  and activates like every upgrade (LAUNCH.md, "Network upgrades"), after the ceiling on the
+  pool. PRIVATE-VOTE.md is the plan for mainnet.
 - Validators: proofs are checked on worker threads, half the cores by default
   (`--zk-threads`, 1 to 8). `--metrics-port` shows how many proofs wait and how many were
   checked.
@@ -707,8 +721,7 @@ the ring's notes was spent. The sender address on the ledger is a throwaway.
    on FIPS 202 only.
 3. Proving the 16 evaluations on several threads: most of the proving time divided by the
    cores.
-4. More than one recipient per payment (more than two new notes), and a key that can see
-   a wallet's private payments without being able to spend.
+4. More than one recipient per payment (more than two new notes).
 5. A recursive proof per block (a STARK over the block's payments), so that old proofs
    could be dropped without relying on the validators of the time: today they are dropped
    on the strength of the block's commit (section 2.7).

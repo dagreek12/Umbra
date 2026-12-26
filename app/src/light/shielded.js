@@ -505,8 +505,10 @@ const methods = {
     }
   },
   /** Look through the whole pool again (if a note should be there and isn't). */
-  rescanShielded() {
+  rescanShielded({ look = true } = {}) {
     this._shNeed();
+    if (look) this.meta.privateLook = true; // and for private addresses this copy of the wallet doesn't know of
+    this._shKeyList = null;
     const m = this._shMeta();
     this._shReset();
     m.light = { since: 0, first: 0, chunks: {} };
@@ -536,6 +538,7 @@ const methods = {
       pool: v ? v.pool : null,
       height: this.lc ? this.lc.height : 0,
       perBlock: (this.genesis.params || {}).maxShieldedPerBlock ?? SH.PER_BLOCK,
+      limited: !!(this.upgradesLeaf && this.upgradesLeaf[SH.LIMIT] !== undefined),
     };
   },
   /** More for the overview: where the wallet is with the network. */

@@ -126,7 +126,7 @@ function keepLinksOutside({ vpn, p2p, log = () => {} }) {
     };
     p2p.on('peer', (peer) => viaVpn(peer) && close(peer));
     vpn.on('status', (s) => {
-      if (s.state === 'connected' || s.state === 'blocked' || s.state === 'error') sweep();
+      if (s.state === 'connected' || s.state === 'blocked' || s.state === 'switching' || s.state === 'error') sweep();
     });
   }
   return {

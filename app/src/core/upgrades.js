@@ -33,7 +33,10 @@
 /**
  * experimental: known to this release but not signalled for (or switched on in a new
  * genesis) unless an operator names it.
- * @type {Readonly<Record<string, Readonly<{bit: number, title: string, about: string, experimental?: boolean}>>>}
+ * after: another feature that has to be agreed on first. A validator asked to vote for this
+ *   one votes for that one until it has locked in, so that the two can only switch on in
+ *   that order.
+ * @type {Readonly<Record<string, Readonly<{bit: number, title: string, about: string, experimental?: boolean, after?: string}>>>}
  */
 const FEATURES = Object.freeze({
   'pay-holders': Object.freeze({
@@ -64,6 +67,7 @@ const FEATURES = Object.freeze({
     about:
       'Payments that hide who paid whom and how much, proved correct with a zero-knowledge proof built from hash functions only (PRIVACY-DESIGN.md). Experimental until it has had an outside audit: validators signal for it only when their operator asks them to.',
     experimental: true,
+    after: 'private-limit',
   }),
   'strict-blocks': Object.freeze({
     bit: 7,
@@ -124,6 +128,13 @@ const FEATURES = Object.freeze({
     title: 'Payments that wait for a secret',
     about:
       'A payment can be set aside under the hash of a secret and a block height: whoever shows the secret before that height releases it to the recipient, and after it the coins go back to the sender (core/htlc.js). It lets UMB be traded for coins of other chains without a middleman. Experimental: validators vote for it only if their operators ask (--signal hash-locks).',
+    experimental: true,
+  }),
+  'private-limit': Object.freeze({
+    bit: 16,
+    title: 'A ceiling on coins held privately',
+    about:
+      'Private notes hold at most 1,000,000 UMB together: a payment that would put more in is refused, and coins can always be taken out. It bounds what a fault in the new proof system could cost the people using it, until it has had an outside audit. Raising the ceiling takes another vote. A validator that is asked to vote for private payments votes for this first.',
     experimental: true,
   }),
 });
@@ -216,18 +227,33 @@ function isOn(u, name, height) {
 /** The state tree leaf: active features and the height each switched on at; undefined while there are none. */
 const leafOf = (u) => (Object.keys(u.active).length ? { ...u.active } : undefined);
 
+const agreed = (u, name) => u.active[name] !== undefined || u.pending[name] !== undefined;
 /**
- * Bits this node puts in the blocks it proposes: known features not yet locked in, minus
- * those the operator left out. Experimental features are left out unless the operator
- * names them (`also`: a set of names).
+ * The features this node votes for in the blocks it proposes: known ones not yet locked in,
+ * minus those the operator left out. Experimental features are left out unless the operator
+ * names them (`also`: a set of names). One that comes after another (`after`) is not voted
+ * for until that other one has locked in; naming it is a vote for the other one until then.
  */
+function votesFor(u, skip, also) {
+  const asked = new Set(also || []);
+  for (const name of asked) {
+    // (a Set visits what is added to it on the way, so a chain of such features works too)
+    const first = FEATURES[name].after;
+    if (first && !agreed(u, name)) asked.add(first);
+  }
+  const out = new Set();
+  for (const [name, f] of Object.entries(FEATURES)) {
+    if (agreed(u, name) || (skip && skip.has(name))) continue;
+    if (f.experimental && !asked.has(name)) continue;
+    if (f.after && !agreed(u, f.after)) continue;
+    out.add(name);
+  }
+  return out;
+}
+/** The same as the bits of a block's `signal`. */
 function signalFor(u, skip, also) {
   let sig = 0;
-  for (const [name, f] of Object.entries(FEATURES)) {
-    if (u.active[name] !== undefined || u.pending[name] !== undefined || (skip && skip.has(name))) continue;
-    if (f.experimental && !(also && also.has(name))) continue;
-    sig |= 1 << f.bit;
-  }
+  for (const name of votesFor(u, skip, also)) sig |= 1 << FEATURES[name].bit;
   return sig;
 }
 
@@ -263,6 +289,7 @@ function status(u, height, P, skip, also) {
   const windowStart = Math.floor(height / W) * W + 1;
   const seen = height - windowStart + 1; // blocks of the current window so far
   const need = Math.ceil((W * P.upgradeThreshold) / 100);
+  const votes = votesFor(u, skip, also);
   const features = Object.entries(FEATURES).map(([name, f]) => {
     const o = { name, bit: f.bit, title: f.title, about: f.about, experimental: !!f.experimental };
     if (u.active[name] !== undefined) return { ...o, state: 'active', since: u.active[name] };
@@ -272,7 +299,11 @@ function status(u, height, P, skip, also) {
       ...o,
       state: 'signaling',
       window: { from: windowStart, to: windowStart + W - 1, seen, signaled: u.counts[f.bit] || 0, needed: need },
-      thisNodeSignals: !(skip && skip.has(name)) && (!f.experimental || !!(also && also.has(name))),
+      thisNodeSignals: votes.has(name),
+      // asked to vote for this one, and waiting for the one that has to come first
+      ...(f.after && !agreed(u, f.after) && also && also.has(name) && !(skip && skip.has(name))
+        ? { waitsFor: f.after }
+        : {}),
     };
   });
   const foreign = Object.entries(u.foreign || {}).map(([bit, at]) => ({
