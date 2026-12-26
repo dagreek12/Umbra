@@ -10,6 +10,8 @@
  *      also when a node becomes a validator later; a light wallet's addresses are spread over
  *      the nodes, among others', and it still sees all it owns
  *   4. decoy visits: habits of each wallet's own, sittings of a few pages (network/browsing.js)
+ *   6. questions through one webhost to another (network/ask.js): the sealed boxes, and a network
+ *      on which no node sees both where a question comes from and what it is
  *   5. receipts: one per webhost and pay period, none from a wallet that would not count
  *
  * Run: npm run test:privacy
@@ -22,6 +24,7 @@ const C = require('../src/core/crypto');
 const { UmbraEngine } = require('../src/core/engine');
 const { LightEngine } = require('../src/light/engine');
 const { Lookups, DECOYS, DECOYS_MAX } = require('../src/light/lookups');
+const A = require('../src/network/ask');
 const { NetMesh } = require('../src/network/net-mesh');
 const { CoverTraffic } = require('../src/network/cover-traffic');
 const { Browsing, SITES, sameSiteLinks, HABITS } = require('../src/network/browsing');
@@ -338,6 +341,216 @@ async function network() {
   );
 }
 
+function boxes() {
+  const kem = C.provider().kem.keygen();
+  const me = { kemSecret: kem.secretKey, kemPub: kem.publicKey, chainId: 'c' };
+  const q = A.sealQuestion(kem.publicKey, 'c', ['a:' + addr(1), 'a:' + addr(2)]);
+  const long = A.sealQuestion(
+    kem.publicKey,
+    'c',
+    Array.from({ length: 64 }, (_, i) => 'a:' + addr(i)),
+  );
+  assert.ok(q.box.length === A.QUESTION && long.box.length === A.QUESTION, 'every question is the same size');
+  assert.ok(!q.box.includes(Buffer.from(addr(1))));
+  const o = A.openQuestion(q.box, me);
+  assert.deepEqual(o.keys, ['a:' + addr(1), 'a:' + addr(2)]);
+  // the answer, twice: never the same bytes, both open, sizes in steps
+  const [x, y] = [o.answer({ height: 5 }), o.answer({ height: 5 })];
+  assert.ok(!x.equals(y) && !x.subarray(0, 16).equals(y.subarray(0, 16)));
+  assert.deepEqual([q.open(x), q.open(y)], [{ height: 5 }, { height: 5 }]);
+  assert.equal(x.length, 16 + 16 + A.STEP);
+  assert.equal(o.answer({ x: Buffer.from(newKeypair().secretKey).toString('hex') }).length % A.STEP, 32);
+  // any change to either is noticed, and neither opens with another question's or another webhost's key
+  for (let i = 0; i < 120; i++) {
+    const at = Math.floor(Math.random() * q.box.length);
+    const bad = Buffer.from(q.box);
+    bad[at] ^= 1 << (i % 8);
+    assert.throws(() => A.openQuestion(bad, me));
+    const wrong = Buffer.from(x);
+    wrong[Math.floor(Math.random() * x.length)] ^= 1 << (i % 8);
+    assert.throws(() => q.open(wrong));
+  }
+  assert.throws(() => long.open(x));
+  const other = C.provider().kem.keygen();
+  assert.throws(() => A.openQuestion(q.box, { ...me, kemSecret: other.secretKey, kemPub: other.publicKey }));
+  assert.throws(() => A.openQuestion(q.box, { ...me, chainId: 'd' }), 'made for another chain');
+  assert.throws(() => A.openQuestion(q.box.subarray(1), me));
+  assert.throws(() => q.open(Buffer.alloc(0)));
+  assert.throws(() => A.sealQuestion(kem.publicKey, 'c', []));
+  assert.throws(() => A.sealQuestion(kem.publicKey, 'c', Array(65).fill('a')));
+  // an answer that would unpack to gigabytes is not unpacked
+  const bomb = o.answer({ x: 'a'.repeat(5 * 1024 * 1024) });
+  assert.ok(bomb.length < 20_000);
+  assert.throws(() => q.open(bomb));
+  ok(
+    'sealed questions: one size whatever is asked, an answer in steps of 4 KB; nothing opens after a change of one bit, for another webhost, another chain or another question; two answers to one question share nothing',
+  );
+}
+
+async function asking() {
+  const base = BASE + 80;
+  const ops = [];
+  for (let i = 0; i < 5; i++) {
+    const dir = path.join(root, 'w' + i);
+    const ks = new Keystore(dir);
+    const kp = ks.create(PASS);
+    const rec = JSON.parse(fs.readFileSync(ks.file, 'utf8'));
+    ops.push({ dir, address: kp.address, pubKey: rec.publicKey, kemPub: rec.kemPublicKey });
+  }
+  const genesis = Chain.buildGenesis({
+    chainId: 'umbra-asktest',
+    timestamp: Date.now(),
+    founder: ops[0].address,
+    founderPubKey: ops[0].pubKey,
+    // (0 to 3 are webhosts, 4 is not)
+    bootstrap: ops.map((o, i) => ({
+      address: o.address,
+      pubKey: o.pubKey,
+      webhost: i < 4 ? { endpoint: `127.0.0.1:${base + i}`, kemPub: o.kemPub } : undefined,
+    })),
+    sites: ['https://www.wikipedia.org'],
+    params: { stateTreeBits: 20, stateTree: 2 },
+  });
+  const nodes = [];
+  const straight = []; // questions asked straight at a node
+  const served = []; // what each webhost opened, and who handed it over
+  const carried = []; // what went through each webhost for others
+  for (let i = 0; i < 5; i++) {
+    const e = new UmbraEngine(ops[i].dir, {
+      mode: 'network',
+      blockMs: 500,
+      network: {
+        genesis,
+        port: base + i,
+        host: '127.0.0.1',
+        seeds: Array.from({ length: i }, (_, k) => `127.0.0.1:${base + k}`),
+        timeouts: { propose: 1500, prevote: 700, precommit: 700, delta: 300 },
+        blockMs: 500,
+        cover: 'off',
+      },
+    });
+    await e.init();
+    e.unlock(PASS);
+    e.p2p.on('direct', (t, d, p) => t === 'getproof' && straight.push({ i, keys: d.keys, from: p.id }));
+    e.p2p.prependListener('cell', (p, buf) => {
+      if (buf[0] === A.ASK) carried.push({ i, from: p.id, buf: Buffer.from(buf) });
+      if (buf[0] === A.HOP) served.push({ i, from: p.id, wallet: p.wallet });
+    });
+    const answer = e.asker.answer;
+    e.asker.answer = (keys) => {
+      served[served.length - 1].keys = keys;
+      return answer(keys);
+    };
+    nodes.push(e);
+  }
+  await waitFor(() => nodes.every((e) => e.p2p.peers.size >= 4 && e.chain.height >= 3), 60000, 'five nodes, blocks');
+  const light = (name, more) =>
+    new LightEngine(path.join(root, name), {
+      network: {
+        genesis,
+        seeds: nodes.map((_, i) => `127.0.0.1:${base + i}`),
+        lightPollMs: 200,
+        meshTickMs: 1e6,
+        learnMs: 200,
+        routeSameHost: true,
+        ...more,
+      },
+    });
+  const lw = light('asker', { privateLookups: 'require' });
+  await lw.init();
+  await lw.setup(PASS);
+  const id = lw.p2p.id;
+  await waitFor(() => lw.accountHeight > 0, 30000, 'its balance, asked for privately');
+  const mine = [lw.wallet.address];
+  for (let i = 0; i < 4; i++) mine.push(lw.newReceiveAddress({ label: 'r' + i }).address);
+  for (const [i, a] of mine.entries()) nodes[0].send({ to: a, amount: 10 + i });
+  await waitFor(
+    () => lw.account.b === 10e6 && mine.slice(1).every((a, i) => (lw.others.get(a) || {}).b === (11 + i) * 1e6),
+    40000,
+    'every payment, with proof',
+  );
+  await sleep(3000);
+  const ids = nodes.map((e) => e.p2p.id);
+  const names = (keys) => mine.filter((a) => (keys || []).some((k) => k.endsWith(a)));
+  assert.ok(straight.some((q) => q.from === id));
+  assert.equal(straight.filter((q) => q.from === id && names(q.keys).length).length, 0, 'never straight at a node');
+  const own = served.filter((s) => names(s.keys).length);
+  assert.ok(own.length > 10);
+  for (const s of own) {
+    assert.ok(s.from !== id && ids.includes(s.from), 'who answers is asked by a webhost, not by the wallet');
+    assert.equal(names(s.keys).length, 1, 'one address to a question');
+    assert.ok(s.keys.filter((k) => k.startsWith('a:')).length > DECOYS, 'among others');
+    assert.ok(s.i < 4);
+  }
+  for (const a of mine)
+    assert.equal(new Set(own.filter((s) => names(s.keys)[0] === a).map((s) => s.i)).size, 1, 'each at one webhost');
+  const through = carried.filter((c) => c.from === id);
+  assert.ok(through.length >= own.length - 2);
+  assert.ok(through.every((c) => c.buf.length === 25 + A.QUESTION && !mine.some((a) => c.buf.includes(a))));
+  // a webhost that was asked through never answers: the two are different ones
+  assert.ok(through.every((c) => 'umb1' + c.buf.subarray(5, 25).toString('hex') !== ops[c.i].address));
+  const st = lw.overview().lookups;
+  assert.ok(st.ready && st.answered > 10 && st.mode === 'require');
+
+  // what a webhost does not do for anyone: reach out to an address that is no webhost, or to itself
+  {
+    const p = [...lw.p2p.peers.values()].find((x) => x.wallet === ops[0].address);
+    const seen = [];
+    const on = (peer, buf) =>
+      peer === p && buf[0] === A.ANSWER && buf.readUInt32BE(1) > 4e9 && seen.push([buf.readUInt32BE(1), buf.length]);
+    lw.p2p.on('cell', on);
+    const q = A.sealQuestion(C.fromHex(ops[1].kemPub), 'umbra-asktest', ['a:' + addr(1)]).box;
+    const say = (num, to, box) => {
+      const h = Buffer.alloc(5);
+      h[0] = A.ASK;
+      h.writeUInt32BE(num, 1);
+      p.sendCell(Buffer.concat([h, Buffer.from(to.slice(4), 'hex'), box]));
+    };
+    const passed = nodes[0].asker.stats.passed;
+    say(4e9 + 1, ops[4].address, q);
+    say(4e9 + 2, ops[0].address, q);
+    say(4e9 + 3, ops[1].address, q.subarray(1));
+    await waitFor(() => seen.length >= 3, 5000, 'the refusals');
+    assert.ok(seen.every(([, n]) => n === 5));
+    const before = nodes[1].asker.stats.served;
+    // (a wallet that plays the first webhost itself gets nothing: it is none)
+    const b = [...lw.p2p.peers.values()].find((x) => x.wallet === ops[1].address);
+    const h = Buffer.alloc(5);
+    h[0] = A.HOP;
+    b.sendCell(Buffer.concat([h, q]));
+    await sleep(500);
+    assert.ok(nodes[0].asker.stats.passed - passed < 20 && nodes[1].asker.stats.served - before < 20);
+    assert.ok(!served.some((s) => s.i === 1 && s.from === id && s.keys));
+    lw.p2p.off('cell', on);
+  }
+
+  // webhosts that let questions drop. "require": the wallet waits rather than ask straight
+  for (const e of nodes) e.asker.answer = () => assert.fail('dropped');
+  const n0 = straight.length;
+  await sleep(4000);
+  assert.equal(straight.slice(n0).filter((q) => q.from === id && names(q.keys).length).length, 0);
+  lw.stop();
+  // "prefer": after a few tries it asks a node, as wallets always did
+  const lp = light('asker2', { privateLookups: 'prefer' });
+  await lp.init();
+  await lp.setup(PASS);
+  await waitFor(() => lp.accountHeight > 0, 60000, 'a balance without the webhosts');
+  assert.ok(lp.asker.stats.failed > 0 && lp.asker.stats.answered === 0);
+  assert.ok(straight.some((q) => q.from === lp.p2p.id && q.keys.includes('a:' + lp.wallet.address)));
+  // the choice is kept with the wallet
+  lp.setPrivateLookups({ mode: 'off' });
+  assert.throws(() => lp.setPrivateLookups({ mode: 'sometimes' }), /prefer/);
+  lp.stop();
+  lp.unlock(PASS);
+  assert.equal(lp.asker.mode, 'off');
+  lp.stop();
+  for (const e of nodes) e.stop();
+  const kb = own.length ? Math.round(through.reduce((x, c) => x + c.buf.length, 0) / through.length / 102.4) / 10 : 0;
+  ok(
+    `private lookups on five nodes, four of them webhosts: ${own.length} questions about a wallet's ${mine.length} addresses, none of them at a node that saw the wallet; the webhost asked through saw a sealed box of ${kb} KB; a webhost reaches out to registered webhosts only; when they drop questions a wallet waits ("require") or asks a node ("prefer")`,
+  );
+}
+
 function receipts() {
   const me = newKeypair();
   const host = { id: 'h', remoteHost: '192.0.2.1', send() {} };
@@ -444,6 +657,8 @@ async function decoys() {
   receipts();
   await decoys();
   await network();
+  boxes();
+  await asking();
   console.log(`\nAll ${n} privacy checks passed.`);
   fs.rmSync(root, { recursive: true, force: true });
   setTimeout(() => process.exit(0), 200);

@@ -66,7 +66,12 @@
  *                           (see "Network upgrades" in LAUNCH.md)
  *   --signal <list>         validators: experimental upgrades to vote FOR, by name (shielded: private
  *                           payments; hash-locks: payments that wait for a secret, for trading
- *                           with other chains). Experimental upgrades are never signalled unless named here
+ *                           with other chains). Experimental upgrades are never signalled unless named here.
+ *                           "shielded" first votes for "private-limit", the ceiling on coins held privately,
+ *                           and for private payments themselves once that has locked in
+ *   --pause-private         validators: stop private payments at once (a fault was found): none in this
+ *                           validator's blocks, and no vote for a new block that has any. With a third of
+ *                           the stake doing so none gets into a block. Leave it out again to go on
  *   --zk-threads <n>        worker threads for the proofs of private payments (default: half the cores,
  *                           1 to 8). They start with the first private payment this node is sent
  *   --metrics-port <n>      serve Prometheus-style metrics at http://127.0.0.1:<n>/metrics (local only)
@@ -259,6 +264,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
       pruneBodies: a['prune-bodies'] !== undefined ? +a['prune-bodies'] : undefined,
       noSignal: a['no-signal'] !== undefined ? String(a['no-signal']) : undefined,
       signal: a.signal !== undefined ? String(a.signal) : undefined,
+      pausePrivate: a['pause-private'] ? true : undefined,
       zkThreads: a['zk-threads'] !== undefined ? Math.max(1, Math.min(8, +a['zk-threads'] | 0)) : undefined,
       metrics: a['metrics-port'] ? { port: +a['metrics-port'] } : undefined,
       plain: !!a.plain,
@@ -305,7 +311,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
           ? `${f.name} active since #${f.since}`
           : f.state === 'locked-in'
             ? `${f.name} activates at #${f.activatesAt}`
-            : `${f.name} ${f.window.signaled}/${f.window.seen} blocks this window (needs ${f.window.needed}/${u.window})${f.thisNodeSignals ? '' : ', not signalled here'}`,
+            : `${f.name} ${f.window.signaled}/${f.window.seen} blocks this window (needs ${f.window.needed}/${u.window})${f.thisNodeSignals ? '' : f.waitsFor ? `, signalled here once ${f.waitsFor} is agreed` : ', not signalled here'}`,
       )
       .join(' | ');
     if (always || line !== lastUpgrades) console.log(`${ts()}  upgrades     ${line}`);

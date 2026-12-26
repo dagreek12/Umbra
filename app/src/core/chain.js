@@ -1104,6 +1104,11 @@ class Chain {
     U.checkParams(P);
     this.noSignal = new Set(); // features this validator leaves out of its blocks' signal (setSignal)
     this.alsoSignal = new Set(); // experimental features its operator asked it to signal for
+    // An operator's stop for private payments: this validator leaves them out of its own
+    // blocks and does not vote for a new block that has any (consensus/tendermint.js). It
+    // changes no rule: blocks that the network has decided are followed as ever. With a third
+    // of the stake paused, no private payment gets into a block, in or out of the pool.
+    this.pausePrivate = false;
     if (!Number.isInteger(P.stakingRewardPercent) || P.stakingRewardPercent < 0 || P.stakingRewardPercent > 100)
       throw new Error('stakingRewardPercent must be a whole number 0-100');
     // (21 days is 453,600 blocks at one every 4 s; tests use less. Under 10 there would be
@@ -1535,7 +1540,7 @@ class Chain {
     let units = 0; // of the room for private payments
     const maxWeight = this.maxTxsPerBlock;
     const maxBytes = this.maxBlockTxBytes;
-    const maxUnits = this.shieldedRoom;
+    const maxUnits = this.pausePrivate ? 0 : this.shieldedRoom;
     let privLeft = heap.shielded; // private payments not looked at yet
     // until the block is full: of ordinary payments, and of private ones if any are waiting
     while (heap.size && (weight < maxWeight || (privLeft > 0 && units < maxUnits))) {
@@ -1600,6 +1605,11 @@ class Chain {
     for (const k in e.block) if (k !== 'commit' && k !== 'vals' && e.block[k] !== block[k]) return null;
     for (const k in block) if (k !== 'commit' && k !== 'vals' && !(k in e.block)) return null;
     return e.res;
+  }
+
+  /** Whether this validator's operator has it withhold its vote from this new block (see pausePrivate). */
+  heldBack(block) {
+    return this.pausePrivate && Array.isArray(block.txs) && block.txs.some((t) => t && t.type === 'shielded');
   }
 
   validateProposal(block, { now = Date.now(), checkClock = true, allowPruned = false } = {}) {

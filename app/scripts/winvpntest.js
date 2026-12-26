@@ -1,0 +1,332 @@
+'use strict';
+/*
+ * The Windows VPN helper with real packets (deploy/vpn/windows). For a Windows machine that may
+ * be changed, such as a build machine: it needs an administrator and WireGuard for Windows,
+ * installs the helper as the app does, blocks the internet for some seconds at a time, and
+ * removes everything again.
+ *
+ *   node scripts/winvpntest.js
+ *
+ * The "webhosts" are two more WireGuard interfaces on the same machine. They pass nothing on, so
+ * what goes into the tunnel gets no answer from the internet: that a tunnel stands is seen by
+ * its handshake, and where traffic goes by the routes, the interface's counters and what is refused.
+ */
+const assert = require('assert');
+const dgram = require('dgram');
+const dns = require('dns');
+const fs = require('fs');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const { SocketHelper } = require('../src/vpn/controller');
+const wg = require('../src/vpn/wireguard');
+
+if (process.platform !== 'win32') {
+  console.log('winvpntest: only on Windows; nothing done');
+  process.exit(0);
+}
+const ROOT = path.resolve(__dirname, '..');
+const WIN = path.join(ROOT, 'deploy', 'vpn', 'windows');
+const WG = path.join(process.env.ProgramFiles, 'WireGuard', 'wireguard.exe');
+const PS = ['-NoProfile', '-ExecutionPolicy', 'Bypass'];
+const ps = (...a) => execFileSync('powershell.exe', [...PS, ...a], { encoding: 'utf8', timeout: 120_000 });
+const ask = new SocketHelper();
+const h = (cmd) => ask.handle(cmd);
+let n = 0;
+const ok = (m) => console.log(`  ✓ ${++n}. ${m}`);
+const sleep = (ms) =>
+  new Promise((r) => {
+    setTimeout(r, ms);
+  });
+async function waitFor(fn, ms, what) {
+  const end = Date.now() + ms;
+  for (;;) {
+    let v = false;
+    try {
+      v = await fn();
+    } catch (_) {
+      /* not yet */
+    }
+    if (v) return v;
+    if (Date.now() > end) throw new Error('timed out waiting for: ' + what);
+    await sleep(250);
+  }
+}
+/** Whether a TCP connection opens: 'open', 'refused' (at once) or 'silent'. */
+const tcp = (host, port, ms = 3000) =>
+  new Promise((resolve) => {
+    const s = net.connect({ host, port });
+    const end = (v) => {
+      s.destroy();
+      resolve(v);
+    };
+    s.setTimeout(ms, () => end('silent'));
+    s.once('connect', () => end('open'));
+    s.once('error', () => end('refused'));
+  });
+/** A DNS question by UDP straight to a server. */
+const udpDns = (server, ms = 2500) =>
+  new Promise((resolve) => {
+    const s = dgram.createSocket('udp4');
+    const q = Buffer.concat([
+      Buffer.from('12340100000100000000000003', 'hex'),
+      Buffer.from('www'),
+      Buffer.from([9]),
+      Buffer.from('wireguard'),
+      Buffer.from([3]),
+      Buffer.from('com'),
+      Buffer.from('0000010001', 'hex'),
+    ]);
+    const end = (v) => {
+      clearTimeout(t);
+      s.close();
+      resolve(v);
+    };
+    const t = setTimeout(() => end(false), ms);
+    s.once('message', () => end(true));
+    s.once('error', () => end(false));
+    s.send(q, 53, server, (e) => e && end(false));
+  });
+const routeTo = (ip) =>
+  ps('-Command', `(Find-NetRoute -RemoteIPAddress ${ip} | Select-Object -First 1).InterfaceAlias`).trim();
+
+/** Connections tried one after another, every 25 ms, for as long as `during` takes; how many opened. */
+async function tryAll(host, port, during) {
+  const all = [];
+  const run = { on: true };
+  const loop = (async () => {
+    while (run.on) {
+      all.push(tcp(host, port, 2500));
+      await new Promise((r) => {
+        setTimeout(r, 25);
+      });
+    }
+  })();
+  await during();
+  run.on = false;
+  await loop;
+  const said = await Promise.all(all);
+  return { tried: said.length, open: said.filter((x) => x === 'open').length };
+}
+
+const servers = [];
+function webhost(i) {
+  const keys = wg.genKeypair();
+  const client = wg.genKeypair();
+  const psk = Buffer.alloc(32, 7 + i).toString('base64');
+  const name = 'umbratest' + i;
+  const file = path.join(os.tmpdir(), name + '.conf');
+  const port = 51900 + i;
+  fs.writeFileSync(
+    file,
+    `[Interface]\nPrivateKey = ${keys.privateKey}\nListenPort = ${port}\nAddress = 10.88.${i}.1/32\nTable = off\n\n[Peer]\nPublicKey = ${client.publicKey}\nPresharedKey = ${psk}\nAllowedIPs = 10.77.${i}.2/32\n`,
+  );
+  execFileSync(WG, ['/installtunnelservice', file], { timeout: 60_000 });
+  servers.push({ name, file });
+  return { client, address: `10.77.${i}.2`, peer: { publicKey: keys.publicKey, psk, endpoint: `127.0.0.1:${port}` } };
+}
+
+(async () => {
+  assert.ok(fs.existsSync(WG), 'WireGuard for Windows is installed');
+  const sid = /S-1-5-21(?:-\d+){4}/.exec(
+    execFileSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' }),
+  )[0];
+  const install = () => ps('-File', path.join(WIN, 'install-helper-windows.ps1'), sid);
+  const [node, elsewhere] = [(await dns.promises.resolve4('github.com'))[0], '1.1.1.1'];
+  try {
+    assert.match(install(), /helper installed/);
+    const st = await waitFor(() => h({ op: 'status' }), 20_000, 'the helper to answer');
+    assert.deepEqual([st.version, st.up, st.guard.on, st.guard.available, st.wireguard], [4, false, false, true, true]);
+    // only administrators may read its folder: the key of the tunnel passes through it
+    const acl = ps('-Command', `(Get-Acl "$env:ProgramFiles\\Umbra VPN").Access.IdentityReference.Value -join ','`);
+    assert.ok(!/Users|Everyone/i.test(acl), acl);
+    ok('installed as the app does it: compiled here, runs as a service, answers the user it was installed for');
+
+    const good = webhost(1);
+    const all = wg.allowedExcludingAll([node]);
+    const up = {
+      op: 'up',
+      privateKey: good.client.privateKey,
+      address: good.address,
+      dns: '1.1.1.1',
+      peer: { ...good.peer, allowed: all },
+    };
+    for (const bad of [
+      { op: 'nonsense' },
+      { ...up, privateKey: 'x' },
+      { ...up, address: '1.2.3.4" & calc' },
+      { ...up, address: '1.2.3.4\n' },
+      { ...up, dns: '1.1.1.1.1' },
+      { ...up, peer: { ...up.peer, endpoint: '127.0.0.1:99999' } },
+      { ...up, peer: { ...up.peer, endpoint: 'host:1' } },
+      { ...up, peer: { ...up.peer, allowed: ['10.0.0.0/33'] } },
+      { ...up, peer: { ...up.peer, allowed: [] } },
+      { ...up, peer: null },
+      { op: 'guard', on: true, nodes: ['1.2.3.4'] },
+      { op: 'guard', on: true, nodes: 'all' },
+      { op: 'guard', on: true, owner: '../x' },
+      { op: 'nodes', inbound: [5] },
+      { op: 'set-peer', peer: up.peer },
+    ])
+      await assert.rejects(h(bad), (e) => /invalid|unknown|down/.test(e.message), JSON.stringify(bad));
+    const now = await h({ op: 'status' });
+    assert.ok(!now.up && !now.guard.on, 'and nothing was changed by any of them');
+    ok('15 commands with something wrong in them are refused and change nothing');
+
+    // the kill switch by itself, before any tunnel
+    assert.deepEqual([await tcp(node, 443), await tcp(elsewhere, 443)], ['open', 'open'], 'the internet is there');
+    const held = net.connect({ host: elsewhere, port: 443 });
+    await new Promise((r, j) => {
+      held.once('connect', r);
+      held.once('error', j);
+    });
+    let heldEnded = false;
+    held.on('error', () => (heldEnded = true));
+    held.on('close', () => (heldEnded = true));
+    const g = await h({ op: 'guard', on: true, nodes: [`${node}:443`], owner: 'abcdef0123456789' });
+    assert.ok(g.guard.on && g.guard.armed);
+    assert.equal(await tcp(node, 443), 'open', 'a node, at its port');
+    assert.notEqual(await tcp(node, 22), 'open', 'the same address at another port');
+    assert.notEqual(await tcp(elsewhere, 443), 'open', 'anywhere else');
+    assert.equal(await udpDns('8.8.8.8'), false, 'DNS');
+    assert.notEqual(await tcp('8.8.8.8', 53), 'open', 'DNS over TCP');
+    assert.notEqual(await tcp('2606:4700:4700::1111', 443), 'open', 'IPv6');
+    const here = net.createServer((s) => s.end()).listen(0, '127.0.0.1');
+    await new Promise((r) => {
+      here.once('listening', r);
+    });
+    assert.equal(await tcp('127.0.0.1', here.address().port), 'open', 'this computer itself');
+    here.close();
+    // a connection from before: nothing more goes out on it
+    held.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n');
+    let answered = false;
+    held.once('data', () => (answered = true));
+    await sleep(3000);
+    assert.ok(!answered, 'a connection that was open before carries nothing');
+    held.destroy();
+    ok(
+      `the kill switch: one node at one port gets through, everything else is stopped, also a connection that was open before (${heldEnded ? 'cut' : 'silent'})`,
+    );
+
+    // the service is restarted: the rules stay, and it knows whose they are
+    ps('-Command', 'Restart-Service UmbraVpnHelper');
+    assert.notEqual(await tcp(elsewhere, 443), 'open');
+    const back = await waitFor(() => h({ op: 'status' }), 20_000, 'the helper to be back');
+    assert.deepEqual(
+      [back.guard.on, back.guard.armed, back.guard.adopted, back.owner, back.guard.nodes],
+      [true, true, true, 'abcdef0123456789', 1],
+    );
+    await h({ op: 'nodes', nodes: [`${elsewhere}:443`] });
+    assert.deepEqual([await tcp(elsewhere, 443), (await tcp(node, 443)) !== 'open'], ['open', true]);
+    ok(
+      'a restarted helper finds the kill switch in the firewall and keeps it; another list of nodes replaces the first',
+    );
+
+    // a tunnel
+    const u = await h({ ...up, killSwitch: true, nodes: [`${node}:443`] });
+    assert.ok(u.guard.on && !u.guard.error, JSON.stringify(u));
+    await waitFor(async () => (await h({ op: 'stats' })).handshake > 0, 30_000, 'the first handshake');
+    assert.equal(routeTo('1.1.1.1'), 'umbra0');
+    assert.equal(routeTo('93.184.215.14'), 'umbra0');
+    assert.notEqual(routeTo(node), 'umbra0', 'the node stays outside');
+    assert.equal(await tcp(node, 443), 'open', 'and is reached around the tunnel');
+    const s0 = (await h({ op: 'stats' })).iface;
+    assert.notEqual(await tcp('1.0.0.1', 443, 4000), 'open');
+    const s1 = (await h({ op: 'stats' })).iface;
+    assert.ok(s1.txBytes > s0.txBytes, `into the tunnel (${s0.txBytes} -> ${s1.txBytes})`);
+    ok('a tunnel: the handshake is made, routes lead into it, a node stays outside, other traffic goes in');
+
+    // the next webhost: another key, another address, another DNS server
+    const next = webhost(2);
+    const allowed = wg.allowedExcludingAll([node, elsewhere]);
+    await h({
+      op: 'set-peer',
+      privateKey: next.client.privateKey,
+      address: next.address,
+      dns: '9.9.9.9',
+      peer: { ...next.peer, allowed },
+    });
+    const t0 = Math.floor(Date.now() / 1000) - 2;
+    await waitFor(async () => (await h({ op: 'stats' })).handshake >= t0, 30_000, 'a handshake with the second');
+    const addrs = Object.entries(os.networkInterfaces())
+      .filter(([k]) => k === 'umbra0')
+      .flatMap(([, l]) => l.filter((a) => a.family === 'IPv4').map((a) => a.address));
+    assert.deepEqual(addrs, [next.address], 'one address, the new one');
+    assert.notEqual(routeTo(elsewhere), 'umbra0', 'an address that was added to those outside');
+    assert.equal(routeTo('8.8.8.8'), 'umbra0');
+    const servers4 = ps(
+      '-Command',
+      '(Get-DnsClientServerAddress -InterfaceAlias umbra0 -AddressFamily IPv4).ServerAddresses',
+    ).trim();
+    assert.equal(servers4, '9.9.9.9');
+    ok('the next webhost: the interface stays, with a new key, address, DNS server and routes, and the tunnel stands');
+
+    // back and forth between the two, as the app does by itself, while connections are tried
+    const moved = await tryAll('1.0.0.1', 443, async () => {
+      for (let i = 0; i < 8; i++) {
+        const w = i % 2 ? next : good;
+        await h({
+          op: 'set-peer',
+          privateKey: w.client.privateKey,
+          address: w.address,
+          dns: i % 2 ? '9.9.9.9' : '1.1.1.1',
+          peer: { ...w.peer, allowed },
+        });
+      }
+    });
+    assert.ok(moved.tried > 20 && moved.open === 0, JSON.stringify(moved));
+    ok(
+      `moved to the other webhost 8 times: of ${moved.tried} connections tried meanwhile none got out around the tunnel`,
+    );
+
+    // between tunnels, and off
+    await h({ op: 'clear-peer' });
+    assert.notEqual(await tcp('1.0.0.1', 443), 'open');
+    assert.equal(await tcp(node, 443), 'open');
+    const off = await h({ op: 'down', disarm: true });
+    assert.ok(!off.guard.on);
+    await waitFor(async () => (await tcp('1.0.0.1', 443)) === 'open', 15_000, 'the internet to be back');
+    assert.notEqual(routeTo('1.1.1.1'), 'umbra0');
+    assert.ok(!Object.keys(os.networkInterfaces()).includes('umbra0'));
+    ok('between tunnels nothing but the nodes gets through; turned off, everything is as it was');
+
+    // installed again over the one that runs, as an update does, with the kill switch on; then removed
+    await h({ op: 'guard', on: true, nodes: [] });
+    assert.match(install(), /helper installed/);
+    await waitFor(async () => (await h({ op: 'status' })).guard.armed, 20_000, 'the new helper, with the kill switch');
+    ps('-File', path.join(WIN, 'uninstall-helper-windows.ps1'));
+    await waitFor(async () => (await tcp('1.0.0.1', 443)) === 'open', 15_000, 'the internet after removing the helper');
+    await assert.rejects(h({ op: 'status' }), /helper-missing/);
+    ok('an update over a running helper keeps the kill switch; removing the helper leaves nothing behind');
+    console.log(`\nAll ${n} checks of the Windows helper passed.`);
+  } finally {
+    try {
+      ps('-File', path.join(WIN, 'uninstall-helper-windows.ps1'));
+    } catch (_) {
+      /* gone already */
+    }
+    for (const s of servers) {
+      try {
+        execFileSync(WG, ['/uninstalltunnelservice', s.name], { timeout: 60_000 });
+        fs.rmSync(s.file, { force: true });
+      } catch (_) {
+        /* gone already */
+      }
+    }
+  }
+  process.exit(0);
+})().catch((e) => {
+  console.error('\nFAILED:', e.stack || e);
+  try {
+    console.error(
+      ps(
+        '-Command',
+        "Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-10)} -MaxEvents 15 | Where-Object { $_.ProviderName -match 'Umbra|NET Runtime|WireGuard' } | Format-List TimeCreated,Message",
+      ),
+    );
+  } catch (_) {
+    /* no log */
+  }
+  process.exit(1);
+});

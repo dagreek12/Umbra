@@ -54,6 +54,8 @@ const SH = require('./shielded');
 const Z = require('../zk/transfer');
 const { signTx, ADDR_RE, DECIMALS } = require('./chain');
 const { newKeypair } = require('./wallet');
+const { addShieldedParts } = require('./shielded-parts');
+const { addShieldedView, makeLine, readLine } = require('./shielded-view');
 const { toMicro, fmt } = require('./amount');
 
 const PREFIX = 'uz1';
@@ -69,6 +71,8 @@ const SALT = C.utf8('umbra/zk1/note');
 const MEMO_MAX = SH.NOTE_BODY - 41; // after the value (8), the blinding (32) and a length byte
 const LOG_MAX = 500;
 const KEEP_SPENT = 1000; // spent notes the wallet remembers (the oldest go first)
+const MAX_ADDRS = 50; // private addresses besides the main one: each is tried on every payment there is
+const LOOK_AHEAD = 5; // after a restore: how many addresses past the last known one are tried as well
 const MAX_IN = SH.SHAPES[SH.SHAPES.length - 1]; // notes one transaction can spend
 // how payments between notes leave a wallet (network/route.js), and what the log says of each
 const ROUTE_MODES = {
@@ -177,10 +181,68 @@ const methods = {
   _shInit() {
     this._sh = null;
     if (!this.hd) return;
-    const k = HD.shieldedKeys(this.hd);
+    this._sh = this._shKey(0);
+    this._shKeyMap = new Map([[0, this._sh]]);
+    if (!Array.isArray(this.meta.privateAddrs)) this.meta.privateAddrs = []; // [{ i, label, created }], i >= 1
+    if (this._fromPhrase) this.meta.privateLook = true; // (the words don't say how many addresses there were)
+    this._shKeyList = null;
+    this._partsWatch(); // coins still being moved in parts (core/shielded-parts.js)
+  },
+  /** The keys of private address i. */
+  _shKey(i) {
+    const k = HD.shieldedKeys(this.hd, i);
     const sk = Buffer.from(k.spend);
     const owner = Z.ownerOf(sk);
-    this._sh = { sk, owner, kem: k.kem, address: encodeAddress(owner, k.kem.publicKey) };
+    return { i, sk, owner, seed: k.view, kem: k.kem, address: encodeAddress(owner, k.kem.publicKey) };
+  },
+  _shKeyOf(i) {
+    let k = this._shKeyMap.get(i);
+    if (!k) this._shKeyMap.set(i, (k = this._shKey(i)));
+    return k;
+  },
+  /**
+   * The addresses each payment is tried on: the main one, those the wallet has given out, and
+   * in a wallet made from its 24 words the next few after them.
+   */
+  _shKeys() {
+    if (!this._shKeyList) {
+      const known = this.meta.privateAddrs.map((x) => x.i);
+      const hi = Math.max(0, ...known);
+      // (looking: every number up to there, also the ones nothing has arrived on yet)
+      const tried = this.meta.privateLook ? Array.from({ length: hi + LOOK_AHEAD }, (_, j) => j + 1) : known;
+      this._shKeyList = [0, ...tried].map((i) => this._shKeyOf(i));
+    }
+    return this._shKeyList;
+  },
+  /**
+   * Another private address of this wallet, for one person or purpose. Two people who each
+   * have one cannot tell from them that they pay the same wallet; what arrives on any of them
+   * is one balance here, and spending it says nothing of where it came in.
+   */
+  newPrivateAddress({ label } = {}) {
+    if (!this.running) throw new Error('wallet locked');
+    if (!this._sh) this._wtNeedHd();
+    const list = this.meta.privateAddrs;
+    if (list.length >= MAX_ADDRS)
+      throw new Error(
+        `a wallet has at most ${MAX_ADDRS} extra private addresses: each one makes reading payments slower`,
+      );
+    const i = Math.max(0, ...list.map((x) => x.i)) + 1;
+    list.push({ i, label: clean(label, 60), created: Date.now() });
+    this._shKeyList = null;
+    this._wtSaveMeta();
+    return { index: i, label: clean(label, 60), address: this._shKeyOf(i).address };
+  },
+  /** The wallet's private addresses, for the overview: the main one first. */
+  _shAddrs() {
+    const got = new Map();
+    for (const x of this._shMeta().notes) if (!x.own) got.set(x.a || 0, (got.get(x.a || 0) || 0) + 1);
+    return [{ i: 0, label: '' }, ...this.meta.privateAddrs].map((x) => ({
+      index: x.i,
+      label: x.label,
+      address: this._shKeyOf(x.i).address,
+      notes: got.get(x.i) || 0,
+    }));
   },
   /**
    * The wallet's records of its notes, for the chain it is on now.
@@ -202,6 +264,7 @@ const methods = {
     m.notes = [];
     delete m.gap;
     delete m.light;
+    delete m.watch;
     this._shOpen = null;
     this._shNf = null;
     this._shDirty = true;
@@ -271,7 +334,6 @@ const methods = {
    * without its encrypted notes (null: this node never had them) only moves the count on.
    */
   _shTake(rec) {
-    const sh = this._sh;
     const m = this._shMeta();
     if (rec.t * 2 !== m.count) throw new Error('private-payment records out of order');
     const ours = this._shWaiting().get(rec.id);
@@ -291,12 +353,35 @@ const methods = {
       delete mine.pendAt;
       this._shDirty = true;
     }
+    if (rec.enc)
+      this._watchTake(rec, (keys, j) => {
+        const cm = unhex(rec.cm[j]);
+        for (const [a, k] of keys.entries()) {
+          const o = openNote(k.kem.secretKey, cm, rec.enc[j]);
+          if (!o) continue;
+          if (rec.nf.length || /^[0-9a-f]{64}$/.test(rec.anchor || '')) {
+            const rho = rec.nf.length ? Z.rhoOf(rec.nf.map(unhex), j) : Z.rho0Of(unhex(rec.anchor), j);
+            // (only what is really in the note counts, whatever its sender wrote beside it)
+            if (Z.commitmentOf(o.value, k.owner, rho, o.r).equals(cm)) return { ...o, a };
+          }
+          return null;
+        }
+        return null;
+      });
     if (rec.enc) {
       const nfs = rec.nf.map(unhex);
       for (let j = 0; j < 2; j++) {
         const cm = unhex(rec.cm[j]);
-        const o = openNote(sh.kem.secretKey, cm, rec.enc[j]);
-        if (!o || o.value <= 0) continue;
+        let sh = null;
+        let o = null;
+        for (const k of this._shKeys()) {
+          o = openNote(k.kem.secretKey, cm, rec.enc[j]);
+          if (o) {
+            sh = k;
+            break;
+          }
+        }
+        if (!sh || !o || o.value <= 0) continue;
         // the note's number: from the payment's nullifiers, or from its anchor when it has none
         if (!nfs.length && !/^[0-9a-f]{64}$/.test(rec.anchor || '')) continue;
         const rho = nfs.length ? Z.rhoOf(nfs, j) : Z.rho0Of(unhex(rec.anchor), j);
@@ -311,8 +396,17 @@ const methods = {
           nf: hex(Z.nullifierOf(sh.sk, rho)),
           h: rec.h,
           tx: rec.id,
-          memo: clean(o.memo, MEMO_MAX) || undefined,
+          // (the wallet's own line about a payment it made is for whoever has its view key)
+          memo: (readLine(sh.seed, cm, o.memo) ? '' : clean(o.memo, MEMO_MAX)) || undefined,
+          ...(sh.i ? { a: sh.i } : {}), // the private address it came in on (none: the main one)
+          ...(ours ? { own: true } : {}), // from a payment of this wallet's own: change, or coins moved in
         };
+        if (sh.i && !this.meta.privateAddrs.some((x) => x.i === sh.i)) {
+          // (after a restore: this address had been given out)
+          this.meta.privateAddrs.push({ i: sh.i, label: 'found after restore', created: Date.now() });
+          this.meta.privateAddrs.sort((x, y) => x.i - y.i);
+          this._shKeyList = null;
+        }
         m.notes.push(note);
         unspent.set(note.nf, note);
         this._shDirty = true;
@@ -377,8 +471,13 @@ const methods = {
       proofForm: form,
       // two-note payments a block holds, in the form wallets make now
       perBlock: Math.floor((view.perBlock * SH.UNIT) / SH.unitsOf(2, form)),
-      pool: { notes: view.notes, coins: view.pool === null ? null : view.pool / DECIMALS },
+      pool: {
+        notes: view.notes,
+        coins: view.pool === null ? null : view.pool / DECIMALS,
+        limit: view.limited ? SH.POOL_LIMIT / DECIMALS : null, // the most it may hold (core/shielded.js)
+      },
       messageMax: MEMO_MAX,
+      plan: this.partsView(), // coins being moved in standard parts (core/shielded-parts.js)
       light: !!this.light,
     };
     if (!this._sh)
@@ -394,6 +493,8 @@ const methods = {
       ...base,
       ...extra,
       address: this._sh.address,
+      addresses: this._shAddrs(),
+      watched: this._watchView(), // other wallets, by the view keys they gave (core/shielded-view.js)
       balance: sumOf(free, (x) => x.v) / DECIMALS,
       pending:
         sumOf(
@@ -408,6 +509,7 @@ const methods = {
           height: x.h,
           tx: x.tx,
           memo: x.memo || '',
+          address: x.a || 0, // which of the wallet's private addresses it came in on
           pending: !!x.pend,
           hiddenAmong: (SH.ringsFor(x.i, view.notes)[0] || [0, 0])[1], // notes in its fullest ring right now
         })),
@@ -631,16 +733,28 @@ const methods = {
           // the wallet's own check, before it spends a second on a proof: the note is where it should be
           if (rings[i].subarray(32 * index, 32 * index + 32).toString('hex') !== x.cm)
             throw new Error("the wallet's record of a note doesn't match the chain. Nothing was sent");
-          return { sk: sh.sk, value: x.v, rho: unhex(x.rho), r: unhex(x.r), index };
+          return { sk: this._shKeyOf(x.a || 0).sk, value: x.v, rho: unhex(x.rho), r: unhex(x.r), index };
         }),
         outputs: outs.map((o) => ({ value: o.value, owner: o.owner })),
       });
+      // the wallet's own line about this payment, in a note of its own (core/shielded-view.js)
+      const own = outs.findLastIndex((o) => o.owner.equals(sh.owner) && !o.memo);
+      const line = {
+        kind: entry.kind,
+        // (in no order that says which place each took)
+        spends: notes.map((x) => x.i).sort((a, b) => a - b),
+        to: publicOut ? unhex(to.slice(4)) : outputs[0] && !outputs[0].owner.equals(sh.owner) ? outputs[0].owner : null,
+      };
       const data = {
         nf: plan.nf.map(hex),
         cm: plan.cm.map(hex),
         rings: ringRefs,
         enc: plan.notes.map((n, j) =>
-          sealNote(outs[j].kemPub, n.cm, { value: n.value, r: n.r, memo: outs[j].memo }).toString('base64'),
+          sealNote(outs[j].kemPub, n.cm, {
+            value: n.value,
+            r: n.r,
+            memo: j === own ? makeLine(sh.seed, n.cm, line) : outs[j].memo,
+          }).toString('base64'),
         ),
       };
       if (publicOut) data.out = publicOut;
@@ -725,6 +839,9 @@ const methods = {
       throw new Error(
         `not enough public balance: ${fmt(value)} UMB plus the ${fmt(fee)} UMB fee is needed, ${fmt(Math.max(0, free))} UMB is free`,
       );
+    const pool = this._shxView();
+    if (pool.limited && pool.pool !== null && pool.pool + value > SH.POOL_LIMIT)
+      throw new Error(SH.overLimit(pool.pool));
     const pay = () =>
       this._shPay({
         nIn: 0,
@@ -890,6 +1007,7 @@ const methods = {
   },
 };
 
-const addShieldedWallet = (Cls) => Object.assign(Cls.prototype, methods);
+const addShieldedWallet = (Cls) =>
+  addShieldedParts(Cls) && addShieldedView(Cls) && Object.assign(Cls.prototype, methods);
 
 module.exports = { addShieldedWallet, encodeAddress, decodeAddress, sealNote, openNote, MEMO_MAX };

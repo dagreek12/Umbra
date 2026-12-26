@@ -342,7 +342,7 @@ const vpnPage = (() => {
         : !k
           ? s.helper === 'old'
             ? 'Update the VPN helper to count them.'
-            : 'Not counted on this computer: there is no firewall next to the tunnel.'
+            : 'Not counted here: only the firewall on Linux counts what it stops.'
           : k.packets
             ? `${bytes(k.bytes)} in all since the VPN was turned on${k.last ? `, the last one ${ago(k.last, s.at)}` : ''}.`
             : 'Nothing has tried to leave around the tunnel since the VPN was turned on.',

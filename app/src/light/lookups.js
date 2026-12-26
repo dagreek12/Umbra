@@ -13,7 +13,11 @@
  *     been used they are made up, as most of those are not on the chain. An address keeps its
  *     decoys: with new ones every time, the one that is always there would be the wallet's.
  *
- * What this does not hide: the node still sees the wallet's internet address, and one
+ * From 1.12.0 these questions go through one webhost to another where there are such webhosts
+ * (network/ask.js): whoever answers then does not see where they come from. The rest of this
+ * holds for them as well, with a webhost in the place of the node.
+ *
+ * What this does not hide where a node is asked straight: it still sees the wallet's internet address, and one
  * address in a few is the right one. Nodes run by one person can put their parts together. A
  * payment shows its sender. A made-up address that is paid later shows that it was the real one.
  * Shared accounts go without decoys (no one else's is known), at a node of their own choosing.
@@ -86,6 +90,15 @@ class Lookups {
       this._save();
     }
     return [...s.real, ...s.filler].filter((a) => !own.has(a));
+  }
+
+  /** The webhost a question for webhost `to` goes through: of those here, the same one until it goes. */
+  entryFor(to, peers) {
+    const one = this.nodeFor(
+      'via:' + to,
+      peers.map((p) => ({ id: p.wallet })),
+    );
+    return one && peers.find((p) => p.wallet === one.id);
   }
 
   /** The node an address is asked about at: of those here, the same one until it goes. */

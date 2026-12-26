@@ -93,6 +93,386 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
   console.log(`crypto provider: ${C.provider().name}`);
   const real = C.provider().quantumSafe;
 
+  /* ---------------- coins in and out of private notes in standard parts ---------------- */
+  {
+    const { addShieldedParts, partsOf, SIZES, MAX_PARTS, LATE_MS } = require('../src/core/shielded-parts');
+    const sizes = (umb) => partsOf(umb * DECIMALS).parts.map((x) => x / DECIMALS);
+    assert.deepEqual(sizes(1234.5), [1000, 100, 100, 10, 10, 10]);
+    assert.equal(partsOf(1234.5 * DECIMALS).rest, 4.5 * DECIMALS);
+    assert.deepEqual([sizes(9.99), sizes(10), sizes(250_000).length], [[], [10], 7]);
+    assert.equal(partsOf(99_999 * DECIMALS).parts.length, 36);
+    assert.equal(partsOf(9_999_990 * DECIMALS).parts, null, 'never more than it says');
+    assert.ok(SIZES.every((x, i) => !i || SIZES[i - 1] === 10 * x) && MAX_PARTS === 40);
+
+    // a wallet with everything around the list replaced: what it is asked to send is recorded
+    class Wallet {
+      constructor() {
+        Object.assign(this, { opts: {}, running: true, _sh: {}, sent: [], saved: 0, n: 0, free: 5000 * DECIMALS });
+        this.meta = { shielded: { chain: 'c', notes: [], log: [] } };
+        this.wallet = { address: 'umb1' + 'aa'.repeat(20) };
+      }
+      _shNeed() {}
+      _shxOn() {
+        return true;
+      }
+      _shxChainKey() {
+        return 'c';
+      }
+      _shMeta() {
+        return this.meta.shielded;
+      }
+      _shxView() {
+        return { limited: true, pool: 999_000 * DECIMALS };
+      }
+      _shxPublicFree() {
+        return this.free;
+      }
+      _shFree() {
+        return [{ v: 700 * DECIMALS }, { v: 700 * DECIMALS }];
+      }
+      _shSave() {
+        this.saved++;
+        this.disk = JSON.stringify(this.meta);
+      }
+      _log() {}
+      newReceiveAddress() {
+        return { address: 'umb1' + (0x10 + ++this.n).toString(16).repeat(20) };
+      }
+      async shield({ amount }) {
+        return this.pay('made private', amount);
+      }
+      async unshield({ amount, to }) {
+        return this.pay('made public', amount, to);
+      }
+      pay(kind, amount, to) {
+        if (this.fail) throw new Error(this.fail);
+        const id = 'tx' + this.sent.length;
+        this.sent.push({ kind, amount, to });
+        this._shMeta().log.push({ t: this.at, tx: id, kind, amount, at: 1 });
+        return { id };
+      }
+    }
+    addShieldedParts(Wallet);
+    const HOUR = 3_600_000;
+    /** Let the list run its course, a minute at a time; every payment is in a block a minute later. */
+    const run = async (w, minutes, from = Date.now()) => {
+      for (let i = 0; i <= minutes; i++) {
+        w.at = from + i * 60_000;
+        for (const l of w._shMeta().log) if (l.h === undefined && !l.lost && l.t < w.at) l.h = 2;
+        await w._partsTick(w.at);
+      }
+      return from + minutes * 60_000;
+    };
+    {
+      const w = new Wallet();
+      assert.throws(() => w.startParts({ dir: 'in', amount: 9 }), /smallest standard amount is 10 UMB/);
+      assert.throws(() => w.startParts({ dir: 'in', amount: 6000 }), /not enough public balance/);
+      assert.throws(() => w.startParts({ dir: 'in', amount: 1100 }), /hold at most 1,000,000 UMB/);
+      assert.throws(() => w.startParts({ dir: 'out', amount: 1400 }), /not enough private balance/);
+      assert.throws(() => w.startParts({ dir: 'in', amount: 100, hours: 0 }), /choose a time/);
+      assert.throws(() => w.startParts({ dir: 'out', amount: 100, to: 'x' }), /not a public Umbra address/);
+      assert.throws(() => w.startParts({ dir: 'sideways', amount: 100 }), /in or out/);
+      assert.equal(w.meta.shielded.plan, undefined);
+      const t0 = Date.now();
+      const p = w.startParts({ dir: 'in', amount: '234.5', hours: 24 });
+      assert.deepEqual([p.parts, p.rest, p.fee], [[100, 100, 10, 10, 10], 4.5, 0.125]);
+      const steps = w.meta.shielded.plan.steps;
+      assert.ok(steps.every((s) => s.at >= t0 && s.at <= t0 + 24 * HOUR + 1000));
+      assert.throws(() => w.startParts({ dir: 'in', amount: 10 }), /still moving an earlier amount/);
+      await run(w, 24 * 60 + 5);
+      assert.deepEqual(w.sent.map((x) => x.amount).sort(), [10, 10, 10, 100, 100]);
+      assert.equal(w.partsView(), null, 'and the list is gone');
+      assert.deepEqual([w.meta.shielded.lastPlan.parts, w.meta.shielded.lastPlan.amount], [5, 230]);
+    }
+    {
+      // where and when: not the same order or the same moments twice (one chance in millions)
+      const picks = Array.from({ length: 12 }, () => {
+        const w = new Wallet();
+        w.startParts({ dir: 'in', amount: 555 });
+        return w.meta.shielded.plan.steps.map((s) => s.v / DECIMALS).join() + w.meta.shielded.plan.steps[0].at;
+      });
+      assert.ok(new Set(picks).size > 6);
+    }
+    {
+      // the wallet is closed for two days: nothing leaves at once when it is opened again
+      const w = new Wallet();
+      w.startParts({ dir: 'out', amount: 330, hours: 24, fresh: true });
+      const back = Date.now() + 48 * HOUR;
+      w.at = back;
+      await w._partsTick(back);
+      assert.equal(w.sent.length, 0);
+      assert.ok(w.meta.shielded.plan.steps.every((s) => s.at >= back + 60_000 && s.at <= back + 5 * HOUR));
+      await run(w, 6 * 60, back);
+      assert.equal(w.sent.length, 6);
+      assert.equal(new Set(w.sent.map((x) => x.to)).size, 6, 'each part to an address of its own');
+    }
+    {
+      // no block took a part: it goes again, at another time. A fault keeps it waiting and says why
+      const w = new Wallet();
+      w.startParts({ dir: 'in', amount: 10, hours: 0.01 });
+      const t = Date.now() + 40_000;
+      w.at = t;
+      await w._partsTick(t);
+      assert.equal(w.sent.length, 1);
+      w._shMeta().log[0].lost = true;
+      await w._partsTick(t + 5000);
+      assert.equal(w.sent.length, 1, 'not at once');
+      w.fail = 'no route right now';
+      await w._partsTick(t + 5000 + LATE_MS);
+      assert.equal(w.partsView().why, 'no route right now');
+      w.fail = null;
+      await run(w, 10, t + 5000 + LATE_MS);
+      assert.equal(w.sent.length, 2);
+      assert.equal(w.partsView(), null);
+    }
+    {
+      // the program ends right after a part left, before it was noted: not sent a second time
+      const w = new Wallet();
+      w.startParts({ dir: 'in', amount: 20, hours: 0.01 });
+      const t = Date.now() + 40_000;
+      w.at = t;
+      await w._partsTick(t);
+      const after = new Wallet();
+      after.meta = JSON.parse(JSON.stringify(w.meta));
+      const s = after.meta.shielded.plan.steps.find((x) => x.tx);
+      delete s.tx;
+      s.going = t;
+      after.sent = w.sent;
+      await run(after, 10, t + 1000);
+      assert.equal(after.sent.length, 2, 'the one that left, and the other');
+      // ...and when it ended before the part left, the part does go
+      const never = new Wallet();
+      never.startParts({ dir: 'in', amount: 10, hours: 0.01 });
+      never.meta.shielded.plan.steps[0].going = t;
+      await run(never, 10, t);
+      assert.equal(never.sent.length, 1);
+      // stopped: what has not left stays
+      const w2 = new Wallet();
+      w2.startParts({ dir: 'in', amount: 230 });
+      assert.deepEqual(w2.stopParts(), { stopped: true, left: 5 });
+      await run(w2, 24 * 60);
+      assert.equal(w2.sent.length, 0);
+      assert.throws(() => w2.stopParts(), /nothing is being moved/);
+    }
+    ok(
+      'coins in and out of private notes in standard parts: the sizes everyone uses, random times and order, one at a time; a wallet that was closed sends nothing at once when it opens; a part no block took goes again, one that left before the program ended does not; too much, too little and a full pool are refused before anything starts',
+    );
+  }
+
+  /* ---------------- the VPN helper for Windows, as far as it can be looked at anywhere ---------------- */
+  {
+    // (with real packets: scripts/winvpntest.js, on a Windows build machine)
+    const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+    const cs = read('deploy/vpn/windows/UmbraVpnHelper.cs');
+    const js = read('scripts/vpn-helper.js');
+    const body = js.slice(js.indexOf('  async handle(cmd) {'), js.indexOf('\nfunction serve('));
+    const ops = [...body.matchAll(/^ {6}case '([a-z-]+)'/gm)].map((m) => m[1]).sort();
+    const theirs = [...cs.matchAll(/^ {16}case "([a-z-]+)":/gm)].map((m) => m[1]).sort();
+    assert.ok(ops.length === 8);
+    assert.deepEqual(theirs, ops, 'it knows the same commands');
+    const H = require('./vpn-helper');
+    assert.equal(+/const int VERSION = (\d+);/.exec(cs)[1], H.VERSION);
+    // no command line with anything in it but constants and checked values
+    assert.ok(!/cmd\.exe|UseShellExecute = true/.test(cs));
+const patterns = cs.split('\n').filter((l) => l.includes('new Regex(') || l.includes('Regex.IsMatch('));
+    assert.ok(patterns.length >= 5 && patterns.every((l) => l.includes('\\A') && l.includes('\\z')), 'each covers the whole text');
+    // the interface's figures come with the helper's answer
+    const { TunnelMeter } = require('../src/vpn/meter');
+    const vpn = Object.assign(new (require('events').EventEmitter)(), {
+      routing: true,
+      info: () => ({ enabled: true, state: 'connected' }),
+      helper: {
+        handle: async () => ({
+          version: 4,
+          up: true,
+          iface: {
+            ...{ name: 'umbra0', mtu: 1420, rxBytes: 10, txBytes: 20, rxPackets: 1, txPackets: 2 },
+            ...{ rxDropped: 0, txDropped: 0, rxErrors: 0, txErrors: 0 },
+          },
+        }),
+      },
+    });
+    const m = new TunnelMeter({ vpn, platform: 'win32' });
+    assert.deepEqual((await m.read('umbra0')).txBytes, 20);
+    vpn.helper.handle = async () => ({ version: 4, up: false });
+    assert.equal(await m.read('umbra0'), null);
+    ok('the VPN helper for Windows takes the same commands, by the same version number, as the one for Linux and macOS');
+  }
+
+  /* ---------------- a private address for each payer ---------------- */
+  {
+    const nodeCrypto = require('crypto');
+    const HD = require('../src/core/hd');
+    const Z = require('../src/zk/transfer');
+    const { addShieldedWallet, decodeAddress, sealNote } = require('../src/core/shielded-wallet');
+    const seed = nodeCrypto.randomBytes(32);
+    class Wallet {
+      constructor(fromPhrase) {
+        Object.assign(this, { running: true, opts: {}, _fromPhrase: fromPhrase, hd: { alg: 'ml-dsa-65', seed } });
+        this.meta = {};
+      }
+      _shxChainKey() {
+        return 'c';
+      }
+      _wtSaveMeta() {}
+      _partsWatch() {}
+      _log() {}
+    }
+    addShieldedWallet(Wallet);
+    const w = new Wallet(false);
+    w._shInit();
+    const addrs = [w._sh.address, ...['Ann', 'Ben', 'Eve'].map((label) => w.newPrivateAddress({ label }).address)];
+    const parts = addrs.map(decodeAddress);
+    assert.equal(new Set(parts.map((x) => x.owner.toString('hex'))).size, 4);
+    assert.equal(new Set(parts.map((x) => Buffer.from(x.kemPub).toString('hex'))).size, 4);
+    // (the main address is the one wallets have had since 0.6.0)
+    assert.ok(Buffer.from(HD.shieldedKeys(w.hd).spend).equals(Buffer.from(w._sh.sk)));
+    /** The record of a payment of `value` to `dest`. */
+    const record = (t, dest, value) => {
+      const nf = [nodeCrypto.randomBytes(32)];
+      const enc = [];
+      const cm = [0, 1].map((j) => {
+        const d = j ? decodeAddress(new Wallet(false)._shKey.call({ hd: { alg: 'x', seed: nodeCrypto.randomBytes(32) } }, 0).address) : dest;
+        const r = nodeCrypto.randomBytes(32);
+        const c = Z.commitmentOf(value, d.owner, Z.rhoOf(nf, j), r);
+        enc.push(sealNote(d.kemPub, c, { value, r }));
+        return c.toString('hex');
+      });
+      return { t, h: 10 + t, id: 'tx' + t, nf: nf.map((x) => x.toString('hex')), cm, enc };
+    };
+    const records = [record(0, parts[0], 5), record(1, parts[3], 7), record(2, parts[1], 9)];
+    for (const x of records) w._shTake(x);
+    assert.deepEqual(w._shMeta().notes.map((x) => [x.v, x.a || 0]), [
+      [5, 0],
+      [7, 3],
+      [9, 1],
+    ]);
+    for (const x of w._shMeta().notes)
+      assert.equal(x.nf, Z.nullifierOf(w._shKeyOf(x.a || 0).sk, Buffer.from(x.rho, 'hex')).toString('hex'));
+    // the same words on another computer: the addresses are found by what arrived on them
+    const again = new Wallet(true);
+    again._shInit();
+    for (const x of records) again._shTake(x);
+    assert.deepEqual(again._shMeta().notes.map((x) => x.nf), w._shMeta().notes.map((x) => x.nf));
+    assert.deepEqual(again.meta.privateAddrs.map((x) => x.i), [1, 3]);
+    assert.equal(again.newPrivateAddress({ label: 'next' }).index, 4, 'and none is given out twice');
+    // a wallet that has not given them out does not try them: a plain wallet's work stays as it was
+    const plain = new Wallet(false);
+    plain._shInit();
+    assert.equal(plain._shKeys().length, 1);
+    for (let i = 3; i < 50; i++) w.newPrivateAddress({ label: 'x' });
+    assert.throws(() => w.newPrivateAddress({ label: 'one more' }), /at most 50/);
+    ok(
+      'a private address for each payer: they share nothing, what arrives on any is one balance and can be spent, and a wallet restored from its words finds the ones that were used',
+    );
+  }
+
+  /* ---------------- the locked screen, the clipboard, screenshots ---------------- */
+  {
+    const { PrivacyLock, FREE_TRIES } = require('../src/app/privacy-lock');
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-lock-')), 'privacy.json');
+    let now = 1000;
+    let clip = '';
+    const told = [];
+    const hidden = [];
+    const make = () =>
+      new PrivacyLock({
+        file,
+        now: () => now,
+        check: (p) => {
+          if (p !== 'right') throw new Error('wrong passphrase');
+        },
+        clipboard: { readText: () => clip, writeText: (t) => (clip = t), clear: () => (clip = '') },
+        protect: (on) => hidden.push(on),
+        onChange: (l) => told.push(l),
+      });
+    const g = make();
+    assert.deepEqual(g.view(), { lockMinutes: 15, clearClipboard: true, hideWindow: false, locked: false });
+    now += 14 * 60_000;
+    g.tick(false);
+    assert.ok(!g.locked);
+    g.used();
+    now += 14 * 60_000;
+    g.tick(false);
+    assert.ok(!g.locked, 'counted from the last use');
+    now += 60_000;
+    g.copy('umb1 address');
+    g.showing(true);
+    g.tick(false);
+    assert.ok(g.locked && told.join() === 'true');
+    assert.equal(clip, '', 'what was copied goes with the lock');
+    assert.deepEqual(hidden, [true, false]);
+    // wrong passphrases: five, then a wait that doubles; the right one is refused too until it is over
+    for (let i = 0; i < FREE_TRIES; i++) assert.throws(() => g.unlock('wrong'), /^Error: wrong passphrase$/);
+    assert.throws(() => g.unlock('right'), /try again in 5 seconds/);
+    now += 5000;
+    assert.throws(() => g.unlock('wrong'), /wrong passphrase/);
+    assert.throws(() => g.unlock('right'), /try again in 10 seconds/);
+    now += 10_000;
+    assert.equal(g.unlock('right').locked, false);
+    assert.throws(() => g.unlock.call({ ...g, locked: true, now: () => now, check: g.check, waitUntil: 0 }), /wrong/);
+    // the clipboard: only what was copied here is taken off
+    g.copy('mine');
+    clip = 'something else';
+    g.wipe();
+    assert.equal(clip, 'something else');
+    assert.throws(() => g.copy(''), /nothing to copy/);
+    assert.throws(() => g.copy({}), /nothing to copy/);
+    // the choices are kept; anything else in the file or the request is left out
+    g.change({ lockMinutes: 0, hideWindow: true, clearClipboard: false, locked: true, lockMinutesx: 3 });
+    assert.deepEqual(make().view(), { lockMinutes: 0, clearClipboard: false, hideWindow: true, locked: false });
+    g.change({ lockMinutes: 7, hideWindow: 'yes' });
+    assert.deepEqual([g.view().lockMinutes, g.view().hideWindow], [0, true]);
+    now += 1e9;
+    g.tick(false);
+    assert.ok(!g.locked, '"never" means never');
+    g.copy('stays');
+    assert.equal(g.clipTimer, null);
+    fs.writeFileSync(file, '[broken');
+    assert.equal(make().view().lockMinutes, 15);
+    ok(
+      'the locked screen: after a time without use, opened only by the passphrase, with a wait after five wrong ones; what was copied is taken off the clipboard unless something else is there; the window is left out of captures while the recovery phrase shows',
+    );
+  }
+
+  /* ---------------- an upgrade that comes after another ---------------- */
+  {
+    // asked for private payments, a validator votes for the ceiling on them first, and for
+    // private payments themselves only from the block after the ceiling has locked in
+    const t = testChain({ params: { features: U.standardFeatures(), upgradeWindow: 10, upgradeDelay: 25 } });
+    const bit = (name) => 1 << U.FEATURES[name].bit;
+    const of = (name) => t.ch.upgradeStatus().features.find((f) => f.name === name);
+    t.ch.setSignal('none', 'shielded');
+    assert.deepEqual([of('shielded').thisNodeSignals, of('shielded').waitsFor], [false, 'private-limit']);
+    assert.deepEqual([of('private-limit').thisNodeSignals, of('private-limit').waitsFor], [true, undefined]);
+    for (let h = 1; h <= 10; h++) t.step();
+    assert.equal(t.ch.tip.signal, bit('private-limit'));
+    assert.deepEqual([of('private-limit').state, of('private-limit').activatesAt], ['locked-in', 35]);
+    assert.deepEqual([of('shielded').thisNodeSignals, of('shielded').waitsFor], [true, undefined]);
+    for (let h = 11; h <= 20; h++) t.step();
+    assert.equal(t.ch.tip.signal, bit('shielded'));
+    assert.equal(of('shielded').activatesAt, 45);
+    for (let h = 21; h <= 44; h++) t.step();
+    assert.ok(!t.ch.tip.signal && of('private-limit').state === 'active' && of('shielded').state === 'locked-in');
+    t.step();
+    assert.deepEqual(
+      [t.ch.state.upgrades.active['private-limit'], t.ch.state.upgrades.active.shielded],
+      [35, 45],
+      'the ceiling is there before the first private payment can be',
+    );
+    // votes for it by validators that skip the order (an older release) change nothing for the
+    // others; one that declines the ceiling votes for neither
+    const u = U.initial({ features: [] });
+    const both = bit('private-limit') | bit('shielded');
+    assert.equal(U.signalFor(u, new Set(), U.alsoSet('shielded')) & both, bit('private-limit'));
+    assert.equal(U.signalFor(u, U.skipSet('private-limit'), U.alsoSet('shielded')) & both, 0);
+    assert.equal(U.signalFor(u, new Set(), U.alsoSet('private-limit')) & both, bit('private-limit'));
+    assert.equal(U.signalFor(u, new Set(), new Set()) & both, 0, 'nobody votes for either without being asked to');
+    ok(
+      'an upgrade that comes after another: a validator asked to vote for private payments votes for the ceiling on them first, and the two can only switch on in that order',
+    );
+  }
+
   /* ---------------- network upgrades ---------------- */
   {
     const params = { upgradeWindow: 10, upgradeThreshold: 80, upgradeDelay: 5 };
@@ -125,6 +505,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
         'locked-in',
         'locked-in',
         'signaling', // hash locks: experimental too
+        'signaling', // the ceiling on coins held privately: voted for with private payments
       ],
     );
     // the experimental one (private payments) is known but not voted for unless an operator asks
@@ -227,6 +608,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
     assert.deepEqual(
       t3.ch.upgradeStatus().features.map((f) => f.state),
       [
+        'signaling',
         'signaling',
         'signaling',
         'signaling',

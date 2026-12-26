@@ -24,6 +24,9 @@ async function api(method, args) {
   if (!r.ok) throw new Error(r.error);
   return r.data;
 }
+/** Copy an address or a request; the main process takes it off the clipboard again (src/app/privacy-lock.js). */
+// eslint-disable-next-line no-unused-vars -- used by wallet-extra.js
+const copyText = (text) => api('copyText', { text });
 
 const S = { status: null, overview: null, mesh: null, view: 'overview', selectedBlock: null, feed: [] };
 // (for refresh(), below)
@@ -234,6 +237,8 @@ $('#gate-form').addEventListener('submit', async (ev) => {
 
 /* ================= app ================= */
 async function enterApp() {
+  if ((await api('privacy')).locked) return showLock(true); // (the page was loaded again while locked)
+  S.entered = true;
   S.status = await api('status');
   $('#app').hidden = false;
   if (S.status.edition === 'customer' || S.status.mode === 'network') {
@@ -259,6 +264,47 @@ async function enterApp() {
   }, 2500);
   startOrbit();
 }
+
+/* ================= locked screen ================= */
+function showLock(locked) {
+  S.locked = locked;
+  $('#screenlock').hidden = !locked;
+  $('#app').hidden = locked;
+  $('#screenlock-pass').value = '';
+  $('#screenlock-error').textContent = '';
+  if (locked) {
+    if (window.vpnPage) window.vpnPage.hide();
+    $('#phrase-hide').click(); // nothing secret stays in the page
+    $('#view-hide').click();
+    $$('input[type=password]').forEach((x) => (x.value = ''));
+    $('#screenlock-pass').focus();
+  }
+}
+window.umbra.on('lock', ({ locked }) => locked && showLock(true));
+$('#screenlock-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const btn = $('#screenlock-btn');
+  btn.disabled = true;
+  btn.textContent = 'Unlocking…';
+  try {
+    await api('unlockScreen', { password: $('#screenlock-pass').value });
+    showLock(false);
+    if (!S.entered) await enterApp();
+    else {
+      go(S.view);
+      await refresh();
+    }
+  } catch (e) {
+    $('#screenlock-error').textContent =
+      e.message === 'wrong passphrase'
+        ? "That passphrase doesn't unlock this wallet."
+        : e.message.charAt(0).toUpperCase() + e.message.slice(1) + '.';
+    $('#screenlock-pass').select();
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Unlock';
+  }
+});
 
 $$('.nav').forEach((b) => b.addEventListener('click', () => go(b.dataset.view)));
 function go(view) {
@@ -287,6 +333,7 @@ async function refresh() {
     refreshAgain = true;
     return;
   }
+  if (S.locked) return;
   refreshing = true;
   lastRefresh = performance.now();
   try {
@@ -655,14 +702,14 @@ function renderVpn(v) {
     on.disabled = true;
     $('#vpn-kill').disabled = $('#vpn-two').disabled = true;
     st.textContent = 'Not available on this operating system yet';
-    hint.textContent = 'The system-wide VPN works on Linux and macOS in this version. Chance tunnels still run.';
+    hint.textContent = 'The system-wide VPN works on Windows, macOS and Linux. Chance tunnels still run.';
     return;
   }
   on.disabled = false;
   $('#vpn-kill').disabled = $('#vpn-two').disabled = !!v.enabled;
   if (v.enabled) $('#vpn-two').checked = !!v.twoHop;
   on.checked = !!v.enabled;
-  $('#vpn-kill').checked = !!v.killSwitch;
+  if (v.enabled) $('#vpn-kill').checked = !!v.killSwitch; // (off: as it was chosen for the next time)
   const missing = v.probe && v.probe.helper === false;
   // the firewall next to the tunnel (Linux): on, or what is missing for it
   const fw = v.firewall || {};
@@ -697,9 +744,13 @@ function renderVpn(v) {
   inst.textContent = stale && !missing ? 'Update VPN helper' : 'Install VPN helper';
   if (missing)
     hint.textContent =
-      'The VPN helper is not installed yet. It needs WireGuard tools (Ubuntu: sudo apt install wireguard-tools · macOS: brew install wireguard-tools), then your administrator password once.';
+      v.platform === 'win32'
+        ? 'The VPN helper is not installed yet. First install WireGuard for Windows from wireguard.com/install, then press "Install VPN helper". Windows asks for an administrator once.'
+        : 'The VPN helper is not installed yet. It needs WireGuard tools (Ubuntu: sudo apt install wireguard-tools · macOS: brew install wireguard-tools), then your administrator password once.';
+  else if (v.probe && v.probe.wireguard === false)
+    hint.textContent = 'WireGuard for Windows is missing. Install it from wireguard.com/install, then turn the VPN on.';
   // (once the VPN is on, the page below says all of this with what is actually happening)
-  hint.hidden = !!v.enabled && !missing;
+  hint.hidden = !!v.enabled && !missing && !(v.probe && v.probe.wireguard === false);
   const text =
     {
       off: 'Off. Your traffic goes out directly.',
@@ -710,6 +761,7 @@ function renderVpn(v) {
             ? 'On. Waiting for your node to meet a webhost…'
             : 'On, and waiting to meet a webhost. Until then everything leaves directly, from your own address: the kill switch is off.',
       connected: `Everything this computer sends is leaving through ${vpnPlace(v)}${v.since ? ', since ' + new Date(v.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}. Umbra's own links, and every payment that shows your address, stay outside it.`,
+      switching: `Moving to the next webhost. Until its tunnel stands nothing leaves this computer, for a minute at most; after that traffic would go out directly, because the kill switch is off.`,
       blocked: "Kill switch: internet is blocked until the next tunnel opens. Umbra's own links stay open to find it.",
       error: `Problem: ${v.error || 'unknown'}`,
     }[v.state] || 'Off.';

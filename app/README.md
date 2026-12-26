@@ -265,7 +265,7 @@ A two-note proof takes a validator 0.08 s to check and a wallet 0.3 s to make (0
 | `unbondingBlocks` | 453,600 | Blocks that coins taken out of a stake wait before they return to the balance, with `unstake-wait` on: 21 days at one block every 4 seconds. Proof of a double signature is accepted for one block less; 10 to 10,000,000 |
 | `stateTree` | 2 | Incremental state tree (new networks) |
 | `stateTreeBits` | 16 (20 in a genesis made by `make-genesis.js`) | The state tree has 2^n buckets: 65,536 or, for new networks, a million. More buckets keep new accounts and proofs of absence cheap with tens of millions of accounts, for 64 MB more memory. Fixed by the genesis for good. |
-| `features` | all (new networks) | Upgrades on from block 0: `pay-holders`, `shared-accounts`, `memos`, `strict-blocks`, `proposer-rotation`, `unstake-wait`, `key-leaves`, `pay-leaves`, `fee-by-size` (`shielded`, private payments, only when listed by name) |
+| `features` | all (new networks) | Upgrades on from block 0: `pay-holders`, `shared-accounts`, `memos`, `strict-blocks`, `proposer-rotation`, `unstake-wait`, `key-leaves`, `pay-leaves`, `fee-by-size` (`shielded`, private payments, and `private-limit`, a ceiling of 1,000,000 UMB on them, only when listed by name) |
 | `upgradeWindow`, `upgradeThreshold`, `upgradeDelay` | 1,000, 80, 21,600 | Upgrade signalling: window in blocks, percent of a window to lock in, blocks until activation |
 
 ## Where data lives

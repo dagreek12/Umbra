@@ -9,6 +9,8 @@
  *   wallet-file key    AES-256 key from HKDF-SHA256(seed, "umbra/hd/v1", "wallet-file")
  *   private payments   spending key: 32 bytes from HKDF-SHA256(seed, "umbra/hd/v1", "shielded/spend/0");
  *                      note key: ML-KEM-768 from HKDF-SHA256(seed, "umbra/hd/v1", "shielded/kem/0")
+ *   private address i  the same two with i in place of 0, i >= 1: nothing in one address says
+ *                      that another is the same wallet's
  *
  * A fresh receive address per payment request means payers can't see each other's
  * payments, or what else the wallet holds, by looking the address up. Everything comes
@@ -50,11 +52,17 @@ const fileKey = (master) => P().hkdf(master.seed, SALT, 'wallet-file', 32);
 
 /**
  * Keys for private payments (core/shielded-wallet.js): the secret that spends the wallet's
- * notes, and the ML-KEM key that notes sent to it are encrypted to.
+ * notes, and the ML-KEM key that notes sent to it are encrypted to. i: which of the wallet's
+ * private addresses (0: the one every wallet has).
  */
-const shieldedKeys = (master) => ({
-  spend: P().hkdf(master.seed, SALT, 'shielded/spend/0', 32),
-  kem: P().kem.fromSeed(P().hkdf(master.seed, SALT, 'shielded/kem/0', 64)),
-});
+const shieldedKeys = (master, i = 0) => {
+  if (!Number.isSafeInteger(i) || i < 0) throw new Error('private addresses are numbered from 0');
+  const view = P().hkdf(master.seed, SALT, `shielded/kem/${i}`, 64);
+  return {
+    spend: P().hkdf(master.seed, SALT, `shielded/spend/${i}`, 32),
+    view, // what the next one is made from: enough to read what arrives, not to spend (core/shielded-view.js)
+    kem: P().kem.fromSeed(view),
+  };
+};
 
 module.exports = { masterOf, mainKey, receiveKey, memoKey, fileKey, shieldedKeys };
