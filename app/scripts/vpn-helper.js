@@ -40,6 +40,11 @@
  * (wg-quick sets the system's DNS while the tunnel is up). And what goes through the tunnel is
  * not counted by kind.
  *
+ * The app may answer DNS itself (src/vpn/dns.js): it then gives the port of its server on
+ * 127.0.0.1 ("dnsPort"). On Linux the firewall sends every DNS question of this computer
+ * there. On macOS, where only root may use port 53 of that address, the helper listens on it
+ * and hands each question to the app's port, unread. Only while the tunnel has a peer.
+ *
  * This file is self-contained (Node built-ins only) so the installer can copy it
  * to a root-owned folder where the unprivileged app cannot modify it.
  *
@@ -47,10 +52,11 @@
  */
 const fs = require('fs');
 const net = require('net');
+const dgram = require('dgram');
 const path = require('path');
 const { execFile } = require('child_process');
 
-const VERSION = 4; // 2: the firewall ("guard", "nodes"); 3: counts ("stats"); 4: "set-peer" takes a new address and key
+const VERSION = 5; // 2: the firewall ("guard", "nodes"); 3: counts ("stats"); 4: "set-peer" takes a new address and key; 5: "dnsPort"
 // What the firewall counts, for the app's VPN page: packets it stopped from leaving outside
 // the tunnel ("kept"), and what went into the tunnel and came out of it, by kind. Counts
 // only: no address and no port is kept, and nothing of a packet is looked at but its protocol
@@ -76,6 +82,9 @@ const okEp = (s) => typeof s === 'string' && EP_RE.test(s) && +s.split(':')[1] >
 const okNodes = (a) => a === undefined || (Array.isArray(a) && a.length <= MAX_NODES && a.every(okEp));
 /** Which app asked: a short hex name it makes up for itself, so that it can tell its own leftovers from another app's. */
 const okOwner = (s) => s === undefined || s === null || (typeof s === 'string' && /^[0-9a-f]{8,64}$/.test(s));
+
+/** The port of the app's own DNS server on 127.0.0.1, or nothing. */
+const okPort = (p) => p === undefined || p === null || (Number.isInteger(p) && p > 1023 && p < 65536);
 
 /** both: what the command printed as an error or a notice too (pfctl says some things only there). */
 function realExec(cmd, args, input, both = false) {
@@ -105,6 +114,8 @@ const installed = (name) =>
  *
  *   dns       the tunnel's DNS server: DNS asked of anyone else is sent there instead. Only
  *             given while the tunnel has a peer; without it DNS is refused like the rest.
+ *   dnsPort   the port of the app's own DNS server here: what this computer asks goes there
+ *             (what a container or virtual machine asks still goes to `dns`)
  *   nodes     "ip:port" of the Umbra nodes this app opened links to
  *   inbound   "ip:port" of nodes that opened a link to this one: their address, our port
  *   endpoint  the tunnel's WireGuard endpoint, when it is not on this computer
@@ -114,8 +125,9 @@ const installed = (name) =>
  *             its address and what is open in it (CVE-2019-14899); wg-quick sets the same
  *             rule itself when it is given a default route, which Umbra's routes are not.
  */
-function guardScript({ dns = null, nodes = [], inbound = [], endpoint = null, address = null } = {}) {
+function guardScript({ dns = null, dnsPort = null, nodes = [], inbound = [], endpoint = null, address = null } = {}) {
   if (dns !== null && !okIp(dns)) throw new Error('invalid DNS server');
+  if (!okPort(dnsPort)) throw new Error('invalid DNS port');
   if (address !== null && !okIp(address)) throw new Error('invalid tunnel address');
   if (!okNodes(nodes) || !okNodes(inbound)) throw new Error('invalid node list');
   if (endpoint !== null && !okEp(endpoint)) throw new Error('invalid endpoint');
@@ -159,6 +171,9 @@ function guardScript({ dns = null, nodes = [], inbound = [], endpoint = null, ad
     '    jump guard_permit',
     // (DNS that was just pointed at the tunnel's server: where it really leaves is checked in guard_post)
     ...(dns ? [`    ct status dnat ip daddr ${dns} meta l4proto { tcp, udp } th dport 53 accept`] : []),
+    ...(dns && dnsPort
+      ? [`    ct status dnat ip daddr 127.0.0.1 meta l4proto { tcp, udp } th dport ${dnsPort} accept`]
+      : []),
     '    counter name kept',
     ...refuse,
     '  }',
@@ -204,7 +219,9 @@ function guardScript({ dns = null, nodes = [], inbound = [], endpoint = null, ad
     lines.push(
       '  chain guard_dns_out {',
       '    type nat hook output priority dstnat; policy accept;',
-      `    meta nfproto ipv4 oifname != { "lo", "${IFACE}" } meta l4proto { tcp, udp } th dport 53 dnat ip to ${dns}`,
+      dnsPort
+        ? `    meta nfproto ipv4 oifname != "lo" meta l4proto { tcp, udp } th dport 53 redirect to :${dnsPort}`
+        : `    meta nfproto ipv4 oifname != { "lo", "${IFACE}" } meta l4proto { tcp, udp } th dport 53 dnat ip to ${dns}`,
       '  }',
       '  chain guard_dns_in {',
       // (DNS passing through from a container or a virtual machine; not what is asked of this computer itself)
@@ -216,7 +233,9 @@ function guardScript({ dns = null, nodes = [], inbound = [], endpoint = null, ad
     lines.push(
       '  chain guard_in {',
       '    type filter hook prerouting priority raw; policy accept;',
-      `    iifname != "${IFACE}" ip daddr ${address} fib saddr type != local drop`,
+      // (not on the loopback, where nothing from outside arrives: the answers of the app's own
+      // DNS server come back there under the address of the server that was asked)
+      `    iifname != { "lo", "${IFACE}" } ip daddr ${address} fib saddr type != local drop`,
       '  }',
     );
   lines.push('}', '');
@@ -321,6 +340,7 @@ class VpnHelper {
       restored: 0,
     };
     this.queue = Promise.resolve();
+    this.relay = null; // (macOS) port 53 of 127.0.0.1, handed on to the app's own DNS server
     // what tables that have since been replaced or removed had counted (a new table starts at zero)
     this.carried = {};
   }
@@ -593,7 +613,12 @@ class VpnHelper {
   }
 
   /** Load the firewall, or change it to these settings. Throws if the system refuses it: what was loaded before then still is. */
-  async _guardApply({ dns = null, endpoint = null, address = null } = {}) {
+  async _guardApply({
+    dns = null,
+    dnsPort = (this.iface && this.iface.dnsPort) || null,
+    endpoint = null,
+    address = null,
+  } = {}) {
     const mac = this.platform === 'darwin';
     let ifname = null;
     if (mac && address)
@@ -604,7 +629,14 @@ class VpnHelper {
       }
     const script = mac
       ? pfScript({ nodes: this.guard.nodes, inbound: this.guard.inbound, endpoint, address, ifname })
-      : guardScript({ dns, nodes: this.guard.nodes, inbound: this.guard.inbound, endpoint, address });
+      : guardScript({
+          dns,
+          dnsPort: dns ? dnsPort : null,
+          nodes: this.guard.nodes,
+          inbound: this.guard.inbound,
+          endpoint,
+          address,
+        });
     if (this.guard.on && script === this.guard.script) return;
     const had = await this._countsNow();
     await (mac ? this._pf(script) : this._nft(script));
@@ -759,7 +791,91 @@ class VpnHelper {
     } else await this._guardOff().catch(() => {});
   }
 
+  /**
+   * The DNS server to give the system: the one the app named, or on macOS 127.0.0.1 once this
+   * helper listens there for the app's own server. (Where it cannot, as when another program
+   * has the port, DNS goes to the named server through the tunnel as before.)
+   */
+  async _dnsFor(cmd) {
+    if (this.platform !== 'darwin') return cmd.dns;
+    if (!cmd.dnsPort) return (this._dnsStop(), cmd.dns);
+    try {
+      await this._dnsServe(cmd.dnsPort);
+      return '127.0.0.1';
+    } catch (_) {
+      this._dnsStop();
+      return cmd.dns;
+    }
+  }
+  /** Whether this computer's DNS ends at the app's own server now. */
+  _ownDns() {
+    if (this.platform === 'darwin') return !!this.relay;
+    return this.guard.on && !!this.guard.dns && !!(this.iface && this.iface.dnsPort);
+  }
+  async _dnsServe(to, port = 53) {
+    if (this.relay) return void (this.relay.to = to);
+    const r = (this.relay = { to, udp: dgram.createSocket('udp4'), tcp: null, links: new Set(), asks: 0 });
+    r.udp.on('message', (m, from) => {
+      if (r.asks >= 256) return;
+      r.asks++;
+      const s = dgram.createSocket('udp4');
+      let open = true;
+      const end = () => {
+        if (!open) return;
+        open = false;
+        r.asks--;
+        clearTimeout(t);
+        s.close();
+      };
+      const t = setTimeout(end, 10_000);
+      s.on('error', end);
+      s.on('message', (a, who) => {
+        if (who.port !== r.to || who.address !== '127.0.0.1') return;
+        if (this.relay === r) r.udp.send(a, from.port, from.address, () => {});
+        end();
+      });
+      s.send(m, r.to, '127.0.0.1', (e) => e && end());
+    });
+    await new Promise((resolve, reject) => {
+      r.udp.once('error', reject);
+      r.udp.bind({ port, address: '127.0.0.1', exclusive: true }, () => resolve());
+    });
+    r.udp.on('error', () => {});
+    r.tcp = net.createServer((a) => {
+      const b = net.connect(r.to, '127.0.0.1');
+      for (const [x, y] of [
+        [a, b],
+        [b, a],
+      ]) {
+        r.links.add(x);
+        x.setTimeout(15_000, () => x.destroy());
+        x.on('error', () => y.destroy());
+        x.on('close', () => (r.links.delete(x), y.destroy()));
+        x.pipe(y);
+      }
+    });
+    r.tcp.maxConnections = 64;
+    await new Promise((resolve, reject) => {
+      r.tcp.once('error', reject);
+      r.tcp.listen({ port, host: '127.0.0.1', exclusive: true }, () => resolve());
+    });
+    r.tcp.on('error', () => {});
+  }
+  _dnsStop() {
+    const r = this.relay;
+    if (!r) return;
+    this.relay = null;
+    try {
+      r.udp.close();
+    } catch (_) {
+      /* was not open */
+    }
+    if (r.tcp) r.tcp.close(() => {});
+    for (const s of r.links) s.destroy();
+  }
+
   async _ifaceDown() {
+    this._dnsStop();
     try {
       await this.exec('wg-quick', ['down', path.join(this.confDir, IFACE + '.conf')]);
     } finally {
@@ -802,12 +918,13 @@ class VpnHelper {
         return out;
       }
       case 'up': {
-        if (!okKey(cmd.privateKey) || !okIp(cmd.address) || (cmd.dns && !okIp(cmd.dns)))
+        if (!okKey(cmd.privateKey) || !okIp(cmd.address) || (cmd.dns && !okIp(cmd.dns)) || !okPort(cmd.dnsPort))
           throw new Error('invalid interface settings');
         this._checkPeer(cmd.peer);
         this._takeNodes(cmd);
         if (this.state.up) await this._ifaceDown();
         if (cmd.owner) this.owner = cmd.owner;
+        cmd = { ...cmd, dns: await this._dnsFor(cmd) };
         fs.mkdirSync(this.confDir, { recursive: true, mode: 0o700 });
         const file = path.join(this.confDir, IFACE + '.conf');
         fs.writeFileSync(file, this._conf(cmd), { mode: 0o600 });
@@ -818,7 +935,12 @@ class VpnHelper {
         let guardError = null;
         if (guard)
           try {
-            await this._guardApply({ dns: cmd.dns || null, endpoint: cmd.peer.endpoint, address: cmd.address });
+            await this._guardApply({
+              dns: cmd.dns || null,
+              dnsPort: cmd.dnsPort || null,
+              endpoint: cmd.peer.endpoint,
+              address: cmd.address,
+            });
           } catch (e) {
             guardError = e.message;
           }
@@ -839,6 +961,7 @@ class VpnHelper {
           privateKey: cmd.privateKey,
           address: cmd.address,
           dns: cmd.dns,
+          dnsPort: cmd.dnsPort || null,
           killSwitch: !!cmd.killSwitch,
           guard: cmd.guard,
         };
@@ -852,7 +975,12 @@ class VpnHelper {
           }
         this.state.dnsBy = await this._dns(cmd);
         this._remember();
-        return { ok: true, guard: { ...this._guardInfo(), error: guardError }, dnsBy: this.state.dnsBy };
+        return {
+          ok: true,
+          guard: { ...this._guardInfo(), error: guardError },
+          dnsBy: this.state.dnsBy,
+          ownDns: this._ownDns(),
+        };
       }
       case 'set-peer': {
         if (!this.state.up) throw new Error('interface is down');
@@ -860,7 +988,8 @@ class VpnHelper {
         if (
           (cmd.privateKey !== undefined && !okKey(cmd.privateKey)) ||
           (cmd.address !== undefined && !okIp(cmd.address)) ||
-          (cmd.dns !== undefined && !okIp(cmd.dns))
+          (cmd.dns !== undefined && !okIp(cmd.dns)) ||
+          !okPort(cmd.dnsPort)
         )
           throw new Error('invalid interface settings');
         this._takeNodes(cmd);
@@ -870,8 +999,18 @@ class VpnHelper {
           // direct-UDP webhost <-> disguised (relayed) webhost: wg-quick routes these two
           // differently, so restart the interface with the new peer
           const more = {};
-          for (const k of ['privateKey', 'address', 'dns']) if (cmd[k]) more[k] = cmd[k];
+          for (const k of ['privateKey', 'address', 'dns', 'dnsPort']) if (cmd[k]) more[k] = cmd[k];
           return this.handle({ op: 'up', ...this.iface, ...more, peer: cmd.peer });
+        }
+        if (cmd.dns !== undefined) {
+          // (macOS: wg-quick sets the system's DNS when the interface comes up and not again, so
+          // whether questions end at the app was decided then)
+          if (this.platform !== 'darwin') {
+            if (this.iface) this.iface.dnsPort = cmd.dnsPort || null;
+          } else if (this.relay) {
+            if (cmd.dnsPort) this.relay.to = cmd.dnsPort;
+            cmd = { ...cmd, dns: '127.0.0.1' };
+          }
         }
         if (!fullDefault(next)) await this._updateRoutes(this.allowed, next, 'add'); // new routes first
         // (the same webhost with other routes, as when one more address is left outside the
@@ -919,7 +1058,7 @@ class VpnHelper {
           } catch (e) {
             guardError = e.message;
           }
-        return { ok: true, guard: { ...this._guardInfo(), error: guardError } };
+        return { ok: true, guard: { ...this._guardInfo(), error: guardError }, ownDns: this._ownDns() };
       }
       case 'clear-peer': {
         // kill switch: interface and routes stay, so traffic is blocked until the next tunnel

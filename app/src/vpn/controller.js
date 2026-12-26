@@ -139,6 +139,8 @@ class VpnController extends EventEmitter {
     owner = null,
     firewall = true,
     holdMs = HOLD_MS,
+    names = null,
+    platform = process.platform,
   } = {}) {
     super();
     this.helper = helper;
@@ -147,6 +149,10 @@ class VpnController extends EventEmitter {
     // a name for this app's data folder (hex): the helper keeps it with what this app turns
     // on, so that the next run can tell its own leftovers from another Umbra app's tunnel
     this.owner = owner;
+    this.names = names; // this app's own DNS server (vpn/dns.js), or null: DNS goes to the webhost's choice of server
+    this.platform = platform;
+    this.ownDns = false; // whether this computer's DNS ends there now
+    this.dnsWhy = null; // why not, where that is known
     this.firewall = firewall !== false; // false: never ask the helper for its firewall
     // the helper's firewall as the helper last described it
     this.fw = { available: false, on: false, reason: null, dnsBy: null };
@@ -166,6 +172,7 @@ class VpnController extends EventEmitter {
     // two webhosts to a tunnel (network/net-mesh.js, "Two hops"): the entry sees this computer,
     // the exit sees the traffic
     this.twoHop = false;
+    this.pad = false; // padding against traffic patterns (network/front.js)
     this.why = null; // why no tunnel can open right now, where that is known
     this.status = { state: 'off', via: null, since: null, error: null };
     this.routing = false; // the tunnel interface is up, or may be: its routes decide what goes where
@@ -330,7 +337,7 @@ class VpnController extends EventEmitter {
    * and no tunnel is up there is no DNS, and the wallet has to find its first webhost by
    * the addresses it remembers (p2p/dns-cache.js).
    */
-  async enable({ killSwitch = false, twoHop = false, hosts = [] } = {}) {
+  async enable({ killSwitch = false, twoHop = false, pad = false, hosts = [] } = {}) {
     if (!this.platformSupported()) throw new Error('The system-wide VPN works on Windows, macOS and Linux');
     if (this.tidying) await this.tidying.catch(() => {});
     const p = await this.probe();
@@ -342,6 +349,7 @@ class VpnController extends EventEmitter {
     this.enabled = true;
     this.killSwitch = !!killSwitch;
     this.twoHop = !!twoHop;
+    this.pad = !!pad;
     this.why = null;
     if (this.killSwitch && this.firewall && this.fw.available) {
       const names = [...new Set(hosts)].filter(Boolean).slice(0, 64);
@@ -392,6 +400,8 @@ class VpnController extends EventEmitter {
     await this.changing;
     try {
       await this._down();
+      this.ownDns = false;
+      if (this.names) this.names.stop(); // (and the names it remembers are forgotten)
       this._set({ state: 'off', via: null, since: null, error: null });
     } catch (e) {
       // still up: its routes still decide what goes where, and inside() keeps saying so
@@ -447,7 +457,10 @@ class VpnController extends EventEmitter {
       // (with the firewall: the links that are left, by address and port, in the same step)
       const pair = keys || this.keys;
       const address = wgInfo.ip;
-      const dns = wgInfo.dns || this.dnsServer;
+      const own = await this._startNames(st);
+      const dns = (own && own.dns) || wgInfo.dns || this.dnsServer;
+      const dnsPort = own && own.dnsPort ? { dnsPort: own.dnsPort } : {};
+      let said;
       if (st.up && st.address && (st.version || 1) < 4 && (st.address !== address || pair !== this.keys)) {
         // A helper that cannot give the interface the new webhost's address: nothing would come
         // back. Where its firewall holds, the interface is made anew; without one that would
@@ -456,27 +469,32 @@ class VpnController extends EventEmitter {
           throw new Error(
             'the VPN helper on this computer is too old to change webhosts with the kill switch on: update it',
           );
-        await this._send({
+        said = await this._send({
           op: 'up',
           privateKey: pair.privateKey,
           address,
           dns,
+          ...dnsPort,
           peer,
           killSwitch: this.killSwitch,
           ...(this.owner ? { owner: this.owner } : {}),
         });
-      } else if (st.up) await this._send({ op: 'set-peer', peer, privateKey: pair.privateKey, address, dns });
+      } else if (st.up)
+        said = await this._send({ op: 'set-peer', peer, privateKey: pair.privateKey, address, dns, ...dnsPort });
       else
-        await this._send({
+        said = await this._send({
           op: 'up',
           privateKey: pair.privateKey,
           address,
           dns,
+          ...dnsPort,
           peer,
           killSwitch: this.killSwitch,
           ...(this.owner ? { owner: this.owner } : {}),
           ...(this.firewall ? {} : { guard: false }),
         });
+      this.ownDns = !!own && (this.platform === 'win32' || !!(said && said.ownDns));
+      if (own && !this.ownDns) this.dnsWhy = 'the helper could not send DNS to this app';
       this.excluded = exclude;
       this.peer = peer;
       this.stood = true;
@@ -506,6 +524,32 @@ class VpnController extends EventEmitter {
       });
     } catch (e) {
       await this._failed(e);
+    }
+  }
+
+  /**
+   * This app's own DNS server, for the tunnel that is about to come up: what to tell the
+   * helper about it, or null where it can't be used. Windows lets the app listen on port 53
+   * itself; on Linux the helper's firewall, on macOS the helper hands the questions over.
+   */
+  async _startNames(st) {
+    this.dnsWhy = null;
+    if (!this.names) return null;
+    const v = st.version || 1;
+    const win = this.platform === 'win32';
+    if (!win && v < 5) this.dnsWhy = 'the VPN helper is too old for it: update it';
+    else if (this.platform === 'linux' && (!this.firewall || (st.guard && !st.guard.available)))
+      this.dnsWhy = 'it needs the firewall (nftables)';
+    if (this.dnsWhy) return null;
+    try {
+      const port = await this.names.start();
+      return win ? { dns: '127.0.0.1' } : { dnsPort: port };
+    } catch (e) {
+      this.dnsWhy =
+        e.code === 'EADDRINUSE'
+          ? 'another program on this computer answers DNS already'
+          : `it could not start: ${e.message}`;
+      return null;
     }
   }
 
@@ -580,8 +624,12 @@ class VpnController extends EventEmitter {
       enabled: this.enabled,
       killSwitch: this.killSwitch,
       twoHop: this.twoHop,
+      pad: this.pad,
       why: this.why,
       helperVersion: this.helperVersion,
+      ownDns: this.ownDns,
+      dnsWhy: this.dnsWhy,
+      names: this.names ? this.names.info() : null,
       supported: this.platformSupported(),
       platform: process.platform, // (for what the app says about installing the helper)
       publicKey: this.keys.publicKey,

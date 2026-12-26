@@ -67,7 +67,7 @@ const FEATURES = Object.freeze({
     about:
       'Payments that hide who paid whom and how much, proved correct with a zero-knowledge proof built from hash functions only (PRIVACY-DESIGN.md). Experimental until it has had an outside audit: validators signal for it only when their operator asks them to.',
     experimental: true,
-    after: 'private-limit',
+    after: 'private-expiry',
   }),
   'strict-blocks': Object.freeze({
     bit: 7,
@@ -136,6 +136,14 @@ const FEATURES = Object.freeze({
     about:
       'Private notes hold at most 1,000,000 UMB together: a payment that would put more in is refused, and coins can always be taken out. It bounds what a fault in the new proof system could cost the people using it, until it has had an outside audit. Raising the ceiling takes another vote. A validator that is asked to vote for private payments votes for this first.',
     experimental: true,
+  }),
+  'private-expiry': Object.freeze({
+    bit: 17,
+    title: 'Private payments that expire',
+    about:
+      'Every private payment names the last block it may be in, about six hours ahead and rounded to the hour. One that got lost on the way can then never turn up later, after its sender has paid again. A validator that is asked to vote for private payments votes for this first, after the ceiling.',
+    experimental: true,
+    after: 'private-limit',
   }),
 });
 

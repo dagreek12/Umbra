@@ -134,6 +134,8 @@ const METHODS = [
   'requestFaucet',
   'vpnStatus',
   'vpnEnable',
+  'setVpnDns',
+  'setVpnPay',
   'vpnDisable',
   'vpnInstallHelper',
   'vpnCheck',

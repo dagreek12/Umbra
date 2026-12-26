@@ -52,7 +52,9 @@ const { decodeBlock } = require('../storage/blockcodec');
 const { Mesh } = require('../network/mesh');
 const { NetMesh, CAP_HOP } = require('../network/net-mesh');
 const { PrivateRoute, routeOptions, ttlFor, CAP: ROUTE_CAP, CAP_PUBLIC } = require('../network/route');
-const { Asker, CAP: ASK_CAP } = require('../network/ask');
+const { Asker, CAP: ASK_CAP, CAP_DNS } = require('../network/ask');
+const { CAP: CAP_FRONT } = require('../network/front');
+const { FreshKeys } = require('../network/fresh-keys');
 const { Browsing } = require('../network/browsing');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
 const { linkLook } = require('../p2p/ws');
@@ -61,6 +63,9 @@ const { Tendermint, proposalBytes } = require('../consensus/tendermint');
 const { P2PNode, DEFAULT_CAPS } = require('../p2p/node');
 const { consId, blockId, blockHeightOf } = require('../network/gossip-ids');
 const { decodeTx } = require('./txcodec');
+const { Upstream } = require('../vpn/dns');
+const { addPayAccount } = require('./pay-account');
+const { addOwnDns } = require('../vpn/own-dns');
 const { VpnController, ownerOf } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
 const { leakCheck } = require('../vpn/leakcheck');
@@ -548,7 +553,9 @@ class UmbraEngine extends EventEmitter {
       caps: [
         ...caps,
         ...(passesOn ? [ROUTE_CAP, CAP_PUBLIC, ASK_CAP] : []),
+        ...(passesOn && n.dnsForOthers !== false ? [CAP_DNS] : []),
         ...(!this.plain && n.twoHop !== false ? [CAP_HOP] : []),
+        ...(!this.plain && n.vpnPadding !== false ? [CAP_FRONT] : []),
       ],
       wallet: this.plain ? null : this.wallet,
       port: n.port ?? 7447,
@@ -689,6 +696,7 @@ class UmbraEngine extends EventEmitter {
         // (vpnTidy names the kind of app, "desktop" or "cli": only one of a kind runs on a data
         // folder at a time, so what carries its name with no VPN turned on is a leftover)
         owner: ownerOf(this.dir + (this.opts.vpnTidy ? ':' + this.opts.vpnTidy : '')),
+        names: this._localNames(n),
         firewall: n.vpnFirewall !== false, // (network.json "vpnFirewall": false leaves the helper's firewall out)
       });
     this.vpn.on('status', (s) => {
@@ -734,7 +742,7 @@ class UmbraEngine extends EventEmitter {
         return {
           chainId: this.chainId,
           epoch: epochOf(this.chain.height + 1, this.chain.params),
-          counts: s.bal(a) + s.stake(a) >= Math.round(this.chain.params.receiptMinBalanceUmb * DECIMALS),
+          ...this._paySigner(s.bal(a) + s.stake(a) >= Math.round(this.chain.params.receiptMinBalanceUmb * DECIMALS)),
         };
       },
       plain: !!n.plain,
@@ -744,6 +752,7 @@ class UmbraEngine extends EventEmitter {
           .map(hostOf)
           .filter(Boolean),
     });
+    this.mesh.pads = n.vpnPadding !== false;
     this._loadReceipts();
     this.mesh.on('receipt', (r) => this._onReceipt(r));
     // Private payments leave through a chance tunnel and are passed on by webhosts; when
@@ -770,6 +779,20 @@ class UmbraEngine extends EventEmitter {
       ...(this.plain ? { mode: 'off', pubMode: 'off' } : {}),
     });
     this.p2p.extra = (p) => this.route.wantsLink(p);
+    // short-lived keys for what webhosts open for others (network/fresh-keys.js)
+    this.fresh = new FreshKeys({
+      p2p: this.p2p,
+      wallet: this.wallet,
+      chainId: this.chainId,
+      getWebhosts: () => this.chain.state.webhosts,
+      serving: () => this.route.relaying(),
+      dir: this.dir,
+      log: (k, t) => this._log(k, t),
+    });
+    this.route.fresh = this.mesh.fresh = this.fresh;
+    this._payStart(n.vpnPay);
+    this.fresh.start();
+    this.names = passesOn && n.dnsForOthers !== false ? new Upstream({ server: n.dnsServer || undefined }) : null;
     // light wallets' questions, passed on to another webhost or answered (network/ask.js)
     this.asker = new Asker({
       p2p: this.p2p,
@@ -778,6 +801,8 @@ class UmbraEngine extends EventEmitter {
       route: this.route,
       getWebhosts: () => this.chain.state.webhosts,
       answer: (keys) => this._proofReply(keys),
+      lookup: this.names ? (q) => this.names.lookup(q) : null,
+      fresh: this.fresh,
       mode: 'off', // (a full node has the chain: it asks nobody)
     });
 
@@ -1088,6 +1113,9 @@ class UmbraEngine extends EventEmitter {
     if (this.mesh) this.mesh.stop();
     if (this.asker) this.asker.stop();
     if (this.route) this.route.stop();
+    if (this.fresh) this.fresh.stop();
+    this._payStop();
+    if (this.names) this.names.close();
     if (this.cover) this.cover.setEnabled(false);
     if (this.consensus) this.consensus.stop();
     if (this.p2p) this.p2p.stop();
@@ -2657,14 +2685,15 @@ class UmbraEngine extends EventEmitter {
         reason:
           'The system VPN routes your traffic through real webhost servers, so it works once the app is connected to a network.',
       };
-    return { available: true, ...this.vpn.info(), probe: await this.vpn.probe() };
+    return { available: true, ...this.vpn.info(), pay: this.vpnPayView(), probe: await this.vpn.probe() };
   }
-  async vpnEnable({ killSwitch, twoHop } = {}) {
+  async vpnEnable({ killSwitch, twoHop, pad } = {}) {
     if (!this.vpn) throw new Error('the system VPN needs network mode');
     // (hosts: with the kill switch their names are looked up before the firewall closes)
     return this.vpn.enable({
       killSwitch,
       twoHop,
+      pad,
       hosts: this.mesh && this.mesh.keepHosts ? this.mesh.keepHosts() : [],
     });
   }
@@ -2942,6 +2971,8 @@ class UmbraEngine extends EventEmitter {
 addWalletTools(UmbraEngine);
 addShieldedWallet(UmbraEngine);
 addShieldedNode(UmbraEngine);
+addOwnDns(UmbraEngine);
+addPayAccount(UmbraEngine);
 addPublicRoute(UmbraEngine);
 require('./explorer').addExplorer(UmbraEngine); // public API views and the explorer index
 // "check for updates" (only when asked; see core/updates.js)

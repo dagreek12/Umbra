@@ -67,6 +67,7 @@ const PREFIX = 'uz1';
  * that handed something over at just that moment.
  */
 const STAMP_STEP = 24 * 3600_000;
+const SLACK = 15; // blocks past a payment's last one before it counts as lost (a light wallet reads payments a little behind the tip)
 const SALT = C.utf8('umbra/zk1/note');
 const MEMO_MAX = SH.NOTE_BODY - 41; // after the value (8), the blinding (32) and a length byte
 const LOG_MAX = 500;
@@ -186,6 +187,7 @@ const methods = {
     if (!Array.isArray(this.meta.privateAddrs)) this.meta.privateAddrs = []; // [{ i, label, created }], i >= 1
     if (this._fromPhrase) this.meta.privateLook = true; // (the words don't say how many addresses there were)
     this._shKeyList = null;
+    this._shKept = new Map(); // payments no block has yet, to send again: id -> { tx, at } (see _shAgain; in memory only)
     this._partsWatch(); // coins still being moved in parts (core/shielded-parts.js)
   },
   /** The keys of private address i. */
@@ -247,7 +249,7 @@ const methods = {
   /**
    * The wallet's records of its notes, for the chain it is on now.
    *   count   notes looked at so far (two per private payment, in order)
-   *   notes   the wallet's own: { i: position, v: value, rho, r, cm, nf, h, tx, memo, spent, pend, pendAt }
+   *   notes   the wallet's own: { i: position, v: value, rho, r, cm, nf, h, tx, memo, spent, pend, pendAt, pendUntil }
    *   log     payments this wallet made (only it knows what they were): { t, tx, kind, amount, fee,
    *           to, memo, at: the block height when it was sent, h: the block it is in, lost: never included }
    */
@@ -340,6 +342,7 @@ const methods = {
     if (ours) {
       ours.h = rec.h; // a payment this wallet made is in a block
       delete ours.lost;
+      this._shKept.delete(rec.id);
       this._shOpen.delete(rec.id);
       this._shDirty = true;
     }
@@ -351,6 +354,7 @@ const methods = {
       mine.spent = rec.h;
       delete mine.pend;
       delete mine.pendAt;
+      delete mine.pendUntil;
       this._shDirty = true;
     }
     if (rec.enc)
@@ -431,10 +435,21 @@ const methods = {
         this._shUnspent().delete(x.nf);
         delete x.pend;
         delete x.pendAt;
+        delete x.pendUntil;
         this._shDirty = true;
         continue;
       }
       if (!x.pend) continue;
+      // (a payment that names its last block: its notes are held until that has passed, and no longer)
+      if (x.pendUntil !== undefined) {
+        if (height > x.pendUntil + SLACK) {
+          delete x.pend;
+          delete x.pendAt;
+          delete x.pendUntil;
+          this._shDirty = true;
+        }
+        continue;
+      }
       const waiting = this._shxPending(x.pend);
       if (waiting === true) continue;
       if (height > x.pendAt + (waiting === false ? 3 : 15)) {
@@ -447,11 +462,37 @@ const methods = {
     for (const [id, l] of this._shWaiting()) {
       if (l.lost) continue; // (kept in the list: should it turn up in a block after all, it is put right)
       const waiting = this._shxPending(id);
+      if (l.until !== undefined) {
+        if (height > l.until + SLACK) {
+          l.lost = true;
+          this._shDirty = true;
+          this._shKept.delete(id);
+          this._log(
+            'error',
+            `Private payment ${id.slice(0, 10)}... was in no block up to ${l.until.toLocaleString('en-US')}, the last one it could be in; nothing was spent, and it can't arrive any more`,
+          );
+        } else if (waiting !== true) this._shAgain(id, height, waiting === false ? 3 : 15);
+        continue;
+      }
       if (waiting === true || height <= l.at + (waiting === false ? 3 : 15)) continue;
       l.lost = true;
       this._shDirty = true;
       this._log('error', `Private payment ${id.slice(0, 10)}... was not included in a block; nothing was spent`);
     }
+  },
+
+  /**
+   * The very same payment once more, to the nodes, when no block has it after a while: it
+   * can be in one block only, so sending it again cannot pay twice. Not for one that went
+   * by the private route: that one is never handed over in the open (network/route.js).
+   */
+  _shAgain(id, height, after) {
+    const k = this._shKept.get(id);
+    if (!k || height <= k.at + after) return;
+    k.at = height;
+    Promise.resolve()
+      .then(() => this._shDirect(k.tx))
+      .catch(() => {}); // (no node to send it to, or not valid just now: tried again later)
   },
 
   /* ---------- what the app shows ---------- */
@@ -675,9 +716,20 @@ const methods = {
    *   outputs    new notes: [{ owner, kemPub, value, memo }] (0-2); unused places become
    *              zero-value notes to this wallet
    *   publicIn   coins moved in from the wallet's public balance
+   *   from       which of the wallet's receive addresses they come from (0: its own)
    *   publicOut  coins moved out to the public address `to`
    */
-  async _shPay({ notes = [], nIn = 2, outputs = [], publicIn = 0, publicOut = 0, to, fee = SH.minFee(nIn), entry }) {
+  async _shPay({
+    notes = [],
+    nIn = 2,
+    outputs = [],
+    publicIn = 0,
+    publicOut = 0,
+    to,
+    fee = SH.minFee(nIn),
+    from = 0,
+    entry,
+  }) {
     const sh = this._shNeed();
     if (this._shBusy) throw new Error('another private payment is still being prepared, try again in a moment');
     this._shxReady();
@@ -720,7 +772,7 @@ const methods = {
       // by a key made for this one transaction, which links it to nothing
       const sender =
         publicIn > 0
-          ? this._shxWalletSender()
+          ? this._shSenderOf(from)
           : { signer: newKeypair({ sig: 'ml-dsa-44' }), nonce: 1, withPubKey: true };
       // (no note spent: the new notes are numbered from the sender and transaction number)
       const anchor = nIn === 0 ? SH.anchorOf(this.chainId, sender.signer.address, sender.nonce) : undefined;
@@ -758,6 +810,7 @@ const methods = {
         ),
       };
       if (publicOut) data.out = publicOut;
+      if (view.expires) data.exp = SH.expiryFor(view.height);
       const now = Date.now();
       // (coins moved in show the wallet's address anyway: those keep the exact time, like every public payment)
       const timestamp = publicIn > 0 ? now : now - (now % STAMP_STEP);
@@ -781,8 +834,18 @@ const methods = {
       for (const x of notes) {
         x.pend = tx.id;
         x.pendAt = height;
+        if (data.exp) x.pendUntil = data.exp;
       }
       const logged = { t: Date.now(), tx: tx.id, fee: fee / DECIMALS, at: height, ...entry };
+      // (coins moved in take one of the wallet's transaction numbers: its next transaction
+      // takes the same one if this never arrives, so only one of the two ever counts)
+      if (data.exp && !publicIn) {
+        logged.until = data.exp;
+        if (!routed) {
+          this._shKept.set(tx.id, { tx, at: height });
+          if (this._shKept.size > 8) this._shKept.delete(this._shKept.keys().next().value);
+        }
+      }
       if (routed) logged.hops = how.hops; // (passed on by this many webhosts: none saw both this wallet and the payment)
       if (how.quiet) logged.quiet = true; // (it leaves in the place of one of this wallet's cover cells)
       m.log.push(logged);
@@ -809,6 +872,30 @@ const methods = {
     } finally {
       this._shBusy = false;
     }
+  },
+  /** Who signs for coins moved in: the wallet, or one of its receive addresses. */
+  _shSenderOf(i) {
+    if (!i) return this._shxWalletSender();
+    const signer = this._wtKey(i);
+    const a = this._wtAccount(signer.address);
+    if (!a) throw new Error('still checking the balance of that address, try again in a moment');
+    return { signer, nonce: a.n + 1, withPubKey: !a.k };
+  },
+  /** Everything on one of the wallet's receive addresses into a private note (core/pay-account.js). */
+  _shieldFrom(i, all) {
+    const sh = this._shNeed();
+    const fee = SH.minFee(0);
+    const value = all - fee;
+    return this._shRun(() =>
+      this._shPay({
+        nIn: 0,
+        outputs: [{ owner: sh.owner, kemPub: sh.kem.publicKey, value }],
+        publicIn: all,
+        fee,
+        from: i,
+        entry: { kind: 'made private', amount: value / DECIMALS },
+      }),
+    );
   },
   _shChange(notes, spend) {
     const sh = this._sh;
@@ -972,6 +1059,7 @@ const methods = {
       if (x.pend !== id) continue;
       delete x.pend;
       delete x.pendAt;
+      delete x.pendUntil;
     }
     const l = this._shWaiting().get(id);
     if (l) {

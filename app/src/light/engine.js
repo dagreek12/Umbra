@@ -21,11 +21,14 @@ const { encodeTx, encodeBatch } = require('../core/txcodec');
 const { NetMesh } = require('../network/net-mesh');
 const { PrivateRoute, routeOptions, ttlFor } = require('../network/route');
 const { Asker, MODES: ASK_MODES } = require('../network/ask');
+const { FreshKeys } = require('../network/fresh-keys');
 const { hostOf } = require('../p2p/dns-cache');
 const { isWsUrl, linkLook } = require('../p2p/ws');
 const { Browsing } = require('../network/browsing');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
 const { ispView } = require('../network/isp-view');
+const { addPayAccount } = require('../core/pay-account');
+const { addOwnDns } = require('../vpn/own-dns');
 const { VpnController, ownerOf } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
 const { leakCheck } = require('../vpn/leakcheck');
@@ -207,6 +210,7 @@ class LightEngine extends EventEmitter {
         // (vpnTidy names the kind of app, "desktop" or "cli": only one of a kind runs on a data
         // folder at a time, so what carries its name with no VPN turned on is a leftover)
         owner: ownerOf(this.dir + (this.opts.vpnTidy ? ':' + this.opts.vpnTidy : '')),
+        names: this._localNames(this.net),
         firewall: this.net.vpnFirewall !== false, // (network.json "vpnFirewall": false leaves the helper's firewall out)
       });
     this.vpn.on('status', (s) => {
@@ -244,7 +248,7 @@ class LightEngine extends EventEmitter {
       receiptInfo: () => ({
         chainId: this.chainId,
         epoch: epochOf(this.lc.height + 1, params),
-        counts: this.account.b + this.account.s >= Math.round(params.receiptMinBalanceUmb * DECIMALS),
+        ...this._paySigner(this.account.b + this.account.s >= Math.round(params.receiptMinBalanceUmb * DECIMALS)),
       }),
       // (after the peers themselves: the seeds, then the webhosts it may turn to next)
       keepHosts: () =>
@@ -273,6 +277,16 @@ class LightEngine extends EventEmitter {
       asking: true,
       ...routeOptions(this._prNet(this._routeNet(this.net))),
     });
+    this.fresh = new FreshKeys({
+      p2p: this.p2p,
+      wallet: this.wallet,
+      chainId: this.chainId,
+      getWebhosts: () => this.webhosts,
+      log: (k, t) => this._log(k, t),
+    });
+    this.route.fresh = this.mesh.fresh = this.fresh;
+    this._payStart(this.net.vpnPay);
+    this.fresh.start();
     // what this wallet asks about its own addresses goes through one webhost to another (network/ask.js)
     if (this.net.privateLookups !== undefined && !ASK_MODES.includes(this.net.privateLookups))
       throw new Error('"privateLookups" in network.json is "prefer", "require" or "off"');
@@ -282,6 +296,7 @@ class LightEngine extends EventEmitter {
       chainId: this.chainId,
       route: this.route,
       getWebhosts: () => this.webhosts,
+      fresh: this.fresh,
       mode: this.opts.privateLookups || (this.meta && this.meta.privateLookups) || this.net.privateLookups || 'prefer',
       sameHost: !!this.net.routeSameHost,
     });
@@ -353,6 +368,8 @@ class LightEngine extends EventEmitter {
     if (this.mesh) this.mesh.stop();
     if (this.asker) this.asker.stop();
     if (this.route) this.route.stop();
+    if (this.fresh) this.fresh.stop();
+    this._payStop();
     if (this.cover) this.cover.setEnabled(false);
     if (this.p2p) this.p2p.stop();
     // (kept for whoever is about to end the process: the helper's answer is worth waiting for)
@@ -1072,11 +1089,12 @@ class LightEngine extends EventEmitter {
     if (wgPort !== undefined) data.wg = { port: +wgPort };
     return this._submit({ type: 'register_webhost', data });
   }
-  vpnEnable({ killSwitch, twoHop } = {}) {
+  vpnEnable({ killSwitch, twoHop, pad } = {}) {
     // (hosts: with the kill switch their names are looked up before the firewall closes)
     const r = this.vpn.enable({
       killSwitch,
       twoHop,
+      pad,
       hosts: this.mesh && this.mesh.keepHosts ? this.mesh.keepHosts() : [],
     });
     setTimeout(() => this._dialWebhosts(), 500);
@@ -1114,7 +1132,7 @@ class LightEngine extends EventEmitter {
     return { asked: true };
   }
   async vpnStatus() {
-    return { available: true, ...this.vpn.info(), probe: await this.vpn.probe() };
+    return { available: true, ...this.vpn.info(), pay: this.vpnPayView(), probe: await this.vpn.probe() };
   }
   vpnDisable() {
     return this.vpn.disable();
@@ -1382,6 +1400,8 @@ class LightEngine extends EventEmitter {
 addWalletTools(LightEngine);
 addPublicRoute(LightEngine);
 addShieldedWallet(LightEngine); // private payments: the wallet (core/shielded-wallet.js)...
+addOwnDns(LightEngine);
+addPayAccount(LightEngine);
 addLightShielded(LightEngine); // ...and following them without the chain (light/shielded.js)
 // "check for updates" (only when asked; see core/updates.js)
 LightEngine.prototype.checkForUpdate = function checkForUpdate() {

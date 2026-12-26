@@ -35,10 +35,10 @@
  * (RFC 5869) and AES-256-GCM. The way a key-exchange secret becomes one-message keys follows
  * HPKE's single-shot mode (RFC 9180). Nothing here is a new assumption.
  *
- * What it does not give: forward secrecy. A webhost's key is its on-chain key, so someone
- * who was on a cell's way, kept it, and later obtains the keys of the webhosts after it can
- * open it then. (The links cells travel on do have forward secrecy, p2p/node.js, so this is
- * about webhosts on the way, not about someone recording the wire.)
+ * Forward secrecy (1.13.0): the keys in a cell are the webhosts' keys of the last twelve hours
+ * where the sender knows them (network/fresh-keys.js), which are erased soon after. Where it
+ * does not, a layer is made for the key on the chain, as all were before: someone who was on
+ * the cell's way, kept it, and later obtains that key can open it then.
  */
 const nodeCrypto = require('crypto');
 const C = require('../core/crypto');

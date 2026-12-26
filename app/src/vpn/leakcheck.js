@@ -272,6 +272,13 @@ async function leakCheck({
     if (!connected && blocked)
       add('dns', 'ok', 'DNS is blocked with everything else', `${asked} No question gets out until a tunnel is up.`);
     else if (!connected) add('dns', 'info', 'DNS goes out directly', `${asked} With the VPN off that is as expected.`);
+    else if (info.ownDns)
+      add(
+        'dns',
+        'ok',
+        'This app answers DNS itself',
+        'Questions end on this computer. What the app does not know it asks through two webhosts, or over HTTPS through the tunnel, never outside it.',
+      );
     else if (fwOn && (guard.dns || by === 'firewall'))
       add(
         'dns',

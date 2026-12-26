@@ -105,6 +105,25 @@ const PER_BLOCK = 32; // of the two-note payments with first-form proofs: 8 a se
  */
 const LIMIT = 'private-limit';
 const POOL_LIMIT = 1_000_000 * DECIMALS;
+/*
+ * With "private-expiry" on, a payment names the last block it may be in (data.exp), and its
+ * proof is bound to that like to every other field. Without it a payment that got lost can
+ * turn up at any time: a webhost that passes payments on could keep one back and hand it in
+ * after its sender has given it up and paid again from other notes. The wallet holds the
+ * notes of a payment until its last block has passed, and from then on it knows.
+ *
+ * The number stays on the ledger, so it must say nothing about the sender: it is always a
+ * multiple of EXP_STEP, every wallet works it out with expiryFor(), and it is the same for
+ * a payment sent at once and one that waits hours for a cover cell to take the place of
+ * (network/route.js). What it does tell, to the hour, is when the payment was made; the
+ * rings do already, by how many notes they hold.
+ */
+const EXPIRY = 'private-expiry';
+const EXP_STEP = 900; // an hour at 4 s blocks
+const EXP_WAIT = 5400; // six hours: longer than the longest wait for a cover cell (four)
+const EXP_MAX = 21_600; // no payment may name a block further ahead (a day)
+/** The last block a payment made at this height should name. */
+const expiryFor = (height) => Math.ceil((height + EXP_WAIT) / EXP_STEP) * EXP_STEP;
 const NOTE_PAGE = 256; // payments whose encrypted notes a node sends a light wallet per reply (650 KB)
 const hashesOf = (nIn) => 3 * nIn + 2;
 /*
@@ -129,7 +148,7 @@ const MAX_VALUE = 2 ** Z.VALUE_BITS;
 const b64Len = (n) => 4 * Math.ceil(n / 3);
 const HEX64 = /^[0-9a-f]{64}$/;
 const ADDR_RE = /^umb1[0-9a-f]{40}$/;
-const DATA_KEYS = new Set(['cm', 'enc', 'nf', 'out', 'proof', 'ph', 'rings']);
+const DATA_KEYS = new Set(['cm', 'enc', 'exp', 'nf', 'out', 'proof', 'ph', 'rings']);
 
 const _stmts = new Map();
 /** The statement a proof is for: one per number of notes a payment can spend and form of proof. */
@@ -268,6 +287,8 @@ function checkShape(tx, id) {
       `fee too low for a private payment${nIn === 2 ? '' : nIn === 0 ? ' that spends no note' : nIn === 1 ? ' that spends one note' : ` that spends up to ${nIn} notes`} (at least ${minFee(nIn) / DECIMALS} UMB)`,
     );
   if (!amountOk((d.out || 0) + tx.fee)) throw new Error('bad public amount out');
+  if (d.exp !== undefined && !(Number.isInteger(d.exp) && d.exp > 0 && d.exp < 2 ** 32 && d.exp % EXP_STEP === 0))
+    throw new Error(`the last block a private payment may be in is a multiple of ${EXP_STEP}`);
   let proof = null,
     form = 0;
   if (d.proof !== undefined) {
@@ -395,6 +416,11 @@ function precheck(state, tx, id, unlocked, height, allowPruned = false) {
   const { proof } = checkShape(tx, id);
   if (!proof && !allowPruned) throw new Error('a private payment needs its proof');
   const d = tx.data;
+  if (U.isOn(state.upgrades, EXPIRY, height)) {
+    if (d.exp === undefined) throw new Error('a private payment names the last block it may be in');
+    if (height > d.exp) throw new Error('this private payment has expired');
+    if (d.exp > height + EXP_MAX) throw new Error('a private payment expires within a day');
+  } else if (d.exp !== undefined) throw new Error('private payments do not expire on this network yet');
   const z = state.zk;
   const amt = tx.amount || 0;
   if (amt > 0 && unlocked(tx.from) < amt)
@@ -522,6 +548,7 @@ function viewOf(t, fmt) {
       private: true,
       publicIn: t.amount ? fmt(t.amount) : 0,
       publicOut: d.out ? fmt(d.out) : 0,
+      ...(d.exp ? { lastBlock: d.exp } : {}), // the last block it could be in
       // (once a proof is gone its size is not known: it depends on its form, which only the proof said)
       proofBytes: typeof d.proof === 'string' ? Buffer.byteLength(d.proof, 'base64') : null,
       proofForm: typeof d.proof === 'string' ? formOf(t) : null,
@@ -598,6 +625,11 @@ module.exports = {
   LIMIT,
   POOL_LIMIT,
   overLimit,
+  EXPIRY,
+  EXP_STEP,
+  EXP_WAIT,
+  EXP_MAX,
+  expiryFor,
   UNIT,
   MIN_UNITS,
   PER_BLOCK,

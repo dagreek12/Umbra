@@ -383,6 +383,10 @@
                 <input type="checkbox" id="vpn-two"><i aria-hidden="true"></i>
                 <span>Two hops<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
               </label>
+              <label class="vp-chip" title="Add dummy packets around the start of each burst of traffic, so that its pattern says less about the site you open. Uses more data. Choose this before turning the VPN on.">
+                <input type="checkbox" id="vpn-pad"><i aria-hidden="true"></i>
+                <span>Padding<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
+              </label>
               <label class="vp-power">
                 <input type="checkbox" id="vpn-on" aria-label="System-wide VPN: route this computer's traffic through tunnels">
                 <span aria-hidden="true"><span class="if-on">VPN is on</span><span class="if-off">Turn the VPN on</span></span>
@@ -409,6 +413,37 @@
               <li><i class="k-nowhere"></i>Nothing left: held by the kill switch</li>
               <li><i class="k-direct"></i>Direct, from your own address</li>
             </ul>
+          </section>
+
+          <section class="vp-card vp-more" aria-labelledby="vp-more-h">
+            <h3 id="vp-more-h">What your webhosts learn</h3>
+            <div class="vp-opt">
+              <label for="vpn-dns">Names you look up</label>
+              <select id="vpn-dns">
+                <option value="prefer">Two webhosts, else HTTPS</option>
+                <option value="require">Two webhosts only</option>
+                <option value="off">HTTPS through the tunnel</option>
+              </select>
+              <p class="vp-note" id="vpn-dns-note"></p>
+            </div>
+            <div class="vp-opt">
+              <label for="vpn-block">Trackers and ads</label>
+              <select id="vpn-block">
+                <option value="no">Allowed</option>
+                <option value="yes">Not looked up</option>
+              </select>
+              <p class="vp-note" id="vpn-block-note"></p>
+            </div>
+            <div class="vp-opt">
+              <label for="vpn-pay">Who signs for webhosts' pay</label>
+              <select id="vpn-pay">
+                <option value="main">This wallet</option>
+                <option value="separate">A separate account, funded from private notes</option>
+                <option value="none">Nobody: webhosts are not paid for you</option>
+              </select>
+              <p class="vp-note" id="vpn-pay-note"></p>
+            </div>
+            <p class="form-msg" id="vpn-more-msg" role="status"></p>
           </section>
 
           <div class="vp-grid">

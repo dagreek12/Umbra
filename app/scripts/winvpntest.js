@@ -309,6 +309,42 @@ async function webhost(i) {
     assert.ok(Math.max(...soon) < 8000, 'sooner than the app gives a new tunnel up');
     ok('ten moves between the two webhosts: a tunnel stands after each, before the app would give it up');
 
+    // the app answers DNS itself, on port 53 of 127.0.0.1 (src/vpn/dns.js)
+    {
+      const { LocalDns, parseQuery } = require('../src/vpn/dns');
+      const names = new LocalDns({
+        port: 53,
+        viaTunnel: () => true,
+        ask: async (q) => {
+          const p = parseQuery(q);
+          const v4 = p.type === 1;
+          const rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7];
+          const head = Buffer.from([0, 0, 0x81, 0x80, 0, 1, 0, v4 ? 1 : 0, 0, 0, 0, 0]);
+          return Buffer.concat([head, p.raw, Buffer.from(v4 ? rr : [])]);
+        },
+      });
+      await names.start();
+      await h({
+        op: 'set-peer',
+        privateKey: good.client.privateKey,
+        address: good.address,
+        dns: '127.0.0.1',
+        peer: { ...good.peer, allowed },
+      });
+      const name = `check-${Date.now()}.example`;
+      let got = null;
+      await waitFor(
+        async () =>
+          (got = await dns.promises.lookup(name, { family: 4 }).catch((e) => e)) && got.address === '192.0.2.7',
+        15_000,
+        'a name to be answered by the app',
+      ).catch((e) => {
+        throw new Error(`${e.message}: ${got && (got.address || got.message)}, ${JSON.stringify(names.info())}`);
+      });
+      names.stop();
+      ok('a name this computer looks up is answered by the app itself, on port 53 of 127.0.0.1');
+    }
+
     // back and forth between the two, as the app does by itself, while connections are tried
     const times = [];
     const moved = await tryAll('1.0.0.1', 443, async () => {

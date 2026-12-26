@@ -51,6 +51,7 @@ const FRAME_SIZE = 1024;
 const { sample } = require('../core/sample');
 const { hostOf } = require('../p2p/dns-cache');
 
+const { Front, isDummy, CAP: CAP_FRONT, BUDGET, MAX_QUEUED } = require('./front');
 const CAP_HOP = 'hop2';
 const HOP_WAIT_MS = 10_000; // for the exit's answer, a link to it included
 const HOPS_PER_ENTRY = 64; // tunnels one webhost may pass on to this one at a time
@@ -137,6 +138,8 @@ class NetMesh extends EventEmitter {
     p2p.on('peer', (p) => this._hopLinked(p));
     p2p.on('peer-wallet', (p) => this._hopLinked(p));
     if (this.plain) this.refuseTunnels = true;
+    this.fresh = null; // webhosts' short-lived keys (network/fresh-keys.js), set by the engine
+    this.pads = true; // as a webhost: pad for customers that ask for it ("vpnPadding": false in network.json: no)
     this.receipted = new Map(); // webhost -> the pay period this wallet last signed it a receipt for
     this.closedSids = new Map(); // sid -> {peerId, at}: receipts may arrive just after close
     this.startedAt = Date.now();
@@ -300,7 +303,7 @@ class NetMesh extends EventEmitter {
         const r =
           !done &&
           info.counts !== false &&
-          signReceipt(this.wallet, {
+          signReceipt(info.signer || this.wallet, {
             chainId: info.chainId,
             host: t.hostAddr,
             sid: t.sid,
@@ -448,6 +451,8 @@ class NetMesh extends EventEmitter {
     if (next) this.next = tun;
     else this.tunnel = tun;
     const msg = { sid, salt: salt.toString('hex'), ct: C.toHex(cipherText), life: Math.round(life) };
+    // (padding against traffic patterns, on the stretch between this computer and the webhost it is linked to)
+    if (vpnOn && this.vpn.pad && peer.caps && peer.caps.has(CAP_FRONT)) tun.pad = msg.pad = true;
     if (two) msg.via = this._sealForExit(tun, exit, Math.round(life));
     else if (vpnOn) {
       msg.wgPub = tun.keys.publicKey;
@@ -496,7 +501,9 @@ class NetMesh extends EventEmitter {
 
   /** What the entry passes on to the exit unread. */
   _sealForExit(tun, exit, life) {
-    const { cipherText, sharedSecret } = C.provider().kem.encapsulate(C.fromHex(exit.kemPub));
+    const { cipherText, sharedSecret } = C.provider().kem.encapsulate(
+      this.fresh ? this.fresh.pubFor(exit.address, exit.kemPub) : C.fromHex(exit.kemPub),
+    );
     const salt = nodeCrypto.randomBytes(32);
     const sid = nodeCrypto.randomBytes(16).toString('hex');
     const k = this._hopKeys(sharedSecret, salt, sid);
@@ -575,9 +582,12 @@ class NetMesh extends EventEmitter {
     const s = { peerId: peer.id, exit: true, expires: Date.now() + 5000 };
     this.hosting.set(d.sid, s);
     try {
-      const ss = C.provider().kem.decapsulate(C.fromHex(d.ct), this.wallet.kemSecretKey);
-      const k = this._hopKeys(ss, Buffer.from(String(d.salt), 'hex'), d.sid);
-      const ask = JSON.parse(Buffer.from(C.aeadOpen(k.out, d.box, d.sid)).toString());
+      const own = ({ kemSecret }) => {
+        const ss = C.provider().kem.decapsulate(C.fromHex(d.ct), kemSecret);
+        const keys = this._hopKeys(ss, Buffer.from(String(d.salt), 'hex'), d.sid);
+        return [keys, JSON.parse(Buffer.from(C.aeadOpen(keys.out, d.box, d.sid)).toString())];
+      };
+      const [k, ask] = this.fresh ? this.fresh.openWith(own) : own({ kemSecret: this.wallet.kemSecretKey });
       const life = Math.min(Math.max(+ask.life || 30_000, 5_000), 600_000);
       s.expires = Date.now() + life;
       const info = { ...(await this.vpnServer.addPeer(d.sid, ask.wgPub, k.psk, life)), relay: true };
@@ -672,6 +682,7 @@ class NetMesh extends EventEmitter {
         expires: Date.now() + life,
       };
       this.hosting.set(d.sid, session);
+      if (d.pad === true && this.pads) this._padFor(d.sid, session, peer, BUDGET.host);
       if (d.via) return void this._hopOpen(d.sid, session, d.via); // (answered when the exit has)
       const reply = { sid: d.sid };
       if (d.wgPub && this.vpnServer && this.vpnServer.up) {
@@ -754,11 +765,13 @@ class NetMesh extends EventEmitter {
       if (tun.psk && this.vpn && this.vpn.enabled && wgOk && w.relay) {
         tun.vpn = true;
         tun.vpnSince = Date.now();
+        if (tun.pad) this._padFor(tun.sid, tun, peer, BUDGET.client);
         // local UDP endpoint for WireGuard; packets travel inside the encrypted (disguised) link
         tun.relay = dgram.createSocket('udp4');
         tun.relay.on('message', (pkt, rinfo) => {
           tun.wgPort = rinfo.port;
           if (pkt.length !== KEEPALIVE && !tun.since) tun.since = Date.now();
+          if (tun.front && pkt.length !== KEEPALIVE) tun.front.saw(pkt.length);
           this.p2p.peers
             .get(tun.peerId)
             ?.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(tun.sid, 'hex'), pkt]));
@@ -843,6 +856,7 @@ class NetMesh extends EventEmitter {
     const pkt = buf.subarray(17);
     const t = this._mine(sid, peer);
     if (t && t.relay) {
+      if (isDummy(pkt)) return void this._padIn(peer, buf);
       t.heard = true;
       t.since = 0;
       // client: hand to local WireGuard
@@ -853,12 +867,16 @@ class NetMesh extends EventEmitter {
     const back = this.hopBack.get(sid); // entry: from the exit, to the customer
     const c = back && this.hosting.get(back);
     if (c) {
-      if (c.hop && c.hop.ok && c.hop.peerId === peer.id) this._passOn(c.peerId, back, pkt);
+      if (c.hop && c.hop.ok && c.hop.peerId === peer.id) {
+        if (c.front) c.front.saw(pkt.length);
+        this._passOn(c.peerId, back, pkt);
+      }
       return;
     }
     const s = this.hosting.get(sid); // webhost: hand to our WireGuard server
     if (s && s.hop) {
       // entry: from the customer, to the exit
+      if (s.peerId === peer.id && isDummy(pkt)) return void this._padIn(peer, buf);
       if (s.peerId === peer.id && s.hop.ok) this._passOn(s.hop.peerId, s.hop.sid, pkt);
       return;
     }
@@ -873,6 +891,7 @@ class NetMesh extends EventEmitter {
       return;
     }
     if (!s || s.peerId !== peer.id || !this.vpnServer || !this.vpnServer.up) return;
+    if (isDummy(pkt)) return void this._padIn(peer, buf);
     // Under --rate-limit (network/bandwidth.js) a customer's packets are passed on only while
     // the limit has room for this node to send them, out to the internet or back to the
     // customer, and dropped otherwise: the customer's connections slow down to what the
@@ -885,6 +904,7 @@ class NetMesh extends EventEmitter {
           rate.spent('in', reply.length); // (it came from the internet, passed on or not)
           if (!rate.mayForward()) return;
         }
+        if (s.front) s.front.saw(reply.length);
         const before = this.p2p.netOut;
         peer.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(sid, 'hex'), reply]));
         if (rate) rate.usedOnLink(this.p2p.netOut - before);
@@ -898,6 +918,32 @@ class NetMesh extends EventEmitter {
     }
     s.udp.send(pkt, this.vpnServer.port, '127.0.0.1');
     this.stats.relayHosted = (this.stats.relayHosted || 0) + 1;
+  }
+
+  /** Dummy packets for one tunnel, on the link to this peer (network/front.js). */
+  _padFor(sid, x, peer, budget) {
+    const head = Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(sid, 'hex')]);
+    x.front = new Front({
+      budget,
+      room: () => {
+        if (peer.closed || !(x === this.tunnel || x === this.next || x === this.prev || this.hosting.get(sid) === x)) {
+          x.front.stop();
+          return false;
+        }
+        return peer.queued < MAX_QUEUED && !this.p2p.quiet && (!this.rate || this.rate.mayForward());
+      },
+      send: (pkt) => {
+        const before = this.p2p.netOut;
+        peer.sendBinary(Buffer.concat([head, pkt]), true);
+        if (this.rate) this.rate.usedOnLink(this.p2p.netOut - before);
+        this.stats.padOut = (this.stats.padOut || 0) + pkt.length;
+      },
+    });
+  }
+  _padIn(peer, buf) {
+    peer.coverIn += buf.length;
+    peer.tunnelIn = Math.max(0, peer.tunnelIn - buf.length); // (counted as traffic when it came in)
+    this.stats.padIn = (this.stats.padIn || 0) + buf.length - 17;
   }
 
   /** As an entry: one packet of a customer's tunnel on to the other side, as it is. */

@@ -39,6 +39,9 @@ const PROTOCOL = 1;
 // mix2: takes payments that show their sender off the private route too (1.11.0)
 // hop2: passes VPN tunnels on to another webhost, or takes them from one, when it is a registered webhost (1.11.0, network/net-mesh.js "Two hops")
 // ask1: passes sealed questions of light wallets on to another webhost, and answers those passed to it, when it is a registered webhost (1.12.0, network/ask.js)
+// dns1: looks names up for light wallets' VPNs, asked as ask1 (1.13.0, vpn/dns.js)
+// fresh1: keeps and passes on the webhosts' signed short-lived keys (1.13.0, network/fresh-keys.js)
+// front1: pads VPN tunnels against traffic patterns when their customer asks for it (1.13.0, network/front.js)
 // lazy1: is told which votes, proposals and blocks a peer has and asks for the ones it lacks, instead of being sent them all (1.8.0, "Passing gossip on by telling" below)
 // pack1: takes gossip packed: deflated, and with the parts it already has given as copies from the messages it has them in (1.9.0, "Packed frames" below)
 const CAPS = [
@@ -55,6 +58,9 @@ const CAPS = [
   'mix2',
   'hop2',
   'ask1',
+  'dns1',
+  'fresh1',
+  'front1',
   'lazy1',
   'pack1',
   'rekey1',
@@ -74,6 +80,7 @@ const DEFAULT_CAPS = Object.freeze([
   'pack1',
   'rekey1',
   'wallet1',
+  'fresh1',
 ]);
 // Links beyond maxPeers that node.extra may let in (the engine: between webhosts that pass cells
 // on to each other, so that a cell's next webhost can be reached when both are full).
@@ -861,9 +868,12 @@ class Peer extends EventEmitter {
   }
 
   /** Raw bytes on the encrypted link (used for VPN packets). */
-  sendBinary(buf) {
+  /** dummy: padding for a tunnel (network/front.js): cover, not traffic. */
+  sendBinary(buf, dummy = false) {
+    const pad = this.coverOut;
     const n = this._sendEncrypted(BIN_VPN, buf);
-    this.tunnelOut += n + 4;
+    if (dummy) this.coverOut = pad + n + 4;
+    else this.tunnelOut += n + 4;
   }
 
   send(t, d) {

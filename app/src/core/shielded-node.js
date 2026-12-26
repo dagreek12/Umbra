@@ -213,6 +213,7 @@ const methods = {
       height: ch.height,
       perBlock: ch.maxShieldedPerBlock,
       limited: ch.featureOn(SH.LIMIT),
+      expires: ch.featureOn(SH.EXPIRY),
     };
   },
   _shxReady() {

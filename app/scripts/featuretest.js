@@ -443,33 +443,38 @@ const patterns = cs.split('\n').filter((l) => l.includes('new Regex(') || l.incl
     const bit = (name) => 1 << U.FEATURES[name].bit;
     const of = (name) => t.ch.upgradeStatus().features.find((f) => f.name === name);
     t.ch.setSignal('none', 'shielded');
-    assert.deepEqual([of('shielded').thisNodeSignals, of('shielded').waitsFor], [false, 'private-limit']);
+    assert.deepEqual([of('shielded').thisNodeSignals, of('shielded').waitsFor], [false, 'private-expiry']);
     assert.deepEqual([of('private-limit').thisNodeSignals, of('private-limit').waitsFor], [true, undefined]);
     for (let h = 1; h <= 10; h++) t.step();
     assert.equal(t.ch.tip.signal, bit('private-limit'));
     assert.deepEqual([of('private-limit').state, of('private-limit').activatesAt], ['locked-in', 35]);
-    assert.deepEqual([of('shielded').thisNodeSignals, of('shielded').waitsFor], [true, undefined]);
+    assert.deepEqual([of('shielded').thisNodeSignals, of('private-expiry').thisNodeSignals], [false, true]);
     for (let h = 11; h <= 20; h++) t.step();
+    assert.equal(t.ch.tip.signal, bit('private-expiry'));
+    assert.equal(of('private-expiry').activatesAt, 45);
+    assert.deepEqual([of('shielded').thisNodeSignals, of('shielded').waitsFor], [true, undefined]);
+    for (let h = 21; h <= 30; h++) t.step();
     assert.equal(t.ch.tip.signal, bit('shielded'));
-    assert.equal(of('shielded').activatesAt, 45);
-    for (let h = 21; h <= 44; h++) t.step();
-    assert.ok(!t.ch.tip.signal && of('private-limit').state === 'active' && of('shielded').state === 'locked-in');
+    assert.equal(of('shielded').activatesAt, 55);
+    for (let h = 31; h <= 54; h++) t.step();
+    assert.ok(!t.ch.tip.signal && of('private-expiry').state === 'active' && of('shielded').state === 'locked-in');
     t.step();
+    const { active } = t.ch.state.upgrades;
     assert.deepEqual(
-      [t.ch.state.upgrades.active['private-limit'], t.ch.state.upgrades.active.shielded],
-      [35, 45],
-      'the ceiling is there before the first private payment can be',
+      [active['private-limit'], active['private-expiry'], active.shielded],
+      [35, 45, 55],
+      'the ceiling and the last block are there before the first private payment can be',
     );
     // votes for it by validators that skip the order (an older release) change nothing for the
     // others; one that declines the ceiling votes for neither
     const u = U.initial({ features: [] });
-    const both = bit('private-limit') | bit('shielded');
+    const both = bit('private-limit') | bit('private-expiry') | bit('shielded');
     assert.equal(U.signalFor(u, new Set(), U.alsoSet('shielded')) & both, bit('private-limit'));
     assert.equal(U.signalFor(u, U.skipSet('private-limit'), U.alsoSet('shielded')) & both, 0);
     assert.equal(U.signalFor(u, new Set(), U.alsoSet('private-limit')) & both, bit('private-limit'));
     assert.equal(U.signalFor(u, new Set(), new Set()) & both, 0, 'nobody votes for either without being asked to');
     ok(
-      'an upgrade that comes after another: a validator asked to vote for private payments votes for the ceiling on them first, and the two can only switch on in that order',
+      'an upgrade that comes after another: a validator asked to vote for private payments votes for the ceiling on them first, then for their last block, and the three can only switch on in that order',
     );
   }
 
@@ -506,6 +511,7 @@ const patterns = cs.split('\n').filter((l) => l.includes('new Regex(') || l.incl
         'locked-in',
         'signaling', // hash locks: experimental too
         'signaling', // the ceiling on coins held privately: voted for with private payments
+        'signaling', // the last block of a private payment: the same
       ],
     );
     // the experimental one (private payments) is known but not voted for unless an operator asks
@@ -608,6 +614,7 @@ const patterns = cs.split('\n').filter((l) => l.includes('new Regex(') || l.incl
     assert.deepEqual(
       t3.ch.upgradeStatus().features.map((f) => f.state),
       [
+        'signaling',
         'signaling',
         'signaling',
         'signaling',

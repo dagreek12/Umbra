@@ -55,6 +55,17 @@ const tcp = (host, port, ms = 6000) =>
     });
   });
 /** Whether a DNS server answers. */
+/** A DNS server that knows one address for every name. */
+const madeUp = async (q) => {
+  const p = require('../src/vpn/dns').parseQuery(q);
+  const v4 = p.type === 1;
+  const rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 7];
+  return Buffer.concat([
+    Buffer.from([0, 0, 0x81, 0x80, 0, 1, 0, v4 ? 1 : 0, 0, 0, 0, 0]),
+    p.raw,
+    Buffer.from(v4 ? rr : []),
+  ]);
+};
 const dns = (host) =>
   new Promise((res) => {
     const q = Buffer.from('123401000001000000000000076578616d706c6503636f6d0000010001', 'hex');
@@ -97,6 +108,8 @@ async function tryAll(host, port, during) {
   spawn('/bin/sh', ['-c', `sleep 120; /sbin/pfctl -a ${ANCHOR} -F all`], { detached: true, stdio: 'ignore' }).unref();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-pf-'));
   const stateFile = path.join(dir, 'state.json');
+  const { LocalDns } = require('../src/vpn/dns');
+  const names = new LocalDns({ port: 0, viaTunnel: () => true, ask: madeUp });
   const mk = () => new VpnHelper({ confDir: path.join(dir, 'wg'), stateFile });
   let h = mk();
   const A = '1.1.1.1';
@@ -175,6 +188,7 @@ async function tryAll(host, port, during) {
         privateKey: me.privateKey,
         address: '10.77.0.2',
         dns: '1.1.1.1',
+        dnsPort: await names.start(),
         peer: peer(),
         killSwitch: true,
       });
@@ -185,6 +199,12 @@ async function tryAll(host, port, during) {
       assert.equal(inet(), 'inet 10.77.0.2');
       // (there is no webhost at the other end: what goes into the tunnel stays there)
       assert.equal(await tcp(A, 443, 3000), 'silent', 'into the tunnel, and nowhere else');
+      // what programs look up ends at the app's own DNS server, through the helper
+      assert.ok(r.ownDns, JSON.stringify(r));
+      const name = `check-${Date.now()}.example`;
+      const got = await require('dns').promises.lookup(name, { family: 4 });
+      assert.ok(got.address === '192.0.2.7' && names.stats.tunnel > 0, JSON.stringify([got, names.info()]));
+      ok('a name this Mac looks up is answered by the app itself, not by a server in the tunnel');
       assert.equal(await tcp(B, 443), 'open', "the node's own link is outside");
       // moved to another webhost again and again, as the app does by itself, while connections are tried
       const moved = await tryAll(A, 443, async () => {

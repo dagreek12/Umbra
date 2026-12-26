@@ -13,7 +13,7 @@ This is the runbook for going from the devnet on your laptop to a public test ne
 | Downtime penalties | A validator that signs fewer than 50% of the blocks in a 100-block window loses 0.1% of its stake and is jailed for 600 blocks. It can then send an unjail transaction. All of these rules are adjustable in the genesis. |
 | Double-sign slashing | Signing two conflicting votes costs 5% of the stake behind them, and the validator is removed. Coins it took out of its stake at the height of the votes or later pay the same 5% (1.0.0, `unstake-wait`). |
 | Unstaking | Coins taken out of a stake return to the balance after 21 days: 453,600 blocks, set in the genesis (1.0.0, `unstake-wait`; 30 blocks on a network that hasn't switched it on). The wallet shows how much is waiting and when the first of it returns. |
-| System-wide VPN | **Linux and macOS:**<br>• When a chance tunnel opens, the computer's traffic goes through that webhost over WireGuard.<br>• Umbra's own links, and every payment that shows the wallet's address, stay outside the tunnel (0.6.2).<br>• WireGuard's pre-shared key comes from the tunnel's ML-KEM secret.<br>• An optional kill switch blocks the internet between tunnels.<br>• A small root helper, installed once with the admin password, does the switching.<br>• Webhost servers run the WireGuard and NAT side.<br><br>**Windows:** not yet. |
+| System-wide VPN | **Linux and macOS:**<br>• When a chance tunnel opens, the computer's traffic goes through that webhost over WireGuard.<br>• Umbra's own links, and every payment that shows the wallet's address, stay outside the tunnel (0.6.2).<br>• WireGuard's pre-shared key comes from the tunnel's ML-KEM secret.<br>• An optional kill switch blocks the internet between tunnels.<br>• A small root helper, installed once with the admin password, does the switching.<br>• Webhost servers run the WireGuard and NAT side.<br><br>**Windows (1.12.0):** the same, with WireGuard for Windows and a helper that runs as a service. |
 | Public API and explorer | A read-only HTTP API on any node. The website shows live height, block time, stake, reserve, webhosts, latest blocks and validators. |
 | Reward split | Each block's 2 UMB is split, 60% to the validator who made it and 40% to a webhost pool. Every hour the pool is paid to webhosts by signed customer receipts. Each customer wallet holding 100+ UMB counts once, split across the webhosts it used. Webhost nodes submit receipts automatically. |
 | Founder vesting | Part of the founder allocation can be locked in the genesis, unlocking linearly over time. |
@@ -318,6 +318,56 @@ Version 0.4.0:
 - **Block capacity** is set in genesis: `params.maxBlockTxBytes` (1 to 128 MB), `params.maxTxsPerBlock` (100 to 50,000 payments) and, for private payments, `params.maxShieldedPerBlock` (4 to 256, default 32; see "Throughput").
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
+
+### Six more things for privacy (1.13.0)
+
+**Private payments expire** (`private-expiry`, bit 17; a rule, voted in before private payments:
+PRIVATE-VOTE.md). A payment names the last block it may be in, six to seven hours ahead, always a
+multiple of 900 and the same for everyone who pays in that hour. Its notes are held until then,
+and the wallet sends the very same payment again meanwhile when it left the usual way.
+
+**The app answers this computer's DNS while the VPN is on** (`src/vpn/dns.js`). Until now the
+webhost that carried the tunnel could read every name.
+
+- Names are asked for through two webhosts, like balances: the first knows who asks, the second
+  what. Never through one that carries this computer's traffic. Where there are no two that do
+  it (they need 1.13.0, at different hosts), the app asks 1.1.1.1 over HTTPS through the tunnel.
+- `"splitDns"` in network.json or the VPN page: `"prefer"`, `"require"`, `"off"`. `"dnsServer"`: another
+  server that answers over HTTPS at its IPv4 address. `"vpnOwnDns": false`: as before 1.13.0.
+- It needs helper version 5 on Linux (with nftables) and macOS: press "Update VPN helper". On
+  Windows the app listens on port 53 of 127.0.0.1 itself. Where it can't be used, the VPN page says why.
+- A webhost looks names up for others unless `"dnsForOthers": false`. It asks 1.1.1.1 over HTTPS, or
+  its `"dnsServer"`; it keeps and logs no names.
+- The webhost that answers could name a false address, as whoever carried the question always could.
+  A site opened over HTTPS then fails to open instead of showing a copy.
+- What it doesn't hide: the webhost with the traffic sees the addresses visited, and most sites
+  still say their name when a connection opens. Containers and virtual machines on Linux ask
+  through the tunnel as before.
+
+**Trackers and ads refused by name** (`src/vpn/trackers.js`; off by default; VPN page,
+`vpn on --block-trackers`, `"blockTrackers": true`). A short list of our own, checked on this
+computer. A longer one can be put in the wallet's folder as `dns-blocklist.txt` ("hosts" form or a name
+to a line). A browser that does its own DNS over HTTPS passes it by.
+
+**Short-lived webhost keys** (`src/network/fresh-keys.js`). What a webhost opens for others (cells of
+the private route, lookups, the inner half of a two-hop tunnel) is made for a key it changes every
+twelve hours, signs with its registered key, and erases 75 minutes after. A key stolen later opens
+nothing from before. They are kept in `fresh-keys.json` in the node's folder: never copy or back up
+that file. A webhost with several copies of one wallet running would give out several keys at once,
+which wallets take for an attempt to tell them apart: they go back to the registered key.
+
+**Padding against traffic patterns** (`src/network/front.js`; off by default; VPN page, `vpn on --pad`).
+Dummy packets around the start of each burst, after FRONT (USENIX Security 2020), between this
+computer and the webhost it is linked to. In our test a page of 1.4 MB cost about half as much data
+again on the way down. It makes guessing the site from the pattern harder, not impossible: later attacks
+see through much of it. A webhost can refuse (`"vpnPadding": false`).
+
+**Who signs for webhosts' pay** (`src/core/pay-account.js`; VPN page, `"vpnPay"`): this wallet, as before;
+nobody; or a separate account that gets 100 UMB out of private notes, so that nothing on the chain
+leads from the wallet to it. It is replaced every 30 to 40 days. It needs private payments, so it
+does nothing on mainnet yet. The chain still shows that some account used those webhosts in those
+hours. Zero-knowledge receipts would hide that as well, at about 100 KB of block per customer,
+webhost and hour.
 
 ### Private payments made ready for a vote (1.12.0)
 
