@@ -149,7 +149,10 @@ async function webhost(i) {
   try {
     assert.match(install(), /helper installed/);
     const st = await waitFor(() => h({ op: 'status' }), 20_000, 'the helper to answer');
-    assert.deepEqual([st.version, st.up, st.guard.on, st.guard.available, st.wireguard], [4, false, false, true, true]);
+    assert.deepEqual(
+      [st.version, st.up, st.guard.on, st.guard.available, st.wireguard],
+      [require('./vpn-helper').VERSION, false, false, true, true],
+    );
     // only administrators may read its folder: the key of the tunnel passes through it
     const acl = ps('-Command', `(Get-Acl "$env:ProgramFiles\\Umbra VPN").Access.IdentityReference.Value -join ','`);
     assert.ok(!/Users|Everyone/i.test(acl), acl);
