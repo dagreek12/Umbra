@@ -242,6 +242,7 @@ function webhost(i) {
     // the next webhost: another key, another address, another DNS server
     const next = webhost(2);
     const allowed = wg.allowedExcludingAll([node, elsewhere]);
+    const began = Date.now();
     await h({
       op: 'set-peer',
       privateKey: next.client.privateKey,
@@ -249,8 +250,20 @@ function webhost(i) {
       dns: '9.9.9.9',
       peer: { ...next.peer, allowed },
     });
-    const t0 = Math.floor(Date.now() / 1000) - 2;
-    await waitFor(async () => (await h({ op: 'stats' })).handshake >= t0, 30_000, 'a handshake with the second');
+    // (the first peer is gone from the interface: any handshake it shows is with the second. When
+    // it was made is told by the second before the change began, which may take some itself)
+    const took = Date.now() - began;
+    let last = null;
+    await waitFor(
+      async () => (last = (await h({ op: 'stats' })).handshake) >= Math.floor(began / 1000) - 1,
+      30_000,
+      'a handshake with the second',
+    ).catch((e) => {
+      throw new Error(`${e.message} (began ${began}, the change took ${took} ms, last handshake ${last})`);
+    });
+    console.log(
+      `    (the change took ${took} ms; the handshake came ${last - Math.floor(began / 1000)} s after it began)`,
+    );
     const addrs = Object.entries(os.networkInterfaces())
       .filter(([k]) => k === 'umbra0')
       .flatMap(([, l]) => l.filter((a) => a.family === 'IPv4').map((a) => a.address));
@@ -265,8 +278,10 @@ function webhost(i) {
     ok('the next webhost: the interface stays, with a new key, address, DNS server and routes, and the tunnel stands');
 
     // back and forth between the two, as the app does by itself, while connections are tried
+    const times = [];
     const moved = await tryAll('1.0.0.1', 443, async () => {
       for (let i = 0; i < 8; i++) {
+        const at = Date.now();
         const w = i % 2 ? next : good;
         await h({
           op: 'set-peer',
@@ -275,8 +290,10 @@ function webhost(i) {
           dns: i % 2 ? '9.9.9.9' : '1.1.1.1',
           peer: { ...w.peer, allowed },
         });
+        times.push(Date.now() - at);
       }
     });
+    console.log(`    (each move took ${times.join(', ')} ms)`);
     assert.ok(moved.tried > 20 && moved.open === 0, JSON.stringify(moved));
     ok(
       `moved to the other webhost 8 times: of ${moved.tried} connections tried meanwhile none got out around the tunnel`,
