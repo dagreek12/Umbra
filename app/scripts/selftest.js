@@ -1497,6 +1497,15 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
   c.stop();
   fs.rmSync(cdir, { recursive: true, force: true });
   fs.rmSync(dir, { recursive: true, force: true });
+  // Electron's crypto library has no SHA-3: everything asks core/crypto.js for it (and the proofs zk/keccak.js)
+  const srcDir = path.join(__dirname, '..', 'src');
+  const direct = fs
+    .readdirSync(srcDir, { recursive: true })
+    .map((f) => String(f).replace(/\\/g, '/'))
+    .filter((f) => f.endsWith('.js') && !['core/crypto.js', 'zk/keccak.js'].includes(f))
+    .filter((f) => /['"`](sha3-|shake)\d/.test(fs.readFileSync(path.join(srcDir, f), 'utf8')));
+  assert.deepEqual(direct, []);
+  ok('no part of the app asks the runtime for a hash that Electron does not have');
   console.log(`\nAll ${n} checks passed.`);
   process.exit(0);
 })().catch((err) => {

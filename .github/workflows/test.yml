@@ -157,7 +157,7 @@ jobs:
   electron:
     name: The app in Electron
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: app
@@ -195,6 +195,12 @@ jobs:
           ELECTRON_RUN_AS_NODE: '1'
       - name: Native and JavaScript crypto are interchangeable there too (if it has the native one)
         run: npx electron scripts/interoptest.js --optional
+        env:
+          ELECTRON_RUN_AS_NODE: '1'
+      # Electron's crypto library lacks what Node's has (SHA-3, for one): the wallet's own suites
+      # must pass on it too, not only the self-test.
+      - name: The wallet's suites with Electron's Node
+        run: for t in featuretest veiltest privacytest nettest; do npx electron scripts/$t.js || exit 1; done
         env:
           ELECTRON_RUN_AS_NODE: '1'
       - name: Disguised links and a decoy visit through the app's own browser engine

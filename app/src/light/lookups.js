@@ -24,6 +24,7 @@
  */
 const fs = require('fs');
 const nodeCrypto = require('crypto');
+const C = require('../core/crypto');
 const { sample } = require('../core/sample');
 
 const DECOYS = 3; // with each address
@@ -38,7 +39,7 @@ class Lookups {
   /** secret: bytes only this wallet has. The file names its addresses by a keyed hash, not as they are. */
   constructor({ file = null, secret }) {
     this.file = file;
-    this.key = nodeCrypto.createHash('sha3-256').update('umbra-lookups:').update(Buffer.from(secret)).digest();
+    this.key = Buffer.from(C.hash(Buffer.concat([Buffer.from('umbra-lookups:'), Buffer.from(secret)])));
     this.session = nodeCrypto.randomBytes(32); // which node gets which address: drawn anew each time the wallet opens
     this.at = new Map(); // address -> the ID of the node it is asked about at
     this.pool = new Set();

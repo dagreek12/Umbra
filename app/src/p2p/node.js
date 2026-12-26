@@ -717,7 +717,7 @@ class Peer extends EventEmitter {
   }
   /** The keys that follow, for both directions; the chain secret goes on with them. */
   _nextKeys(secret, pub, ct) {
-    const salt = nodeCrypto.createHash('sha3-256').update(this.transcript).update(pub).update(ct).digest();
+    const salt = Buffer.from(C.hash(Buffer.concat([this.transcript, pub, ct]))); // (Electron's own crypto has no SHA-3)
     const ikm = Buffer.concat([Buffer.from(secret), this.chainSecret]);
     const okm = Buffer.from(C.provider().hkdf(new Uint8Array(ikm), salt, 'umbra-p2p-rekey1', 96));
     ikm.fill(0);
