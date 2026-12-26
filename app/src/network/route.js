@@ -547,6 +547,15 @@ class PrivateRoute extends EventEmitter {
     return Promise.resolve(r);
   }
 
+  _arrived(job) {
+    this.jobs.delete(job.id);
+    this.stats.delivered++;
+    this.log(
+      'tx',
+      `${this._name(job)} reached the network by the private route${job.tries > 1 ? ` on try ${job.tries}` : ''}`,
+    );
+  }
+
   /**
    * A payment that went into the route and did not arrive. It is not sent the old way: a
    * webhost that wanted to see who sends a payment would then only have to drop it. Its
@@ -735,12 +744,7 @@ class PrivateRoute extends EventEmitter {
       }
       if (job.state === 'sent') {
         if (this.isDone(job.id, job.tx)) {
-          this.jobs.delete(job.id);
-          this.stats.delivered++;
-          this.log(
-            'tx',
-            `${name} reached the network by the private route${job.tries > 1 ? ` on try ${job.tries}` : ''}`,
-          );
+          this._arrived(job);
         } else if (now - job.handAt > this._patience()) {
           if (job.tries >= this._triesOf(job)) this._giveUp(job, `not in a block after ${job.tries} tries`);
           else {
@@ -758,8 +762,7 @@ class PrivateRoute extends EventEmitter {
       }
       // waiting for a tunnel
       if (!job.settle && this.isDone(job.id, job.tx)) {
-        this.jobs.delete(job.id); // (an earlier try arrived after all)
-        this.stats.delivered++;
+        this._arrived(job); // (while it waited to be sent again)
         continue;
       }
       const p = this.possible(job.open);

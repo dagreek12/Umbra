@@ -1912,7 +1912,15 @@ const cellTo = (hops, payload, more = {}) =>
         30000,
         'the wallet to be up to date',
       );
-      await waitFor(() => w.shieldedOverview().route.onTheWay === 0, 30000, 'nothing left on its way');
+      // (nor waiting to be sent again: a payment can arrive just then)
+      await waitFor(
+        () => {
+          const r = w.shieldedOverview().route;
+          return r.onTheWay === 0 && r.waiting === 0;
+        },
+        30000,
+        'nothing left on its way',
+      );
     };
 
     {
