@@ -173,7 +173,15 @@ async function run() {
       method === 'vpnStats'
         ? { ok: true, data: meter.snapshot() }
         : method === 'vpnStatus'
-          ? { ok: true, data: { available: true, ...vpn.info(), probe: { helper: true, version: 4 } } }
+          ? {
+              ok: true,
+              data: {
+                available: true,
+                ...vpn.info(),
+                countries: { want: 'DE', seen: 'DE', list: [{ cc: 'DE', n: 2 }] },
+                probe: { helper: true, version: 4 },
+              },
+            }
           : { ok: false, error: 'smoke test' },
     );
     const win = new BrowserWindow({

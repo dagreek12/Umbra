@@ -77,6 +77,7 @@ const methods = {
     this._wtSaveMeta();
     this._ccApply();
     this._cc.of = null;
+    this.mesh.dropUnwanted();
     const out = this._ccExit();
     if (out && !this._ccFits(out)) this.mesh.leave();
     this._dialWebhosts();

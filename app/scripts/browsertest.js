@@ -112,10 +112,16 @@ const ask = (gate, host, port, { hello = [5, 1, 0], cmd = 1, send = '', v6 = fal
     const vpn = { enabled: true, state: 'connected' };
     const seen = [];
     const site = net.createServer((c) => {
+      let said = '';
+      let t = null;
       c.on('error', () => {});
       c.on('data', (d) => {
-        seen.push(String(d));
-        c.end('hello ' + d);
+        said += d;
+        clearTimeout(t);
+        t = setTimeout(() => {
+          seen.push(said);
+          c.end('hello ' + said);
+        }, 150);
       });
     });
     const port = await listen(site);

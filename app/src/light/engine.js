@@ -1228,7 +1228,7 @@ class LightEngine extends EventEmitter {
       ...this.vpn.info(),
       pay: this.vpnPayView(),
       data: this.dataView(),
-      country: this.countryView(),
+      countries: this.countryView(), // ("country" is where the tunnel comes out)
       stay: !!(this.meta && this.meta.vpnStay),
       probe: await this.vpn.probe(),
     };

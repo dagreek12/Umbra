@@ -642,6 +642,12 @@ class NetMesh extends EventEmitter {
     const t = this.tunnel;
     if (t && t.ok && t.vpn) t.switchAt = 0;
   }
+  /** Another country was chosen: a tunnel that is still being opened elsewhere is not to come into use. */
+  dropUnwanted() {
+    if (!this.wants) return;
+    for (const t of [this.next, this.tunnel])
+      if (t && !(t.ok && t.vpn) && !t.like && !this.wants(t.exit ? t.exit.address : t.hostAddr)) this._end(t);
+  }
   _likeOver(sid, mine) {
     if (this.pastLike.size >= 4096) this.pastLike.delete(this.pastLike.keys().next().value);
     this.pastLike.set(sid, mine);

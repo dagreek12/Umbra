@@ -162,6 +162,13 @@ async function waitFor(f, ms, what) {
   ok(
     'webhosts in the chosen country only, with one webhost and with two; one that is not where it says is found out from inside its tunnel, left, and not used again',
   );
+  // (chosen while the next tunnel, to the country before, is being opened: that one is not to be used)
+  lw.mesh.leave();
+  for (const end = Date.now() + 15_000; !lw.mesh.next && Date.now() < end; )
+    await new Promise((r) => {
+      setImmediate(r);
+    });
+  assert.ok(lw.mesh.next, 'the next tunnel is on its way');
   lw.setVpnCountry({ cc: 'JP' });
   lw.mesh.tunnel.expires = Date.now() + 1500;
   await waitFor(() => !exitNow(), 20_000, 'the last tunnel to end');

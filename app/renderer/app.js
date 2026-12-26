@@ -873,7 +873,7 @@ function renderVpnMore(v) {
       : n && n.block
         ? `Known ad servers and trackers get no answer while the VPN is on, in every program.${here && n.blocked ? ` ${nf0.format(n.blocked)} refused so far.` : ''} If a page breaks, switch this off. Ads a site serves itself, as YouTube does, still show.`
         : 'Ads and trackers load as usual.';
-  const c = v.country;
+  const c = v.countries;
   $('#vpn-cc-opt').hidden = !c;
   if (c) {
     const names = new Intl.DisplayNames(['en'], { type: 'region' });
