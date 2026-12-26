@@ -271,6 +271,10 @@ const sha = (b) => nodeCrypto.createHash('sha256').update(b).digest('hex');
     const cut = await r.connect('r1.example', port);
     for (const p of lw.p2p.peers.values()) if (p.id === dead.peerId) p.close('test');
     await waitFor(() => cut.destroyed, 5000, 'the open connection to end');
+    // (and it is back at once: the webhosts are to let go of what the lost link carried all the same)
+    lw.p2p.dial(`127.0.0.1:${base + nodes.findIndex((e) => e.p2p.id === dead.peerId)}`);
+    const end = nodes.find((e) => e.wallet.address === dead.exit.address);
+    await waitFor(() => !end.mesh.hosting.has(dead.exit.sid), 2000, 'the second webhost to let go');
     assert.ok((await get(r, 'r1.example')).includes('r1.example'));
     ok(
       'a route changes tunnels for new connections and leaves the open ones; when a webhost is gone, the next connection finds another way',

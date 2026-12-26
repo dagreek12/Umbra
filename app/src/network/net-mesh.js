@@ -427,6 +427,12 @@ class NetMesh extends EventEmitter {
     }
   }
   _linkGone(p) {
+    // as a webhost: what came over that link is over, now. (At the next tick the same node may be linked again,
+    // and nobody would ever close it: the customer gave it up with the link)
+    for (const [sid, s] of [...this.hosting]) {
+      if (s.peerId === p.id && (s.hop || s.exit)) this._closeHosted(sid, s);
+      else if (s.hop && s.hop.peerId === p.id) this._hopFailed(sid, s);
+    }
     for (const t of [...this.routes.values()])
       if (t.peerId === p.id) this._routeOver(t, 'the link to its webhost broke');
     if (this.next && this.next.peerId === p.id) this._end(this.next);
