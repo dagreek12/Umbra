@@ -792,6 +792,21 @@ async function waitFor(fn, ms, what) {
             `    block ${String(e.h).padEnd(9)} ${e.kind.padEnd(16)} ${(e.amount === null ? '?' : nf(e.amount)).padStart(12)} UMB${e.to ? `   to ${e.to}` : ''}${e.memo ? `   "${e.memo}"` : ''}`,
         ),
     ];
+    /**
+     * The public balance is proven on its own: wait for one as new as the block the payment is
+     * in, so that what is printed is the balance after it. (Not asked for early on account of a
+     * payment that webhosts pass on: see privTx.)
+     */
+    const balanceAt = (height, ask) =>
+      waitFor(
+        () => {
+          if (engine.accountHeight >= height) return true;
+          if (ask) engine._needProofs = true;
+          return false;
+        },
+        20_000,
+        'for the balance',
+      ).catch(() => {});
     /** A private payment: catch up, make it (the proof takes a few seconds), wait for its block. */
     /** How a payment left this wallet, for the line that reports it. */
     const leftBy = (r) =>
@@ -833,11 +848,13 @@ async function waitFor(fn, ms, what) {
         'for the private payment to be included',
       );
       const v = await engine.shieldedSync({ timeoutMs: 30_000 }).catch(() => engine.shieldedOverview());
+      const { height } = v.history.find((x) => x.tx === r.id);
+      await balanceAt(height, r.via !== 'route');
       if (!json) process.stderr.write('\n');
       out(done(r, v) + leftBy(r), {
         ...r,
         status: 'included',
-        height: v.history.find((x) => x.tx === r.id).height,
+        height,
         privateBalance: v.balance,
         balance: o().founder.balance,
       });
@@ -880,6 +897,7 @@ async function waitFor(fn, ms, what) {
         why = p.why;
       }
       const end = engine.shieldedOverview();
+      await balanceAt(Math.max(0, ...end.history.map((x) => x.height || 0)), false);
       out(`All ${of.parts} parts have moved (${nf(of.amount)} UMB). Private balance now ${nf(end.balance)} UMB.`, {
         status: 'moved',
         parts: of.parts,
