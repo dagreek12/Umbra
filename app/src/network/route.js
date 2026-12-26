@@ -72,6 +72,7 @@ const O = require('./onion');
 
 const CAP = 'mix1';
 const CAP_LIKE = 'like1'; // plays the far end of a stand-in VPN session (1.13.0, network/standin.js)
+const CAP_STREAM = 'stream1'; // opens connections for a wallet's own route (1.14.0, network/streams.js)
 const CAP_DNS = 'dns1'; // looks names up for them too (1.13.0)
 const CAP_ASK = 'ask1'; // passes light wallets' questions on and answers them (1.12.0, network/ask.js)
 const CAP_PUBLIC = 'mix2'; // hands payments that show their sender to the network too (1.11.0)
@@ -182,6 +183,8 @@ class PrivateRoute extends EventEmitter {
     this.jobs = new Map(); // payment id -> job (and 'cover:n' for a cover cell)
     this.relays = new Map(); // webhost address -> when a peer last said it passes cells on
     this.takesPublic = new Map(); // webhost address -> when a peer last said it takes payments that show their sender off the route
+    this.takesStream = new Map(); // ...and that it opens connections for others
+    this.places = new Map(); // address -> { cc, at }: the country a webhost says it is in
     this.takesLike = new Map(); // ...and that it plays the far end of a stand-in VPN session
     this.takesDns = new Map(); // ...and that it looks names up for them
     this.takesAsk = new Map(); // webhost address -> when a peer last said it answers light wallets' questions
@@ -311,6 +314,15 @@ class PrivateRoute extends EventEmitter {
     return [...this.takesDns].filter(([, at]) => at >= fresh).map(([a]) => a);
   }
 
+  /** Whether this webhost is said to open connections for a route of a wallet's own. */
+  streams(a) {
+    return (this.takesStream.get(a) || 0) >= Date.now() - RELAY_FRESH_MS;
+  }
+  /** The country that webhost is said to be in (its own word, passed on by a peer), or null. */
+  placeOf(a) {
+    const x = this.places.get(a);
+    return x && x.at >= Date.now() - RELAY_FRESH_MS ? x.cc : null;
+  }
   /** Whether this webhost is said to play the far end of a stand-in VPN session. */
   plays(a) {
     return (this.takesLike.get(a) || 0) >= Date.now() - RELAY_FRESH_MS;
@@ -1031,6 +1043,8 @@ class PrivateRoute extends EventEmitter {
       const list = [];
       const ask = new Set(); // ...which of them answer light wallets' questions
       const like = new Set(); // ...which play the far end of a stand-in VPN session
+      const st = new Set(); // ...which open connections for others
+      const cc = new Map(); // ...and the country each says it is in (1.14.0)
       const dns = new Set(); // ...which look names up for them
       const pub = new Set(); // ...and which of them take payments that show their sender off it
       for (const p of this.p2p.peers.values())
@@ -1039,6 +1053,8 @@ class PrivateRoute extends EventEmitter {
           if (p.caps.has(CAP_PUBLIC)) pub.add(p.wallet);
           if (p.caps.has(CAP_ASK)) ask.add(p.wallet);
           if (p.caps.has(CAP_DNS)) dns.add(p.wallet);
+          if (p.region) cc.set(p.wallet, p.region);
+          if (p.caps.has(CAP_STREAM) && p.caps.has('hop2')) st.add(p.wallet);
           if (p.caps.has(CAP_LIKE) && p.caps.has('hop2')) like.add(p.wallet);
         }
       if (this.relaying()) {
@@ -1046,6 +1062,8 @@ class PrivateRoute extends EventEmitter {
         pub.add(this.wallet.address);
         ask.add(this.wallet.address);
         const own = this.p2p.caps || [];
+        if (this.p2p.region) cc.set(this.wallet.address, this.p2p.region);
+        if (own.includes(CAP_STREAM) && own.includes('hop2')) st.add(this.wallet.address);
         if (own.includes(CAP_DNS)) dns.add(this.wallet.address);
         if (own.includes(CAP_LIKE) && own.includes('hop2')) like.add(this.wallet.address);
       }
@@ -1057,6 +1075,8 @@ class PrivateRoute extends EventEmitter {
         ask: told.filter((a) => ask.has(a)),
         dns: told.filter((a) => dns.has(a)),
         like: told.filter((a) => like.has(a)),
+        st: told.filter((a) => st.has(a)),
+        cc: told.filter((a) => cc.has(a)).map((a) => [a, cc.get(a)]),
       });
     } else if (t === 'relays') {
       // (an answer to this node's own question only: a list nobody asked for is not taken)
@@ -1074,6 +1094,15 @@ class PrivateRoute extends EventEmitter {
         for (const a of d.dns.slice(0, 500)) if (typeof a === 'string') this._learn(a, now, this.takesDns);
       if (Array.isArray(d.like))
         for (const a of d.like.slice(0, 500)) if (typeof a === 'string') this._learn(a, now, this.takesLike);
+      if (Array.isArray(d.st))
+        for (const a of d.st.slice(0, 500)) if (typeof a === 'string') this._learn(a, now, this.takesStream);
+      if (Array.isArray(d.cc))
+        for (const x of d.cc.slice(0, 500))
+          if (Array.isArray(x) && ADDR_RE.test(x[0]) && /^[A-Z]{2}$/.test(x[1])) {
+            this.places.delete(x[0]);
+            this.places.set(x[0], { cc: x[1], at: now });
+            if (this.places.size > RELAYS_MAX) this.places.delete(this.places.keys().next().value);
+          }
     }
   }
 

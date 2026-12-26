@@ -45,7 +45,7 @@ const { Reporter, checkReport, bodyOf: reportBodyOf, TrafficBook, REPORT_EVERY_M
 const M = require('./merkle');
 const { GeoIP } = require('../network/geoip');
 const { DailyBudget, RateBudget } = require('../network/bandwidth');
-const { hostOf } = require('../p2p/dns-cache');
+const { hostOf, known } = require('../p2p/dns-cache');
 const { Keystore, newKeypair, serializePlain, deserializePlain, loadNodeKey, writeDurably } = require('./wallet');
 const { BlockStore } = require('../storage/blockstore');
 const { decodeBlock } = require('../storage/blockcodec');
@@ -55,6 +55,7 @@ const { PrivateRoute, routeOptions, ttlFor, CAP: ROUTE_CAP, CAP_PUBLIC } = requi
 const { Asker, CAP: ASK_CAP, CAP_DNS } = require('../network/ask');
 const { CAP: CAP_FRONT } = require('../network/front');
 const { CAP: CAP_LIKE } = require('../network/standin');
+const { CAP: CAP_STREAM, Exit } = require('../network/streams');
 const { FreshKeys } = require('../network/fresh-keys');
 const { Browsing } = require('../network/browsing');
 const { CoverTraffic, getBrowserFetch } = require('../network/cover-traffic');
@@ -558,6 +559,7 @@ class UmbraEngine extends EventEmitter {
         ...(!this.plain && n.twoHop !== false ? [CAP_HOP] : []),
         ...(!this.plain && n.vpnPadding !== false ? [CAP_FRONT] : []),
         ...(!this.plain ? [CAP_LIKE] : []),
+        ...(this._opensForOthers(n) ? [CAP_STREAM] : []),
       ],
       wallet: this.plain ? null : this.wallet,
       port: n.port ?? 7447,
@@ -917,6 +919,15 @@ class UmbraEngine extends EventEmitter {
         this._startTrafficReports(n);
         this._startBandwidthLimit(n);
         this._startRateLimit(n);
+        if (this._opensForOthers(n))
+          this.mesh.exitFor = new Exit({
+            // (nor its own public address, should that not be on one of its network cards)
+            never: () => {
+              const w = this.chain.state.webhosts.get(this.wallet.address);
+              const ip = w && known(hostOf(w.endpoint || '') || '');
+              return ip ? [ip] : [];
+            },
+          });
         if (this.vpnServer) {
           try {
             await this.vpnServer.start();
@@ -1132,6 +1143,14 @@ class UmbraEngine extends EventEmitter {
     if (this.vpnServer) this.vpnServer.stop();
     if (this.chain) this.chain.store.close && this.chain.store.close();
     this.running = false;
+  }
+
+  /**
+   * Whether this webhost opens connections for wallets' own routes (network/streams.js): where it
+   * offers the VPN, which gives its customers the same, unless network.json has "ownRoutes": false.
+   */
+  _opensForOthers(n) {
+    return !this.plain && n.twoHop !== false && n.ownRoutes !== false && !!(n.vpnServer && n.vpnServer.enabled);
   }
 
   signers() {
@@ -2234,6 +2253,8 @@ class UmbraEngine extends EventEmitter {
     }
     if (this._shServe(t, d, p)) return; // records of private payments, for light wallets
     if (t === 'getstatus') p.send('status', { height: this.chain.height });
+    else if (t === 'follow')
+      p.follow = !!d && d.on === true; // (a light wallet: whether it is sent new blocks)
     else if (t === 'gettxs') {
       const ids = Array.isArray(d.ids) ? d.ids.slice(0, 1000) : [];
       const out = [];

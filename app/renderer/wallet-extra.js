@@ -1201,3 +1201,39 @@ async function refreshExtras(force) {
 }
 $$('.nav').forEach((b) => b.addEventListener('click', () => setTimeout(() => refreshExtras(), 0)));
 setInterval(refreshExtras, 5000);
+
+/* ---------- the hidden wallet (src/app/hidden-wallet.js) ---------- */
+api('hidden')
+  .then((v) => {
+    $('#hide-block').hidden = !v.here;
+  })
+  .catch(() => {});
+document.querySelector('.nav[data-view=security]').addEventListener('click', async () => {
+  try {
+    const v = await api('hidden');
+    $('#hide-block').hidden = !v.here;
+    $('#hide-form-wrap').hidden = v.open;
+    $('#hide-open').hidden = !v.open;
+  } catch (_) {
+    /* locked */
+  }
+});
+$('#hide-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  const msg = $('#hide-msg');
+  msg.className = 'form-msg err';
+  msg.textContent = '';
+  if (f.show.value !== f.again.value) {
+    msg.textContent = 'The two new passphrases are not the same.';
+    return;
+  }
+  try {
+    await api('hideWallet', { password: f.password.value, show: f.show.value });
+    f.reset();
+    msg.className = 'form-msg ok';
+    msg.textContent = 'Umbra is restarting. The passphrase you type decides which wallet opens.';
+  } catch (err) {
+    msg.textContent = err.message.charAt(0).toUpperCase() + err.message.slice(1) + '.';
+  }
+});

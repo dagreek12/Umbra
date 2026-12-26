@@ -43,6 +43,8 @@ const PROTOCOL = 1;
 // fresh1: keeps and passes on the webhosts' signed short-lived keys (1.13.0, network/fresh-keys.js)
 // front1: pads VPN tunnels against traffic patterns when their customer asks for it (1.13.0, network/front.js)
 // like1: plays the far end of a wallet's stand-in VPN session (1.13.0, network/standin.js)
+// stream1: opens connections for a route of a wallet's own (1.14.0, network/streams.js)
+// quiet1: a light wallet with it is sent new blocks only where it asks for them ("follow"; 1.14.0)
 // lazy1: is told which votes, proposals and blocks a peer has and asks for the ones it lacks, instead of being sent them all (1.8.0, "Passing gossip on by telling" below)
 // pack1: takes gossip packed: deflated, and with the parts it already has given as copies from the messages it has them in (1.9.0, "Packed frames" below)
 const CAPS = [
@@ -63,6 +65,8 @@ const CAPS = [
   'fresh1',
   'front1',
   'like1',
+  'quiet1',
+  'stream1',
   'lazy1',
   'pack1',
   'rekey1',
@@ -83,6 +87,7 @@ const DEFAULT_CAPS = Object.freeze([
   'rekey1',
   'wallet1',
   'fresh1',
+  'quiet1',
 ]);
 // Links beyond maxPeers that node.extra may let in (the engine: between webhosts that pass cells
 // on to each other, so that a cell's next webhost can be reached when both are full).
@@ -104,6 +109,8 @@ const REKEY_WAIT_MS = 60_000; // an answer that takes longer ends the link
 // Two links to one node that came up within this long of each other were opened at the same
 // moment, one from each side (P2PNode._onReady).
 const TWIN_LINK_MS = 10_000;
+/** Whether a light wallet wants this pushed: one that knows "quiet1" gets blocks from the node it follows only. */
+const followed = (p, kind) => kind !== 'block' || !p.caps.has('quiet1') || p.follow === true;
 const floodsTo = (x) => !x.caps || !(x.caps.has('txrelay2') || x.caps.has('light')); // who still gets transaction floods
 const BIN_VPN = 1; // binary frame kinds (first plaintext byte); anything else is JSON
 const BIN_TXS = 2;
@@ -1484,6 +1491,7 @@ class P2PNode extends EventEmitter {
     for (const p of this.peers.values()) {
       if (p === except || (only && !only(p))) continue;
       if (p.caps && p.caps.has('light') && this.lightViews.has(d.kind)) {
+        if (!followed(p, d.kind)) continue;
         if (lightPt === undefined) {
           const view = this.lightViews.get(d.kind);
           lightPt = view ? Buffer.from(JSON.stringify({ t: 'gossip', d: { kind: d.kind, body: view(d.body) } })) : null;
@@ -1551,7 +1559,7 @@ class P2PNode extends EventEmitter {
     for (const p of this.peers.values()) {
       if (!p.caps || (only && !only(p))) continue;
       if (p.caps.has('light') && this.lightViews.has(kind)) {
-        if (!late) continue;
+        if (!late || !followed(p, kind)) continue;
         if (lightPt === undefined) {
           const view = this.lightViews.get(kind);
           lightPt = view ? Buffer.from(JSON.stringify({ t: 'gossip', d: { kind, body: view(body) } })) : null;

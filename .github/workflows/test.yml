@@ -145,6 +145,15 @@ jobs:
         run: node scripts/privacytest.js
       - name: DNS by the app, trackers, webhosts' short-lived keys, padding, who signs for webhosts' pay
         run: node scripts/veiltest.js
+      - name: Routes of their own through two webhosts, the hidden wallet, countries, resting, always on
+        run: for t in streamtest hiddentest countrytest resttest startuptest; do node scripts/$t.js || exit 1; done
+      - name: Browser profiles and their sandbox (a Firefox that has been taken over, played by a script)
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          command -v bwrap >/dev/null || (sudo apt-get update -q && sudo apt-get install -y -q bubblewrap)
+          node scripts/browsertest.js
+        env:
+          UMBRA_NEED_SANDBOX: '1'
       - name: The constant bandwidth limit (the limiter by itself; a limited webhost under a customer's flood)
         run: node scripts/ratetest.js
       - name: Traffic reports for the website map
@@ -200,7 +209,7 @@ jobs:
       # Electron's crypto library lacks what Node's has (SHA-3, for one): the wallet's own suites
       # must pass on it too, not only the self-test.
       - name: The wallet's suites with Electron's Node
-        run: for t in featuretest veiltest privacytest nettest; do npx electron scripts/$t.js || exit 1; done
+        run: for t in featuretest veiltest privacytest nettest streamtest hiddentest countrytest resttest startuptest; do npx electron scripts/$t.js || exit 1; done
         env:
           ELECTRON_RUN_AS_NODE: '1'
       - name: Disguised links and a decoy visit through the app's own browser engine
@@ -268,3 +277,59 @@ jobs:
       - run: brew install wireguard-tools
       - name: The kill switch and the firewall, by what gets out
         run: sudo env "PATH=$PATH" node scripts/pftest.js
+
+  # Browser profiles with the Firefox that is installed on each system: what it keeps and forgets,
+  # what websites see, and every connection it has. And the new parts of the wallet there.
+  browser:
+    name: Browser profiles on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: app
+        shell: bash
+    steps:
+      - name: Check out
+        working-directory: .
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 50 origin "${GITHUB_REF}"
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git checkout -q "${GITHUB_SHA}" 2>/dev/null || git checkout -q FETCH_HEAD
+          git log -1 --oneline
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --omit=dev --no-audit --no-fund
+      - name: bubblewrap, for the sandbox on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q bubblewrap xvfb
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          echo UMBRA_NEED_SANDBOX=1 >> "$GITHUB_ENV"
+      - name: A Firefox, if this machine has none
+        if: runner.os == 'macOS'
+        run: ls -d /Applications/Firefox.app || brew install --cask firefox
+      - name: Profiles in a real Firefox
+        run: |
+          case "$RUNNER_OS" in
+            Windows) export UMBRA_FIREFOX='C:\Program Files\Mozilla Firefox\firefox.exe'; node scripts/browsertest.js;;
+            macOS) export UMBRA_FIREFOX=/Applications/Firefox.app/Contents/MacOS/firefox; node scripts/browsertest.js;;
+            Linux) f=$(readlink -f "$(command -v firefox)"); export UMBRA_FIREFOX="$f"; echo "$f"; xvfb-run -a node scripts/browsertest.js;;
+          esac
+      - name: Routes of their own, the hidden wallet, countries, resting, always on
+        if: always()
+        run: |
+          bad=0
+          for t in streamtest hiddentest countrytest resttest startuptest featuretest veiltest; do
+            echo "== $t"; node scripts/$t.js || { echo "FAILED: $t"; bad=1; }
+          done
+          exit $bad

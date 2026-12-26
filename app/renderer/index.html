@@ -36,6 +36,10 @@
         <button type="button" class="btn-link" id="gate-file">Use a wallet file…</button>
         <button type="button" class="btn-link" id="gate-backup">Restore from a backup…</button>
       </form>
+      <div class="gate-hold" id="gate-hold" hidden>
+        <p>Always on: this computer stays offline until you unlock Umbra and the VPN is up.</p>
+        <button type="button" class="btn-link" id="gate-online">Go online without the VPN this time</button>
+      </div>
       <p class="gate-note" id="gate-note"></p>
     </div>
   </section>
@@ -66,6 +70,7 @@
       <button class="nav on" data-view="overview">Overview</button>
       <button class="nav" data-view="wallet">Wallet</button>
       <button class="nav" data-view="vpn">VPN</button>
+      <button class="nav" data-view="browser">Browser</button>
       <button class="nav" data-view="mesh">Mesh</button>
       <button class="nav" data-view="ledger">Ledger</button>
       <button class="nav" data-view="security">Security</button>
@@ -416,7 +421,17 @@
           </section>
 
           <section class="vp-card vp-more" aria-labelledby="vp-more-h">
-            <h3 id="vp-more-h">Names, ads, pay and data</h3>
+            <h3 id="vp-more-h">VPN settings</h3>
+            <div class="vp-opt" id="vpn-cc-opt" hidden>
+              <label for="vpn-cc">Country websites see</label>
+              <select id="vpn-cc"></select>
+              <p class="vp-note" id="vpn-cc-note"></p>
+            </div>
+            <div class="vp-opt" id="vpn-stay-opt" hidden>
+              <span class="vp-label">Stay signed in</span>
+              <label class="lock-check"><input type="checkbox" id="vpn-stay"><span>Keep the same address for websites</span></label>
+              <p class="vp-note" id="vpn-stay-note"></p>
+            </div>
             <div class="vp-opt">
               <label for="vpn-dns">Names you look up</label>
               <select id="vpn-dns">
@@ -443,6 +458,11 @@
               </select>
               <p class="vp-note" id="vpn-pay-note"></p>
             </div>
+            <div class="vp-opt">
+              <span class="vp-label">Only some programs</span>
+              <label class="lock-check"><input type="checkbox" id="prog-on"><span>Run a proxy for single programs</span></label>
+              <p class="vp-note" id="prog-note"></p>
+            </div>
             <div class="vp-opt" id="vpn-data-opt" hidden>
               <label for="vpn-data">Data limit for a day</label>
               <select id="vpn-data">
@@ -453,6 +473,12 @@
                 <option value="50">50 GB</option>
               </select>
               <p class="vp-note" id="vpn-data-note"></p>
+            </div>
+            <div class="vp-opt" id="vpn-start-opt" hidden>
+              <span class="vp-label">When this computer starts</span>
+              <label class="lock-check"><input type="checkbox" id="start-login"><span>Open Umbra when you sign in</span></label>
+              <label class="lock-check"><input type="checkbox" id="start-hold"><span>Always on: nothing gets out until the VPN is up</span></label>
+              <p class="vp-note" id="start-note"></p>
             </div>
             <p class="form-msg" id="vpn-more-msg" role="status"></p>
           </section>
@@ -562,6 +588,36 @@
       </section>
 
       <!-- Mesh -->
+      <section class="view" id="view-browser">
+        <header class="page-head"><h2>Browser</h2><button class="btn btn-gold" type="button" id="br-new">New profile</button></header>
+        <p class="hint wide">Each profile is its own Firefox, with its own sign-ins, history and tabs. Use one for each part of your life, and the cookies of one say nothing about another. Give a profile its own route, and websites see another internet address too.</p>
+        <div class="br-none" id="br-none" hidden>
+          <p>Umbra opens the Firefox on this computer, and couldn't find one. <a href="https://www.mozilla.org/firefox/new/" target="_blank" rel="noopener">Get Firefox from Mozilla</a>, or show Umbra where it is.</p>
+          <div class="btn-row"><button class="btn btn-quiet" type="button" id="br-choose">Choose Firefox…</button><button class="btn btn-quiet" type="button" id="br-again">Look again</button></div>
+        </div>
+        <form class="br-form" id="br-form" autocomplete="off" hidden>
+          <h3 id="br-form-title">New profile</h3>
+          <label class="br-name">Name<input type="text" id="br-name" maxlength="40" required placeholder="Banking"></label>
+          <fieldset class="br-colors" id="br-colors"><legend>Color of the line above its tabs</legend></fieldset>
+          <label class="lock-check"><input type="checkbox" id="br-keep" checked><span>Keep sign-ins, history and tabs. Off: everything is deleted when its window closes.</span></label>
+          <label class="br-name">How it goes online
+            <select id="br-way">
+              <option value="vpn">Through the VPN, or not at all</option>
+              <option value="own">On its own route, VPN on or off</option>
+              <option value="direct">Directly, like any browser</option>
+            </select>
+          </label>
+          <p class="vp-note" id="br-way-note"></p>
+          <label class="lock-check" id="br-stay-wrap"><input type="checkbox" id="br-stay" checked><span>Keep the same address, so websites don't sign you out. One webhost then sees more of what this profile opens.</span></label>
+          <label class="lock-check"><input type="checkbox" id="br-strict"><span>Strict: websites can't tell this computer from others by its screen, clock or language. No video calls, pages run slower, and some sites break.</span></label>
+          <label class="lock-check"><input type="checkbox" id="br-box" checked><span>Sandbox: keep this Firefox away from the rest of the computer.</span></label>
+          <p class="vp-note" id="br-box-note"></p>
+          <div class="btn-row"><button class="btn btn-gold" id="br-save">Create profile</button><button class="btn btn-quiet" type="button" id="br-cancel">Cancel</button></div>
+        </form>
+        <p class="form-msg br-msg" role="status" id="br-msg"></p>
+        <ul class="br-list" id="br-list"></ul>
+        <p class="hint" id="br-note">Your sign-ins are stored on this computer by Firefox and aren't encrypted by Umbra. Closing the wallet doesn't close Firefox.</p>
+      </section>
       <section class="view" id="view-mesh">
         <header class="page-head">
           <h2>Mesh</h2>
@@ -652,6 +708,26 @@
             <div class="btn-row"><button class="btn btn-quiet" type="button" id="lock-now">Lock now</button></div>
             <p class="form-msg" role="status" id="lock-msg"></p>
           </section>
+          <section class="sec-block" id="hide-block" aria-labelledby="hide-title" hidden>
+            <h3 id="hide-title">Hidden wallet</h3>
+            <div id="hide-form-wrap">
+              <p>For when someone could make you open Umbra. This wallet moves behind the passphrase it has now, out of sight, and a new, empty wallet with another passphrase takes its place. Which one opens depends on the passphrase you type. Put a little in the new one, so that it looks used.</p>
+              <ul class="hide-know">
+                <li><b>Make a backup first.</b> A hidden wallet lives in one file. If you hide another one later, it replaces this one, and Umbra can't warn you, because it can't tell that one is there.</li>
+                <li>Don't pay from one wallet to the other: the ledger would show that they belong together.</li>
+                <li>Browser profiles, and backups you made earlier, stay where they are. An expert with this computer may find traces from before.</li>
+              </ul>
+              <form class="inline-form" id="hide-form" autocomplete="off">
+                <label>This wallet's passphrase<input type="password" name="password" required minlength="10" autocomplete="off"></label>
+                <label>Passphrase for the wallet you can show<input type="password" name="show" required minlength="10" autocomplete="off"></label>
+                <label>The same again<input type="password" name="again" required minlength="10" autocomplete="off"></label>
+                <label class="lock-check"><input type="checkbox" name="sure" required><span>I have a backup of this wallet</span></label>
+                <div class="btn-row"><button class="btn btn-quiet">Hide this wallet and restart</button></div>
+              </form>
+            </div>
+            <p id="hide-open" hidden>This is your hidden wallet. To bring it back into the open, make a backup of it, close Umbra, open the other wallet and restore the backup there.</p>
+            <p class="form-msg" role="status" id="hide-msg"></p>
+          </section>
           <section class="sec-block" id="lookups-block" aria-labelledby="lookups-title" hidden>
             <h3 id="lookups-title">How your balance is asked for</h3>
             <p>This wallet keeps no blocks, so it asks the network what its addresses hold. Asked through a webhost, no one node sees both your internet address and your Umbra addresses.</p>
@@ -733,5 +809,6 @@
   <script src="app.js"></script>
   <script src="vpn-page.js"></script>
   <script src="wallet-extra.js"></script>
+  <script src="browser-page.js"></script>
 </body>
 </html>

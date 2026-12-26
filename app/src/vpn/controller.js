@@ -337,6 +337,11 @@ class VpnController extends EventEmitter {
    * and no tunnel is up there is no DNS, and the wallet has to find its first webhost by
    * the addresses it remembers (p2p/dns-cache.js).
    */
+  /** The firewall was put up for this controller before it was there (src/app/always-on.js). */
+  takeOver() {
+    this.fw = { ...this.fw, available: true, on: true, reason: null };
+    this.armed = true;
+  }
   async enable({ killSwitch = false, twoHop = false, pad = false, hosts = [] } = {}) {
     if (!this.platformSupported()) throw new Error('The system-wide VPN works on Windows, macOS and Linux');
     if (this.tidying) await this.tidying.catch(() => {});

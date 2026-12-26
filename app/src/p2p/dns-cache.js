@@ -37,6 +37,11 @@ function lookup(hostname, options, cb) {
 /** The IPv4 address of a host without asking anyone: the address itself, or the last answer for that name (null: none yet). */
 const known = (host) => (net.isIPv4(host) ? host : cache.get(host) || null);
 
+/** An address from an earlier run, for when DNS cannot be reached (src/app/always-on.js). */
+const remember = (host, ip) => {
+  if (!net.isIPv4(host) && net.isIPv4(ip) && !cache.has(host)) cache.set(host, ip);
+};
+
 /**
  * A lookup that gives this one address whatever the name: for a link that must go to exactly
  * the address that was looked at before it was opened (a name can have several).
@@ -82,4 +87,4 @@ function portOf(addr) {
   return port > 0 && port < 65536 ? port : 0;
 }
 
-module.exports = { lookup, resolve4, hostOf, portOf, known, fixed };
+module.exports = { lookup, resolve4, hostOf, portOf, known, remember, fixed };

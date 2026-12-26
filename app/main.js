@@ -18,6 +18,14 @@ const { setBrowserLinks } = require('./src/p2p/ws');
 const { setBrowserFetch } = require('./src/network/cover-traffic');
 const linkWindow = require('./src/app/link-window');
 const { PrivacyLock } = require('./src/app/privacy-lock');
+const { FirefoxProfiles } = require('./src/app/firefox');
+const { OwnRoute } = require('./src/app/own-route');
+const { ProgramProxy } = require('./src/app/program-proxy');
+const { Keystore } = require('./src/core/wallet');
+const { Vault, ensureSpare, sameTimes, hideWallet, FILE: SPARE } = require('./src/app/hidden-wallet');
+const { AlwaysOn, loginItem } = require('./src/app/always-on');
+const { SocketHelper, ownerOf } = require('./src/vpn/controller');
+const { hostOf } = require('./src/p2p/dns-cache');
 
 // edition.json decides which app this is: "founder" (owner wallet with the 100M
 // allocation) or "customer" (personal wallet on a preview network).
@@ -50,6 +58,12 @@ let win = null;
 let engine = null;
 let initError = null;
 let guard = null; // the screen lock (src/app/privacy-lock.js)
+let shownDir = null; // the folder of the wallet that is not hidden
+let vault = null; // the hidden wallet, while it is open (src/app/hidden-wallet.js)
+let always = null; // the start of the session (src/app/always-on.js)
+let openHidden = null; // (folder) => an engine for it
+let proxy = null; // for single programs (src/app/program-proxy.js)
+let browsers = null; // Firefox profiles (src/app/firefox.js)
 let linkPage = null; // the hidden page that opens disguised links (src/app/link-window.js)
 // UMBRA_SMOKE=1 is for the build machines: the app starts as it always does, in a new, empty
 // data folder of its own, makes and opens a wallet there with no network, says so, and ends.
@@ -76,6 +90,8 @@ const VPN_TIDY = FIRST_INSTANCE ? { vpnTidy: 'desktop' } : {};
 function vpnOff() {
   let pending = engine && engine.vpnStopping;
   if (!pending && engine && engine.vpn && engine.vpn.enabled) pending = engine.vpn.disable();
+  // (closed before the wallet was unlocked: the computer is not left offline)
+  if (!pending && always && always.holding) pending = always.release();
   if (!pending) return null;
   return Promise.race([
     Promise.resolve(pending).catch(() => {}),
@@ -137,6 +153,8 @@ const METHODS = [
   'setVpnDns',
   'setVpnPay',
   'setDataLimit',
+  'setVpnCountry',
+  'setVpnStay',
   'vpnDisable',
   'vpnInstallHelper',
   'vpnCheck',
@@ -201,11 +219,28 @@ const METHODS = [
   'unlockScreen',
   'copyText',
   'phraseHidden',
+  // a second wallet behind another passphrase (src/app/hidden-wallet.js; answered here)
+  'hidden',
+  'hideWallet',
   // how payments between notes leave (network/route.js), and taking back one that has not left
   'setPrivateRoute',
   // ...and how payments that show this wallet's address leave (core/public-route.js)
   'setPublicRoute',
   'cancelShielded',
+  // the start of the session (src/app/always-on.js; answered here)
+  'startup',
+  'setStartup',
+  'letOnline',
+  // Firefox profiles (src/app/firefox.js; answered here)
+  'browsers',
+  'browserCreate',
+  'browserChange',
+  'browserOpen',
+  'browserDelete',
+  'browserChoose',
+  // a proxy for single programs (src/app/program-proxy.js; answered here)
+  'programProxy',
+  'setProgramProxy',
   // a light wallet that was away too long starts again from a checkpoint (src/light/client.js)
   'useCheckpoint',
 ];
@@ -369,9 +404,21 @@ app.whenReady().then(async () => {
     const dataDir = net
       ? path.join(app.getPath('userData'), 'network-' + net.genesis.chainId)
       : path.join(app.getPath('userData'), EDITION === 'customer' ? 'umbra-wallet' : 'umbra-data');
+    // (a hidden wallet is opened in an engine of its own, with the same choices)
+    const makeLight = (dir) =>
+      new LightEngine(dir, {
+        edition: EDITION,
+        network: net,
+        parts: true,
+        ...VPN_TIDY,
+        ownerDir: dataDir,
+        idle: () => !win || win.isDestroyed() || win.isMinimized() || !win.isVisible() || !win.isFocused(),
+        vpnHeld: () => !!always && always.holding,
+      });
+    openHidden = (dir) => makeLight(dir);
     engine =
       net && net.light
-        ? new LightEngine(dataDir, { edition: EDITION, network: net, parts: true, ...VPN_TIDY })
+        ? makeLight(dataDir)
         : new UmbraEngine(
             dataDir,
             net
@@ -381,6 +428,24 @@ app.whenReady().then(async () => {
   } catch (err) {
     initError = 'Could not read network settings: ' + err.message;
     engine = new UmbraEngine(path.join(app.getPath('userData'), 'umbra-data'), { edition: EDITION });
+  }
+  if (engine instanceof LightEngine && FIRST_INSTANCE && !SMOKE) {
+    always = new AlwaysOn({
+      file: path.join(app.getPath('userData'), 'always-on.json'),
+      helper: new SocketHelper(),
+      owner: ownerOf(engine.dir + ':desktop'),
+      login: loginItem({ app, home: os.homedir() }),
+      hosts: () => {
+        const far = [
+          ...(engine.net.seeds || []),
+          ...(engine.webhosts ? [...engine.webhosts.values()].map((w) => w && w.endpoint) : []),
+        ];
+        return [...new Set(far.map(hostOf).filter(Boolean))];
+      },
+    });
+    const held = always.start().catch(() => false);
+    held.then((on) => on && send('umbra:startup', always.view()));
+    setInterval(() => engine.running && always.learn(), 60_000).unref();
   }
   guard = new PrivacyLock({
     file: path.join(app.getPath('userData'), 'privacy.json'),
@@ -398,17 +463,47 @@ app.whenReady().then(async () => {
     powerMonitor.on(ev, () => {
       if (engine && engine.running && guard.set.lockMinutes > 0) guard.lock();
     });
-  engine.on('block', (b) => send('umbra:block', b));
-  engine.on('vpn', (v) => send('umbra:vpn', v));
-  engine.on('event', (e) => send('umbra:event', e));
-  let last = 0;
-  engine.on('mesh', (t) => {
-    const now = Date.now();
-    if (now - last > 250) {
-      last = now;
-      send('umbra:mesh', t);
-    }
+  const routeEnds = new Set(); // (each route ends at another webhost, as far as there are enough)
+  const ownRoute = (stay = null) =>
+    new OwnRoute({
+      stay,
+      mesh: () => (engine.running ? engine.mesh : null),
+      used: routeEnds,
+      blocked: (name) => !!(engine.vpn && engine.vpn.names && engine.vpn.names.block && engine.vpn.names.blocked(name)),
+    });
+  browsers = new FirefoxProfiles({
+    dir: path.join(app.getPath('userData'), 'browser'),
+    vpn: () =>
+      engine.vpn && engine.vpn.status
+        ? { enabled: engine.vpn.enabled, state: engine.vpn.status.state }
+        : { enabled: false, state: 'off' },
+    inside: (ip) => !!engine.vpn && engine.vpn.inside(ip),
+    onChange: () => send('umbra:browsers', {}),
+    downloads: app.getPath('downloads'),
+    route: ownRoute,
   });
+  proxy = new ProgramProxy({ file: path.join(app.getPath('userData'), 'program-proxy.json'), route: () => ownRoute() });
+  const attach = () => {
+    engine.on('block', (b) => send('umbra:block', b));
+    engine.on('vpn', (v) => {
+      browsers.vpnChanged();
+      send('umbra:vpn', v);
+    });
+    engine.on('event', (e) => send('umbra:event', e));
+    let last = 0;
+    engine.on('mesh', (t) => {
+      const now = Date.now();
+      if (now - last > 250) {
+        last = now;
+        send('umbra:mesh', t);
+      }
+    });
+  };
+  attach();
+  if (engine instanceof LightEngine && !SMOKE) {
+    shownDir = engine.dir;
+    ensureSpare(shownDir);
+  }
 
   ipcMain.handle('umbra:invoke', async (_e, method, args) => {
     if (!METHODS.includes(method)) return { ok: false, error: 'unknown method' };
@@ -427,10 +522,14 @@ app.whenReady().then(async () => {
           'switchWallet',
           'checkBackup',
           'restoreBackup',
+          'startup',
+          'letOnline',
         ].includes(method) &&
         !engine.running
       )
         throw new Error('wallet locked');
+      if (method === 'startup') return { ok: true, data: always ? always.view() : null };
+      if (method === 'letOnline') return { ok: true, data: always && !engine.running ? await always.release() : null };
       if (method === 'privacy') return { ok: true, data: guard.view() };
       if (method === 'unlockScreen') return { ok: true, data: guard.unlock((args || {}).password) };
       if (guard.locked && method === 'status') return { ok: true, data: { phase: 'running', locked: true } };
@@ -444,6 +543,26 @@ app.whenReady().then(async () => {
         guard.showing(true); // (left out of screenshots before the page has the words)
         return { ok: true, data: words };
       }
+      if (method === 'setStartup') {
+        if (!always) throw new Error('this needs the main network');
+        return { ok: true, data: always.change(args || {}) };
+      }
+      if (method === 'programProxy') return { ok: true, data: proxy.view() };
+      if (method === 'setProgramProxy') return { ok: true, data: await proxy.change(args || {}) };
+      if (method === 'browsers') return { ok: true, data: browsers.view() };
+      if (method === 'browserCreate') return { ok: true, data: browsers.create(args || {}) };
+      if (method === 'browserChange') return { ok: true, data: browsers.change(args || {}) };
+      if (method === 'browserOpen') return { ok: true, data: await browsers.launch(args || {}) };
+      if (method === 'browserDelete') return { ok: true, data: browsers.remove(args || {}) };
+      if (method === 'browserChoose') {
+        // the person picks the program here; the page never supplies a path
+        const pick = await dialog.showOpenDialog(win, {
+          title: 'Choose the Firefox program',
+          properties: ['openFile'],
+        });
+        if (pick.canceled || !pick.filePaths.length) return { ok: true, data: browsers.view() };
+        return { ok: true, data: browsers.choose(pick.filePaths[0]) };
+      }
       if (method === 'vpnInstallHelper') return { ok: true, data: await installVpnHelper() };
       if (method === 'walletShelf') {
         // the wallet in use and the others used here before (by address only: no paths go to the page)
@@ -452,6 +571,9 @@ app.whenReady().then(async () => {
         const others = walletSwitch.shelved(dir).filter((w) => w.address !== cur);
         return { ok: true, data: { current: cur, folder: dir, wallets: others.map((w) => w.address) } };
       }
+      // (these move the wallet's folder about, and the hidden one has none)
+      if (vault && ['chooseWalletFile', 'switchWallet', 'restoreBackup'].includes(method))
+        throw new Error('close Umbra and open your other wallet first');
       if (method === 'chooseWalletFile' || method === 'switchWallet') {
         const dir = engine.keystore.dir;
         let file;
@@ -591,7 +713,65 @@ app.whenReady().then(async () => {
         const r = require('./src/core/updates').verifyDownload(file, path.basename(file));
         return { ok: true, data: { ...r, name: path.basename(file) } };
       }
-      return { ok: true, data: await engine[method](args || {}) };
+      if (method === 'hidden') return { ok: true, data: { here: engine instanceof LightEngine, open: !!vault } };
+      if (method === 'hideWallet') {
+        const { password, show } = args || {};
+        if (!(engine instanceof LightEngine)) throw new Error('this needs a wallet on the main network');
+        if (vault) throw new Error('this wallet is hidden already');
+        if (engine.pendingTx.size) throw new Error('a payment is still on its way: try again when it has arrived');
+        const dir = engine.dir;
+        engine.keystore.unlock(String(password || '')); // (throws before anything stops)
+        engine.stop();
+        try {
+          hideWallet({ dir, passphrase: password, show, Keystore });
+        } finally {
+          Promise.resolve(vpnOff()).then(() =>
+            setTimeout(() => {
+              app.relaunch();
+              app.exit(0);
+            }, 400),
+          );
+        }
+        return { ok: true, data: { restarting: true } };
+      }
+      let data;
+      try {
+        data = await engine[method](args || {});
+      } catch (e) {
+        // (the wallet here does not open with it: perhaps a hidden one does)
+        const typed = String(typeof args === 'string' ? args : (args || {}).password || '');
+        const found =
+          method === 'unlock' && /wrong passphrase/.test(e.message) && openHidden && engine instanceof LightEngine
+            ? Vault.open(path.join(engine.dir, SPARE), typed)
+            : null;
+        if (!found) throw e;
+        const shown = engine;
+        try {
+          engine = openHidden(found.mount());
+          await engine.init();
+          data = await engine.unlock(typed);
+          vault = found;
+          shown.removeAllListeners();
+          attach();
+        } catch (x) {
+          if (found.folder) found.folder.unmount();
+          engine = shown;
+          throw x;
+        }
+      }
+      if (always && method === 'vpnEnable') always.used(args || {});
+      if (['unlock', 'setup', 'restore'].includes(method) && engine.running)
+        proxy.start().catch((e) => engine._log('error', `The proxy for single programs did not start: ${e.message}`));
+      if (always && ['unlock', 'setup', 'restore'].includes(method) && engine.running) {
+        const on = always.handOver();
+        // (the page is not kept waiting: the VPN page shows how it goes)
+        if (on)
+          Promise.resolve(engine.vpnEnable(on)).catch((e) => {
+            engine._log('error', `Always on: the VPN did not start: ${e.message}`);
+            always.why = e.message;
+          });
+      }
+      return { ok: true, data };
     } catch (err) {
       return { ok: false, error: err.message };
     }
@@ -616,7 +796,21 @@ app.on('window-all-closed', () => {
 
 // Quitting with the VPN on waits for the helper to take it down (see vpnOff).
 let leaving = false;
+app.on('will-quit', () => {
+  // (after the engine has stopped, and written what it had to write)
+  if (vault)
+    try {
+      vault.close();
+    } catch (e) {
+      console.error('hidden wallet:', e.message);
+    }
+  vault = null;
+  if (shownDir) sameTimes(shownDir);
+});
 app.on('before-quit', (e) => {
+  if (engine) engine.stop();
+  if (browsers) browsers.stop();
+  if (proxy) proxy.stop();
   if (guard) guard.wipe(); // what was copied here does not outlive the app
   if (leaving) return;
   const off = vpnOff();
