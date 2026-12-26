@@ -52,7 +52,7 @@ let initError = null;
 let guard = null; // the screen lock (src/app/privacy-lock.js)
 let linkPage = null; // the hidden page that opens disguised links (src/app/link-window.js)
 // UMBRA_SMOKE=1 is for the build machines: the app starts as it always does, in a new, empty
-// data folder of its own, says that its window has loaded, and ends. Nothing else differs.
+// data folder of its own, makes and opens a wallet there with no network, says so, and ends.
 const SMOKE = process.env.UMBRA_SMOKE === '1';
 if (SMOKE) {
   app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-smoke-')));
@@ -329,7 +329,18 @@ function createWindow() {
       app.exit(1);
     });
     win.webContents.once('did-finish-load', () =>
-      setTimeout(() => {
+      setTimeout(async () => {
+        // a wallet made and opened by the app as it is shipped (from 1.10.0 to 1.13.0 that failed,
+        // in Electron only, and nothing here noticed)
+        try {
+          if (initError || !engine) throw new Error(initError || 'no engine');
+          await engine.setup('smoke-test-passphrase');
+          if (!engine.running) throw new Error('the wallet is not running');
+          console.log('SMOKE: a wallet was made and opened');
+        } catch (e) {
+          console.error(`SMOKE: failed: no wallet: ${e && e.stack ? e.stack : e}`);
+          return void app.exit(1);
+        }
         console.log(
           `SMOKE: app started (${EDITION}, ${engine ? engine.constructor.name : 'no engine'}, ${initError ? 'init error: ' + initError : 'init ok'})`,
         );
@@ -353,6 +364,7 @@ function createWindow() {
 app.whenReady().then(async () => {
   try {
     const net = loadNetworkConfig();
+    if (SMOKE && net) Object.assign(net, { seeds: [], listen: false }); // (the test's wallet stays off the real network)
     await startBrowserTls(net);
     const dataDir = net
       ? path.join(app.getPath('userData'), 'network-' + net.genesis.chainId)
