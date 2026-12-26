@@ -2651,7 +2651,7 @@ async function waitFor(fn, ms, what) {
       t.expires = Date.now() - 1;
       await waitFor(() => two.mesh.tunnel !== t, 15000, 'that tunnel to end');
       await waitFor(
-        () => !exit.vpnServer.peers.has(t.exit.sid) && !entry.mesh.hopBack.size,
+        () => !exit.vpnServer.peers.has(t.exit.sid) && !entry.mesh.hopBack.has(t.exit.sid),
         5000,
         'both webhosts to let go of it',
       );
