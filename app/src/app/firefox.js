@@ -40,6 +40,7 @@ const COLORS = Object.freeze({
 });
 const WAYS = Object.freeze(['vpn', 'own', 'direct']);
 const MAX = 50;
+const CLOSING_MS = 6000;
 const ID = /^[0-9a-f]{16}$/;
 
 const clean = (name) =>
@@ -479,13 +480,19 @@ class FirefoxProfiles {
       p.root = root;
     }
     const dir = this._folder(p);
-    if (this._inUse(dir)) throw new Error('This profile is open already: look for its window');
-    if (!p.keep && !this._forget(p)) throw new Error('Its last window is still closing: try again in a moment');
     const box = p.sandbox ? this._box(f) : 'own';
     const tool = box === 'full' ? this._tool() : null;
     const entry = { child: null, gate: null, folder: null, at: Date.now() };
     this.open.set(p.id, entry);
     try {
+      // (a window that was closed just now takes a moment to end)
+      for (const end = Date.now() + CLOSING_MS; this._inUse(dir) || (!p.keep && !this._forget(p)); ) {
+        if (Date.now() >= end)
+          throw Object.assign(new Error('This profile is open already: look for its window'), { plain: true });
+        await new Promise((r) => {
+          setTimeout(r, 200);
+        });
+      }
       if (box === 'full' || box === 'missing') {
         // (closed rather than open without what was chosen)
         const no = await sandbox.tryTool(tool);
