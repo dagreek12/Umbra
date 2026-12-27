@@ -56,7 +56,7 @@ const dgram = require('dgram');
 const path = require('path');
 const { execFile } = require('child_process');
 
-const VERSION = 5; // 2: the firewall ("guard", "nodes"); 3: counts ("stats"); 4: "set-peer" takes a new address and key; 5: "dnsPort"
+const VERSION = 6; // 2: the firewall ("guard", "nodes"); 3: counts ("stats"); 4: "set-peer" takes a new address and key; 5: "dnsPort"; 6: no new command (Linux: keys reach wg at all, 1.14.3; Windows: every packet is looked at)
 // What the firewall counts, for the app's VPN page: packets it stopped from leaving outside
 // the tunnel ("kept"), and what went into the tunnel and came out of it, by kind. Counts
 // only: no address and no port is kept, and nothing of a packet is looked at but its protocol

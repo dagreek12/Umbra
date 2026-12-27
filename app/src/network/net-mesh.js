@@ -330,7 +330,8 @@ class NetMesh extends EventEmitter {
       if (
         this._isWebhost(p.wallet) &&
         p.wallet !== this.wallet.address &&
-        (!this.tunnel || (changing && !this.next)) &&
+        !this.next && // (one that is being set up takes over, also when the one before has closed)
+        (!this.tunnel || changing) &&
         random() < (vpnHosts.length ? 0.8 : 0.5)
       ) {
         this.stats.encounters++;
@@ -470,6 +471,7 @@ class NetMesh extends EventEmitter {
    * when it was the tunnel in use and no other has taken over.
    */
   _end(t, why = '') {
+    t.over = true;
     const now = Date.now();
     // pay the webhost: sign a service receipt for a tunnel that actually carried traffic
     if (t.ok && this.receiptInfo && t.hostAddr && (t.bytes > 0 || now - t.opened > 10_000)) {
@@ -610,7 +612,7 @@ class NetMesh extends EventEmitter {
       if (from) this._end(from, 'nothing came back through it');
     } else {
       this.tunnel = t;
-      this.prev = from || null;
+      this.prev = from && !from.over ? from : null; // (it may have closed while this one was set up)
     }
     if (t.like) this.visitor.opened();
     else if (this.stay && up) this.stay.set(t.exit ? t.exit.address : t.hostAddr);

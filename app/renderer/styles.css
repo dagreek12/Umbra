@@ -477,7 +477,19 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 .vp-power input:checked + span { background: var(--gold); color: var(--on-gold); box-shadow: none; }
 .vp-power:hover input:checked + span { background: var(--gold-hi); }
 .vp-power input:focus-visible + span { outline: 2px solid var(--text); outline-offset: -4px; }
-.vp-power input[aria-busy='true'] + span { cursor: progress; opacity: 0.75; }
+/* gold all over means that a tunnel is up; until then an outline, and a ring that turns */
+.vp-power.connecting input:checked + span, .vp-power.connecting:hover input:checked + span {
+  color: var(--gold); box-shadow: inset 0 0 0 2px var(--gold);
+  background: var(--diag-gold) top right / var(--c) var(--c) no-repeat, var(--diag-gold) bottom left / var(--c) var(--c) no-repeat, transparent;
+}
+.vp-power.connecting > span::before {
+  content: ''; width: 14px; height: 14px; margin-right: 10px; box-sizing: border-box;
+  border: 2px solid var(--gold); border-right-color: transparent; border-radius: 50%;
+  animation: vp-turn 0.9s linear infinite;
+}
+@keyframes vp-turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .vp-power.connecting > span::before { animation: none; } }
+.vp-power input[aria-busy='true']:not(:checked) + span { cursor: progress; opacity: 0.75; }
 .vp-power input:disabled + span { opacity: 0.45; cursor: default; }
 .vp-power .if-on { display: none; }
 .vp-power input:checked + span .if-on { display: inline; }

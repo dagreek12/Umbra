@@ -52,6 +52,10 @@ const { EventEmitter } = require('events');
 const wg = require('./wireguard');
 const { resolve4, known } = require('../p2p/dns-cache');
 
+// The kill switch goes on as soon as this many nodes can be found without DNS. (Every moment until then
+// traffic goes out as it did before: with the addresses known from before there is none.)
+const FIRST_NAMES = 4;
+
 const SOCKS = { darwin: '/var/run/umbra-vpn.sock', win32: '\\\\.\\pipe\\umbra-vpn' }; // (Windows: a named pipe)
 const DEFAULT_SOCK = process.env.UMBRA_VPN_SOCK || SOCKS[process.platform] || '/run/umbra-vpn.sock';
 
@@ -165,6 +169,7 @@ class VpnController extends EventEmitter {
     this.holdMs = holdMs;
     this.holding = null; // the timer of that wait
     this.stood = false; // the interface is up, with a tunnel behind it or between two
+    this.taking = 0; // onTunnel() under way: a tunnel that closes meanwhile is the one before
     this.enabled = false;
     this.killSwitch = false;
     this.keys = wg.genKeypair(); // the tunnel's WireGuard key: a new one for each tunnel (onTunnel)
@@ -343,6 +348,27 @@ class VpnController extends EventEmitter {
     this.fw = { ...this.fw, available: true, on: true, reason: null };
     this.armed = true;
   }
+  /** Look up the names that are not known yet; over as soon as `enough` of all of them are, or after ms. */
+  _learn(names, enough, ms) {
+    const have = () => names.filter((h) => known(h)).length;
+    const need = Math.min(enough, names.length);
+    if (have() >= need) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      const done = () => {
+        clearTimeout(timer);
+        resolve(undefined);
+      };
+      const asked = names
+        .filter((h) => !known(h))
+        .map((h) =>
+          resolve4(h)
+            .then(() => have() >= need && done())
+            .catch(() => {}),
+        );
+      Promise.all(asked).then(done);
+    });
+  }
   _turn(run) {
     const p = this.turning.then(run);
     this.turning = p.catch(() => {});
@@ -371,14 +397,7 @@ class VpnController extends EventEmitter {
     this.why = null;
     if (this.killSwitch && this.firewall && this.fw.available) {
       const names = [...new Set(hosts)].filter(Boolean).slice(0, 64);
-      let timer;
-      await Promise.race([
-        Promise.allSettled(names.map((h) => resolve4(h))),
-        new Promise((r) => {
-          timer = setTimeout(r, 4000);
-        }),
-      ]);
-      clearTimeout(timer);
+      await this._learn(names, FIRST_NAMES, 4000);
       try {
         await this._send({ op: 'guard', on: true, ...(this.owner ? { owner: this.owner } : {}) });
         this.armed = this.fw.on;
@@ -438,7 +457,15 @@ class VpnController extends EventEmitter {
    * webhosts to the tunnel these are the exit's, and about.entry has the entry's.
    * keys: the WireGuard key pair this tunnel was opened with.
    */
-  async onTunnel({ label, host, wgInfo, psk, relayEndpoint, keep = [], about = {}, keys = null }) {
+  async onTunnel(t) {
+    this.taking++;
+    try {
+      await this._onTunnel(t);
+    } finally {
+      this.taking--;
+    }
+  }
+  async _onTunnel({ label, host, wgInfo, psk, relayEndpoint, keep = [], about = {}, keys = null }) {
     if (!this.enabled) return;
     this._release();
     try {
@@ -447,17 +474,16 @@ class VpnController extends EventEmitter {
       // tunnel straight to the webhost's WireGuard port would take every link with it, and
       // show as WireGuard.)
       if (!relayEndpoint) throw new Error('that webhost does not carry the VPN inside its link');
-      const ip = await resolve4(host);
+      const ip = known(host) || (await resolve4(host));
       // keep = other Umbra nodes (seeds, peers): their links stay outside the tunnel, also so
       // that the wallet can always reach the next webhost, even with the kill switch on
+      // (what is known is not asked again: before the first tunnel no DNS server can be reached, and
+      // each name would take seconds to fail)
       const all = [ip];
+      await this._learn(keep, keep.length, 1500);
       for (const h of keep) {
-        try {
-          const x = await resolve4(h);
-          if (!all.includes(x)) all.push(x);
-        } catch (_) {
-          /* skip */
-        }
+        const x = known(h);
+        if (x && !all.includes(x)) all.push(x);
       }
       await this.changing; // (a change of routes still running belongs to the tunnel before this one)
       if (!this.enabled) return;
@@ -572,7 +598,7 @@ class VpnController extends EventEmitter {
   }
 
   async onTunnelClosed() {
-    if (!this.enabled) return;
+    if (!this.enabled || this.taking) return;
     try {
       await this.changing;
       this.peer = null;

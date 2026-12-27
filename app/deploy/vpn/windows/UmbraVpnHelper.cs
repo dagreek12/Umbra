@@ -157,6 +157,9 @@ namespace Umbra
         static readonly Guid ConnectV6 = new Guid("4a72393b-319f-44bc-84c3-ba54dcb3b6b4");
         static readonly Guid AcceptV4 = new Guid("e1cd9fe7-f4b5-4273-96c0-592e487b8650");
         static readonly Guid AcceptV6 = new Guid("a3b42c97-9f04-4672-b87e-cee9c483257f");
+        // every packet of its own, not only the first of a connection (see Load)
+        static readonly Guid OutV4 = new Guid("09e61aea-d214-46e2-9b21-b26b0b2f28c8");
+        static readonly Guid OutV6 = new Guid("e1735bde-013f-4655-b351-a49e15762df0");
         static readonly Guid ForwardV4 = new Guid("a82acc24-4ee1-4ee1-b465-fd1d25cb10a4");
         static readonly Guid ForwardV6 = new Guid("7b964818-19c7-493a-b71f-832c3684d28c");
         static readonly Guid Interface = new Guid("4cd62a49-59c3-4969-b7f3-bda5d32890a4");
@@ -318,11 +321,19 @@ namespace Umbra
         }
         public static void Remove() { InEngine(Clear); }
 
-        /** Replace the rules in one step: there is no moment without them. luid: the tunnel's interface (0: none). */
+        /**
+         * Replace the rules in one step: there is no moment without them. luid: the tunnel's interface (0: none).
+         *
+         * The decision is made twice. Where a connection begins, what is refused fails at once. But Windows
+         * asks there only once for what a program goes on sending. (scripts/winvpntest.js found nothing that
+         * got around the tunnel that way, also before 1.14.5; this does not leave it to that.) So every packet
+         * is looked at again as it leaves, by the interface it leaves by.
+         */
         public static void Load(IEnumerable<string> nodes, IEnumerable<string> inbound, string endpoint, ulong luid)
         {
             var r = new Rules();
-            Guid[] v4 = { ConnectV4, AcceptV4 }, v6 = { ConnectV6, AcceptV6 };
+            Guid[] v4 = { ConnectV4, AcceptV4, OutV4 }, v6 = { ConnectV6, AcceptV6, OutV6 };
+            Guid[] go = { ConnectV4, OutV4 }, come = { AcceptV4, OutV4 };
             // the higher number is looked at first; the first rule that fits decides
             foreach (Guid l in v4.Concat(v6)) r.Add(l, 15, PERMIT, Loop());
             if (luid != 0)
@@ -330,12 +341,12 @@ namespace Umbra
             foreach (string n in nodes.Distinct())
             {
                 string[] p = n.Split(':');
-                r.Add(ConnectV4, 13, PERMIT, Eq(Protocol, U8, 6), Eq(RemoteAddr, U32, Check.Number(p[0])), Eq(RemotePort, U16, ulong.Parse(p[1])));
+                foreach (Guid l in go) r.Add(l, 13, PERMIT, Eq(Protocol, U8, 6), Eq(RemoteAddr, U32, Check.Number(p[0])), Eq(RemotePort, U16, ulong.Parse(p[1])));
             }
             foreach (string n in inbound.Distinct())
             {
                 string[] p = n.Split(':');
-                r.Add(AcceptV4, 13, PERMIT, Eq(Protocol, U8, 6), Eq(RemoteAddr, U32, Check.Number(p[0])), Eq(LocalPort, U16, ulong.Parse(p[1])));
+                foreach (Guid l in come) r.Add(l, 13, PERMIT, Eq(Protocol, U8, 6), Eq(RemoteAddr, U32, Check.Number(p[0])), Eq(LocalPort, U16, ulong.Parse(p[1])));
             }
             if (endpoint != null && !endpoint.StartsWith("127."))
             {
@@ -346,7 +357,7 @@ namespace Umbra
             // DNS anywhere but into the tunnel or on this computer: refused, also on the local network
             foreach (ulong proto in new ulong[] { 6, 17 })
                 foreach (ulong port in new ulong[] { 53, 853 })
-                    r.Add(ConnectV4, 12, BLOCK, Eq(Protocol, U8, proto), Eq(RemotePort, U16, port));
+                    foreach (Guid l in go) r.Add(l, 12, BLOCK, Eq(Protocol, U8, proto), Eq(RemotePort, U16, port));
             foreach (string c in Local)
                 foreach (Guid l in v4) r.Add(l, 10, PERMIT, Net4(RemoteAddr, c));
             foreach (Guid l in v4) r.Add(l, 10, PERMIT, Eq(Protocol, U8, 17), Eq(LocalPort, U16, 68), Eq(RemotePort, U16, 67));
@@ -423,7 +434,7 @@ namespace Umbra
     /* ------------------------------------------------------------------ the helper */
     class Helper
     {
-        public const int VERSION = 5; // of the commands: the same numbers as scripts/vpn-helper.js (5: "dnsPort", which no app sends on Windows: see src/vpn/dns.js)
+        public const int VERSION = 6; // of the commands: the same numbers as scripts/vpn-helper.js (5: "dnsPort", which no app sends on Windows: see src/vpn/dns.js); 6: the firewall looks at every packet
         const string IFACE = "umbra0";
         const string TUNNEL_SERVICE = "WireGuardTunnel$" + IFACE;
         readonly string dir, wireguard, wg;
@@ -558,9 +569,11 @@ namespace Umbra
         }
 
         /* ---------- the firewall ---------- */
-        void GuardApply()
+        void GuardApply() { GuardApply(true); }
+        /** tunnel false: nothing into the tunnel either, for as long as its interface is being changed. */
+        void GuardApply(bool tunnel)
         {
-            Wfp.Load(nodes, inbound, guardEndpoint, up ? Routes.Luid(IFACE) : 0);
+            Wfp.Load(nodes, inbound, guardEndpoint, up && tunnel ? Routes.Luid(IFACE) : 0);
             guardOn = true;
             guardAdopted = false;
             guardError = null;
@@ -671,6 +684,8 @@ namespace Umbra
         }
         void Down()
         {
+            // (a program in the middle of sending into the tunnel is not to go on around it)
+            if (guardOn) GuardApply(false);
             InterfaceGone();
             up = false;
             killSwitch = false;
@@ -827,6 +842,8 @@ namespace Umbra
             {
                 // no peer on the interface while its key and address change: nothing leaves it in between
                 peer = null;
+                // (its routes go with its address for a moment: until they are back nothing gets out)
+                if (guardOn && ip != null && ip != address) GuardApply(false);
                 if (key != null) privateKey = key;
                 Sync();
                 if (ip != null && ip != address)

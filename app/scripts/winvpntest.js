@@ -112,6 +112,47 @@ async function tryAll(host, port, during) {
   return { tried: said.length, open: said.filter((x) => x === 'open').length };
 }
 
+/**
+ * A program that sends over UDP all the time from one socket that is bound to no address, as a call or a
+ * film does: every 10 ms to servers that answer (QUIC: "which versions do you speak", and the time).
+ */
+class Talker {
+  constructor() {
+    const quic = Buffer.concat([
+      Buffer.from('c01a2a3a4a08', 'hex'),
+      Buffer.alloc(8, 1),
+      Buffer.from([8]),
+      Buffer.alloc(8, 2),
+      Buffer.alloc(1180),
+    ]);
+    const time = Buffer.alloc(48);
+    time[0] = 0x1b;
+    this.to = [
+      ['1.0.0.1', 443, quic],
+      ['104.16.132.229', 443, quic],
+      ['162.159.200.1', 123, time],
+      ['162.159.200.123', 123, time],
+    ];
+    this.answers = [];
+    this.sent = 0;
+    this.s = dgram.createSocket('udp4');
+    this.s.on('error', () => {});
+    this.s.on('message', (_, from) => this.answers.push([Date.now(), `${from.address}:${from.port}`]));
+  }
+  start() {
+    this.timer = setInterval(() => {
+      for (const [ip, port, what] of this.to) this.s.send(what, port, ip, () => this.sent++);
+    }, 10);
+  }
+  since(t) {
+    return this.answers.filter(([at]) => at >= t);
+  }
+  stop() {
+    clearInterval(this.timer);
+    this.s.close();
+  }
+}
+
 const servers = [];
 async function webhost(i) {
   const keys = wg.genKeypair();
@@ -172,10 +213,7 @@ async function webhost(i) {
     assert.match(install(), /helper installed/, 'a service from before is repaired');
     assert.match(install(), /helper installed/, 'and installing it once more is no trouble');
     const st = await waitFor(() => h({ op: 'status' }), 20_000, 'the helper to answer');
-    assert.deepEqual(
-      [st.version, st.up, st.guard.on, st.guard.available, st.wireguard],
-      [require('./vpn-helper').VERSION, false, false, true, true],
-    );
+    assert.deepEqual([st.version, st.up, st.guard.on, st.guard.available, st.wireguard], [6, false, false, true, true]);
     // only administrators may read its folder: the key of the tunnel passes through it
     const acl = ps('-Command', `(Get-Acl "$env:ProgramFiles\\Umbra VPN").Access.IdentityReference.Value -join ','`);
     assert.ok(!/Users|Everyone/i.test(acl), acl);
@@ -392,6 +430,71 @@ async function webhost(i) {
     ok(
       `moved to the other webhost 8 times: of ${moved.tried} connections tried meanwhile none got out around the tunnel`,
     );
+
+    // the same with a program in the middle of sending over UDP, which Windows asks about only once
+    {
+      const talker = new Talker();
+      await h({ op: 'down', disarm: true });
+      talker.start();
+      const reached = await waitFor(
+        () => new Set(talker.since(0).map(([, a]) => a)).size,
+        15_000,
+        'any answer over UDP',
+      );
+      const w0 = {
+        privateKey: good.client.privateKey,
+        address: good.address,
+        dns: '1.1.1.1',
+        peer: { ...good.peer, allowed },
+      };
+      const u2 = await h({ op: 'up', ...w0, killSwitch: true, nodes: [`${node}:443`] });
+      assert.ok(u2.guard.on && !u2.guard.error, JSON.stringify(u2.guard));
+      await h({ op: 'guard', on: true, nodes: [`${node}:443`] });
+      await sleep(500); // (answers that were on their way)
+      const got = {};
+      const watch = async (what, fn) => {
+        const t = Date.now();
+        await fn();
+        await sleep(700);
+        got[what] = talker.since(t).length;
+      };
+      await watch('tunnel', () => sleep(1000));
+      await watch('moves', async () => {
+        for (let i = 0; i < 8; i++) {
+          const w = i % 2 ? good : next;
+          await h({
+            op: 'set-peer',
+            privateKey: w.client.privateKey,
+            address: w.address,
+            peer: { ...w.peer, allowed },
+          });
+        }
+      });
+      await watch('closed', async () => {
+        await h({ op: 'clear-peer' });
+        await sleep(3000);
+      });
+      // (as when somebody turns it off in WireGuard's own window, or its service ends)
+      await watch('interface gone', async () => {
+        ps('-Command', "Stop-Service -Force -Name 'WireGuardTunnel$umbra0'");
+        await sleep(3000);
+      });
+      await watch('down, the kill switch on', () => h({ op: 'down' }));
+      const sent = talker.sent;
+      console.log(
+        `    (UDP: ${reached} servers answered before; ${sent} packets; answers with the kill switch on: ${JSON.stringify(got)})`,
+      );
+      assert.deepEqual(Object.values(got).filter(Boolean), [], `out around the tunnel: ${JSON.stringify(got)}`);
+      const free = Date.now();
+      await h({ op: 'down', disarm: true });
+      await waitFor(() => talker.since(free).length, 15_000, 'answers again once the VPN is off');
+      talker.stop();
+      ok(
+        'a program in the middle of sending over UDP: nothing gets around the tunnel while it moves, closes, is stopped by somebody else, or goes down',
+      );
+      const u3 = await h({ op: 'up', ...w0, killSwitch: true, nodes: [`${node}:443`] });
+      assert.ok(u3.guard.on);
+    }
 
     // between tunnels, and off
     await h({ op: 'clear-peer' });

@@ -140,6 +140,28 @@ function world(kinds, { standIn = true } = {}) {
     ok('nobody else in time: the webhost in use once more, with new keys, before the tunnel ends');
   }
   {
+    const w = world(['good', 'good', 'good'], { standIn: false });
+    w.vpn.onTunnel = async () => {
+      await sleep(150);
+      w.vpn.status = { state: 'connected' };
+    };
+    w.mesh.start();
+    await waitFor(w.up, 8000, 'a first tunnel');
+    for (let i = 0; i < 5; i++) {
+      const t = w.mesh.tunnel;
+      t.switchAt = 0;
+      await waitFor(() => w.mesh.next && w.mesh.next.moving, 8000, 'a change under way');
+      const next = w.mesh.next;
+      w.mesh._end(t, 'closed in the middle');
+      await waitFor(() => w.up() && w.mesh.tunnel === next, 3000, 'the one that was being set up');
+      assert.ok(!w.mesh.prev && !w.mesh.next);
+      const open = w.hosts.reduce((k, h) => k + h.open.size, 0);
+      assert.equal(open, 1, 'and no other was opened beside it');
+    }
+    w.stop();
+    ok('the tunnel in use closes in the middle of a change: the new one takes over, and no third is left behind');
+  }
+  {
     const w = world(['none', 'good']);
     const x = w.hosts[0].wallet;
     w.mesh._strike(x);
