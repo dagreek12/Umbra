@@ -198,6 +198,7 @@ jobs:
       - name: The app, a press of its VPN switch, the helper, real WireGuard, webhosts
         run: |
           sudo apt-get install -y -q wireguard-tools nftables iptables iproute2 xvfb > /dev/null
+          node -e "require('electron')" # (fetches it the first time, and says so)
           node -e "process.stdout.write(require('electron'))" > "$RUNNER_TEMP/electron"
           sudo env "PATH=$PATH" UMBRA_ELECTRON="$(cat "$RUNNER_TEMP/electron")" UMBRA_WHOLE_REQUIRED=1 node scripts/wholetest.js
 
