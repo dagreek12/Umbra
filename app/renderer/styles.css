@@ -477,6 +477,7 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 .vp-power input:checked + span { background: var(--gold); color: var(--on-gold); box-shadow: none; }
 .vp-power:hover input:checked + span { background: var(--gold-hi); }
 .vp-power input:focus-visible + span { outline: 2px solid var(--text); outline-offset: -4px; }
+.vp-power input[aria-busy='true'] + span { cursor: progress; opacity: 0.75; }
 .vp-power input:disabled + span { opacity: 0.45; cursor: default; }
 .vp-power .if-on { display: none; }
 .vp-power input:checked + span .if-on { display: inline; }

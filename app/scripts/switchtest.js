@@ -1,0 +1,197 @@
+'use strict';
+/** The VPN moving from webhost to webhost when most of them are no use, and the decoy beside it (src/network/net-mesh.js). */
+const assert = require('assert');
+const { EventEmitter } = require('events');
+const C = require('../src/core/crypto');
+const wg = require('../src/vpn/wireguard');
+const { NetMesh } = require('../src/network/net-mesh');
+const { newKeypair } = require('../src/core/wallet');
+const sleep = (ms) =>
+  new Promise((r) => {
+    setTimeout(r, ms);
+  });
+let n = 0;
+const ok = (m) => console.log(`  ✓ ${++n}. ${m}`);
+async function waitFor(f, ms, what) {
+  const end = Date.now() + ms;
+  while (!f()) {
+    if (Date.now() > end) throw new Error('timed out waiting for ' + what);
+    await sleep(5);
+  }
+}
+
+/** One wallet linked to these webhosts: 'good', 'none' (no VPN there), 'mute' (never answers), 'full'. */
+function world(kinds, { standIn = true } = {}) {
+  const webhosts = new Map();
+  const p2p = Object.assign(new EventEmitter(), {
+    peers: new Map(),
+    peerList: () => [...p2p.peers.values()].map((x) => ({ id: x.id, host: x.remoteHost, wallet: x.wallet })),
+    netOut: 0,
+    sendTo: (id, t, d) => (p2p.peers.has(id) ? (p2p.peers.get(id).send(t, d), true) : false),
+  });
+  const vpn = {
+    enabled: true,
+    twoHop: false,
+    status: { state: 'waiting' },
+    gaps: 0,
+    onTunnel: async () => (vpn.status = { state: 'connected' }),
+    onTunnelClosed: () => {
+      vpn.gaps++;
+      vpn.status = { state: 'blocked' };
+    },
+    waitingFor: () => {},
+    info: () => vpn.status,
+  };
+  const mesh = new NetMesh({ p2p, getWebhosts: () => webhosts, wallet: newKeypair(), vpn, tickMs: 20, standIn });
+  const hosts = kinds.map((kind, i) => {
+    const h = {
+      id: `umb1host${i}`,
+      remoteHost: `203.0.113.${i + 1}`,
+      wallet: 'umb1' + String.fromCharCode(97 + i).repeat(40),
+      ready: true,
+      kind,
+      queued: 0,
+      caps: new Set(['like1']),
+      asked: 0,
+      decoys: 0,
+      open: new Map(),
+      send: (t, d) => {
+        if (t === 'tun-close') h.open.delete(d.sid);
+        if (t !== 'tun-open') return;
+        const like = d.like === true;
+        if (like) h.decoys++;
+        else h.asked++;
+        if (h.kind === 'mute') return;
+        const say = (type, x) => setTimeout(() => mesh._direct(type, { sid: d.sid, ...x }, h).catch(() => {}), 3);
+        if (h.kind === 'full') return void say('tun-busy');
+        h.open.set(d.sid, like);
+        const w = { pub: h.wg, port: 51820, ip: '10.77.0.9', dns: '1.1.1.1', relay: true };
+        say('tun-ok', { ...(like ? { like: true } : {}), ...(h.kind === 'good' && !like ? { wg: w } : {}) });
+      },
+      sendBinary: (buf) =>
+        setTimeout(
+          () => mesh._binary(h, Buffer.concat([Buffer.from([0x10]), buf.subarray(1, 17), Buffer.alloc(92)])),
+          2,
+        ),
+      wg: wg.genKeypair().publicKey,
+    };
+    webhosts.set(h.wallet, {
+      kemPub: C.toHex(C.provider().kem.keygen().publicKey),
+      endpoint: `203.0.113.${i + 1}:7447`,
+      wg: { port: 51820 },
+    });
+    p2p.peers.set(h.id, h);
+    return h;
+  });
+  // (what WireGuard would send: enough for an answer to come back)
+  const talk = setInterval(() => {
+    for (const t of [mesh.tunnel, mesh.next])
+      if (t && t.ok && t.vpn)
+        p2p.peers.get(t.peerId)?.sendBinary(Buffer.concat([Buffer.from([0x10]), Buffer.from(t.sid, 'hex')]));
+  }, 10);
+  const by = (t) => t && hosts.find((h) => h.wallet === t.hostAddr);
+  return {
+    mesh,
+    vpn,
+    hosts,
+    by,
+    up: () => !!(mesh.tunnel && mesh.tunnel.vpn && mesh.tunnel.heard && vpn.status.state === 'connected'),
+    stop: () => {
+      clearInterval(talk);
+      mesh.stop();
+    },
+  };
+}
+
+(async () => {
+  await C.init();
+  {
+    const w = world(['none', 'good', 'full', 'none'], { standIn: false });
+    w.mesh.start();
+    await waitFor(w.up, 8000, 'a first tunnel');
+    const t = w.mesh.tunnel;
+    t.switchAt = 0;
+    t.expires = Date.now() + 60_000;
+    const good = w.by(t);
+    await waitFor(() => w.up() && w.mesh.tunnel !== t, 8000, 'the next tunnel');
+    assert.equal(w.by(w.mesh.tunnel), good);
+    for (const h of w.hosts) if (h !== good) assert.ok(h.asked <= 1, `asked ${h.asked} times: ${h.kind}`);
+    assert.equal(w.vpn.gaps, 0);
+    w.stop();
+    ok('webhosts without a running VPN, or full, are asked once and then left alone; no gap in the tunnel');
+  }
+  {
+    const w = world(['good', 'mute', 'mute', 'mute', 'mute', 'mute', 'mute'], { standIn: false });
+    for (const h of w.hosts) if (h.kind === 'mute') w.mesh._strike(h.wallet);
+    w.mesh.start();
+    await waitFor(w.up, 8000, 'a first tunnel');
+    w.mesh.badHosts.clear();
+    w.mesh.strikes.clear();
+    const t = w.mesh.tunnel;
+    // (it ends in seven seconds, another was looked for in vain long enough, and each of the others takes six to give up on)
+    t.switchAt = 0;
+    t.vpnSince = Date.now() - 13_000;
+    t.expires = Date.now() + 7000;
+    await waitFor(() => w.up() && w.mesh.tunnel !== t, 7500, 'a new tunnel to the same webhost');
+    assert.equal(w.by(w.mesh.tunnel).kind, 'good');
+    assert.equal(w.vpn.gaps, 0, 'traffic never had to wait');
+    assert.notEqual(w.mesh.tunnel.keys.publicKey, t.keys.publicKey);
+    w.stop();
+    ok('nobody else in time: the webhost in use once more, with new keys, before the tunnel ends');
+  }
+  {
+    const w = world(['none', 'good']);
+    const x = w.hosts[0].wallet;
+    w.mesh._strike(x);
+    const first = w.mesh.badHosts.get(x);
+    assert.ok(w.mesh.resting(x, first + 119_000) && !w.mesh.resting(x, first + 121_000));
+    w.mesh._strike(x);
+    w.mesh._strike(x);
+    assert.ok(
+      w.mesh.resting(x, w.mesh.badHosts.get(x) + 479_000) && !w.mesh.resting(x, w.mesh.badHosts.get(x) + 481_000),
+    );
+    w.mesh.forgetRefusals();
+    assert.ok(!w.mesh.resting(x));
+    w.stop();
+    ok('one that fails again and again is left alone for longer, until you ask to try all of them');
+  }
+  {
+    const w = world(['good', 'good', 'good']);
+    w.mesh.start();
+    await waitFor(() => w.up() && w.mesh.decoy && w.mesh.decoy.heard, 8000, 'a decoy');
+    const d = w.mesh.decoy;
+    assert.notEqual(d.hostAddr, w.mesh.tunnel.hostAddr);
+    const life = d.expires - d.opened;
+    assert.ok(life >= 120_000 && life <= 360_000, 'as long as a real one');
+    // it moves on by itself, the next one open before the last is closed
+    d.switchAt = 0;
+    await waitFor(() => w.mesh.decoy && w.mesh.decoy !== d && w.mesh.decoys.size === 1, 8000, 'the next decoy');
+    assert.ok(w.up() && w.vpn.gaps === 0, 'the VPN has not noticed');
+    // its webhost is gone, or full: nothing happens to the VPN
+    const v = w.mesh.tunnel;
+    w.mesh._linkGone(w.by(w.mesh.decoy));
+    assert.ok(!w.mesh.decoy && w.mesh.tunnel === v && !w.mesh.decoyVisitor.on);
+    for (const h of w.hosts) if (h.wallet !== v.hostAddr) h.kind = 'full';
+    await sleep(300);
+    assert.ok(w.up() && w.mesh.tunnel === v && !w.mesh.decoy);
+    for (const h of w.hosts) h.kind = 'good';
+    await waitFor(() => w.mesh.decoy && w.mesh.decoy.heard, 8000, 'a decoy once there is room');
+    // over the data limit: none; the VPN off: none
+    w.mesh.standInOk = () => false;
+    w.mesh.decoy.expires = 0;
+    await waitFor(() => !w.mesh.decoys.size, 2000, 'the decoy to end');
+    await sleep(200);
+    assert.ok(!w.mesh.decoys.size && w.up());
+    w.mesh.standInOk = () => true;
+    await waitFor(() => w.mesh.decoy, 8000, 'a decoy again');
+    w.vpn.enabled = false;
+    await waitFor(() => !w.mesh.decoys.size && !w.mesh.decoyVisitor.on, 2000, 'no decoy with the VPN off');
+    w.stop();
+    ok('the decoy: another webhost, a life like the real one, moves on by itself, and never touches the VPN');
+  }
+  console.log(`\nAll ${n} checks of switching and decoys passed.`);
+  process.exit(0);
+})().catch((e) => {
+  console.error('FAILED:', e.stack);
+  process.exit(1);
+});

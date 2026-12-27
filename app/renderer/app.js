@@ -256,7 +256,7 @@ async function enterApp() {
   window.umbra.on('event', addFeed);
   window.umbra.on('block', onBlock);
   window.umbra.on('mesh', onMesh);
-  window.umbra.on('vpn', renderVpn);
+  window.umbra.on('vpn', onVpn);
   refreshVpn();
   // (a block refreshes the screen as it arrives; the timer only fills in when none has for a while)
   setInterval(() => {
@@ -673,16 +673,29 @@ function vpnPlace(v) {
   return name ? `a webhost in ${name}` : `webhost ${v.via || ''}`.trim();
 }
 
+/* Only the newest answer is drawn: one that was asked for before the switch was pressed, or before
+   the VPN changed by itself, would put the switch back to what it was. */
+S.vpnAsked = 0;
 async function refreshVpn() {
+  const n = ++S.vpnAsked;
+  let v;
   try {
-    renderVpn(await api('vpnStatus'));
+    v = await api('vpnStatus');
   } catch (e) {
-    renderVpn({ available: false, reason: e.message });
+    v = { available: false, reason: e.message };
   }
+  if (n === S.vpnAsked) renderVpn(v);
+}
+/* (what the VPN says when it changes has the tunnel in it, and not the choices around it) */
+function onVpn(v) {
+  if (S.vpnLast && S.vpnLast.available) renderVpn({ ...S.vpnLast, ...v });
+  refreshVpn();
 }
 
 function renderVpn(v) {
   if (!v) return;
+  S.vpnLast = v;
+  const turning = S.vpnTurning; // 'on' or 'off' from the press of the switch until it is done
   if (window.vpnPage) window.vpnPage.status(v);
   const st = $('#vpn-state'),
     on = $('#vpn-on'),
@@ -709,11 +722,20 @@ function renderVpn(v) {
     return;
   }
   on.disabled = false;
-  $('#vpn-kill').disabled = $('#vpn-two').disabled = $('#vpn-pad').disabled = !!v.enabled;
+  $('#vpn-kill').disabled = $('#vpn-two').disabled = $('#vpn-pad').disabled = !!v.enabled || !!turning;
   if (v.enabled) $('#vpn-two').checked = !!v.twoHop;
   if (v.enabled) $('#vpn-pad').checked = !!v.pad;
   renderVpnMore(v);
-  on.checked = !!v.enabled;
+  on.checked = turning ? turning === 'on' : !!v.enabled;
+  on.setAttribute('aria-busy', String(!!turning));
+  $('#vpn-is-on').textContent = turning
+    ? 'Turning on…'
+    : v.state === 'connected' || v.state === 'switching'
+      ? 'VPN is on'
+      : v.state === 'error'
+        ? 'VPN has a problem'
+        : 'Connecting…';
+  $('#vpn-is-off').textContent = turning ? 'Turning off…' : 'Turn the VPN on';
   if (v.enabled) $('#vpn-kill').checked = !!v.killSwitch; // (off: as it was chosen for the next time)
   const missing = v.probe && v.probe.helper === false;
   // the firewall next to the tunnel (Linux): on, or what is missing for it
@@ -784,7 +806,16 @@ function renderVpn(v) {
       blocked: "Kill switch: internet is blocked until the next tunnel opens. Umbra's own links stay open to find it.",
       error: `Problem: ${v.error || 'unknown'}`,
     }[v.state] || 'Off.';
+  if (turning) {
+    st.textContent =
+      turning === 'on'
+        ? 'Turning on. This can take a few seconds.'
+        : 'Turning off, and giving this computer its own way out back.';
+    return;
+  }
   st.textContent = text + (v.enabled && v.why && v.state !== 'connected' ? ` No tunnel right now: ${v.why}.` : '');
+  if (v.state === 'connected' && v.decoy)
+    st.textContent += ' A decoy tunnel with made-up traffic runs beside it, to another webhost.';
   if (v.state === 'connected') st.classList.add('on');
   if (v.state === 'error') st.classList.add('bad');
 }
@@ -936,7 +967,7 @@ function renderVpnMore(v) {
     }
     set('#vpn-data', String(d.limitGb));
     $('#vpn-data-note').textContent =
-      'While the VPN is off, this wallet keeps up fake sessions that look like it, which makes it harder to tell from outside when you use the VPN. They use about 1.4 GB a day if the wallet is open all day.' +
+      'This wallet keeps up fake sessions that look like the VPN: in its place while it is off, and as a decoy beside it while it is on, to another webhost. That makes it harder to tell from outside when you use the VPN, and through whom. They use about 1.4 GB a day if the wallet is open all day.' +
       (!d.limitGb
         ? ''
         : d.held
@@ -981,23 +1012,31 @@ $('#vpn-on').addEventListener('change', async (e) => {
   const msg = $('#vpn-msg');
   msg.className = 'form-msg';
   msg.textContent = '';
+  const want = e.target.checked;
+  S.vpnTurning = want ? 'on' : 'off';
+  S.vpnAsked++;
+  if (S.vpnLast) renderVpn(S.vpnLast);
   try {
-    renderVpn(
-      e.target.checked
-        ? await api('vpnEnable', {
-            killSwitch: $('#vpn-kill').checked,
-            twoHop: $('#vpn-two').checked,
-            pad: $('#vpn-pad').checked,
-          })
-        : await api('vpnDisable'),
-    );
-    refreshVpn();
+    const v = await (want
+      ? api('vpnEnable', {
+          killSwitch: $('#vpn-kill').checked,
+          twoHop: $('#vpn-two').checked,
+          pad: $('#vpn-pad').checked,
+        })
+      : api('vpnDisable'));
+    S.vpnTurning = null;
+    renderVpn({ ...S.vpnLast, ...v });
   } catch (err) {
-    e.target.checked = false;
+    S.vpnTurning = null;
+    if (S.vpnLast) renderVpn(S.vpnLast);
     msg.className = 'form-msg err';
     msg.textContent = err.message === 'helper-missing' ? 'Install the VPN helper first.' : err.message;
-    refreshVpn();
   }
+  refreshVpn();
+});
+// (a second press while the first is still at work: it would only undo what cannot be seen yet)
+$('#vpn-on').addEventListener('click', (e) => {
+  if (S.vpnTurning) e.preventDefault();
 });
 
 $('#vpn-install').addEventListener('click', async () => {

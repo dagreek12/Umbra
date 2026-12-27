@@ -354,7 +354,7 @@ class LightEngine extends EventEmitter {
   _dialWebhosts() {
     if (!this.vpn || !this.vpn.enabled || !this.p2p) return;
     const have = new Set([...this.p2p.peers.values()].flatMap((p) => [p.dialAddr, p.url, p.wallet]));
-    const want = [...this.webhosts.entries()].filter(
+    let want = [...this.webhosts.entries()].filter(
       ([a, w]) =>
         w.wg &&
         w.endpoint &&
@@ -364,6 +364,9 @@ class LightEngine extends EventEmitter {
         !have.has(w.endpoint) &&
         (isWsUrl(w.endpoint) || /^[A-Za-z0-9.-]+:\d{1,5}$/.test(w.endpoint)),
     );
+    // (those that just gave no tunnel: when there is nobody else)
+    const fresh = want.filter(([a]) => !this.mesh.resting(a));
+    if (fresh.length) want = fresh;
     // (first the one that websites are to go on seeing, where this wallet links to it itself)
     const kept = this.mesh.stay && !this.vpn.twoHop && this.mesh.stay.get();
     const w0 = kept && want.find(([a]) => a === kept);
@@ -372,17 +375,17 @@ class LightEngine extends EventEmitter {
       this.p2p.dial(w0[1].endpoint);
     }
     // All links can be taken by nodes that offer no VPN. Then one or two of them make room: without
-    // a webhost to ask, the VPN would wait for ever.
+    // a webhost to ask, the VPN would wait for ever. (Two that work, also while a tunnel is up: the next is due in minutes)
     let room = Math.max(0, (this.net.maxPeers || 8) - this.p2p.peers.size);
-    if (want.length && !this.mesh.tunnel?.vpn) {
+    if (want.length) {
       const useful = (p) => {
         const w = p.wallet && this.webhosts.get(p.wallet);
-        return !!w && !!w.wg && !this.mesh.refused.has(p.wallet) && (!this.mesh.wants || this.mesh.wants(p.wallet));
+        return !!w && !!w.wg && !this.mesh.resting(p.wallet) && (!this.mesh.wants || this.mesh.wants(p.wallet));
       };
       const peers = [...this.p2p.peers.values()];
       const need = Math.min(want.length, 2 - peers.filter(useful).length) - room;
       if (need > 0) {
-        const spare = peers.filter((p) => !useful(p) && !p.following);
+        const spare = peers.filter((p) => !useful(p) && !p.following && !this.mesh.using(p.id));
         for (const p of sample(spare, need)) {
           p.close('making room for a webhost');
           room++;
@@ -1248,6 +1251,7 @@ class LightEngine extends EventEmitter {
       data: this.dataView(),
       countries: this.countryView(), // ("country" is where the tunnel comes out)
       stay: !!(this.meta && this.meta.vpnStay),
+      decoy: !!(this.mesh && this.mesh.decoy),
       probe: await this.vpn.probe(),
     };
   }
@@ -1330,7 +1334,7 @@ class LightEngine extends EventEmitter {
     if (!this.running) throw new Error('wallet locked');
     if (this.vpn.enabled && this.vpn.status.state === 'connected') return { searching: false }; // (not under a working tunnel)
     for (const p of [...this.p2p.peers.values()]) p.close('looking for others');
-    this.mesh.refused.clear();
+    this.mesh.forgetRefusals();
     setTimeout(() => this._dialWebhosts(), 300);
     return { searching: true };
   }

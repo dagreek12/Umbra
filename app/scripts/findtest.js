@@ -168,6 +168,14 @@ async function waitFor(f, ms, what) {
   );
   assert.equal(ids(await find()), '', 'nothing left to find');
   assert.match((await doctor.fix('search', { engine: full })).said, /connected/);
+  await waitFor(
+    () => full.mesh.decoy && full.mesh.decoy.heard,
+    60_000,
+    () => `a decoy; ${full.p2p.peers.size} links`,
+  );
+  assert.notEqual(full.mesh.decoy.hostAddr, full.mesh.tunnel.hostAddr);
+  assert.equal((await full.vpnStatus()).decoy, true);
+  ok('beside the VPN runs a decoy tunnel to another webhost, which answers it');
   ok('"Find the problem": two hops and a country nobody is in are found, and their buttons lead to a tunnel');
   full.vpnDisable = disable;
   await full.vpnDisable();
