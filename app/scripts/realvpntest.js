@@ -1,8 +1,9 @@
 'use strict';
 /**
  * A webhost's VPN with real WireGuard on both ends (Linux, needs root): nothing here is played by
- * a stand-in. Three computers as network namespaces:
+ * a stand-in. Four computers as network namespaces:
  *
+ *   umr-pc2 192.0.3.2 ---- 192.0.3.1  (a second customer, at the same time)
  *   umr-pc  192.0.2.2 ---- 192.0.2.1  umr-srv  198.51.100.1 ---- 198.51.100.10  umr-web
  *
  * The server side is src/vpn/server-keeper.js and server.js as a node runs them, once as root and
@@ -20,6 +21,7 @@ const readline = require('readline');
 const { spawn, execFileSync, spawnSync } = require('child_process');
 const wg = require('../src/vpn/wireguard');
 const { ServerKeeper, onDisk } = require('../src/vpn/server-keeper');
+const { realExec } = require('../src/vpn/server');
 const { VpnHelper } = require('./vpn-helper');
 
 const say = (o) => process.stdout.write(JSON.stringify(o) + '\n');
@@ -60,6 +62,7 @@ const roles = {
     const h = new VpnHelper({ ...(dir ? { confDir: dir } : {}), platform: 'linux', has: () => false, firewall: false });
     say({ up: true });
     serve(async (c) => {
+      if (c.op === 'listen') return void http.createServer((q, r) => r.end('a customer')).listen(8081);
       if (c.op !== 'fetch') return h.handle(c);
       return new Promise((resolve, reject) => {
         const q = http.get(c.url || 'http://198.51.100.10/', { timeout: 6000, agent: false }, (r) => {
@@ -81,7 +84,7 @@ else
     process.exit(1);
   });
 
-const NS = ['umr-pc', 'umr-srv', 'umr-web'];
+const NS = ['umr-pc', 'umr-pc2', 'umr-srv', 'umr-web'];
 const kids = [];
 function clean() {
   for (const k of kids) k.kill('SIGKILL');
@@ -168,7 +171,10 @@ async function main() {
   for (const x of NS) ip('netns', 'add', x);
   ip('link', 'add', 'umr0', 'netns', 'umr-pc', 'type', 'veth', 'peer', 'name', 'umr1', 'netns', 'umr-srv');
   ip('link', 'add', 'umr2', 'netns', 'umr-srv', 'type', 'veth', 'peer', 'name', 'umr3', 'netns', 'umr-web');
+  ip('link', 'add', 'umr4', 'netns', 'umr-pc2', 'type', 'veth', 'peer', 'name', 'umr5', 'netns', 'umr-srv');
   for (const [ns, dev, a] of [
+    ['umr-pc2', 'umr4', '192.0.3.2/24'],
+    ['umr-srv', 'umr5', '192.0.3.1/24'],
     ['umr-pc', 'umr0', '192.0.2.2/24'],
     ['umr-srv', 'umr1', '192.0.2.1/24'],
     ['umr-srv', 'umr2', '198.51.100.1/24'],
@@ -215,6 +221,46 @@ async function main() {
     await assert.rejects(pc.ask({ op: 'fetch', url: 'http://10.77.0.1:8080/' }), /no answer/);
     const b = await join('b'.repeat(32));
     await pc.ask({ op: 'set-peer', ...b });
+    // a second customer while the first one's two tunnels (the one before, and the next) are open: all at once
+    const c = await join('c'.repeat(32));
+    const pc2 = await start('umr-pc2', null, 'customer');
+    const in2 = (cmd, args, input) => realExec('ip', ['netns', 'exec', 'umr-pc2', cmd, ...args], input);
+    await in2('ip', ['link', 'add', 'umrwg', 'type', 'wireguard']);
+    await in2('wg', ['set', 'umrwg', 'private-key', '/dev/stdin'], c.privateKey + '\n');
+    await in2(
+      'wg',
+      [
+        'set',
+        'umrwg',
+        'peer',
+        c.peer.publicKey,
+        'preshared-key',
+        '/dev/stdin',
+        'endpoint',
+        c.peer.endpoint.replace('.2.1:', '.3.1:'),
+        'allowed-ips',
+        '0.0.0.0/0',
+      ],
+      c.peer.psk + '\n',
+    );
+    await in2('ip', ['addr', 'add', `${c.address}/32`, 'dev', 'umrwg']);
+    await in2('ip', ['link', 'set', 'umrwg', 'up', 'mtu', '1420']);
+    await in2('ip', ['route', 'add', 'default', 'dev', 'umrwg']);
+    assert.equal(new Set([a.address, b.address, c.address]).size, 3, 'each tunnel has an address of its own');
+    for (let i = 0; i < 5; i++) {
+      const both = await Promise.all([pc.ask({ op: 'fetch' }), pc2.ask({ op: 'fetch' })]);
+      assert.deepEqual(
+        both.map((x) => x.replace('::ffff:', '')),
+        ['198.51.100.1', '198.51.100.1'],
+      );
+    }
+    // (and they do not reach each other)
+    await pc.ask({ op: 'listen' });
+    await assert.rejects(pc2.ask({ op: 'fetch', url: `http://${b.address}:8081/` }), /no answer/);
+    await srv.ask({ op: 'remove', sid: 'c'.repeat(32) });
+    await assert.rejects(pc2.ask({ op: 'fetch' }), /no answer/, 'a tunnel that was closed is closed');
+    pc2.kill();
+    await in2('ip', ['link', 'del', 'umrwg']);
     await srv.ask({ op: 'remove', sid: 'a'.repeat(32) });
     assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
     await pc.ask({ op: 'down', disarm: true });
@@ -222,7 +268,7 @@ async function main() {
     assert.equal(spawnSync('ip', ['-n', 'umr-srv', 'link', 'show', 'umbra-srv']).status, 1, 'the interface is gone');
     srv.kill();
     ok(
-      `the node as ${who ? 'an ordinary user with sudo' : 'root'}: a page came through its tunnel, through the next one with new keys, and nothing of the server itself`,
+      `the node as ${who ? 'an ordinary user with sudo' : 'root'}: a page came through its tunnel, through the next one with new keys, and nothing of the server itself; two customers at once, neither reaching the other`,
     );
   }
   clean();

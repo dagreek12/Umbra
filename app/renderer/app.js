@@ -727,14 +727,13 @@ function renderVpn(v) {
   if (v.enabled) $('#vpn-pad').checked = !!v.pad;
   renderVpnMore(v);
   on.checked = turning ? turning === 'on' : !!v.enabled;
-  on.setAttribute('aria-busy', String(!!turning));
-  $('#vpn-is-on').textContent = turning
-    ? 'Turning on…'
-    : v.state === 'connected' || v.state === 'switching'
-      ? 'VPN is on'
-      : v.state === 'error'
-        ? 'VPN has a problem'
-        : 'Connecting…';
+  // from the press until the first tunnel stands: "Connecting…", which another press ends
+  const there = v.state === 'connected' || v.state === 'switching';
+  const connecting = turning === 'on' || (!turning && !!v.enabled && !there && v.state !== 'error');
+  on.setAttribute('aria-busy', String(connecting || turning === 'off'));
+  $('.vp-power').classList.toggle('connecting', connecting);
+  $('.vp-power').title = connecting ? 'Press to cancel' : '';
+  $('#vpn-is-on').textContent = connecting ? 'Connecting…' : there ? 'VPN is on' : 'VPN has a problem';
   $('#vpn-is-off').textContent = turning ? 'Turning off…' : 'Turn the VPN on';
   if (v.enabled) $('#vpn-kill').checked = !!v.killSwitch; // (off: as it was chosen for the next time)
   const missing = v.probe && v.probe.helper === false;
@@ -759,15 +758,20 @@ function renderVpn(v) {
                 ? `No firewall next to the tunnel: ${why}.`
                 : '';
   const tooOld = !missing && !old && v.helperVersion && v.helperVersion < 4;
+  const gap = !missing && !tooOld && v.platform === 'win32' && v.helperVersion && v.helperVersion < 6;
   if (tooOld)
     fwText =
       'The VPN helper on this computer is from before 1.11.0. With the kill switch on, only the first tunnel after turning the VPN on may carry traffic. Update it below.';
+  if (gap)
+    fwText =
+      'Update the VPN helper below: with the one on this computer, a call or a film that is already running can get around the kill switch for a moment while the tunnel changes.';
   fwLine.textContent = fwText;
   fwLine.hidden = !fwText;
   // (S.vpnHelperOld: the helper cannot count yet what the VPN page shows, see vpn-page.js)
   // (helperVersion under 4: it cannot change webhosts with the kill switch on)
   // (under 5: it cannot send DNS to this app's own server; Windows needs no help with that)
-  const needs = v.platform === 'win32' ? 4 : 5;
+  // (Windows, under 6: something already being sent could go on around the tunnel while it changed)
+  const needs = v.platform === 'win32' ? 6 : 5;
   const stale = old || !!S.vpnHelperOld || (!missing && v.helperVersion && v.helperVersion < needs);
   inst.hidden = !missing && !stale;
   // (repairs: a missing helper has its button above; WireGuard's own is for Windows, where it can be missing too)
@@ -809,7 +813,7 @@ function renderVpn(v) {
   if (turning) {
     st.textContent =
       turning === 'on'
-        ? 'Turning on. This can take a few seconds.'
+        ? 'Connecting. This can take a minute; press the button again to cancel.'
         : 'Turning off, and giving this computer its own way out back.';
     return;
   }
@@ -1013,6 +1017,7 @@ $('#vpn-on').addEventListener('change', async (e) => {
   msg.className = 'form-msg';
   msg.textContent = '';
   const want = e.target.checked;
+  const mine = (S.vpnPress = (S.vpnPress || 0) + 1);
   S.vpnTurning = want ? 'on' : 'off';
   S.vpnAsked++;
   if (S.vpnLast) renderVpn(S.vpnLast);
@@ -1024,9 +1029,11 @@ $('#vpn-on').addEventListener('change', async (e) => {
           pad: $('#vpn-pad').checked,
         })
       : api('vpnDisable'));
+    if (mine !== S.vpnPress) return; // (cancelled meanwhile: the later press says how it ends)
     S.vpnTurning = null;
     renderVpn({ ...S.vpnLast, ...v });
   } catch (err) {
+    if (mine !== S.vpnPress) return;
     S.vpnTurning = null;
     if (S.vpnLast) renderVpn(S.vpnLast);
     msg.className = 'form-msg err';
@@ -1034,9 +1041,9 @@ $('#vpn-on').addEventListener('change', async (e) => {
   }
   refreshVpn();
 });
-// (a second press while the first is still at work: it would only undo what cannot be seen yet)
+// (while it is being turned off there is nothing to cancel)
 $('#vpn-on').addEventListener('click', (e) => {
-  if (S.vpnTurning) e.preventDefault();
+  if (S.vpnTurning === 'off') e.preventDefault();
 });
 
 $('#vpn-install').addEventListener('click', async () => {

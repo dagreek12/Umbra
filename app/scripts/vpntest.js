@@ -131,6 +131,45 @@ async function waitFor(fn, ms, what) {
     ok('on and off pressed quickly: the last press is what stays, and no kill switch is left behind');
   }
 
+  // the tunnel in use closes while the next one is being set up: the next one stands
+  {
+    const { VpnController } = require('../src/vpn/controller');
+    const wgLib = require('../src/vpn/wireguard');
+    for (const gap of [0, 40, 90]) {
+      let line = Promise.resolve();
+      const sys = { up: false, peer: null };
+      const helper = {
+        handle: (c) =>
+          (line = line.then(async () => {
+            await sleep(c.op === 'set-peer' ? 100 : 15); // (Windows takes its time)
+            if (c.op === 'up') sys.up = true;
+            if (c.op === 'up' || c.op === 'set-peer') sys.peer = c.peer.publicKey;
+            if (c.op === 'clear-peer') sys.peer = null;
+            return { version: 6, up: sys.up, address: '10.77.0.2', guard: { available: true, on: true } };
+          })),
+      };
+      const v = new VpnController({ helper, platform: 'win32', local: () => false });
+      v.platformSupported = () => true;
+      await v.enable({ killSwitch: true });
+      const tun = () => {
+        const k = wgLib.genKeypair();
+        const wgInfo = { pub: k.publicKey, port: 1, ip: '10.77.0.2', dns: '1.1.1.1', relay: true };
+        return { label: 'w', host: '203.0.113.9', wgInfo, psk: k.privateKey, relayEndpoint: '127.0.0.1:40000' };
+      };
+      await v.onTunnel(tun());
+      const b = tun();
+      const change = v.onTunnel(b);
+      await sleep(gap);
+      await v.onTunnelClosed();
+      await change;
+      await sleep(60);
+      assert.deepEqual([v.status.state, sys.peer], ['connected', b.wgInfo.pub], `closed after ${gap} ms`);
+      await v.onTunnelClosed();
+      assert.deepEqual([v.status.state, sys.peer], ['blocked', null]);
+    }
+    ok('a tunnel that closes while the next one is being set up does not take that one with it');
+  }
+
   // a webhost's VPN gives clients the internet only: not each other, not the server, not its
   // private networks or the cloud metadata service (169.254.169.254)
   {

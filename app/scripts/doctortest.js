@@ -10,7 +10,7 @@ const good = {
   service: 'running',
   smartAppControl: false,
   helper: true,
-  helperVersion: 5,
+  helperVersion: 6,
   wireguard: true,
   enabled: true,
   state: 'waiting',
@@ -48,7 +48,7 @@ const ids = (o) =>
   assert.match(find({ ...off, helper: false, service: 'stopped' })[0].text, /antivirus/);
   assert.equal(ids({ ...off, helper: false, service: 'none', smartAppControl: true }), 'helper');
   assert.equal(ids({ ...off, wireguard: false }), 'wireguard:wireguard');
-  assert.equal(ids({ helperVersion: 3, state: 'connected' }), 'old-helper:helper');
+  assert.equal(ids({ helperVersion: 5, state: 'connected' }), 'old-helper:helper');
   ok('the helper and WireGuard: missing, stopped, old, or blocked by Smart App Control (no button for that)');
 
   assert.equal(ids({ ...off, firewall: { on: true } }), 'blocked:unblock');
@@ -108,7 +108,9 @@ const ids = (o) =>
 
   if (process.platform === 'win32') {
     const real = await windowsFacts();
-    assert.ok(['none', 'stopped', 'disabled', 'running'].includes(real.service) && typeof real.smartAppControl === 'boolean');
+    assert.ok(
+      ['none', 'stopped', 'disabled', 'running'].includes(real.service) && typeof real.smartAppControl === 'boolean',
+    );
     ok(`and on this Windows: helper ${real.service}, Smart App Control ${real.smartAppControl ? 'on' : 'off'}`);
   }
 

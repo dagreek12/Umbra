@@ -165,6 +165,7 @@ class VpnController extends EventEmitter {
     this.holdMs = holdMs;
     this.holding = null; // the timer of that wait
     this.stood = false; // the interface is up, with a tunnel behind it or between two
+    this.taking = 0; // onTunnel() under way: a tunnel that closes meanwhile is the one before
     this.enabled = false;
     this.killSwitch = false;
     this.keys = wg.genKeypair(); // the tunnel's WireGuard key: a new one for each tunnel (onTunnel)
@@ -438,7 +439,15 @@ class VpnController extends EventEmitter {
    * webhosts to the tunnel these are the exit's, and about.entry has the entry's.
    * keys: the WireGuard key pair this tunnel was opened with.
    */
-  async onTunnel({ label, host, wgInfo, psk, relayEndpoint, keep = [], about = {}, keys = null }) {
+  async onTunnel(t) {
+    this.taking++;
+    try {
+      await this._onTunnel(t);
+    } finally {
+      this.taking--;
+    }
+  }
+  async _onTunnel({ label, host, wgInfo, psk, relayEndpoint, keep = [], about = {}, keys = null }) {
     if (!this.enabled) return;
     this._release();
     try {
@@ -572,7 +581,7 @@ class VpnController extends EventEmitter {
   }
 
   async onTunnelClosed() {
-    if (!this.enabled) return;
+    if (!this.enabled || this.taking) return;
     try {
       await this.changing;
       this.peer = null;

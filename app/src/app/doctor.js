@@ -151,12 +151,14 @@ function examine(f) {
       text,
       sac ? null : f.service && f.service !== 'none' ? REPAIR : { ...REPAIR, label: 'Install VPN helper' },
     );
-  } else if (f.helperVersion && f.helperVersion < (win ? 4 : 5))
+  } else if (f.helperVersion && f.helperVersion < (win ? 6 : 5))
     add(
       'old-helper',
       'problem',
       'The VPN helper is from an older Umbra',
-      'It can lose the connection when the webhost changes.',
+      win
+        ? 'While the tunnel changes, something that is already being sent can get around the kill switch for a moment.'
+        : 'It can lose the connection when the webhost changes.',
       REPAIR,
     );
 
