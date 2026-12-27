@@ -534,6 +534,13 @@ with ML-KEM-768.
 **The VPN on Windows** (`deploy/vpn/windows`). The person installs WireGuard for Windows from
 wireguard.com, then the app installs the helper.
 
+**When the VPN on Windows doesn't work:** VPN page > VPN settings > "If the VPN doesn't work" (with the
+VPN off). "Reinstall VPN helper" removes what the earlier helper left (its settings, its tunnel, a kill switch) and
+installs it again; if Windows or an antivirus blocks it, the page says so, with Windows' own error
+number. "Reinstall WireGuard" repairs WireGuard in place and never uninstalls it, so tunnels that you keep
+in it stay. Where Windows has no copy to repair from, it gets the current one from wireguard.com and runs it only
+with a valid signature of WireGuard LLC (`deploy/vpn/windows/reinstall-wireguard-windows.ps1`).
+
 - The helper is one C# file. The installer compiles it with the compiler that is part of Windows,
   so no program without readable source runs as administrator. It is a Windows service, and takes
   orders over a pipe that only the installing user and administrators can open.
