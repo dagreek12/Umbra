@@ -220,6 +220,7 @@ class LightEngine extends EventEmitter {
         names: this._localNames(this.net),
         firewall: this.net.vpnFirewall !== false, // (network.json "vpnFirewall": false leaves the helper's firewall out)
       });
+    this.vpn.on('step', (text, bad) => this._log(bad ? 'error' : 'vpn', text, { fine: true }));
     this.vpn.on('status', (s) => {
       this.emit('vpn', s);
       if (s.state === 'error') this._log('error', `VPN: ${s.error}`);
@@ -1584,10 +1585,11 @@ class LightEngine extends EventEmitter {
     return this.mesh.snapshot();
   }
   recentEvents() {
-    return this.events.slice(-120);
+    return this.events.slice(-400);
   }
   _log(kind, text, extra = {}) {
-    const e = { t: Date.now(), kind, text, local: !!extra.local };
+    // (fine: every step on the way, for the console at the foot of the window and not for the short list of events)
+    const e = { t: Date.now(), kind, text, local: !!extra.local, ...(extra.fine ? { fine: true } : {}) };
     this.events.push(e);
     if (this.events.length > 500) this.events.splice(0, this.events.length - 500);
     this.emit('event', e);

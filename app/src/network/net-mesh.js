@@ -381,7 +381,18 @@ class NetMesh extends EventEmitter {
   }
 
   /** A webhost gave no tunnel for the VPN: others first for a while, and the page can say why there is none. */
+  /** One step on the way, for the app's console. */
+  _say(text) {
+    this.emit('event', { kind: 'vpn', local: true, fine: true, text });
+  }
   _refusal(t, why) {
+    const one = {
+      'did not answer': 'it did not answer',
+      'are full, or at their limit for today': 'it is full, or at its limit for today',
+    };
+    this._say(
+      `No tunnel from ${t.exit ? `webhost ${t.exit.address.slice(0, 12)}… through ` : ''}webhost ${t.label}: ${one[why] || 'its VPN is not running'}`,
+    );
     if (t.exit) {
       // (two hops: the second webhost is the one that has the VPN or not)
       if (this.badExits.size > 1000) this.badExits.clear();
@@ -500,7 +511,7 @@ class NetMesh extends EventEmitter {
       }
     }
     this.p2p.sendTo(t.peerId, 'tun-close', { sid: t.sid });
-    if (t.ok)
+    if (t.ok && !t.decoy)
       this.emit('event', {
         kind: 'tunnel-close',
         local: true,
@@ -509,6 +520,7 @@ class NetMesh extends EventEmitter {
     if (t.like) this._likeOver(t.sid, true);
     if (t.like && t === this.tunnel && !this.next) this.visitor.stop();
     if (t.decoy) {
+      if (t.ok) this._say(`Decoy tunnel through webhost ${t.label} closed`);
       this.decoys.delete(t.sid);
       if (this.decoy === t) {
         this.decoy = null;
@@ -535,6 +547,7 @@ class NetMesh extends EventEmitter {
 
   /** A tunnel that leads nowhere any more: given up at once, and the next one looked for now, not at the next tick. */
   _dead(t, why) {
+    this._say(`Tunnel through webhost ${t.label} is dead: ${why}`);
     this._strike(t.hostAddr);
     const inUse = t === this.tunnel;
     this._end(t, why);
@@ -575,11 +588,16 @@ class NetMesh extends EventEmitter {
     if (!t || !t.ok || !(t.vpn || t.like) || t.moving) return;
     if (t.heard) {
       this.strikes.delete(t.hostAddr);
+      if (t.vpn && !t.said) {
+        t.said = true;
+        this._say(`Webhost ${t.label} answers through the tunnel: your traffic goes through it`);
+      }
       if (old) this._end(old);
       if (t.since && now - t.since > this.silentMs) this._dead(t, 'nothing came back through it');
       return;
     }
     if (now - t.vpnSince <= this.proveMs) return;
+    if (old && t.vpn) this._say(`Nothing came back through webhost ${t.label}: back to the one before`);
     if (old && now < old.expires && this.p2p.peers.has(old.peerId)) {
       // the new one is no good: back to the one that was, and another webhost next time
       this._strike(t.hostAddr);
@@ -867,6 +885,9 @@ class NetMesh extends EventEmitter {
       msg.relay = true;
     } // WireGuard rides inside this (disguised) link
     peer.send('tun-open', msg);
+    this._say(
+      `Asking webhost ${tun.label} for ${decoy ? 'a decoy tunnel' : like ? 'a fake session' : `${next ? 'the next tunnel' : 'a tunnel'}${two ? ' to a second webhost' : ''}`}`,
+    );
   }
 
   /* ---------- two hops ---------- */
@@ -1234,6 +1255,7 @@ class NetMesh extends EventEmitter {
         if (!plays || !(this.vpn && this.vpn.enabled)) return void this._end(tun);
         this.decoy = tun; // (the one before ends once something came back through this one)
         this.decoyVisitor.opened();
+        this._say(`Decoy tunnel open through webhost ${tun.label}`);
         this.stats.decoys = (this.stats.decoys || 0) + 1;
         return;
       }

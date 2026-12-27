@@ -450,6 +450,7 @@ function renderTunnel() {
 
 /* ================= feed ================= */
 function addFeed(e) {
+  if (e.fine) return; // (each single step: in the console)
   if (e.kind === 'cover' && Math.random() < 0.6) return; // keep the feed readable
   const li = document.createElement('li');
   const t = new Date(e.t || Date.now());
@@ -709,6 +710,7 @@ function renderVpn(v) {
     on.disabled = true;
     $('#vpn-kill').disabled = $('#vpn-two').disabled = true;
     inst.hidden = true;
+    hint.hidden = false;
     st.textContent = 'Available on a live network';
     hint.textContent =
       v.reason || 'The system VPN routes your traffic through real webhost servers, so it needs network mode.';
@@ -717,6 +719,7 @@ function renderVpn(v) {
   if (v.supported === false) {
     on.disabled = true;
     $('#vpn-kill').disabled = $('#vpn-two').disabled = $('#vpn-pad').disabled = true;
+    hint.hidden = false;
     st.textContent = 'Not available on this operating system yet';
     hint.textContent = 'The system-wide VPN works on Windows, macOS and Linux. Chance tunnels still run.';
     return;
@@ -731,10 +734,29 @@ function renderVpn(v) {
   const there = v.state === 'connected' || v.state === 'switching';
   const connecting = turning === 'on' || (!turning && !!v.enabled && !there && v.state !== 'error');
   on.setAttribute('aria-busy', String(connecting || turning === 'off'));
-  $('.vp-power').classList.toggle('connecting', connecting);
-  $('.vp-power').title = connecting ? 'Press to cancel' : '';
-  $('#vpn-is-on').textContent = connecting ? 'Connecting…' : there ? 'VPN is on' : 'VPN has a problem';
-  $('#vpn-is-off').textContent = turning ? 'Turning off…' : 'Turn the VPN on';
+  const look = connecting ? 'connecting' : turning === 'off' ? 'leaving' : !v.enabled ? 'off' : there ? 'on' : 'bad';
+  const dial = $('.vp-power');
+  dial.dataset.look = look;
+  dial.dataset.sub = {
+    off: 'press to start',
+    connecting: 'press to cancel',
+    on: 'press to stop',
+    bad: 'press to stop',
+    leaving: '',
+  }[look];
+  $('.nav[data-view=vpn]').dataset.look = look;
+  // (connected: vpn-page.js counts the tunnel's time there)
+  if (look !== 'on' || !/^next in/.test($('#vp-dial-sub').textContent))
+    $('#vp-dial-sub').textContent = dial.dataset.sub;
+  $('#vpn-is-on').textContent = connecting ? 'Connecting' : there ? 'Connected' : 'Problem';
+  $('#vpn-is-off').textContent = turning ? 'Stopping' : 'Connect';
+  $('#vpn-title').textContent = {
+    off: 'VPN is off',
+    connecting: 'Connecting',
+    on: v.state === 'switching' ? 'Changing webhost' : 'VPN is on',
+    bad: 'VPN has a problem',
+    leaving: 'Turning off',
+  }[look];
   if (v.enabled) $('#vpn-kill').checked = !!v.killSwitch; // (off: as it was chosen for the next time)
   const missing = v.probe && v.probe.helper === false;
   // the firewall next to the tunnel (Linux): on, or what is missing for it
@@ -796,32 +818,32 @@ function renderVpn(v) {
   else if (v.probe && v.probe.wireguard === false)
     hint.textContent =
       'WireGuard for Windows is missing. Press "Reinstall WireGuard" below, or get it from wireguard.com/install. Then turn the VPN on.';
-  // (once the VPN is on, the page below says all of this with what is actually happening)
-  hint.hidden = !!v.enabled && !missing && !(v.probe && v.probe.wireguard === false);
+  // (how it all works is at the foot of the page: here only what is in the way)
+  hint.hidden = !missing && !(v.probe && v.probe.wireguard === false);
   const text =
     {
-      off: 'Off. Your traffic goes out directly.',
+      off: 'Your traffic goes out directly, from your own address.',
       waiting:
         fw.on && fw.armed
-          ? "On. The internet is blocked until the first tunnel opens (kill switch). Umbra's own links stay open to find a webhost."
+          ? "The kill switch blocks the internet until the first tunnel opens. Umbra's own links stay open to find a webhost."
           : v.killSwitch
-            ? 'On. Waiting for your node to meet a webhost…'
-            : 'On, and waiting to meet a webhost. Until then everything leaves directly, from your own address: the kill switch is off.',
-      connected: `Everything this computer sends is leaving through ${vpnPlace(v)}${v.since ? ', since ' + new Date(v.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}. Umbra's own links, and every payment that shows your address, stay outside it.`,
-      switching: `Moving to the next webhost. Until its tunnel stands nothing leaves this computer, for a minute at most; after that traffic would go out directly, because the kill switch is off.`,
-      blocked: "Kill switch: internet is blocked until the next tunnel opens. Umbra's own links stay open to find it.",
-      error: `Problem: ${v.error || 'unknown'}`,
+            ? 'Looking for a webhost.'
+            : 'Looking for a webhost. Until one is found everything leaves directly, from your own address: the kill switch is off.',
+      connected: `Everything this computer sends leaves through ${vpnPlace(v)}${v.since ? ', since ' + new Date(v.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}. Umbra's own links and payments that show your address stay outside it.`,
+      switching: `Nothing leaves this computer until the next tunnel opens, for a minute at most. After that traffic would go out directly, because the kill switch is off.`,
+      blocked:
+        "The kill switch blocks the internet until the next tunnel opens. Umbra's own links stay open to find it.",
+      error: `${(v.error || 'Something went wrong').replace(/^./, (c) => c.toUpperCase())}.`.replace('..', '.'),
     }[v.state] || 'Off.';
   if (turning) {
     st.textContent =
       turning === 'on'
-        ? 'Connecting. This can take a minute; press the button again to cancel.'
-        : 'Turning off, and giving this computer its own way out back.';
+        ? 'Putting the kill switch up and looking for a webhost. This can take a minute.'
+        : 'Closing the tunnel and opening the direct way out again.';
     return;
   }
-  st.textContent = text + (v.enabled && v.why && v.state !== 'connected' ? ` No tunnel right now: ${v.why}.` : '');
-  if (v.state === 'connected' && v.decoy)
-    st.textContent += ' A decoy tunnel with made-up traffic runs beside it, to another webhost.';
+  st.textContent = text;
+  if (v.state === 'connected' && v.decoy) st.textContent += ' A decoy tunnel runs beside it.';
   if (v.state === 'connected') st.classList.add('on');
   if (v.state === 'error') st.classList.add('bad');
 }
@@ -1040,6 +1062,7 @@ $('#vpn-on').addEventListener('change', async (e) => {
     if (S.vpnLast) renderVpn(S.vpnLast);
     msg.className = 'form-msg err';
     msg.textContent = err.message === 'helper-missing' ? 'Install the VPN helper first.' : err.message;
+    window.umbraConsole.add({ kind: 'error', text: `The VPN was not turned on: ${msg.textContent}` });
   }
   refreshVpn();
 });
@@ -1153,6 +1176,14 @@ async function fixProblem(fix, b) {
   }
 }
 $('#vpn-find').addEventListener('click', () => findProblems());
+$('#vpn-help').addEventListener('click', () => {
+  $('#vpn-fix-opt').scrollIntoView({
+    block: 'start',
+    behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+  });
+  $('#vpn-find').focus({ preventScroll: true });
+  findProblems();
+});
 
 /* "Is anything getting out around the VPN?" (src/vpn/leakcheck.js): one finding a row */
 const LEAK_WORD = { ok: 'Clear', warn: 'Weak spot', bad: 'Leak', info: 'Note' };

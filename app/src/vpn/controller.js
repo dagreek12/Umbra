@@ -369,6 +369,10 @@ class VpnController extends EventEmitter {
       Promise.all(asked).then(done);
     });
   }
+  /** One step on the way, in words, for the app's console. */
+  _say(text, bad = false) {
+    this.emit('step', text, bad);
+  }
   _turn(run) {
     const p = this.turning.then(run);
     this.turning = p.catch(() => {});
@@ -395,13 +399,18 @@ class VpnController extends EventEmitter {
     this.twoHop = !!twoHop;
     this.pad = !!pad;
     this.why = null;
+    this._say(
+      `Turning the VPN on: ${this.twoHop ? 'two hops' : 'one hop'}, kill switch ${this.killSwitch ? 'on' : 'off'}`,
+    );
     if (this.killSwitch && this.firewall && this.fw.available) {
       const names = [...new Set(hosts)].filter(Boolean).slice(0, 64);
       await this._learn(names, FIRST_NAMES, 4000);
       try {
         await this._send({ op: 'guard', on: true, ...(this.owner ? { owner: this.owner } : {}) });
         this.armed = this.fw.on;
+        if (this.armed) this._say('Kill switch is up: nothing leaves this computer around the tunnel');
       } catch (e) {
+        this._say(`The firewall did not come up, so the kill switch holds between tunnels only: ${e.message}`, true);
         // (no firewall after all: the kill switch works on routes, between tunnels, as it did)
         this.fw = { available: false, on: false, reason: e.message, dnsBy: null };
       }
@@ -435,10 +444,12 @@ class VpnController extends EventEmitter {
     this.enabled = false;
     this._release();
     await this.changing;
+    this._say('Turning the VPN off');
     try {
       await this._down();
       this.ownDns = false;
       if (this.names) this.names.stop(); // (and the names it remembers are forgotten)
+      this._say('The VPN is off: traffic goes out directly again');
       this._set({ state: 'off', via: null, since: null, error: null });
     } catch (e) {
       // still up: its routes still decide what goes where, and inside() keeps saying so
@@ -497,6 +508,8 @@ class VpnController extends EventEmitter {
       this.excluded = before ? exclude.filter((x) => before.includes(x)) : exclude;
       this.routing = true;
       this.peer = null;
+      this._say(`Setting up WireGuard to ${label}`);
+      const begun = Date.now();
       const st = await this.helper.handle({ op: 'status' });
       // (with the firewall: the links that are left, by address and port, in the same step)
       const pair = keys || this.keys;
@@ -544,6 +557,7 @@ class VpnController extends EventEmitter {
       this.stood = true;
       this.keys = pair;
       this.why = null;
+      this._say(`WireGuard is set up to ${label} (${Date.now() - begun} ms)`);
       this._set({
         state: 'connected',
         via: label,
@@ -605,6 +619,11 @@ class VpnController extends EventEmitter {
       if (!this.routing) return void this._set({ state: 'waiting', via: null, since: null, error: null });
       // (the interface and its routes stay: what was outside still is, and nothing else gets out)
       this._note(await this.helper.handle({ op: 'clear-peer' }));
+      this._say(
+        this.killSwitch
+          ? 'No tunnel: the kill switch holds everything back until the next one'
+          : 'No tunnel: everything waits for the next one, for a minute at most',
+      );
       if (!this.killSwitch) this._hold();
       this._set({ state: this.killSwitch ? 'blocked' : 'switching', via: null, since: null, error: null });
     } catch (e) {

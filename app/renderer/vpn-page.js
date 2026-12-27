@@ -257,7 +257,17 @@ const vpnPage = (() => {
         ? leftMs > 0
           ? `This tunnel closes in ${span(leftMs)}, and the next webhost you meet takes over.`
           : 'This tunnel is closing; the next webhost you meet takes over.'
-        : '',
+        : status && status.enabled && status.why
+          ? `No tunnel right now: ${status.why}.`
+          : 'A tunnel lasts 2 to 6 minutes, and the next one opens before it ends.',
+    );
+    // the ring round the switch: what is left of this tunnel
+    $('#vp-dial-left').style.strokeDashoffset = String(100 - share * 100);
+    set(
+      '#vp-dial-sub',
+      leftMs !== null && $('.vp-power').dataset.look === 'on'
+        ? `next in ${clock(leftMs)}`
+        : $('.vp-power').dataset.sub || '',
     );
   }
 
