@@ -11,7 +11,7 @@
   const dock = $('#dock');
   const lines = []; // { t, tag, text, group }
   let waiting = [];
-  let frame = 0;
+  let timer = 0;
 
   const TAGS = {
     vpn: ['VPN', 'vpn'],
@@ -47,9 +47,9 @@
     li.append(t, tag, text);
     return li;
   }
-  /** What has come in since the last frame, in one go; the view follows unless somebody scrolled up to read. */
+  /** What has come in since the last time, in one go; the view follows unless somebody scrolled up to read. */
   function draw() {
-    frame = 0;
+    timer = 0;
     const follow = atEnd();
     const add = waiting.filter(fits);
     waiting = [];
@@ -66,7 +66,9 @@
     lines.push(l);
     if (lines.length > MAX) lines.splice(0, lines.length - MAX);
     waiting.push(l);
-    if (!frame) frame = requestAnimationFrame(draw);
+    if (waiting.length > MAX) waiting.shift(); // (nothing is drawn while the window is out of sight for long)
+    // (a timer: a window that is not shown may get no animation frames at all)
+    if (!timer) timer = setTimeout(draw, 40);
   }
   function redraw() {
     waiting = [];

@@ -207,7 +207,7 @@ async function run() {
       await new Promise((r) => setTimeout(r, 500));
       window.vpnPage.hide();
       window.umbraConsole.add({ kind: 'vpn', text: 'a line for the console' });
-      await new Promise((r) => setTimeout(r, 200));
+      for (let i = 0; i < 100 && !document.querySelector('#dock-log li:last-child span'); i++) await new Promise((r) => setTimeout(r, 50));
       const text = (s) => document.querySelector(s).textContent;
       return {
         refused,
