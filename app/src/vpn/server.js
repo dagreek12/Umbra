@@ -38,12 +38,19 @@ const fence = (op) => [
   ...BLOCKED.map((net) => `iptables ${op} FORWARD -i ${IFACE} -d ${net} -j DROP`),
 ];
 
-function realExec(cmd, args, input) {
+/**
+ * Run a command. input: what it reads as /dev/stdin, through "cat": what Node gives a program as
+ * its input is a socket, and Linux lets nobody open a socket by its name, so "wg set ... /dev/stdin"
+ * failed for every customer ("No such device or address"). Behind cat it is a pipe, which opens.
+ */
+function realExec(cmd, args, input, { timeout = 20_000 } = {}) {
+  const [file, list] = input === undefined ? [cmd, args] : ['/bin/sh', ['-c', 'cat | "$@"', 'sh', cmd, ...args]];
   return new Promise((resolve, reject) => {
-    const p = execFile(cmd, args, { timeout: 20_000 }, (err, stdout, stderr) =>
+    const p = execFile(file, list, { timeout, maxBuffer: 16 << 20 }, (err, stdout, stderr) =>
       err ? reject(new Error(`${cmd}: ${String(stderr || err.message).trim()}`)) : resolve(String(stdout)),
     );
     if (input !== undefined) {
+      p.stdin.on('error', () => {}); // (a command that ended early: its own error says why)
       p.stdin.write(input);
       p.stdin.end();
     }
@@ -115,11 +122,17 @@ class VpnServer {
     if (!this.up) throw new Error('VPN server not running');
     if (!wg.isKey(clientPub) || !wg.isKey(psk)) throw new Error('invalid client key');
     const ip = this.pool.take();
-    await this.exec(
+    const set = this.exec(
       'wg',
       ['set', IFACE, 'peer', clientPub, 'preshared-key', '/dev/stdin', 'allowed-ips', `${ip}/32`],
       psk + '\n',
     );
+    try {
+      await set;
+    } catch (e) {
+      this.pool.release(ip);
+      throw e;
+    }
     this.peers.set(sid, { pub: clientPub, ip, expires: Date.now() + lifetimeMs + 30_000 });
     return { pub: this.keys.publicKey, port: this.port, ip, dns: this.dns };
   }
@@ -145,4 +158,4 @@ class VpnServer {
   }
 }
 
-module.exports = { VpnServer, IFACE, BLOCKED };
+module.exports = { VpnServer, IFACE, BLOCKED, realExec };

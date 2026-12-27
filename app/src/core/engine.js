@@ -72,6 +72,7 @@ const { VpnController, ownerOf } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
 const { leakCheck } = require('../vpn/leakcheck');
 const { TunnelMeter } = require('../vpn/meter');
+const { ServerKeeper } = require('../vpn/server-keeper');
 const { VpnServer } = require('../vpn/server');
 const { startApi } = require('../api/server');
 const { startMetrics } = require('../api/metrics');
@@ -919,23 +920,8 @@ class UmbraEngine extends EventEmitter {
         this._startTrafficReports(n);
         this._startBandwidthLimit(n);
         this._startRateLimit(n);
-        if (this._opensForOthers(n))
-          this.mesh.exitFor = new Exit({
-            // (nor its own public address, should that not be on one of its network cards)
-            never: () => {
-              const w = this.chain.state.webhosts.get(this.wallet.address);
-              const ip = w && known(hostOf(w.endpoint || '') || '');
-              return ip ? [ip] : [];
-            },
-          });
-        if (this.vpnServer) {
-          try {
-            await this.vpnServer.start();
-            this._log('net', `System VPN server up on UDP ${this.vpnServer.port}`);
-          } catch (e) {
-            this._log('error', `System VPN server could not start: ${e.message}`);
-          }
-        }
+        if (this._opensForOthers(n)) this._openForOthers();
+        this._keepVpnServer(n);
         if (n.metrics && n.metrics.port) {
           this.metricsServer = startMetrics(this, n.metrics);
           this.metricsServer.on('listening', () =>
@@ -1140,9 +1126,42 @@ class UmbraEngine extends EventEmitter {
     // (kept for whoever is about to end the process: the helper's answer is worth waiting for)
     if (this.vpn && this.vpn.enabled) this.vpnStopping = this.vpn.disable().catch(() => {});
     if (this.meter) this.meter.stop();
-    if (this.vpnServer) this.vpnServer.stop();
+    if (this.vpnKeeper) this.vpnKeeper.stop();
     if (this.chain) this.chain.store.close && this.chain.store.close();
     this.running = false;
+  }
+
+  _openForOthers() {
+    this.mesh.exitFor = new Exit({
+      // (nor its own public address, should that not be on one of its network cards)
+      never: () => {
+        const w = this.chain.state.webhosts.get(this.wallet.address);
+        const ip = w && known(hostOf(w.endpoint || '') || '');
+        return ip ? [ip] : [];
+      },
+    });
+  }
+  /**
+   * The webhost's VPN, kept running (vpn/server-keeper.js): for a node told to serve it, and for a
+   * server program ("vpnAuto", scripts/node.js) whose wallet is registered as a webhost with a VPN.
+   */
+  _keepVpnServer(n) {
+    const auto = !!n.vpnAuto && !this.plain;
+    if (!this.vpnServer && !auto) return;
+    const fake = this.opts.vpnServerExec; // (tests: nothing real is installed or started)
+    this.vpnKeeper = new ServerKeeper({
+      dataDir: this.dir,
+      server: this.vpnServer || null,
+      install: n.vpnInstall !== false,
+      wanted: () => (this.vpnServer ? this.vpnServer.port : this._vpnPort()),
+      use: (s) => {
+        this.vpnServer = this.mesh.vpnServer = s;
+        if (!this.mesh.exitFor && this._opensForOthers(n)) this._openForOthers();
+      },
+      log: (kind, text) => this._log(kind, text),
+      ...(fake ? { exec: fake, has: () => true, rightsOf: async () => ({ how: 'root' }) } : {}),
+    });
+    this.vpnKeeper.start();
   }
 
   /**
@@ -1150,7 +1169,16 @@ class UmbraEngine extends EventEmitter {
    * offers the VPN, which gives its customers the same, unless network.json has "ownRoutes": false.
    */
   _opensForOthers(n) {
-    return !this.plain && n.twoHop !== false && n.ownRoutes !== false && !!(n.vpnServer && n.vpnServer.enabled);
+    return !this.plain && n.twoHop !== false && n.ownRoutes !== false && this._servesVpn(n);
+  }
+  /** Told to serve the VPN, or registered on the chain as a webhost that does. (asked before the node links to anyone too) */
+  _servesVpn(n) {
+    return !!(this.vpnServer || (n.vpnServer && n.vpnServer.enabled) || (n.vpnAuto && this._vpnPort()));
+  }
+  /** The VPN port this node's wallet is registered with as a webhost, or null. */
+  _vpnPort() {
+    const w = this.wallet && this.chain.state.webhosts.get(this.wallet.address);
+    return (w && w.wg && w.wg.port) || null;
   }
 
   signers() {
@@ -2848,7 +2876,7 @@ class UmbraEngine extends EventEmitter {
               consensus: this.consensus.info(),
               genesisHash: this.genesis.hash,
               vpn: this.vpn ? this.vpn.info() : null,
-              vpnServer: this.vpnServer ? this.vpnServer.info() : null,
+              vpnServer: this.vpnKeeper && this.vpnKeeper.wanted() ? this.vpnKeeper.info() : null,
               bandwidth: this.budget ? this.budget.status() : null,
               rate: this.rate ? this.rate.status() : null,
             }

@@ -637,3 +637,9 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 
 #hide-form{display:grid;grid-template-columns:minmax(0,420px);gap:14px}
 #hide-form .lock-check{display:flex;flex-direction:row;align-items:center;gap:10px}
+
+/* what "Find the problem" found (VPN page) */
+#vpn-fix-opt { grid-column: 1 / -1; max-width: 640px; }
+.vp-found { list-style: none; margin: 0; padding: 0; }
+.vp-found li { padding: 14px 0; border-top: 1px solid var(--hair); }
+.vp-found p { margin: 4px 0 10px; color: var(--muted); }

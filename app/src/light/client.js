@@ -154,7 +154,10 @@ class LightClient {
   _timeOk(h) {
     if (!Number.isSafeInteger(h.timestamp) || h.timestamp <= this.trusted.timestamp)
       throw new Error('header is not later than the one it follows');
-    if (h.timestamp > this.now() + 10 * 60_000) throw new Error('header is from the future');
+    if (h.timestamp > this.now() + 10 * 60_000) {
+      this.futureAt = this.now(); // (this clock may be behind: src/app/doctor.js)
+      throw new Error('header is from the future');
+    }
   }
 
   /**

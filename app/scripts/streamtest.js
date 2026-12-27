@@ -167,7 +167,8 @@ const sha = (b) => nodeCrypto.createHash('sha256').update(b).digest('hex');
         blockMs: 500,
         cover: 'off',
         routeSameHost: true,
-        vpnServer: { enabled: true, port: 51820, egress: 'lo' },
+        // (the second one is not told to serve the VPN: it is registered for it, src/vpn/server-keeper.js)
+        ...(i === 1 ? { vpnAuto: true } : { vpnServer: { enabled: true, port: 51820, egress: 'lo' } }),
         ...(i === 4 ? { ownRoutes: false } : {}),
       },
     });
@@ -176,7 +177,11 @@ const sha = (b) => nodeCrypto.createHash('sha256').update(b).digest('hex');
     nodes.push(e);
   }
   await waitFor(() => nodes.every((e) => e.p2p.peers.size >= N - 1 && e.chain.height >= 2), 60_000, 'the nodes');
-  await waitFor(() => nodes.slice(0, 4).every((e) => e.mesh.exitFor && e.vpnServer.up), 10_000, 'their VPN servers');
+  await waitFor(
+    () => nodes.slice(0, 4).every((e) => e.mesh.exitFor && e.vpnServer && e.vpnServer.up),
+    10_000,
+    'their VPN servers',
+  );
   assert.equal(nodes[4].mesh.exitFor, null, '"ownRoutes": false');
   const asked = nodes.map(() => []); // names each webhost looked up
   nodes.slice(0, 4).forEach((e, i) =>

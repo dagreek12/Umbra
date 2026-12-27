@@ -79,6 +79,10 @@ jobs:
         run: |
           command -v nft >/dev/null || (sudo apt-get update -q && sudo apt-get install -y -q nftables)
           sudo env "PATH=$PATH" UMBRA_GUARD_REQUIRED=1 node scripts/guardtest.js
+      - name: A webhost's VPN with real WireGuard, installed by the node's own code (root, and a user with sudo)
+        run: |
+          node scripts/keepertest.js
+          sudo env "PATH=$PATH" UMBRA_REALVPN_REQUIRED=1 node scripts/realvpntest.js
       - name: Wallet RPC test (exchange node with --plain, deposits, sweeps, withdrawals, restarts)
         run: node scripts/rpctest.js
       # An exchange keeps its node's folder from one release to the next. The older release's own
@@ -146,7 +150,7 @@ jobs:
       - name: DNS by the app, trackers, webhosts' short-lived keys, padding, who signs for webhosts' pay
         run: node scripts/veiltest.js
       - name: Routes of their own through two webhosts, the hidden wallet, countries, resting, always on
-        run: for t in findtest streamtest hiddentest countrytest resttest startuptest; do node scripts/$t.js || exit 1; done
+        run: for t in doctortest findtest streamtest hiddentest countrytest resttest startuptest; do node scripts/$t.js || exit 1; done
       - name: Browser profiles and their sandbox (a Firefox that has been taken over, played by a script)
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -247,6 +251,13 @@ jobs:
       - run: npm install --omit=dev --no-audit --no-fund
       - run: choco install wireguard -y --no-progress
       - run: node scripts/winvpntest.js
+      - name: Setting the clock ("Find the problem") works, or says why not
+        shell: powershell
+        run: |
+          $said = & deploy\vpn\windows\set-clock-windows.ps1 *>&1 | Out-String
+          Write-Host $said
+          if ($said -notmatch 'The clock (was|could not be) set') { exit 1 }
+          exit 0
 
   # The VPN helper's firewall on a real Mac: judged by what gets out, with wireguard-tools for
   # the part that needs a tunnel. The test takes its rules away again after two minutes at most.
@@ -329,7 +340,7 @@ jobs:
         if: always()
         run: |
           bad=0
-          for t in findtest streamtest hiddentest countrytest resttest startuptest featuretest veiltest; do
+          for t in doctortest findtest streamtest hiddentest countrytest resttest startuptest featuretest veiltest; do
             echo "== $t"; node scripts/$t.js || { echo "FAILED: $t"; bad=1; }
           done
           exit $bad
