@@ -52,7 +52,7 @@ const all = ['apt-get', 'wg', 'wg-quick', 'iptables', 'ip'];
     b.ran.find((x) => / install /.test(x)),
     /NEEDRESTART_SUSPEND=1 apt-get .*install wireguard-tools iptables/,
   );
-  assert.ok(b.ran.some((x) => /^wg-quick up /.test(x)));
+  assert.ok(b.ran.some((x) => /^ip link set mtu 1420 up dev umbra-srv/.test(x)));
   await b.keeper.stop();
   ok('WireGuard is missing: it is installed, and the VPN starts');
 
@@ -94,7 +94,7 @@ const all = ['apt-get', 'wg', 'wg-quick', 'iptables', 'ip'];
 
   b = box({ programs: all, other: 'B'.repeat(43) + '=' });
   await b.keeper.look();
-  assert.ok(!b.used && !b.ran.some((x) => /wg-quick/.test(x)));
+  assert.ok(!b.used && !b.ran.some((x) => /link (add|del)/.test(x)));
   assert.match(b.log[0], /another node on this server runs the VPN already/);
   ok('a second node on the same server does not take the first one its VPN');
 

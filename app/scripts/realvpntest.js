@@ -46,6 +46,7 @@ const roles = {
       log: (k, t) => log.push(`${k}: ${t}`),
     });
     await keeper.start();
+    http.createServer((q, r) => r.end('the server itself')).listen(8080);
     say({ up: !!server, log, uid: process.getuid() });
     serve(async (c) => {
       if (c.op === 'add') return server.addPeer(c.sid, c.pub, c.psk, 60_000);
@@ -55,12 +56,13 @@ const roles = {
     });
   },
   customer: (dir) => {
-    const h = new VpnHelper({ confDir: dir, platform: 'linux', has: () => false, firewall: false });
+    // (its settings in /etc/wireguard, as on a customer's computer: Ubuntu lets wg-quick read no others)
+    const h = new VpnHelper({ ...(dir ? { confDir: dir } : {}), platform: 'linux', has: () => false, firewall: false });
     say({ up: true });
     serve(async (c) => {
       if (c.op !== 'fetch') return h.handle(c);
       return new Promise((resolve, reject) => {
-        const q = http.get('http://198.51.100.10/', { timeout: 6000, agent: false }, (r) => {
+        const q = http.get(c.url || 'http://198.51.100.10/', { timeout: 6000, agent: false }, (r) => {
           let s = '';
           r.on('data', (d) => (s += d)).on('end', () => resolve(s));
         });
@@ -119,6 +121,7 @@ async function start(ns, user, role, dir) {
   const first = await next('start');
   return {
     first,
+    kill: () => p.kill('SIGKILL'),
     ask: async (c) => {
       p.stdin.write(JSON.stringify(c) + '\n');
       const a = await next(c.op);
@@ -160,6 +163,7 @@ async function main() {
       : `WireGuard was missing and was installed: ${said[0]}`,
   );
 
+  if (fs.existsSync('/etc/wireguard/umbra0.conf')) throw new Error('this computer uses the Umbra VPN itself: not here');
   clean();
   for (const x of NS) ip('netns', 'add', x);
   ip('link', 'add', 'umr0', 'netns', 'umr-pc', 'type', 'veth', 'peer', 'name', 'umr1', 'netns', 'umr-srv');
@@ -186,7 +190,7 @@ async function main() {
     const srv = await start('umr-srv', who, 'server', dir);
     assert.ok(srv.first.up, srv.first.log.join('\n'));
     if (who) assert.notEqual(srv.first.uid, 0);
-    const pc = await start('umr-pc', null, 'customer', fs.mkdtempSync(path.join(tmp, 'c')));
+    const pc = await start('umr-pc', null, 'customer');
     const join = async (sid) => {
       const keys = wg.genKeypair();
       const psk = wg.genKeypair().privateKey;
@@ -206,14 +210,19 @@ async function main() {
     const a = await join('a'.repeat(32));
     await pc.ask({ op: 'up', ...a, killSwitch: false });
     assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
+    // (the server's own programs: there, and not for customers in the tunnel)
+    assert.equal(await pc.ask({ op: 'fetch', url: 'http://192.0.2.1:8080/' }), 'the server itself');
+    await assert.rejects(pc.ask({ op: 'fetch', url: 'http://10.77.0.1:8080/' }), /no answer/);
     const b = await join('b'.repeat(32));
     await pc.ask({ op: 'set-peer', ...b });
     await srv.ask({ op: 'remove', sid: 'a'.repeat(32) });
     assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
     await pc.ask({ op: 'down', disarm: true });
     await srv.ask({ op: 'stop' });
+    assert.equal(spawnSync('ip', ['-n', 'umr-srv', 'link', 'show', 'umbra-srv']).status, 1, 'the interface is gone');
+    srv.kill();
     ok(
-      `the node as ${who ? 'an ordinary user with sudo' : 'root'}: a page came through its tunnel, and through the next one with new keys`,
+      `the node as ${who ? 'an ordinary user with sudo' : 'root'}: a page came through its tunnel, through the next one with new keys, and nothing of the server itself`,
     );
   }
   clean();

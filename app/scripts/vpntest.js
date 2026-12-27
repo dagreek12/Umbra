@@ -113,20 +113,26 @@ async function waitFor(fn, ms, what) {
     const { VpnServer, BLOCKED } = require('../src/vpn/server');
     const vdir = path.join(tmp, 'vpn-srv');
     fs.mkdirSync(vdir);
-    const srv = new VpnServer({ dataDir: vdir, egress: 'eth0', exec: async () => '' });
+    const ran = [];
+    const exec = async (cmd, args) => (ran.push([cmd, ...args].join(' ')), '');
+    const srv = new VpnServer({ dataDir: vdir, egress: 'eth0', exec });
     await srv.start();
-    const conf = fs.readFileSync(srv.confFile, 'utf8');
-    const up = conf.split('\n').find((l) => l.startsWith('PostUp'));
-    const down = conf.split('\n').find((l) => l.startsWith('PostDown'));
-    for (const net of BLOCKED) {
-      assert.ok(up.includes(`iptables -I FORWARD -i umbra-srv -d ${net} -j DROP`), net);
-      assert.ok(down.includes(`iptables -D FORWARD -i umbra-srv -d ${net} -j DROP`), net);
+    const live = ran.findIndex((l) => /^ip link set .*up dev umbra-srv/.test(l));
+    const added = ran.slice(0, live); // (every rule is there before the interface is up)
+    assert.ok(live > 0);
+    ran.length = 0;
+    await srv.stop();
+    const fence = [
+      ...BLOCKED.map((net) => ['FORWARD', `-i umbra-srv -d ${net} -j DROP`]),
+      ['INPUT', '-i umbra-srv -j DROP'],
+    ];
+    const firstOpen = added.findIndex((l) => l.includes('-A FORWARD'));
+    for (const [chain, rule] of fence) {
+      assert.ok(added.indexOf(`iptables -w 10 -t filter -I ${chain} ${rule}`) > firstOpen, rule);
+      assert.ok(ran.includes(`iptables -w 10 -t filter -D ${chain} ${rule}`), rule);
     }
     assert.ok(BLOCKED.includes('169.254.0.0/16') && BLOCKED.includes('10.0.0.0/8'));
-    assert.ok(
-      up.includes('iptables -I INPUT -i umbra-srv -j DROP') && down.includes('iptables -D INPUT -i umbra-srv -j DROP'),
-    );
-    await srv.stop();
+    assert.ok(![...added, ...ran].some((l) => l.includes(srv.keys.privateKey)), 'the key is on no command line');
     ok("a webhost's VPN clients reach the internet only: not each other, the server or its private networks");
   }
   // Umbra's own links stay outside the tunnel: what the controller routes where, and what

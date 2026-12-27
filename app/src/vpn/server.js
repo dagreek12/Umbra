@@ -10,7 +10,7 @@
  * and removes it again when the tunnel expires. Clients' traffic is never logged.
  * Clients reach the internet only: not each other, not the server, not its private networks.
  *
- * Needs root (or CAP_NET_ADMIN) and wireguard-tools + iptables on the server.
+ * Needs root (or CAP_NET_ADMIN) and wireguard-tools + iptables on the server (server-keeper.js sees to both).
  */
 const fs = require('fs');
 const path = require('path');
@@ -32,11 +32,22 @@ const BLOCKED = [
   '224.0.0.0/4',
   '240.0.0.0/4',
 ];
-/** iptables commands that keep clients to the internet: "-I" to add them first, "-D" to remove. */
-const fence = (op) => [
-  `iptables ${op} INPUT -i ${IFACE} -j DROP`, // nothing on the server itself through the tunnel
-  ...BLOCKED.map((net) => `iptables ${op} FORWARD -i ${IFACE} -d ${net} -j DROP`),
-];
+const IPT = ['-w', '10']; // (another program changing the firewall: wait for it)
+/**
+ * The firewall's rules for the VPN, each as [table, chain, rule]. The fence comes first in its
+ * chain: clients are kept to the internet whatever else the server lets through.
+ */
+const rules = (egress) => ({
+  fence: [
+    ['filter', 'INPUT', ['-i', IFACE, '-j', 'DROP']], // nothing on the server itself through the tunnel
+    ...BLOCKED.map((net) => ['filter', 'FORWARD', ['-i', IFACE, '-d', net, '-j', 'DROP']]),
+  ],
+  open: [
+    ['nat', 'POSTROUTING', ['-s', '10.77.0.0/16', '-o', egress, '-j', 'MASQUERADE']],
+    ['filter', 'FORWARD', ['-i', IFACE, '-j', 'ACCEPT']],
+    ['filter', 'FORWARD', ['-o', IFACE, '-m', 'state', '--state', 'RELATED,ESTABLISHED', '-j', 'ACCEPT']],
+  ],
+});
 
 /**
  * Run a command. input: what it reads as /dev/stdin, through "cat": what Node gives a program as
@@ -83,38 +94,58 @@ class VpnServer {
       egress = m ? m[1] : 'eth0';
     }
     if (!/^[A-Za-z0-9_.-]{1,15}$/.test(egress)) throw new Error('bad egress interface name');
-    const conf = [
-      '[Interface]',
-      `PrivateKey = ${this.keys.privateKey}`,
-      'Address = 10.77.0.1/16',
-      `ListenPort = ${this.port}`,
-      'SaveConfig = false',
-      `PostUp = sysctl -w net.ipv4.ip_forward=1; iptables -t nat -A POSTROUTING -s 10.77.0.0/16 -o ${egress} -j MASQUERADE; iptables -A FORWARD -i ${IFACE} -j ACCEPT; iptables -A FORWARD -o ${IFACE} -m state --state RELATED,ESTABLISHED -j ACCEPT; ${fence('-I').join('; ')}`,
-      `PostDown = iptables -t nat -D POSTROUTING -s 10.77.0.0/16 -o ${egress} -j MASQUERADE; iptables -D FORWARD -i ${IFACE} -j ACCEPT; iptables -D FORWARD -o ${IFACE} -m state --state RELATED,ESTABLISHED -j ACCEPT; ${fence('-D').join('; ')}`,
-      '',
-    ].join('\n');
-    this.confFile = path.join(this.dataDir, IFACE + '.conf');
-    fs.writeFileSync(this.confFile, conf, { mode: 0o600 });
+    this.using = egress;
+    await this._clear(); // (what an earlier run left: it was killed, or was a version that used wg-quick)
     try {
-      await this.exec('wg-quick', ['down', this.confFile]);
-    } catch (_) {
-      /* was not up */
+      // (made here and not by wg-quick: Ubuntu lets that read its settings from /etc/wireguard alone)
+      await this.exec('ip', ['link', 'add', 'dev', IFACE, 'type', 'wireguard']);
+      await this.exec(
+        'wg',
+        ['set', IFACE, 'listen-port', String(this.port), 'private-key', '/dev/stdin'],
+        this.keys.privateKey + '\n',
+      );
+      await this.exec('ip', ['-4', 'address', 'add', '10.77.0.1/16', 'dev', IFACE]);
+      const r = rules(egress);
+      for (const [t, chain, rule] of r.open) await this.exec('iptables', [...IPT, '-t', t, '-A', chain, ...rule]);
+      for (const [t, chain, rule] of r.fence) await this.exec('iptables', [...IPT, '-t', t, '-I', chain, ...rule]);
+      if (!this._forwards()) await this.exec('sysctl', ['-w', 'net.ipv4.ip_forward=1']);
+      // (last: until here no client's packet came in)
+      await this.exec('ip', ['link', 'set', 'mtu', String(await this._mtu(egress)), 'up', 'dev', IFACE]);
+    } catch (e) {
+      await this._clear();
+      throw e;
     }
-    await this.exec('wg-quick', ['up', this.confFile]);
     this.up = true;
     this.timer = setInterval(() => this._expire(), 10_000);
   }
 
   async stop() {
     clearInterval(this.timer);
-    if (this.up) {
-      try {
-        await this.exec('wg-quick', ['down', this.confFile]);
-      } catch (_) {
-        /* ignore */
-      }
-    }
+    const was = this.up;
     this.up = false;
+    if (was) await this._clear();
+  }
+
+  /** The interface and the rules go, those that are there. */
+  async _clear() {
+    await this.exec('ip', ['link', 'del', 'dev', IFACE]).catch(() => {});
+    const r = rules(this.using);
+    for (const [t, chain, rule] of [...r.open, ...r.fence])
+      await this.exec('iptables', [...IPT, '-t', t, '-D', chain, ...rule]).catch(() => {});
+    // (until 1.14.2 the settings lay in the node's folder, with the key in them)
+    fs.rmSync(path.join(this.dataDir, IFACE + '.conf'), { force: true });
+  }
+  _forwards() {
+    try {
+      return fs.readFileSync('/proc/sys/net/ipv4/ip_forward', 'utf8').trim() === '1';
+    } catch (_) {
+      return false;
+    }
+  }
+  /** What fits into the server's own packets with WireGuard's wrapping around it. */
+  async _mtu(egress) {
+    const m = / mtu (\d+)/.exec(await this.exec('ip', ['link', 'show', 'dev', egress]).catch(() => ''));
+    return Math.min(1420, Math.max(1280, (m ? +m[1] : 1500) - 80));
   }
 
   /** Add a client for one tunnel. Returns what the client needs to connect. */

@@ -21,7 +21,7 @@ const LOOK_MS = 60_000; // how often a node looks whether it became a webhost
 const AGAIN_MS = 10 * 60_000; // after a try that failed
 const INSTALL_MS = 10 * 60_000;
 const BIN = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin'];
-const NEEDS = ['wg', 'wg-quick', 'iptables', 'ip'];
+const NEEDS = ['wg', 'iptables', 'ip'];
 
 /** Each system's own installer, with the packages' names there. Never with a choice left to a prompt. */
 const INSTALLERS = [
