@@ -861,7 +861,7 @@ async function waitFor(fn, ms, what) {
       st.out = (cmd, args) => (cmd === 'wg' && args[0] === 'show' ? `${other}\t1766606400\n` : '');
       await h.run({ op: 'set-peer', peer: upCmd().peer });
       const s = await h.run({ op: 'stats' });
-      assert.deepEqual(s, { version: 5, up: true, ifname: 'utun7', handshake: 1766606400, counts: null });
+      assert.deepEqual(s, { version: 6, up: true, ifname: 'utun7', handshake: 1766606400, counts: null });
       assert.ok(run.some((x) => x.line === 'wg show utun7 latest-handshakes'));
       assert.ok(!run.some((x) => x.cmd === 'wg' && x.args[0] === 'show' && /dump|private|preshared/.test(x.line)));
       // the next webhost's address and the next tunnel's key, on the utun (ifconfig, not ip)
@@ -1019,7 +1019,7 @@ async function waitFor(fn, ms, what) {
       st.out = () => 'not json';
       s = await h.run({ op: 'stats' });
       assert.equal(s.counts, null, 'a figure with a part missing is not given');
-      assert.ok(s.up && s.version === 5);
+      assert.ok(s.up && s.version === 6);
       await h.run({ op: 'down', disarm: true });
       assert.ok(run.some((x) => x.line === 'nft -j list counters table inet umbra_guard'));
     }

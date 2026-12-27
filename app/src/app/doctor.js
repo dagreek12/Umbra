@@ -151,7 +151,7 @@ function examine(f) {
       text,
       sac ? null : f.service && f.service !== 'none' ? REPAIR : { ...REPAIR, label: 'Install VPN helper' },
     );
-  } else if (f.helperVersion && f.helperVersion < (win ? 6 : 5))
+  } else if (f.helperVersion && f.helperVersion < (f.platform === 'darwin' ? 5 : 6))
     add(
       'old-helper',
       'problem',
