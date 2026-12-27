@@ -264,6 +264,7 @@ async function main() {
     await srv.ask({ op: 'remove', sid: 'a'.repeat(32) });
     assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
     await pc.ask({ op: 'down', disarm: true });
+    pc.kill();
     await srv.ask({ op: 'stop' });
     assert.equal(spawnSync('ip', ['-n', 'umr-srv', 'link', 'show', 'umbra-srv']).status, 1, 'the interface is gone');
     srv.kill();
