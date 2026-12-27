@@ -139,9 +139,13 @@ class ServerKeeper {
   async _bring(port) {
     const may = await this.rightsOf({ has: this.has });
     if (!may.how) throw new Error(`${may.why}. ${byHand}`);
+    // (what a command reads as /dev/stdin comes from a pipe that root made: Ubuntu's rules for wg let it
+    // open no file of another user, though it runs as root)
+    const asRoot = (cmd, args, input) =>
+      input === undefined ? ['-n', cmd, ...args] : ['-n', '/bin/sh', '-c', 'cat | "$@"', 'sh', cmd, ...args];
     const exec =
       may.how === 'sudo'
-        ? (cmd, args, input, o) => this.exec('sudo', ['-n', cmd, ...args], input, o)
+        ? (cmd, args, input, o) => this.exec('sudo', asRoot(cmd, args, input), input, o)
         : (cmd, args, input, o) => this.exec(cmd, args, input, o);
     const missing = NEEDS.filter((x) => !this.has(x));
     if (missing.length) await this._install(missing, exec);

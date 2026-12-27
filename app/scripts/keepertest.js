@@ -60,7 +60,7 @@ const all = ['apt-get', 'wg', 'wg-quick', 'iptables', 'ip'];
   await b.keeper.look();
   assert.ok(b.used.up && b.ran.every((x) => x.startsWith('sudo -n ')) && !b.ran.some((x) => / install /.test(x)));
   await b.used.addPeer('s', require('../src/vpn/wireguard').genKeypair().publicKey, 'A'.repeat(43) + '=', 1000);
-  assert.match(b.ran.at(-1), /^sudo -n wg set umbra-srv peer /);
+  assert.match(b.ran.at(-1), /^sudo -n .* sh wg set umbra-srv peer /);
   await b.keeper.stop();
   ok('a node that is not root: every command goes through sudo, and nothing is installed that is there');
 
