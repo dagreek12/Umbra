@@ -170,6 +170,80 @@ async function waitFor(fn, ms, what) {
     ok('a tunnel that closes while the next one is being set up does not take that one with it');
   }
 
+  // how long after the press the block is up, with a DNS server that is slow or answers nothing
+  {
+    const dns = require('dns');
+    const { remember } = require('../src/p2p/dns-cache');
+    const { VpnController } = require('../src/vpn/controller');
+    const wgLib = require('../src/vpn/wireguard');
+    const real = dns.lookup;
+    let asked = 0;
+    // @ts-ignore (only what dns-cache.js uses)
+    dns.lookup = (name, o, cb) => {
+      asked++;
+      const n = +(/^quick(\d)/.exec(name) || [])[1];
+      if (n) setTimeout(cb, 50, null, `203.0.113.${n}`, 4);
+      else setTimeout(cb, 9000, new Error('no answer')).unref();
+    };
+    try {
+      let at = 0;
+      const helper = {
+        handle: async (c) => {
+          if (c.op === 'guard') at = Date.now();
+          return { version: 6, up: false, guard: { available: true, on: c.op !== 'status' } };
+        },
+      };
+      const after = async (hosts) => {
+        const v = new VpnController({ helper, platform: 'win32', local: () => false });
+        v.platformSupported = () => true;
+        const t = Date.now();
+        await v.enable({ killSwitch: true, hosts });
+        return [at - t, v];
+      };
+      // four of them answer: the rest is not waited for
+      const names = [
+        'quick1.example',
+        'quick2.example',
+        'quick3.example',
+        'quick4.example',
+        'dead1.example',
+        'dead2.example',
+      ];
+      const [first] = await after(names);
+      assert.ok(first < 1000, `${first} ms`);
+      // the next time nobody is asked at all
+      asked = 0;
+      const [again, v] = await after(names);
+      assert.ok(again < 200 && asked === 0, `${again} ms, ${asked} questions`);
+      // an earlier run's addresses count too; nothing known and no answer: four seconds, no more
+      for (let i = 0; i < 4; i++) remember(`old${i}.example`, `198.51.100.${i + 1}`);
+      assert.ok(
+        (await after(['old0.example', 'old1.example', 'old2.example', 'old3.example', 'dead3.example']))[0] < 200,
+      );
+      const [worst] = await after(['dead4.example']);
+      assert.ok(worst >= 3900 && worst < 5000, `${worst} ms`);
+      // and the first tunnel does not wait for each name in turn
+      const k = wgLib.genKeypair();
+      const t = Date.now();
+      await v.onTunnel({
+        label: 'w',
+        host: 'quick1.example',
+        wgInfo: { pub: k.publicKey, port: 1, ip: '10.77.0.2', dns: '1.1.1.1', relay: true },
+        psk: k.privateKey,
+        relayEndpoint: '127.0.0.1:40000',
+        keep: [...names, 'dead5.example', 'dead6.example', 'dead7.example'],
+      });
+      assert.equal(v.status.state, 'connected');
+      assert.ok(Date.now() - t < 2500, `${Date.now() - t} ms`);
+      assert.deepEqual(v.excluded.slice().sort(), ['203.0.113.1', '203.0.113.2', '203.0.113.3', '203.0.113.4']);
+      ok(
+        `the kill switch is up ${again} ms after the press where the nodes are known, and does not wait for a DNS server that is slow`,
+      );
+    } finally {
+      dns.lookup = real;
+    }
+  }
+
   // a webhost's VPN gives clients the internet only: not each other, not the server, not its
   // private networks or the cloud metadata service (169.254.169.254)
   {
