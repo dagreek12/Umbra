@@ -88,8 +88,13 @@ const okPort = (p) => p === undefined || p === null || (Number.isInteger(p) && p
 
 /** both: what the command printed as an error or a notice too (pfctl says some things only there). */
 function realExec(cmd, args, input, both = false) {
+  // (what Node gives a program as its input is a socket, and Linux lets nobody open a socket by its
+  // name: "wg ... /dev/stdin" fails with "No such device or address". Through cat it is a pipe)
+  const [file, list] = args.includes('/dev/stdin')
+    ? ['/bin/sh', ['-c', 'cat | "$@"', 'sh', cmd, ...args]]
+    : [cmd, args];
   return new Promise((resolve, reject) => {
-    const p = execFile(cmd, args, { timeout: 20_000 }, (err, stdout, stderr) =>
+    const p = execFile(file, list, { timeout: 20_000 }, (err, stdout, stderr) =>
       err
         ? reject(new Error(`${cmd} ${args[0] || ''}: ${String(stderr || err.message).trim()}`))
         : resolve(both ? `${stdout}\n${stderr}` : stdout),

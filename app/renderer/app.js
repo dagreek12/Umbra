@@ -750,7 +750,7 @@ function renderVpn(v) {
   inst.hidden = !missing && !stale;
   // (repairs: a missing helper has its button above; WireGuard's own is for Windows, where it can be missing too)
   const win = v.platform === 'win32';
-  $('#vpn-fix-opt').hidden = missing && !win;
+  $('#vpn-fix-opt').hidden = false;
   $('#vpn-fix-helper').hidden = missing;
   $('#vpn-fix-wg').hidden = !win;
   for (const b of ['#vpn-fix-helper', '#vpn-fix-wg']) $(b).disabled = !!v.enabled || !!S.vpnFixing;
@@ -1036,6 +1036,75 @@ for (const [id, what, name] of [
     S.vpnFixing = false;
     refreshVpn();
   });
+
+/* "Find the problem": what is wrong, and a button for each thing that Umbra can set right */
+async function findProblems(after = '') {
+  const btn = $('#vpn-find');
+  const msg = $('#vpn-find-msg');
+  btn.disabled = true;
+  msg.className = 'form-msg';
+  msg.textContent = after || 'Looking…';
+  try {
+    const list = await api('vpnProblems');
+    $('#vpn-found').replaceChildren(
+      ...list.map((x) => {
+        const li = document.createElement('li');
+        const h = document.createElement('b');
+        const p = document.createElement('p');
+        h.textContent = x.title;
+        p.textContent = x.text;
+        li.append(h, p);
+        if (x.fix) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'btn btn-quiet';
+          b.textContent = x.fix.label;
+          b.addEventListener('click', () => fixProblem(x.fix, b));
+          li.append(b);
+        }
+        return li;
+      }),
+    );
+    if (!after)
+      msg.textContent = list.length
+        ? ''
+        : 'Nothing is wrong that Umbra can see. If a website still does not load, use "Check for leaks" above.';
+  } catch (err) {
+    msg.className = 'form-msg err';
+    msg.textContent = err.message;
+  }
+  btn.disabled = false;
+}
+async function fixProblem(fix, b) {
+  const msg = $('#vpn-find-msg');
+  if (fix.id === 'on') {
+    // the switch above, with the choices made there
+    $('#vpn-found').replaceChildren();
+    msg.textContent = '';
+    if (!$('#vpn-on').checked) $('#vpn-on').click();
+    return;
+  }
+  for (const x of $$('#vpn-found button')) x.disabled = true;
+  $('#vpn-find').disabled = S.vpnFixing = true;
+  msg.className = 'form-msg';
+  msg.textContent = `${fix.label}: working on it. Say yes if you are asked for an administrator…`;
+  b.textContent = 'Working…';
+  try {
+    const { said } = await api('vpnFix', { id: fix.id });
+    msg.className = 'form-msg ok';
+    msg.textContent = said;
+    S.vpnFixing = false;
+    refreshVpn();
+    await findProblems(said);
+  } catch (err) {
+    S.vpnFixing = false;
+    refreshVpn();
+    await findProblems(' ');
+    msg.className = 'form-msg err';
+    msg.textContent = err.message;
+  }
+}
+$('#vpn-find').addEventListener('click', () => findProblems());
 
 /* "Is anything getting out around the VPN?" (src/vpn/leakcheck.js): one finding a row */
 const LEAK_WORD = { ok: 'Clear', warn: 'Weak spot', bad: 'Leak', info: 'Note' };

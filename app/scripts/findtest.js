@@ -14,6 +14,7 @@ const { UmbraEngine } = require('../src/core/engine');
 const { LightEngine } = require('../src/light/engine');
 const { VpnController } = require('../src/vpn/controller');
 const wg = require('../src/vpn/wireguard');
+const doctor = require('../src/app/doctor');
 const PASS = 'a-passphrase-123';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-find-'));
 let n = 0;
@@ -144,6 +145,40 @@ async function waitFor(f, ms, what) {
   assert.ok(full.p2p.peers.size <= 4, 'and it keeps to its number of links');
   ok('all links taken by nodes that offer no VPN: one makes room for a webhost, and the tunnel opens');
   await full.vpnDisable();
+  // the same wallet, for "Find the problem" (src/app/doctor.js) with the real engine behind it
+  const wifi = { eth0: [{ family: 'IPv4', address: '192.168.1.5', internal: false }] };
+  const find = async (o = {}) =>
+    doctor.examine(await doctor.look({ engine: full, platform: 'linux', ifaces: wifi, ...o }));
+  const ids = (l) => l.map((x) => x.id).join();
+  assert.equal(ids(await find()), 'off');
+  await full.vpnEnable({ killSwitch: true, twoHop: true });
+  full.setVpnCountry({ cc: 'ZZ' });
+  assert.equal(ids(await find()), 'two-hops,country,search');
+  let offs = 0;
+  const disable = full.vpnDisable.bind(full);
+  full.vpnDisable = () => (offs++, disable());
+  await doctor.fix('one-hop', { engine: full });
+  await doctor.fix('any-country', { engine: full });
+  assert.deepEqual([full.vpn.twoHop, full.vpn.killSwitch, full.vpnCountry(), offs], [false, true, null, 0]);
+  if (full.vpn.status.state !== 'connected') await doctor.fix('search', { engine: full });
+  await waitFor(
+    () => full.vpn.status.state === 'connected',
+    60_000,
+    () => 'a tunnel after the fixes; ' + full.vpn.info().why,
+  );
+  assert.equal(ids(await find()), '', 'nothing left to find');
+  assert.match((await doctor.fix('search', { engine: full })).said, /connected/);
+  ok('"Find the problem": two hops and a country nobody is in are found, and their buttons lead to a tunnel');
+  full.vpnDisable = disable;
+  await full.vpnDisable();
+  // a clock an hour behind: blocks come "from the future"
+  const now = full.lc.now;
+  full.lc.now = () => Date.now() - 3_600_000;
+  await waitFor(() => full.lc.futureAt, 20_000, 'a refused block');
+  const seen = await doctor.look({ engine: full, platform: 'linux', ifaces: wifi, now: full.lc.now() });
+  assert.equal(ids(doctor.examine(seen)), 'clock');
+  full.lc.now = now;
+  ok('a clock that is an hour behind is found');
   full.stop();
 
   /* webhosts that are registered for it and do not have it running */

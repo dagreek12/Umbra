@@ -9,6 +9,7 @@
 #   sudo cp deploy/umbra-node.service /etc/systemd/system/ && sudo systemctl enable --now umbra-node
 #   journalctl -u umbra-node -f
 # Use Node.js 24 (/usr/bin/node -v): its built-in ML-DSA and ML-KEM are about 15x faster than the fallback.
+# NOT for a webhost with a VPN: this service may not use root, and the VPN needs it (umbra-webhost.service).
 [Unit]
 Description=Umbra node
 After=network-online.target

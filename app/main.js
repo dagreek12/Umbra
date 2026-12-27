@@ -23,6 +23,7 @@ const { OwnRoute } = require('./src/app/own-route');
 const { ProgramProxy } = require('./src/app/program-proxy');
 const { Keystore } = require('./src/core/wallet');
 const { Vault, ensureSpare, sameTimes, hideWallet, FILE: SPARE } = require('./src/app/hidden-wallet');
+const doctor = require('./src/app/doctor');
 const { AlwaysOn, loginItem } = require('./src/app/always-on');
 const { SocketHelper, ownerOf } = require('./src/vpn/controller');
 const { hostOf } = require('./src/p2p/dns-cache');
@@ -158,6 +159,8 @@ const METHODS = [
   'vpnDisable',
   'vpnInstallHelper',
   'vpnRepair',
+  'vpnProblems',
+  'vpnFix',
   'vpnCheck',
   'vpnStats',
   'ispView',
@@ -322,6 +325,14 @@ async function repairVpn(what) {
     repairing = false;
   }
 }
+
+/** "Find the problem": what keeps the VPN from working here (src/app/doctor.js). */
+async function vpnProblems() {
+  if (!engine.vpn || !engine.webhosts) throw new Error('this needs the main network');
+  return doctor.examine(await doctor.look({ engine, always }));
+}
+const fixVpn = (id) =>
+  doctor.fix(id, { engine, always, repair: repairVpn, setClock: () => runElevated('set-clock-windows.ps1') });
 
 /** Runs the helper installer with the OS's own administrator prompt. fresh: without what an earlier one left (Windows). */
 function installVpnHelper(fresh = false) {
@@ -603,6 +614,8 @@ app.whenReady().then(async () => {
         return { ok: true, data: browsers.choose(pick.filePaths[0]) };
       }
       if (method === 'vpnEnable' && repairing) throw new Error('Wait until the repair is done');
+      if (method === 'vpnProblems') return { ok: true, data: await vpnProblems() };
+      if (method === 'vpnFix') return { ok: true, data: await fixVpn(args && args.id) };
       if (method === 'vpnRepair') return { ok: true, data: await repairVpn(args && args.what) };
       if (method === 'vpnInstallHelper') return { ok: true, data: await installVpnHelper() };
       if (method === 'walletShelf') {

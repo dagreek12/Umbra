@@ -24,6 +24,8 @@ export DEBIAN_FRONTEND=noninteractive
 if ! command -v apache2 >/dev/null || ! command -v certbot >/dev/null; then apt-get update -q; fi
 command -v apache2 >/dev/null || apt-get install -y -q apache2
 command -v certbot >/dev/null || apt-get install -y -q certbot python3-certbot-apache
+# what the node's VPN server needs (the node installs it too where it may)
+command -v wg-quick >/dev/null && command -v iptables >/dev/null || { apt-get update -q; NEEDRESTART_SUSPEND=1 apt-get install -y -q wireguard-tools iptables; }
 a2enmod -q proxy proxy_http proxy_wstunnel rewrite headers ssl setenvif >/dev/null
 
 STATE=/etc/umbra/apache-$DOMAIN.secret

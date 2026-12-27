@@ -58,6 +58,11 @@
  *                           nodes and peers that set no --region on the map, by their address; offline
  *   --api-host <ip>         address for the API (default 0.0.0.0; use 127.0.0.1 behind Caddy)
  *   --vpn-server <udpPort>  webhosts: offer the system-wide VPN (needs root + wireguard-tools)
+ *                           A node whose wallet is registered as a webhost with a VPN serves it without this
+ *                           flag too, and installs WireGuard where it is missing (as root, or with a sudo
+ *                           that asks for no password)
+ *   --no-vpn-server         never serve the VPN from this node
+ *   --no-vpn-install        never install anything; say in the log what is missing
  *   --ws-listen <ip:port>   also accept disguised links over WebSocket (put Apache2 in front; default 127.0.0.1:7443)
  *   --ws-path </secret>     the secret URL path Apache forwards to this node
  *   --public-url <wss://…>  the disguised entrance other nodes and wallets should use
@@ -128,6 +133,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   const genesisFile = where(a.genesis, 'genesis file');
   if (!fs.existsSync(genesisFile)) die(`genesis file ${genesisFile} does not exist`);
   where(a.data, 'data folder');
+  if (a['vpn-server'] && a['no-vpn-server']) die('--vpn-server and --no-vpn-server say opposite things: keep one');
   if (a['daily-limit'] !== undefined && !(+a['daily-limit'] > 0))
     die('--daily-limit needs a number of gigabytes per day, like 50');
   if (a['rate-limit'] !== undefined && !(+a['rate-limit'] > 0 && Number.isFinite(+a['rate-limit'])))
@@ -241,6 +247,8 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
       api: a['api-port'] ? { port: +a['api-port'], host: a['api-host'] || '0.0.0.0' } : undefined,
       openPeers: a['no-open-peers'] ? false : undefined,
       vpnServer: a['vpn-server'] ? { enabled: true, port: +a['vpn-server'] } : undefined,
+      vpnAuto: !a['no-vpn-server'],
+      vpnInstall: a['no-vpn-install'] ? false : undefined,
       ws: a['ws-path']
         ? {
             host: String(a['ws-listen'] || '127.0.0.1:7443').split(':')[0],
@@ -366,7 +374,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
   setInterval(() => {
     const x = engine.overview();
     console.log(
-      `${ts()}  status       height #${x.height} | peers ${x.network.peers.length} | round ${x.network.consensus.round} ${x.network.consensus.step} | mempool ${x.mempool} | db ${(x.storage.bytes / 1048576).toFixed(1)} MB${x.founder.jailedUntil ? ' | JAILED until #' + x.founder.jailedUntil : ''}${x.network.vpnServer ? ' | vpn clients ' + x.network.vpnServer.clients : ''}${netNow()}${x.network.rate ? ` (limit ${x.network.rate.limitMbit}, ${x.network.rate.starved ? 'no room' : x.network.rate.leftMbit + ' for tunnels and cover'})` : ''}${x.network.bandwidth ? ` | bandwidth ${x.network.bandwidth.usedGB}/${x.network.bandwidth.limitGB} GB today` : ''}`,
+      `${ts()}  status       height #${x.height} | peers ${x.network.peers.length} | round ${x.network.consensus.round} ${x.network.consensus.step} | mempool ${x.mempool} | db ${(x.storage.bytes / 1048576).toFixed(1)} MB${x.founder.jailedUntil ? ' | JAILED until #' + x.founder.jailedUntil : ''}${x.network.vpnServer ? (x.network.vpnServer.up ? ' | vpn clients ' + x.network.vpnServer.clients : ' | VPN NOT RUNNING') : ''}${netNow()}${x.network.rate ? ` (limit ${x.network.rate.limitMbit}, ${x.network.rate.starved ? 'no room' : x.network.rate.leftMbit + ' for tunnels and cover'})` : ''}${x.network.bandwidth ? ` | bandwidth ${x.network.bandwidth.usedGB}/${x.network.bandwidth.limitGB} GB today` : ''}`,
     );
     if (x.network.consensus.notVoting)
       console.log(`${ts()}  validator    NOT VOTING: ${x.network.consensus.notVoting}`);

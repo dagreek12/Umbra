@@ -1325,6 +1325,15 @@ class LightEngine extends EventEmitter {
   vpnStats() {
     return this.meter.snapshot();
   }
+  /** Other nodes, webhosts first ("Try other webhosts" on the VPN page). */
+  findOthers() {
+    if (!this.running) throw new Error('wallet locked');
+    if (this.vpn.enabled && this.vpn.status.state === 'connected') return { searching: false }; // (not under a working tunnel)
+    for (const p of [...this.p2p.peers.values()]) p.close('looking for others');
+    this.mesh.refused.clear();
+    setTimeout(() => this._dialWebhosts(), 300);
+    return { searching: true };
+  }
   /** "Is anything getting out around the VPN?": what this computer can see and try for itself (vpn/leakcheck.js). */
   async vpnCheck() {
     const n = this.net || {};
