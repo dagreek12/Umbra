@@ -89,7 +89,7 @@ const roles = {
       network: {
         genesis,
         port: PORT,
-        host: '0.0.0.0',
+        host: HOSTS[i],
         seeds: HOSTS.filter((_, k) => k !== +i).map((h) => `${h}:${PORT}`),
         blockMs: 4000,
         cover: 'off',
@@ -143,16 +143,6 @@ async function insideTheApp(dir) {
     throw new Error('?');
   });
 }
-
-if (process.versions.electron && !process.env.ELECTRON_RUN_AS_NODE) insideTheApp(process.env.UMBRA_WHOLE_DIR);
-else if (process.argv[2] === 'role') roles[process.argv[3]](...process.argv.slice(4));
-else
-  main().catch(async (e) => {
-    console.error('FAILED:', e.stack);
-    await tell().catch(() => {});
-    clean();
-    process.exit(1);
-  });
 
 /* ---------- the test ---------- */
 const kids = [];
@@ -226,7 +216,7 @@ async function main() {
   let n = 0;
   const ok = (m) => console.log(`  ✓ ${++n}. ${m}`);
   const { Chain } = require('../src/core/chain');
-  const { Keystore } = require('../src/core/keystore');
+  const { Keystore } = require('../src/core/wallet');
   const C = require('../src/core/crypto');
   const wg = require('../src/vpn/wireguard');
   await C.init();
@@ -471,3 +461,13 @@ async function main() {
   console.log(`\nAll ${n} checks of the whole thing passed.`);
   process.exit(0);
 }
+
+if (process.versions.electron && !process.env.ELECTRON_RUN_AS_NODE) insideTheApp(process.env.UMBRA_WHOLE_DIR);
+else if (process.argv[2] === 'role') roles[process.argv[3]](...process.argv.slice(4));
+else
+  main().catch(async (e) => {
+    console.error('FAILED:', e.stack);
+    await tell().catch(() => {});
+    clean();
+    process.exit(1);
+  });
