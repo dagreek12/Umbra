@@ -233,7 +233,7 @@ async function run() {
       refused: [],
       faces: [1, 1, 1, 1, 1],
       nav: true,
-      state: 'Everything this computer sends leaves through a webhost in Germany, si',
+      state: 'Everything this computer sends leaves through a webhost in Germany. Um',
       place: 'Germany',
       trail: ['off tight', 'nowhere', 'now'],
       down: '1.00',

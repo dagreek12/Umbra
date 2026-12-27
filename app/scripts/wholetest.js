@@ -366,7 +366,7 @@ async function main() {
 
   /* what moves on the page from here on */
   await js(`(() => {
-    const all = ['.vp-power', '.vp-actions', '.vp-grid', '.vp-more', '.vp-trail', '#dock'].map((q) => document.querySelector(q));
+    const all = ['.vp-power', '.vp-actions', '.vp-grid', '.vp-more', '#vp-path', '#vp-facts', '.vp-kinds', '#vp-if', '#vp-around', '.vp-trail', '#dock'].map((q) => document.querySelector(q));
     const at = () => JSON.stringify(all.map((e) => { const b = e.getBoundingClientRect(); return [Math.round(b.left), Math.round(b.top), Math.round(b.width)]; }));
     window.moved = []; let last = at();
     const look = () => { const x = at(); if (x !== last) { window.moved.push([last, x]); last = x; } requestAnimationFrame(look); };
@@ -400,7 +400,7 @@ async function main() {
   await waitFor(async () => (await lines()).some(([, , x]) => /^Decoy tunnel open/.test(x)), 60_000, 'the decoy');
   await sleep(3000);
   await picture('connected');
-  assert.deepEqual(await js('window.moved'), [], 'nothing on the page moved');
+  assert.deepEqual(await js('window.moved'), []);
   ok(`the ring counts down ("${await text('#vp-dial-sub')}"), a decoy runs beside it, and nothing on the page moved`);
 
   /* the change to the next webhost, at its own time */
@@ -416,7 +416,7 @@ async function main() {
   const after = Date.now();
   await sleep(3000);
   assert.equal((await from(wall))[PC], undefined, 'nothing from the own address during the change');
-  assert.deepEqual(await js('window.moved'), [], 'nothing on the page moved');
+  assert.deepEqual(await js('window.moved'), []);
   ok(
     `it changed by itself from ${now} to ${changed} after ${((after - pressed) / 60_000).toFixed(1)} minutes, and nothing left from the PC's own address`,
   );

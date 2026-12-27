@@ -829,7 +829,7 @@ function renderVpn(v) {
           : v.killSwitch
             ? 'Looking for a webhost.'
             : 'Looking for a webhost. Until one is found everything leaves directly, from your own address: the kill switch is off.',
-      connected: `Everything this computer sends leaves through ${vpnPlace(v)}${v.since ? ', since ' + new Date(v.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}. Umbra's own links and payments that show your address stay outside it.`,
+      connected: `Everything this computer sends leaves through ${vpnPlace(v)}. Umbra's own links and payments that show your address stay outside it.`,
       switching: `Nothing leaves this computer until the next tunnel opens, for a minute at most. After that traffic would go out directly, because the kill switch is off.`,
       blocked:
         "The kill switch blocks the internet until the next tunnel opens. Umbra's own links stay open to find it.",

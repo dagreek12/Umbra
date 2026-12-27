@@ -568,6 +568,14 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 .vp-place { font-family: var(--display); font-weight: 600; font-size: 34px; line-height: 1.1; color: var(--gold); margin: 4px 0 2px; overflow-wrap: anywhere; }
 .vp-place.none { color: var(--text); font-size: 24px; }
 .vp-place.bad { color: var(--alert); font-size: 24px; }
+/* room for the longest text each of these can hold, so that a tunnel opening moves nothing below it */
+#vpn-state { min-height: 2.9em; }
+@media (max-width: 1240px) { #vpn-state { min-height: 4.35em; } }
+.vp-place { min-height: 38px; }
+.vp-place.none, .vp-place.bad { line-height: 38px; }
+#vp-place-note, #vp-host, .vp-conn .vp-facts > div:not(.all) dd:not(.fig), .vp-facts.four dd, #vp-kept-last,
+#vp-if-rx, #vp-if-tx, #vp-if-drop, #vp-if-err { min-height: 3em; }
+#vp-if-note { min-height: 4.5em; }
 /* the path, as three boxes */
 .vp-path { display: flex; align-items: center; }
 .vp-hop { flex: none; padding: 9px 12px; box-shadow: inset 0 0 0 1px var(--hair-2); font-size: 13px; line-height: 1.3; min-width: 0; }
@@ -593,10 +601,10 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 .vp-bar { height: 6px; background: var(--hair); }
 .vp-bar div { height: 100%; width: 0; background: var(--gold); }
 /* the three large figures and the minute of speed under them */
-.vp-rates { display: flex; flex-wrap: wrap; gap: 14px 30px; }
+.vp-rates { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px 16px; }
 .vp-rate { display: flex; flex-direction: column; }
 .vp-rate > span { font-size: 13px; color: var(--muted); }
-.vp-rate b { font-family: var(--code); font-weight: 400; font-size: 36px; line-height: 1.1; letter-spacing: -0.03em; color: var(--text); white-space: nowrap; }
+.vp-rate b { font-family: var(--code); font-weight: 400; font-size: clamp(26px, 2.4vw, 36px); line-height: 1.1; letter-spacing: -0.03em; color: var(--text); white-space: nowrap; }
 .vp-rate b small { font-size: 15px; letter-spacing: 0; color: var(--muted); }
 .vp-rate.down b { color: var(--gold); }
 .vp-rate.up b { color: var(--violet); }
@@ -720,4 +728,3 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 }
 /* (as tall as it gets while a connection is made: the cards below stay where they are) */
 #vp-around { min-height: 248px; align-content: start; }
-#vp-kept-last { min-height: 1.5em; }
