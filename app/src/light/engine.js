@@ -371,7 +371,25 @@ class LightEngine extends EventEmitter {
       this.p2p.book.add(w0[1].endpoint);
       this.p2p.dial(w0[1].endpoint);
     }
-    for (const [, w] of sample(want, Math.max(0, (this.net.maxPeers || 8) - this.p2p.peers.size))) {
+    // All links can be taken by nodes that offer no VPN. Then one or two of them make room: without
+    // a webhost to ask, the VPN would wait for ever.
+    let room = Math.max(0, (this.net.maxPeers || 8) - this.p2p.peers.size);
+    if (want.length && !this.mesh.tunnel?.vpn) {
+      const useful = (p) => {
+        const w = p.wallet && this.webhosts.get(p.wallet);
+        return !!w && !!w.wg && !this.mesh.refused.has(p.wallet) && (!this.mesh.wants || this.mesh.wants(p.wallet));
+      };
+      const peers = [...this.p2p.peers.values()];
+      const need = Math.min(want.length, 2 - peers.filter(useful).length) - room;
+      if (need > 0) {
+        const spare = peers.filter((p) => !useful(p) && !p.following);
+        for (const p of sample(spare, need)) {
+          p.close('making room for a webhost');
+          room++;
+        }
+      }
+    }
+    for (const [, w] of sample(want, room)) {
       this.p2p.book.add(w.endpoint);
       this.p2p.dial(w.endpoint);
     }

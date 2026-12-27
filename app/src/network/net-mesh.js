@@ -81,6 +81,7 @@ const PROVE_MS = 8000; // how long a new tunnel has for its first packet back
 const SILENT_MS = 15_000; // packets go in and nothing comes out: dead
 const VPN_OPEN_MS = 6000; // how long a webhost has to answer (with two hops the second may have to be dialled)
 const STAY_WAIT_MS = 15_000; // for the webhost that was used last, when the VPN is turned on
+const SAY_WHY_MS = 12_000; // the VPN is on and has no tunnel: the page says why after this long
 const HOST_REST_MS = 2 * 60_000; // a webhost whose tunnel was dead is not the first choice for this long
 const KEEPALIVE = 32; // a WireGuard packet with nothing in it: no answer is due
 const EXIT_REST_MS = 10 * 60_000; // an exit that could not be reached is left alone for this long
@@ -161,6 +162,7 @@ class NetMesh extends EventEmitter {
     this.next = null; // the tunnel being opened to take over from the one in use
     this.prev = null; // the one it took over from, until the new one has proved itself
     this.badHosts = new Map(); // webhost -> when its tunnel went dead
+    this.refused = new Map(); // webhost -> [when, why] it gave this wallet no tunnel for the VPN
     this.switchBefore = SWITCH_BEFORE_MS; // (tests are quicker)
     this.proveMs = PROVE_MS;
     this.silentMs = SILENT_MS;
@@ -290,6 +292,9 @@ class NetMesh extends EventEmitter {
             ? 'no webhost in the country you chose can be reached right now'
             : 'two hops need a linked webhost and another one, at a different place, that both run version 1.11.0 or later. To use one hop for now, turn the VPN off, switch "Two hops" off and turn the VPN on again',
       );
+    // (one hop, wherever: said after a moment, as finding the first one takes a few seconds)
+    if (vpnOn && eager && !cur && !this.vpn.twoHop && !this.wants && now - this.stayFrom > SAY_WHY_MS)
+      this.vpn.waitingFor(this._whyNone(now, vpnHosts.length));
     const pool = eager && (vpnHosts.length || (vpnOn && (this.prefer || this.wants || this.stay))) ? vpnHosts : peers;
     for (let k = 0; !this.plain && k < Math.max(1, Math.round(this.coverBoost)); k++) {
       if (!pool.length || random() >= (eager ? 1 : 0.6)) continue;
@@ -321,9 +326,12 @@ class NetMesh extends EventEmitter {
         silent ||
         !this.p2p.peers.has(t.peerId) ||
         (!t.ok && now - t.opened > this._patience(t))
-      )
+      ) {
+        if (!t.ok && vpnOn && this.p2p.peers.has(t.peerId)) this._refusal(t, 'did not answer');
+        else if (withoutVpn && !t.like && !t.plain && t.keys)
+          this._refusal(t, 'offer the VPN, but their VPN is not running');
         this._end(t);
-      else if (t.ok && (!this.rate || this.rate.room('out'))) {
+      } else if (t.ok && (!this.rate || this.rate.room('out'))) {
         // (filler frames, unless --rate-limit leaves no room for them at this moment)
         const n = (1 + ((random() * 3) | 0)) * Math.max(1, Math.round(this.coverBoost));
         const before = this.p2p.netOut;
@@ -343,7 +351,29 @@ class NetMesh extends EventEmitter {
       else if (s.exit && !this.p2p.peers.has(s.peerId)) this._closeHosted(sid, s);
     }
     for (const [sid, c] of this.closedSids) if (now - c.at > 600_000) this.closedSids.delete(sid);
+    for (const [w, [at]] of this.refused) if (now - at > HOST_REST_MS) this.refused.delete(w);
     this.emit('tick', { contacts, snapshot: this.snapshot() });
+  }
+
+  /** A webhost gave no tunnel for the VPN: others first for a while, and the page can say why there is none. */
+  _refusal(t, why) {
+    if (this.refused.size > 1000) this.refused.clear();
+    this.refused.set(t.hostAddr, [Date.now(), why]);
+    this.badHosts.set(t.hostAddr, Date.now());
+  }
+  /** Why the VPN has no tunnel yet, in words for the page (one hop). */
+  _whyNone(now, linked) {
+    const last = [...this.refused.values()].filter(([at]) => now - at < HOST_REST_MS).map(([, why]) => why);
+    if (last.length) {
+      const by = new Map();
+      for (const w of last) by.set(w, (by.get(w) || 0) + 1);
+      return [...by].map(([w, k]) => `${k} webhost${k > 1 ? 's' : ''} asked: ${w}`).join('; ') + '. Trying others';
+    }
+    if (linked) return null;
+    const offer = [...this.getWebhosts().values()].filter((w) => w && w.wg).length;
+    return offer
+      ? `this wallet knows ${offer} webhost${offer > 1 ? 's' : ''} with a VPN and could not reach one yet`
+      : 'this wallet has not found a webhost with a VPN yet';
   }
 
   /** How long a webhost has to answer a request for a tunnel. */
@@ -1047,6 +1077,7 @@ class NetMesh extends EventEmitter {
         this.badExits.set(tun.exit.address, Date.now());
       }
       if (tun.stream) return this._routeOver(tun, 'that webhost has no room');
+      if (tun.keys && !tun.like && !tun.exit) this._refusal(tun, 'are full, or at their limit for today');
       if (tun === this.next) this.next = null;
       else this.tunnel = null; // that webhost is at its bandwidth limit today: the next meeting tries another
     } else if (t === 'tun-gone') {
