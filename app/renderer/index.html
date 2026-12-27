@@ -480,6 +480,15 @@
               <label class="lock-check"><input type="checkbox" id="start-hold"><span>Always on: nothing gets out until the VPN is up</span></label>
               <p class="vp-note" id="start-note"></p>
             </div>
+            <div class="vp-opt" id="vpn-fix-opt" hidden>
+              <span class="vp-label">If the VPN doesn't work</span>
+              <div class="btn-row">
+                <button class="btn btn-quiet" id="vpn-fix-helper" type="button">Reinstall VPN helper</button>
+                <button class="btn btn-quiet" id="vpn-fix-wg" type="button" hidden>Reinstall WireGuard</button>
+              </div>
+              <p class="vp-note" id="vpn-fix-note"></p>
+              <p class="form-msg" id="vpn-fix-msg" role="status"></p>
+            </div>
             <p class="form-msg" id="vpn-more-msg" role="status"></p>
           </section>
 

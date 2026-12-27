@@ -157,6 +157,7 @@ const METHODS = [
   'setVpnStay',
   'vpnDisable',
   'vpnInstallHelper',
+  'vpnRepair',
   'vpnCheck',
   'vpnStats',
   'ispView',
@@ -254,8 +255,76 @@ function vpnFiles() {
   return { base, helper };
 }
 
-/** Runs the helper installer with the OS's own administrator prompt. */
-function installVpnHelper() {
+/** The user who is signed in here: whoever the administrator is, the helper takes orders from this one. */
+function windowsUser() {
+  return new Promise((resolve, reject) => {
+    execFile(
+      path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'whoami.exe'),
+      ['/user', '/fo', 'csv', '/nh'],
+      { timeout: 10_000 },
+      (err, said) => {
+        const sid = /"(S-1-5-21(?:-\d{1,10}){4})"/.exec(String(said));
+        if (err || !sid) reject(new Error('could not tell which Windows user this is'));
+        else resolve(sid[1]);
+      },
+    );
+  });
+}
+
+/** One of the scripts in deploy/vpn/windows, after Windows has asked for an administrator. Gives its last line. */
+function runElevated(name, args = []) {
+  const sys = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
+  const script = path.join(vpnFiles().base, 'windows', name);
+  const log = path.join(app.getPath('temp'), `umbra-vpn-${process.pid}-${Date.now()}.txt`);
+  const q = (x) => "'" + String(x).replace(/'/g, "''") + "'";
+  // (what the elevated window says goes to a file: it cannot be read from here directly)
+  const inner = `& { try { & ${q(script)} ${args.join(' ')} *>&1 | Out-File -Encoding utf8 ${q(log)}; exit $LASTEXITCODE } catch { $_.Exception.Message | Out-File -Append -Encoding utf8 ${q(log)}; exit 1 } }`;
+  const outer = `$p = Start-Process -FilePath ${q(path.join(sys, 'WindowsPowerShell\\v1.0\\powershell.exe'))} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','${Buffer.from(inner, 'utf16le').toString('base64')}'; exit $p.ExitCode`;
+  return new Promise((resolve, reject) => {
+    execFile(
+      path.join(sys, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      ['-NoProfile', '-Command', outer],
+      // (without the module folders of another PowerShell version, should Umbra have been started from one)
+      {
+        timeout: 600_000,
+        windowsHide: true,
+        env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath')),
+      },
+      (e) => {
+        let text = '';
+        try {
+          text = fs.readFileSync(log, 'utf8').replace(/^\ufeff/, '');
+          fs.rmSync(log, { force: true });
+        } catch (_) {
+          /* the question for an administrator was answered with no */
+        }
+        const last = text.trim().split(/\r?\n/).pop();
+        if (e) reject(new Error(last || 'Nothing was changed: Windows needs an administrator to say yes'));
+        else resolve(last);
+      },
+    );
+  });
+}
+
+/** The VPN page's repairs. Only with the VPN off: a kill switch would be gone in the middle of it. */
+let repairing = false;
+async function repairVpn(what) {
+  if (!['helper', 'wireguard'].includes(what)) throw new Error('unknown repair');
+  if (what === 'wireguard' && process.platform !== 'win32') throw new Error('this is for Windows');
+  if (repairing) throw new Error('a repair is running already');
+  if (engine && engine.vpn && engine.vpn.enabled) throw new Error('Turn the VPN off first');
+  repairing = true;
+  try {
+    if (what === 'wireguard') return { said: await runElevated('reinstall-wireguard-windows.ps1') };
+    await installVpnHelper(true);
+    return { said: 'The VPN helper was reinstalled.' };
+  } finally {
+    repairing = false;
+  }
+}
+
+/** Runs the helper installer with the OS's own administrator prompt. fresh: without what an earlier one left (Windows). */
+function installVpnHelper(fresh = false) {
   const { base, helper } = vpnFiles();
   const user = os.userInfo().username;
   return new Promise((resolve, reject) => {
@@ -289,39 +358,9 @@ function installVpnHelper() {
         done,
       );
     } else if (process.platform === 'win32') {
-      // Windows asks for an administrator; the helper then takes orders from the user who is
-      // signed in here, whoever that administrator is
-      const sys = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
-      execFile(path.join(sys, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { timeout: 10_000 }, (err, said) => {
-        const sid = /"(S-1-5-21(?:-\d{1,10}){4})"/.exec(String(said));
-        if (err || !sid) return reject(new Error('could not tell which Windows user this is'));
-        const script = path.join(base, 'windows', 'install-helper-windows.ps1');
-        const log = path.join(app.getPath('temp'), `umbra-vpn-install-${process.pid}.txt`);
-        const q = (x) => "'" + String(x).replace(/'/g, "''") + "'";
-        // (what the elevated window says goes to a file: it cannot be read from here directly)
-        const inner = `& { try { & ${q(script)} ${sid[1]} *>&1 | Out-File -Encoding utf8 ${q(log)}; exit $LASTEXITCODE } catch { $_ | Out-File -Append -Encoding utf8 ${q(log)}; exit 1 } }`;
-        const outer = `$p = Start-Process -FilePath ${q(path.join(sys, 'WindowsPowerShell\\v1.0\\powershell.exe'))} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','${Buffer.from(inner, 'utf16le').toString('base64')}'; exit $p.ExitCode`;
-        execFile(
-          path.join(sys, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-          ['-NoProfile', '-Command', outer],
-          // (without the module folders of another PowerShell version, should Umbra have been started from one)
-          {
-            timeout: 180_000,
-            windowsHide: true,
-            env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k.toLowerCase() !== 'psmodulepath')),
-          },
-          (e) => {
-            let text = '';
-            try {
-              text = fs.readFileSync(log, 'utf8').replace(/^\ufeff/, '');
-              fs.rmSync(log, { force: true });
-            } catch (_) {
-              /* the question for an administrator was answered with no */
-            }
-            done(e, '', text || 'the helper was not installed');
-          },
-        );
-      });
+      windowsUser()
+        .then((sid) => runElevated('install-helper-windows.ps1', [sid, ...(fresh ? ['-Fresh'] : [])]))
+        .then(() => resolve({ installed: true }), reject);
     } else {
       reject(new Error('The system-wide VPN works on Windows, macOS and Linux'));
     }
@@ -563,6 +602,8 @@ app.whenReady().then(async () => {
         if (pick.canceled || !pick.filePaths.length) return { ok: true, data: browsers.view() };
         return { ok: true, data: browsers.choose(pick.filePaths[0]) };
       }
+      if (method === 'vpnEnable' && repairing) throw new Error('Wait until the repair is done');
+      if (method === 'vpnRepair') return { ok: true, data: await repairVpn(args && args.what) };
       if (method === 'vpnInstallHelper') return { ok: true, data: await installVpnHelper() };
       if (method === 'walletShelf') {
         // the wallet in use and the others used here before (by address only: no paths go to the page)

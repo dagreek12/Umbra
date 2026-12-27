@@ -748,14 +748,26 @@ function renderVpn(v) {
   const needs = v.platform === 'win32' ? 4 : 5;
   const stale = old || !!S.vpnHelperOld || (!missing && v.helperVersion && v.helperVersion < needs);
   inst.hidden = !missing && !stale;
+  // (repairs: a missing helper has its button above; WireGuard's own is for Windows, where it can be missing too)
+  const win = v.platform === 'win32';
+  $('#vpn-fix-opt').hidden = missing && !win;
+  $('#vpn-fix-helper').hidden = missing;
+  $('#vpn-fix-wg').hidden = !win;
+  for (const b of ['#vpn-fix-helper', '#vpn-fix-wg']) $(b).disabled = !!v.enabled || !!S.vpnFixing;
+  $('#vpn-fix-note').textContent = v.enabled
+    ? 'Turn the VPN off to use this.'
+    : win
+      ? 'Windows asks for an administrator. WireGuard is repaired in place, so tunnels of your own stay; if a new copy is needed, it comes from wireguard.com, from your own address.'
+      : 'Asks for your administrator password once.';
   inst.textContent = stale && !missing ? 'Update VPN helper' : 'Install VPN helper';
   if (missing)
     hint.textContent =
       v.platform === 'win32'
-        ? 'The VPN helper is not installed yet. First install WireGuard for Windows from wireguard.com/install, then press "Install VPN helper". Windows asks for an administrator once.'
+        ? 'The VPN helper is not installed yet. First press "Reinstall WireGuard" below if WireGuard for Windows is not on this computer (or get it from wireguard.com/install), then press "Install VPN helper". Windows asks for an administrator once.'
         : 'The VPN helper is not installed yet. It needs WireGuard tools (Ubuntu: sudo apt install wireguard-tools · macOS: brew install wireguard-tools), then your administrator password once.';
   else if (v.probe && v.probe.wireguard === false)
-    hint.textContent = 'WireGuard for Windows is missing. Install it from wireguard.com/install, then turn the VPN on.';
+    hint.textContent =
+      'WireGuard for Windows is missing. Press "Reinstall WireGuard" below, or get it from wireguard.com/install. Then turn the VPN on.';
   // (once the VPN is on, the page below says all of this with what is actually happening)
   hint.hidden = !!v.enabled && !missing && !(v.probe && v.probe.wireguard === false);
   const text =
@@ -1002,6 +1014,28 @@ $('#vpn-install').addEventListener('click', async () => {
   }
   refreshVpn();
 });
+
+for (const [id, what, name] of [
+  ['#vpn-fix-helper', 'helper', 'the VPN helper'],
+  ['#vpn-fix-wg', 'wireguard', 'WireGuard'],
+])
+  $(id).addEventListener('click', async () => {
+    const msg = $('#vpn-fix-msg');
+    S.vpnFixing = true;
+    for (const b of ['#vpn-fix-helper', '#vpn-fix-wg']) $(b).disabled = true;
+    msg.className = 'form-msg';
+    msg.textContent = `Reinstalling ${name}. Say yes when you are asked for an administrator; it can take a few minutes…`;
+    try {
+      const { said } = await api('vpnRepair', { what });
+      msg.className = 'form-msg ok';
+      msg.textContent = /Restart/.test(said) ? said : `${said} You can turn the VPN on now.`;
+    } catch (err) {
+      msg.className = 'form-msg err';
+      msg.textContent = err.message;
+    }
+    S.vpnFixing = false;
+    refreshVpn();
+  });
 
 /* "Is anything getting out around the VPN?" (src/vpn/leakcheck.js): one finding a row */
 const LEAK_WORD = { ok: 'Clear', warn: 'Weak spot', bad: 'Leak', info: 'Note' };

@@ -288,7 +288,7 @@ class NetMesh extends EventEmitter {
           ? null
           : this.wants
             ? 'no webhost in the country you chose can be reached right now'
-            : 'two hops need a linked webhost and another one, at a different place, that both run version 1.11.0 or later',
+            : 'two hops need a linked webhost and another one, at a different place, that both run version 1.11.0 or later. To use one hop for now, turn the VPN off, switch "Two hops" off and turn the VPN on again',
       );
     const pool = eager && (vpnHosts.length || (vpnOn && (this.prefer || this.wants || this.stay))) ? vpnHosts : peers;
     for (let k = 0; !this.plain && k < Math.max(1, Math.round(this.coverBoost)); k++) {

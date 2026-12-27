@@ -147,7 +147,30 @@ async function webhost(i) {
   const install = () => ps('-File', path.join(WIN, 'install-helper-windows.ps1'), sid);
   const [node, elsewhere] = [(await dns.promises.resolve4('github.com'))[0], '1.1.1.1'];
   try {
-    assert.match(install(), /helper installed/);
+    // Windows does not start the helper's program: the reason is said, in the last line, and no service is made
+    const block =
+      'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\umbra-vpn-helper.exe';
+    execFileSync('reg.exe', ['add', block, '/v', 'Debugger', '/d', 'C:\\not-there\\x.exe', '/f']);
+    let said = '';
+    try {
+      install();
+    } catch (e) {
+      said = String(e.stdout);
+    } finally {
+      execFileSync('reg.exe', ['delete', block, '/f']);
+    }
+    assert.match(
+      said.trim().split(/\r?\n/).pop(),
+      /^The VPN helper could not be installed: .*Protection history \(Windows error 2\)$/,
+      said,
+    );
+    assert.equal(ps('-Command', '@(Get-Service UmbraVpnHelper -ErrorAction SilentlyContinue).Count').trim(), '0');
+    ok('a helper that Windows does not start: the installer says why in one line, and leaves no service');
+
+    // a service from before that was switched off and whose program is gone
+    ps('-Command', "New-Service UmbraVpnHelper -BinaryPathName 'C:\\old\\x.exe' -StartupType Disabled | Out-Null");
+    assert.match(install(), /helper installed/, 'a service from before is repaired');
+    assert.match(install(), /helper installed/, 'and installing it once more is no trouble');
     const st = await waitFor(() => h({ op: 'status' }), 20_000, 'the helper to answer');
     assert.deepEqual(
       [st.version, st.up, st.guard.on, st.guard.available, st.wireguard],
@@ -385,6 +408,42 @@ async function webhost(i) {
     await h({ op: 'guard', on: true, nodes: [] });
     assert.match(install(), /helper installed/);
     await waitFor(async () => (await h({ op: 'status' })).guard.armed, 20_000, 'the new helper, with the kill switch');
+    // "Reinstall VPN helper": the same, but nothing of the old one stays, a kill switch least of all
+    fs.writeFileSync(path.join(process.env.ProgramFiles, 'Umbra VPN', 'left.txt'), 'x');
+    assert.match(ps('-File', path.join(WIN, 'install-helper-windows.ps1'), sid, '-Fresh'), /helper installed/);
+    await waitFor(async () => (await h({ op: 'status' })).guard.armed === false, 20_000, 'the fresh helper');
+    await waitFor(async () => (await tcp('1.0.0.1', 443)) === 'open', 15_000, 'the internet with the fresh helper');
+    assert.ok(!fs.existsSync(path.join(process.env.ProgramFiles, 'Umbra VPN', 'left.txt')));
+    ok('reinstalled from the VPN page: nothing of the old helper stays, and the internet is free');
+
+    // "Reinstall WireGuard": a program that is gone or was changed is put back, and the person's own tunnels stay
+    const redo = () => ps('-File', path.join(WIN, 'reinstall-wireguard-windows.ps1')).trim();
+    const wgDir = path.dirname(WG);
+    const own = path.join(wgDir, 'Data', 'Configurations', 'mine.conf.dpapi');
+    fs.mkdirSync(path.dirname(own), { recursive: true });
+    fs.writeFileSync(own, 'a tunnel of their own');
+    fs.rmSync(path.join(wgDir, 'wg.exe'));
+    console.log('     ' + redo());
+    assert.ok(fs.existsSync(path.join(wgDir, 'wg.exe')), 'the missing program is back');
+    assert.equal(fs.readFileSync(own, 'utf8'), 'a tunnel of their own');
+    fs.writeFileSync(path.join(wgDir, 'wg.exe'), 'something else');
+    console.log('     ' + redo());
+    assert.ok(fs.statSync(path.join(wgDir, 'wg.exe')).size > 50_000, "the changed program is WireGuard's again");
+    assert.equal(fs.readFileSync(own, 'utf8'), 'a tunnel of their own');
+    fs.rmSync(own);
+    // not installed at all: from wireguard.com, with its signature checked
+    ps(
+      '-Command',
+      "$k = Get-ChildItem 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall' | Where-Object { $_.GetValue('DisplayName') -eq 'WireGuard' } | Select-Object -First 1; Start-Process msiexec.exe -ArgumentList \"/x $($k.PSChildName) /qn /norestart\" -Wait",
+    );
+    assert.ok(!fs.existsSync(WG), 'WireGuard is gone');
+    assert.match(redo(), /WireGuard was installed\./);
+    assert.ok(fs.existsSync(WG) && !fs.existsSync(path.join(process.env.ProgramFiles, 'Umbra VPN Setup')));
+    assert.equal((await h({ op: 'status' })).wireguard, true, 'and the helper finds it');
+    ok(
+      "WireGuard reinstalled from the VPN page: repaired in place with the person's own tunnels kept, or fetched and checked",
+    );
+
     ps('-File', path.join(WIN, 'uninstall-helper-windows.ps1'));
     await waitFor(async () => (await tcp('1.0.0.1', 443)) === 'open', 15_000, 'the internet after removing the helper');
     await assert.rejects(h({ op: 'status' }), /helper-missing/);
