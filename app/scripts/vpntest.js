@@ -107,6 +107,30 @@ async function waitFor(fn, ms, what) {
     ok('the root helper runs commands one at a time and refuses anything that fails its checks');
   }
 
+  // on and off pressed quickly: whatever the helper is still busy with, the last press is what stays
+  {
+    const { VpnController } = require('../src/vpn/controller');
+    let wall = false;
+    const helper = {
+      handle: async ({ op, on, disarm }) => {
+        await sleep(op === 'status' ? 60 : 30);
+        if (op === 'guard') wall = !!on;
+        if (op === 'down' && disarm) wall = false;
+        return { ok: true, up: false, version: 5, guard: { available: true, on: wall } };
+      },
+    };
+    const make = () => new VpnController({ helper, dataDir: fs.mkdtempSync(path.join(tmp, 'turn-')), firewall: true });
+    let v = make();
+    await Promise.all([v.enable({ killSwitch: true }), sleep(10).then(() => v.disable())]);
+    assert.deepEqual([v.enabled, v.status.state, wall], [false, 'off', false], 'on, off');
+    v = make();
+    await Promise.all([v.enable({ killSwitch: true }), v.disable(), v.enable({ killSwitch: true })]);
+    assert.deepEqual([v.enabled, v.status.state, wall], [true, 'waiting', true], 'on, off, on');
+    await v.disable();
+    assert.equal(wall, false);
+    ok('on and off pressed quickly: the last press is what stays, and no kill switch is left behind');
+  }
+
   // a webhost's VPN gives clients the internet only: not each other, not the server, not its
   // private networks or the cloud metadata service (169.254.169.254)
   {

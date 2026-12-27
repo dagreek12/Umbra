@@ -179,6 +179,7 @@ class VpnController extends EventEmitter {
     this.excluded = []; // IPv4 addresses that are certainly routed around the tunnel while it is
     this.peer = null; // the tunnel's WireGuard peer as last given to the helper
     this.changing = Promise.resolve(); // changes of routes, one after another
+    this.turning = Promise.resolve(); // on and off, one after another: the last one asked for is what stays
   }
 
   /**
@@ -342,7 +343,19 @@ class VpnController extends EventEmitter {
     this.fw = { ...this.fw, available: true, on: true, reason: null };
     this.armed = true;
   }
-  async enable({ killSwitch = false, twoHop = false, pad = false, hosts = [] } = {}) {
+  _turn(run) {
+    const p = this.turning.then(run);
+    this.turning = p.catch(() => {});
+    return p;
+  }
+  enable(o) {
+    return this._turn(() => this._enable(o));
+  }
+  disable() {
+    this.enabled = false; // (at once: no tunnel that opens now is taken)
+    return this._turn(() => this._disable());
+  }
+  async _enable({ killSwitch = false, twoHop = false, pad = false, hosts = [] } = {}) {
     if (!this.platformSupported()) throw new Error('The system-wide VPN works on Windows, macOS and Linux');
     if (this.tidying) await this.tidying.catch(() => {});
     const p = await this.probe();
@@ -399,7 +412,7 @@ class VpnController extends EventEmitter {
     this.peer = null;
   }
 
-  async disable() {
+  async _disable() {
     this.enabled = false;
     this._release();
     await this.changing;
