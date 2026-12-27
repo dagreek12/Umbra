@@ -157,7 +157,7 @@ function examine(f) {
       'problem',
       'The VPN helper is from an older Umbra',
       win
-        ? 'While the tunnel changes, something that is already being sent can get around the kill switch for a moment.'
+        ? 'The newer one checks every packet as it leaves, not only the start of a connection.'
         : 'It can lose the connection when the webhost changes.',
       REPAIR,
     );

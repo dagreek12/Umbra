@@ -764,13 +764,13 @@ function renderVpn(v) {
       'The VPN helper on this computer is from before 1.11.0. With the kill switch on, only the first tunnel after turning the VPN on may carry traffic. Update it below.';
   if (gap)
     fwText =
-      'Update the VPN helper below: with the one on this computer, a call or a film that is already running can get around the kill switch for a moment while the tunnel changes.';
+      'A newer VPN helper is available: its firewall also checks every packet as it leaves, not only the start of a connection. Update it below.';
   fwLine.textContent = fwText;
   fwLine.hidden = !fwText;
   // (S.vpnHelperOld: the helper cannot count yet what the VPN page shows, see vpn-page.js)
   // (helperVersion under 4: it cannot change webhosts with the kill switch on)
   // (under 5: it cannot send DNS to this app's own server; Windows needs no help with that)
-  // (Windows, under 6: something already being sent could go on around the tunnel while it changed)
+  // (Windows, 6: its firewall looks at every packet)
   const needs = v.platform === 'win32' ? 6 : 5;
   const stale = old || !!S.vpnHelperOld || (!missing && v.helperVersion && v.helperVersion < needs);
   inst.hidden = !missing && !stale;
