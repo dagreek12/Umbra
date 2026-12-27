@@ -146,7 +146,7 @@ jobs:
       - name: DNS by the app, trackers, webhosts' short-lived keys, padding, who signs for webhosts' pay
         run: node scripts/veiltest.js
       - name: Routes of their own through two webhosts, the hidden wallet, countries, resting, always on
-        run: for t in streamtest hiddentest countrytest resttest startuptest; do node scripts/$t.js || exit 1; done
+        run: for t in findtest streamtest hiddentest countrytest resttest startuptest; do node scripts/$t.js || exit 1; done
       - name: Browser profiles and their sandbox (a Firefox that has been taken over, played by a script)
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -209,7 +209,7 @@ jobs:
       # Electron's crypto library lacks what Node's has (SHA-3, for one): the wallet's own suites
       # must pass on it too, not only the self-test.
       - name: The wallet's suites with Electron's Node
-        run: for t in featuretest veiltest privacytest nettest streamtest hiddentest countrytest resttest startuptest; do npx electron scripts/$t.js || exit 1; done
+        run: for t in featuretest veiltest privacytest nettest findtest streamtest hiddentest countrytest resttest startuptest; do npx electron scripts/$t.js || exit 1; done
         env:
           ELECTRON_RUN_AS_NODE: '1'
       - name: Disguised links and a decoy visit through the app's own browser engine
@@ -329,7 +329,7 @@ jobs:
         if: always()
         run: |
           bad=0
-          for t in streamtest hiddentest countrytest resttest startuptest featuretest veiltest; do
+          for t in findtest streamtest hiddentest countrytest resttest startuptest featuretest veiltest; do
             echo "== $t"; node scripts/$t.js || { echo "FAILED: $t"; bad=1; }
           done
           exit $bad

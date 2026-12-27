@@ -1,0 +1,173 @@
+'use strict';
+/**
+ * Finding a webhost for the VPN on a real local network, when it is not easy: every link is taken by
+ * nodes that offer none, and most webhosts that are registered for it do not have it running.
+ */
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const C = require('../src/core/crypto');
+const { Keystore } = require('../src/core/wallet');
+const { Chain } = require('../src/core/chain');
+const { UmbraEngine } = require('../src/core/engine');
+const { LightEngine } = require('../src/light/engine');
+const { VpnController } = require('../src/vpn/controller');
+const wg = require('../src/vpn/wireguard');
+const PASS = 'a-passphrase-123';
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-find-'));
+let n = 0;
+const ok = (m) => console.log(`  ✓ ${++n}. ${m}`);
+const sleep = (ms) =>
+  new Promise((r) => {
+    setTimeout(r, ms);
+  });
+async function waitFor(f, ms, what) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(40)) if (f()) return;
+  throw new Error('timed out waiting for ' + (typeof what === 'function' ? what() : what));
+}
+(async () => {
+  await C.init();
+  const N = 7;
+  const HOSTS = [4, 5, 6]; // the webhosts; the others are what the wallet meets first
+  const base = 33_000 + Math.floor(Math.random() * 500);
+  const ops = Array.from({ length: N }, (_, i) => {
+    const dir = path.join(root, 'n' + i);
+    const ks = new Keystore(dir);
+    const kp = ks.create(PASS);
+    const rec = JSON.parse(fs.readFileSync(ks.file, 'utf8'));
+    return { dir, address: kp.address, pubKey: rec.publicKey, kemPub: rec.kemPublicKey };
+  });
+  const genesis = Chain.buildGenesis({
+    chainId: 'umbra-find',
+    timestamp: Date.now(),
+    founder: ops[0].address,
+    founderPubKey: ops[0].pubKey,
+    bootstrap: ops.map((o, i) => ({
+      address: o.address,
+      pubKey: o.pubKey,
+      ...(HOSTS.includes(i)
+        ? {
+            webhost: {
+              endpoint: `127.0.0.1:${base + i}`,
+              kemPub: o.kemPub,
+              wg: { pub: wg.genKeypair().publicKey, port: 51820 },
+            },
+          }
+        : {}),
+    })),
+    sites: ['https://www.wikipedia.org'],
+    params: { stateTreeBits: 20, stateTree: 2 },
+  });
+  const nodes = [];
+  for (const [i, o] of ops.entries()) {
+    const e = new UmbraEngine(o.dir, {
+      mode: 'network',
+      blockMs: 500,
+      network: {
+        genesis,
+        port: base + i,
+        host: '127.0.0.1',
+        seeds: ops.slice(0, i).map((_, k) => `127.0.0.1:${base + k}`),
+        timeouts: { propose: 1500, prevote: 700, precommit: 700, delta: 300 },
+        blockMs: 500,
+        cover: 'off',
+        routeSameHost: true,
+        meshTickMs: 200,
+      },
+    });
+    await e.init();
+    e.unlock(PASS);
+    nodes.push(e);
+  }
+  const server = () => ({
+    up: true,
+    port: 51820,
+    dns: '1.1.1.1',
+    addPeer: async () => ({ pub: wg.genKeypair().publicKey, port: 51820, ip: '10.77.0.9', dns: '1.1.1.1' }),
+    removePeer() {},
+    stop() {},
+    info: () => ({}),
+  });
+  await waitFor(() => nodes.every((e) => e.p2p.peers.size >= N - 1 && e.chain.height >= 2), 60_000, 'the network');
+
+  const wallet = async (seeds, maxPeers) => {
+    const vpn = new VpnController({
+      local: () => false,
+      helper: {
+        handle: async (c) =>
+          c.op === 'status'
+            ? { version: 5, up: false, guard: { available: false }, wireguard: true }
+            : { ok: true, guard: { available: false } },
+      },
+    });
+    vpn.platformSupported = () => true;
+    const lw = new LightEngine(fs.mkdtempSync(path.join(root, 'lw')), {
+      vpnController: vpn,
+      network: {
+        genesis,
+        seeds: seeds.map((i) => `127.0.0.1:${base + i}`),
+        blockMs: 500,
+        routeSameHost: true,
+        meshTickMs: 200,
+        maxPeers,
+      },
+    });
+    await lw.init();
+    await lw.setup(PASS);
+    return lw;
+  };
+
+  /* every link taken by nodes without a VPN */
+  nodes[4].mesh.vpnServer = server();
+  nodes[5].mesh.vpnServer = server();
+  nodes[6].mesh.vpnServer = server();
+  const full = await wallet([0, 1, 2], 3);
+  const plain = ops.slice(0, 4).map((o) => o.address);
+  // (as it can happen by chance on a large network: nobody else is linked)
+  const dial = full.p2p.dial.bind(full.p2p);
+  full.p2p.dial = (a) => (HOSTS.some((i) => String(a).endsWith(':' + (base + i))) ? null : dial(a));
+  for (const p of [...full.p2p.peers.values()]) if (!plain.includes(p.wallet)) p.close('test');
+  await waitFor(
+    () => full.p2p.peers.size === 3 && [...full.p2p.peers.values()].every((p) => plain.includes(p.wallet)),
+    30_000,
+    'three links without a VPN',
+  );
+  await waitFor(() => full.webhosts.size === 3, 30_000, 'the wallet to know the webhosts');
+  full.p2p.dial = dial;
+  await full.vpnEnable({});
+  await waitFor(
+    () => full.vpn.status.state === 'connected',
+    45_000,
+    () => 'a tunnel; ' + JSON.stringify(full.vpn.info().why),
+  );
+  assert.ok(full.p2p.peers.size <= 4, 'and it keeps to its number of links');
+  ok('all links taken by nodes that offer no VPN: one makes room for a webhost, and the tunnel opens');
+  await full.vpnDisable();
+  full.stop();
+
+  /* webhosts that are registered for it and do not have it running */
+  for (const i of HOSTS) nodes[i].mesh.vpnServer = null;
+  const lw = await wallet([4, 5, 6], 8);
+  await waitFor(() => lw.webhosts.size === 3 && lw.p2p.peers.size >= 3, 30_000, 'the webhosts');
+  await lw.vpnEnable({});
+  await waitFor(
+    () => /VPN is not running/.test(lw.vpn.info().why || ''),
+    20_000,
+    () => 'the reason: ' + lw.vpn.info().why,
+  );
+  assert.notEqual(lw.vpn.status.state, 'connected');
+  ok('webhosts that say they offer it and do not: the page says so');
+  nodes[6].mesh.vpnServer = server();
+  const t = Date.now();
+  await waitFor(() => lw.vpn.status.state === 'connected', 150_000, 'the one that has it');
+  assert.equal(lw.vpn.status.webhostAddr, ops[6].address);
+  assert.equal(lw.vpn.info().why, null);
+  ok(`and as soon as one has it running, that one is used (after ${((Date.now() - t) / 1000).toFixed(0)} s)`);
+
+  console.log(`\nAll ${n} checks of finding a webhost passed.`);
+  process.exit(0);
+})().catch((e) => {
+  console.error('FAILED:', e.stack);
+  process.exit(1);
+});
