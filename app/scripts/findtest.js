@@ -31,7 +31,8 @@ async function waitFor(f, ms, what) {
   await C.init();
   const N = 7;
   const HOSTS = [4, 5, 6]; // the webhosts; the others are what the wallet meets first
-  const base = 33_000 + Math.floor(Math.random() * 500);
+  // (below 32768: from there on Linux gives ports to whatever connects somewhere, this test's own nodes too)
+  const base = 32_250 + Math.floor(Math.random() * 500);
   const ops = Array.from({ length: N }, (_, i) => {
     const dir = path.join(root, 'n' + i);
     const ks = new Keystore(dir);
@@ -90,7 +91,14 @@ async function waitFor(f, ms, what) {
     stop() {},
     info: () => ({}),
   });
-  await waitFor(() => nodes.every((e) => e.p2p.peers.size >= N - 1 && e.chain.height >= 2), 60_000, 'the network');
+  await waitFor(
+    () => nodes.every((e) => e.p2p.peers.size >= N - 1 && e.chain.height >= 2),
+    60_000,
+    () => {
+      const wrong = nodes.flatMap((e) => e.events.filter((x) => x.kind === 'error').map((x) => x.text));
+      return `the network: links ${nodes.map((e) => e.p2p.peers.size)}; ${wrong.join('; ') || 'no error'}`;
+    },
+  );
 
   const wallet = async (seeds, maxPeers) => {
     const vpn = new VpnController({

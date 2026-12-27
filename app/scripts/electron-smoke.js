@@ -206,6 +206,8 @@ async function run() {
       window.vpnPage.show();
       await new Promise((r) => setTimeout(r, 500));
       window.vpnPage.hide();
+      window.umbraConsole.add({ kind: 'vpn', text: 'a line for the console' });
+      for (let i = 0; i < 100 && !document.querySelector('#dock-log li:last-child span'); i++) await new Promise((r) => setTimeout(r, 50));
       const text = (s) => document.querySelector(s).textContent;
       return {
         refused,
@@ -220,6 +222,9 @@ async function run() {
         graph: document.querySelector('#vp-g-down').getAttribute('points').split(' ').length,
         around: document.querySelectorAll('#vp-around li').length,
         on: document.querySelector('#vpn-on').checked,
+        dial: document.querySelector('.vp-power').dataset.look + ' ' + /^next in [0-3]:[0-5][0-9]$/.test(text('#vp-dial-sub')),
+        ring: parseFloat(document.querySelector('#vp-dial-left').style.strokeDashoffset) > 0,
+        console: document.querySelector('#dock-log li:last-child span').textContent,
       };
     })()`);
     meter.stop();
@@ -228,7 +233,7 @@ async function run() {
       refused: [],
       faces: [1, 1, 1, 1, 1],
       nav: true,
-      state: 'Everything this computer sends is leaving through a webhost in Germany',
+      state: 'Everything this computer sends leaves through a webhost in Germany. Um',
       place: 'Germany',
       trail: ['off tight', 'nowhere', 'now'],
       down: '1.00',
@@ -237,6 +242,9 @@ async function run() {
       graph: 6,
       around: 4,
       on: true,
+      dial: 'on true',
+      ring: true,
+      console: 'a line for the console',
     });
     ok('the VPN page draws where the tunnel comes out and its counters, with typefaces loaded from the app itself');
   }

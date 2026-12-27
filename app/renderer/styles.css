@@ -141,7 +141,8 @@ input[type="checkbox"], input[type="radio"] { width: 18px; height: 18px; padding
 .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
 
 /* ---------------- shell ---------------- */
-.shell { display: grid; grid-template-columns: 212px 1fr; height: 100vh; }
+.shell { display: grid; grid-template-columns: 212px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; height: 100vh; }
+.shell > .rail { grid-row: 1 / -1; }
 .rail { display: flex; flex-direction: column; gap: 4px; padding: 24px 16px 20px; border-right: 1px solid var(--hair); background: var(--ground); }
 .brand { display: flex; align-items: center; gap: 12px; padding: 0 8px 26px; }
 .brand img { width: 34px; height: 34px; }
@@ -445,11 +446,7 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 
 /* ================= the VPN page ================= */
 .vp { display: flex; flex-direction: column; gap: 26px; max-width: 1240px; }
-.vp-head { margin-bottom: 0; }
-.vp-title { display: flex; flex-direction: column; gap: 10px; min-width: 0; flex: 1 1 420px; }
-.vp-title .vpn-state { font-size: 17px; }
-.vp-title .vpn-state b { color: var(--gold); font-weight: 400; }
-.vp-next { margin: 0; color: var(--muted); font-size: 14.5px; min-height: 1.5em; }
+.vp-next { margin: 0; color: var(--muted); font-size: 14.5px; }
 .vp-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
 /* the kill switch: a box that says in words whether it is on */
 .vp-chip { display: inline-flex; align-items: center; gap: 9px; min-height: 44px; padding: 0 14px; box-shadow: inset 0 0 0 1px var(--hair-2); font-size: 14px; color: var(--text); cursor: pointer; position: relative; }
@@ -462,38 +459,71 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 .vp-chip .if-on { display: none; }
 .vp-chip:has(input:checked) .if-on { display: inline; }
 .vp-chip:has(input:checked) .if-off { display: none; }
-/* the VPN itself: one large control, gold while it is on */
-.vp-power { position: relative; display: inline-flex; cursor: pointer; }
-.vp-power input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.vp-power > span {
-  --c: 12px;
-  display: inline-flex; align-items: center; min-height: 44px; padding: 0 24px;
-  font-family: var(--display); font-weight: 600; font-size: 16px; color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--hair-2);
-  background: var(--diag-2) top right / var(--c) var(--c) no-repeat, var(--diag-2) bottom left / var(--c) var(--c) no-repeat, transparent;
-  clip-path: polygon(0 0, calc(100% - var(--c)) 0, 100% var(--c), 100% 100%, var(--c) 100%, 0 calc(100% - var(--c)));
-}
-.vp-power:hover > span { box-shadow: inset 0 0 0 1px var(--gold); background: var(--diag-gold) top right / var(--c) var(--c) no-repeat, var(--diag-gold) bottom left / var(--c) var(--c) no-repeat, transparent; }
-.vp-power input:checked + span { background: var(--gold); color: var(--on-gold); box-shadow: none; }
-.vp-power:hover input:checked + span { background: var(--gold-hi); }
-.vp-power input:focus-visible + span { outline: 2px solid var(--text); outline-offset: -4px; }
-/* gold all over means that a tunnel is up; until then an outline, and a ring that turns */
-.vp-power.connecting input:checked + span, .vp-power.connecting:hover input:checked + span {
-  color: var(--gold); box-shadow: inset 0 0 0 2px var(--gold);
-  background: var(--diag-gold) top right / var(--c) var(--c) no-repeat, var(--diag-gold) bottom left / var(--c) var(--c) no-repeat, transparent;
-}
-.vp-power.connecting > span::before {
-  content: ''; width: 14px; height: 14px; margin-right: 10px; box-sizing: border-box;
-  border: 2px solid var(--gold); border-right-color: transparent; border-radius: 50%;
-  animation: vp-turn 0.9s linear infinite;
-}
+/* The VPN itself: an eclipse. Off, a sliver of light beside the disc; connecting, the sliver goes
+   round it; on, totality: the disc covers the light, and the corona comes out. The line around it
+   is the time this tunnel has left. Its size never changes, so nothing beside it moves. */
+.vp-power { --d: 240px; --lit: var(--hair-2); position: relative; display: block; width: var(--d); height: var(--d); flex: none; cursor: pointer; }
+.vp-power input { position: absolute; opacity: 0; width: 1px; height: 1px; top: 50%; left: 50%; }
+.dial { position: absolute; inset: 0; display: grid; place-items: center; }
+.dial > * { grid-area: 1 / 1; }
+.dial i { display: block; border-radius: 50%; }
+.dial-corona { width: 82%; height: 82%; opacity: 0; transition: opacity 0.9s ease;
+  background: repeating-conic-gradient(from 3deg, rgba(255, 227, 161, 0.5) 0 1.5deg, rgba(244, 192, 79, 0) 5deg 9deg, rgba(244, 192, 79, 0.35) 10deg 11deg, rgba(244, 192, 79, 0) 14deg 17deg);
+  -webkit-mask: radial-gradient(closest-side, transparent 82%, #000 84%, transparent 100%); mask: radial-gradient(closest-side, transparent 82%, #000 84%, transparent 100%); }
+.dial-sun { width: 68%; height: 68%; background: var(--lit); transition: background 0.4s, box-shadow 0.9s; }
+.dial-orbit { width: 68%; height: 68%; }
+.dial-moon { width: 100%; height: 100%; background: var(--ground); transform: translate(7px, -5px); transition: transform 0.7s cubic-bezier(0.3, 0, 0.1, 1); }
+.dial-ring { width: 100%; height: 100%; transform: rotate(-90deg); fill: none; stroke-width: 2; }
+.dial-ring .track { stroke: var(--hair); }
+.dial-ring .left { stroke: var(--gold); stroke-width: 4; stroke-dasharray: 100; stroke-dashoffset: 100; opacity: 0; transition: stroke-dashoffset 1s linear, opacity 0.5s; }
+.dial-word { z-index: 1; width: 62%; text-align: center; display: grid; gap: 2px; }
+.dial-word b { font-family: var(--display); font-weight: 600; font-size: 23px; line-height: 1.2; color: var(--text); }
+.dial-word small { font-size: 13px; line-height: 1.4; min-height: 1.4em; color: var(--muted); }
+.vp-power:hover { --lit: var(--gold); }
+.vp-power:hover .dial-ring .track { stroke: var(--hair-2); }
+.vp-power:has(input:focus-visible) .dial-ring .track { stroke: var(--text); stroke-width: 4; }
+.vp-power[data-look='connecting'] { --lit: var(--gold); }
+.vp-power[data-look='connecting'] .dial-orbit { animation: vp-turn 1.8s linear infinite; }
+.vp-power[data-look='connecting'] .dial-moon { transform: translate(9px, 0); }
+.vp-power[data-look='on'] { --lit: var(--gold-hi); }
+.vp-power[data-look='on'] .dial-moon { transform: scale(0.965); }
+.vp-power[data-look='on'] .dial-sun { box-shadow: 0 0 26px 2px rgba(244, 192, 79, 0.55), 0 0 70px 10px rgba(244, 192, 79, 0.2); }
+.vp-power[data-look='on'] .dial-corona, .vp-power[data-look='on'] .dial-ring .left { opacity: 1; }
+.vp-power[data-look='on'] .dial-word b { color: var(--gold); }
+.vp-power[data-look='leaving'] { cursor: progress; }
+.vp-power[data-look='bad'] { --lit: var(--alert); }
+.vp-power[data-look='bad'] .dial-word b { color: var(--alert); }
+.vp-power:has(input:disabled) { opacity: 0.5; cursor: default; }
 @keyframes vp-turn { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .vp-power.connecting > span::before { animation: none; } }
-.vp-power input[aria-busy='true']:not(:checked) + span { cursor: progress; opacity: 0.75; }
-.vp-power input:disabled + span { opacity: 0.45; cursor: default; }
 .vp-power .if-on { display: none; }
 .vp-power input:checked + span .if-on { display: inline; }
 .vp-power input:checked + span .if-off { display: none; }
+/* what is said beside it has its room from the start: a longer sentence fills it and pushes nothing */
+.vp-hero { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 40px; align-items: center; }
+.vp-say { display: grid; gap: 10px; min-width: 0; }
+.vp-say h2 { margin: 0; }
+.vp-words { min-height: 112px; display: grid; gap: 8px; align-content: start; }
+.vp-line { margin: 0; min-height: 1.6em; display: flex; flex-wrap: wrap; gap: 4px 18px; align-items: baseline; }
+.vp-help { background: none; border: 0; padding: 4px 0; cursor: pointer; color: var(--gold); text-decoration: underline; text-underline-offset: 3px; font-size: 14.5px; }
+.vp-help:hover { color: var(--gold-hi); }
+.vp-chip { min-width: 9.4em; }
+#vpn-dns-note, #vpn-block-note { min-height: calc(5 * 1.5em); }
+.vp-how summary { cursor: pointer; font-family: var(--display); font-weight: 600; font-size: 17px; }
+.vp-how p { color: var(--muted); max-width: 72ch; }
+@media (max-width: 1020px) {
+  .vp-hero { grid-template-columns: minmax(0, 1fr); gap: 22px; }
+  .vp-power { --d: 210px; justify-self: center; }
+  .vp-words { min-height: 168px; }
+}
+/* the same light, small, beside the page's name in the menu */
+.nav[data-view='vpn'] { display: flex; justify-content: space-between; align-items: center; }
+.nav[data-view='vpn']::after { content: ''; width: 9px; height: 9px; border-radius: 50%; box-shadow: inset 0 0 0 2px var(--hair-2); }
+.nav[data-look='on']::after { background: var(--gold); box-shadow: none; }
+.nav[data-look='connecting']::after { box-shadow: inset 0 0 0 2px var(--gold); }
+.nav[data-look='bad']::after { background: var(--alert); box-shadow: none; }
+.nav.on[data-view='vpn']::after { box-shadow: inset 0 0 0 2px var(--on-gold); }
+.nav.on[data-look='on']::after { background: var(--on-gold); }
+
 /* (what is said under the heading only when there is something to say: each line is a part of the page of its own) */
 .vp-notes { display: contents; }
 .vp-notes .hint { margin: 0; }
@@ -538,6 +568,14 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 .vp-place { font-family: var(--display); font-weight: 600; font-size: 34px; line-height: 1.1; color: var(--gold); margin: 4px 0 2px; overflow-wrap: anywhere; }
 .vp-place.none { color: var(--text); font-size: 24px; }
 .vp-place.bad { color: var(--alert); font-size: 24px; }
+/* room for the longest text each of these can hold, so that a tunnel opening moves nothing below it */
+#vpn-state { min-height: 2.9em; }
+@media (max-width: 1240px) { #vpn-state { min-height: 4.35em; } }
+.vp-place { min-height: 38px; }
+.vp-place.none, .vp-place.bad { line-height: 38px; }
+#vp-place-note, #vp-host, .vp-conn .vp-facts > div:not(.all) dd:not(.fig), .vp-facts.four dd, #vp-kept-last,
+#vp-if-rx, #vp-if-tx, #vp-if-drop, #vp-if-err { min-height: 3em; }
+#vp-if-note { min-height: 4.5em; }
 /* the path, as three boxes */
 .vp-path { display: flex; align-items: center; }
 .vp-hop { flex: none; padding: 9px 12px; box-shadow: inset 0 0 0 1px var(--hair-2); font-size: 13px; line-height: 1.3; min-width: 0; }
@@ -563,10 +601,10 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 .vp-bar { height: 6px; background: var(--hair); }
 .vp-bar div { height: 100%; width: 0; background: var(--gold); }
 /* the three large figures and the minute of speed under them */
-.vp-rates { display: flex; flex-wrap: wrap; gap: 14px 30px; }
+.vp-rates { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px 16px; }
 .vp-rate { display: flex; flex-direction: column; }
 .vp-rate > span { font-size: 13px; color: var(--muted); }
-.vp-rate b { font-family: var(--code); font-weight: 400; font-size: 36px; line-height: 1.1; letter-spacing: -0.03em; color: var(--text); white-space: nowrap; }
+.vp-rate b { font-family: var(--code); font-weight: 400; font-size: clamp(26px, 2.4vw, 36px); line-height: 1.1; letter-spacing: -0.03em; color: var(--text); white-space: nowrap; }
 .vp-rate b small { font-size: 15px; letter-spacing: 0; color: var(--muted); }
 .vp-rate.down b { color: var(--gold); }
 .vp-rate.up b { color: var(--violet); }
@@ -656,3 +694,37 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 .vp-found { list-style: none; margin: 0; padding: 0; }
 .vp-found li { padding: 14px 0; border-top: 1px solid var(--hair); }
 .vp-found p { margin: 4px 0 10px; color: var(--muted); }
+
+/* ---------------- the console ---------------- */
+.dock { grid-column: 2; min-width: 0; border-top: 1px solid var(--hair); background: var(--panel); }
+.dock-bar { display: flex; align-items: center; gap: 18px; height: 40px; padding: 0 16px 0 24px; }
+.dock-toggle { display: inline-flex; align-items: center; gap: 10px; height: 40px; background: none; border: 0; padding: 0; cursor: pointer; font-family: var(--display); font-weight: 600; font-size: 15px; }
+.dock-toggle:hover { color: var(--gold-hi); }
+.dock-toggle i { width: 0; height: 0; border: 5px solid transparent; border-top-color: currentColor; transform: translateY(3px); }
+.dock.shut .dock-toggle i { border-top-color: transparent; border-bottom-color: currentColor; transform: translateY(-3px); }
+.dock-last { flex: 1 1 0; min-width: 0; margin: 0; font-family: var(--code); font-size: 12px; color: var(--muted); white-space: pre; overflow: hidden; text-overflow: ellipsis; visibility: hidden; }
+.dock.shut .dock-last { visibility: visible; }
+.dock-tools { display: flex; align-items: center; gap: 14px; }
+.dock.shut .dock-tools { display: none; }
+.dock-tools select { width: auto; padding: 3px 8px; font-size: 13px; border-color: var(--hair-2); }
+.dock-tools button { background: none; border: 0; padding: 6px 0; cursor: pointer; font-size: 13px; color: var(--muted); min-width: 3.4em; text-align: left; }
+.dock-tools button:hover { color: var(--gold-hi); }
+.dock-log { list-style: none; margin: 0; padding: 0 16px 12px 24px; height: 150px; overflow-y: auto; font-family: var(--code); font-size: 12px; line-height: 1.65; }
+.dock-log:focus-visible { outline-offset: -2px; }
+.dock.shut .dock-log { display: none; }
+.dock-log li { display: grid; grid-template-columns: 5.4em 5.6em minmax(0, 1fr); gap: 10px; }
+.dock-log time { color: var(--muted); }
+.dock-log b { font-weight: 400; color: var(--muted); }
+.dock-log span { overflow-wrap: anywhere; }
+.dock-log .g-vpn b { color: var(--gold); }
+.dock-log .g-net b { color: var(--violet); }
+.dock-log .g-chain b { color: var(--ok); }
+.dock-log .g-error b, .dock-log .g-error span { color: var(--alert); }
+@media (max-height: 640px) { .dock-log { height: 96px; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .vp-power[data-look='connecting'] .dial-orbit { animation: none; }
+  .dial-corona, .dial-sun, .dial-moon, .dial-ring .left { transition: none; }
+}
+/* (as tall as it gets while a connection is made: the cards below stay where they are) */
+#vp-around { min-height: 248px; align-content: start; }

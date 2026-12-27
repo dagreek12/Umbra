@@ -373,13 +373,24 @@
       <!-- VPN: the switch, where this computer's traffic leaves from, and the tunnel's own counters -->
       <section class="view" id="view-vpn">
         <div class="vp">
-          <header class="page-head vp-head">
-            <div class="vp-title">
+          <header class="vp-hero">
+            <label class="vp-power" data-look="off">
+              <input type="checkbox" id="vpn-on" aria-label="System-wide VPN: route this computer's traffic through tunnels">
+              <span class="dial" aria-hidden="true">
+                <i class="dial-corona"></i>
+                <i class="dial-sun"></i>
+                <i class="dial-orbit"><i class="dial-moon"></i></i>
+                <svg class="dial-ring" viewBox="0 0 240 240"><circle class="track" cx="120" cy="120" r="112"/><circle class="left" id="vp-dial-left" cx="120" cy="120" r="112" pathLength="100"/></svg>
+                <span class="dial-word"><b><span class="if-on" id="vpn-is-on">VPN is on</span><span class="if-off" id="vpn-is-off">Connect</span></b><small id="vp-dial-sub"></small></span>
+              </span>
+            </label>
+            <div class="vp-say">
               <h2 id="vpn-title">VPN</h2>
-              <p class="vpn-state" id="vpn-state">Checking…</p>
-              <p class="vp-next" id="vp-next"></p>
-            </div>
-            <div class="vp-actions">
+              <div class="vp-words">
+                <p class="vpn-state" id="vpn-state" role="status">Checking…</p>
+                <p class="vp-next" id="vp-next"></p>
+              </div>
+              <div class="vp-actions">
               <label class="vp-chip" title="Block the internet whenever no tunnel is up. Choose this before turning the VPN on.">
                 <input type="checkbox" id="vpn-kill" checked><i aria-hidden="true"></i>
                 <span>Kill switch<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
@@ -392,109 +403,16 @@
                 <input type="checkbox" id="vpn-pad"><i aria-hidden="true"></i>
                 <span>Padding<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
               </label>
-              <label class="vp-power">
-                <input type="checkbox" id="vpn-on" aria-label="System-wide VPN: route this computer's traffic through tunnels">
-                <span aria-hidden="true"><span class="if-on" id="vpn-is-on">VPN is on</span><span class="if-off" id="vpn-is-off">Turn the VPN on</span></span>
-              </label>
+              </div>
+              <p class="vp-line"><button class="vp-help" id="vpn-help" type="button">Not working? Find the problem</button><span class="form-msg" id="vpn-msg" role="status"></span></p>
             </div>
           </header>
 
           <div class="vp-notes">
             <p class="hint" id="vpn-fw" hidden></p>
-            <p class="hint" id="vpn-hint">When your node meets a webhost, this computer's traffic goes through it over WireGuard, with a pre-shared key from the ML-KEM handshake. Each tunnel lasts a random 2–6 minutes. Umbra's own links never go through it, and neither does a payment that shows your address: coming out of a webhost, they would tie your wallet to everything else leaving it.</p>
+            <p class="hint" id="vpn-hint" hidden></p>
             <div class="btn-row"><button class="btn btn-gold" id="vpn-install" type="button" hidden>Install VPN helper</button></div>
-            <p class="form-msg" id="vpn-msg" role="status"></p>
           </div>
-
-          <section aria-labelledby="vp-trail-h">
-            <div class="vp-trail-head">
-              <h3 id="vp-trail-h">Where your traffic left from, the last 30 minutes</h3>
-              <p id="vp-trail-sum"></p>
-            </div>
-            <div class="vp-trail" id="vp-trail" role="img" aria-label="Nothing recorded yet"></div>
-            <div class="vp-trail-ends" aria-hidden="true"><span>30 min ago</span><span>now</span></div>
-            <ul class="vp-key">
-              <li><i class="k-tunnel"></i>Through a webhost</li>
-              <li><i class="k-nowhere"></i>Nothing left: held by the kill switch</li>
-              <li><i class="k-direct"></i>Direct, from your own address</li>
-            </ul>
-          </section>
-
-          <section class="vp-card vp-more" aria-labelledby="vp-more-h">
-            <h3 id="vp-more-h">VPN settings</h3>
-            <div class="vp-opt" id="vpn-cc-opt" hidden>
-              <label for="vpn-cc">Country websites see</label>
-              <select id="vpn-cc"></select>
-              <p class="vp-note" id="vpn-cc-note"></p>
-            </div>
-            <div class="vp-opt" id="vpn-stay-opt" hidden>
-              <span class="vp-label">Stay signed in</span>
-              <label class="lock-check"><input type="checkbox" id="vpn-stay"><span>Keep the same address for websites</span></label>
-              <p class="vp-note" id="vpn-stay-note"></p>
-            </div>
-            <div class="vp-opt">
-              <label for="vpn-dns">Names you look up</label>
-              <select id="vpn-dns">
-                <option value="prefer">Two webhosts, else HTTPS</option>
-                <option value="require">Two webhosts only</option>
-                <option value="off">HTTPS through the tunnel</option>
-              </select>
-              <p class="vp-note" id="vpn-dns-note"></p>
-            </div>
-            <div class="vp-opt">
-              <label for="vpn-block">Ad block</label>
-              <select id="vpn-block">
-                <option value="yes">On: ads and trackers refused</option>
-                <option value="no">Off</option>
-              </select>
-              <p class="vp-note" id="vpn-block-note"></p>
-            </div>
-            <div class="vp-opt">
-              <label for="vpn-pay">Who signs for webhosts' pay</label>
-              <select id="vpn-pay">
-                <option value="main">This wallet</option>
-                <option value="separate">A separate account, funded from private notes</option>
-                <option value="none">Nobody: webhosts are not paid for you</option>
-              </select>
-              <p class="vp-note" id="vpn-pay-note"></p>
-            </div>
-            <div class="vp-opt">
-              <span class="vp-label">Only some programs</span>
-              <label class="lock-check"><input type="checkbox" id="prog-on"><span>Run a proxy for single programs</span></label>
-              <p class="vp-note" id="prog-note"></p>
-            </div>
-            <div class="vp-opt" id="vpn-data-opt" hidden>
-              <label for="vpn-data">Data limit for a day</label>
-              <select id="vpn-data">
-                <option value="0">None</option>
-                <option value="5">5 GB</option>
-                <option value="10">10 GB</option>
-                <option value="20">20 GB</option>
-                <option value="50">50 GB</option>
-              </select>
-              <p class="vp-note" id="vpn-data-note"></p>
-            </div>
-            <div class="vp-opt" id="vpn-start-opt" hidden>
-              <span class="vp-label">When this computer starts</span>
-              <label class="lock-check"><input type="checkbox" id="start-login"><span>Open Umbra when you sign in</span></label>
-              <label class="lock-check"><input type="checkbox" id="start-hold"><span>Always on: nothing gets out until the VPN is up</span></label>
-              <p class="vp-note" id="start-note"></p>
-            </div>
-            <div class="vp-opt" id="vpn-fix-opt" hidden>
-              <span class="vp-label">If the VPN doesn't work</span>
-              <div class="btn-row"><button class="btn btn-gold" id="vpn-find" type="button">Find the problem</button></div>
-              <p class="form-msg" id="vpn-find-msg" role="status"></p>
-              <ul class="vp-found" id="vpn-found"></ul>
-              <p class="vp-note">Or repair a part yourself:</p>
-              <div class="btn-row">
-                <button class="btn btn-quiet" id="vpn-fix-helper" type="button">Reinstall VPN helper</button>
-                <button class="btn btn-quiet" id="vpn-fix-wg" type="button" hidden>Reinstall WireGuard</button>
-              </div>
-              <p class="vp-note" id="vpn-fix-note"></p>
-              <p class="form-msg" id="vpn-fix-msg" role="status"></p>
-            </div>
-            <p class="form-msg" id="vpn-more-msg" role="status"></p>
-          </section>
 
           <div class="vp-grid">
             <section class="vp-card vp-conn" aria-labelledby="vp-conn-h">
@@ -597,6 +515,101 @@
               <p class="vp-note" id="vp-if-note">The same figures the system's own tools print for any network interface.</p>
             </section>
           </div>
+
+          <section aria-labelledby="vp-trail-h">
+            <div class="vp-trail-head">
+              <h3 id="vp-trail-h">Where your traffic left from, the last 30 minutes</h3>
+              <p id="vp-trail-sum"></p>
+            </div>
+            <div class="vp-trail" id="vp-trail" role="img" aria-label="Nothing recorded yet"></div>
+            <div class="vp-trail-ends" aria-hidden="true"><span>30 min ago</span><span>now</span></div>
+            <ul class="vp-key">
+              <li><i class="k-tunnel"></i>Through a webhost</li>
+              <li><i class="k-nowhere"></i>Nothing left: held by the kill switch</li>
+              <li><i class="k-direct"></i>Direct, from your own address</li>
+            </ul>
+          </section>
+
+          <section class="vp-card vp-more" aria-labelledby="vp-more-h">
+            <h3 id="vp-more-h">VPN settings</h3>
+            <div class="vp-opt" id="vpn-cc-opt" hidden>
+              <label for="vpn-cc">Country websites see</label>
+              <select id="vpn-cc"></select>
+              <p class="vp-note" id="vpn-cc-note"></p>
+            </div>
+            <div class="vp-opt" id="vpn-stay-opt" hidden>
+              <span class="vp-label">Stay signed in</span>
+              <label class="lock-check"><input type="checkbox" id="vpn-stay"><span>Keep the same address for websites</span></label>
+              <p class="vp-note" id="vpn-stay-note"></p>
+            </div>
+            <div class="vp-opt">
+              <label for="vpn-dns">Names you look up</label>
+              <select id="vpn-dns">
+                <option value="prefer">Two webhosts, else HTTPS</option>
+                <option value="require">Two webhosts only</option>
+                <option value="off">HTTPS through the tunnel</option>
+              </select>
+              <p class="vp-note" id="vpn-dns-note"></p>
+            </div>
+            <div class="vp-opt">
+              <label for="vpn-block">Ad block</label>
+              <select id="vpn-block">
+                <option value="yes">On: ads and trackers refused</option>
+                <option value="no">Off</option>
+              </select>
+              <p class="vp-note" id="vpn-block-note"></p>
+            </div>
+            <div class="vp-opt">
+              <label for="vpn-pay">Who signs for webhosts' pay</label>
+              <select id="vpn-pay">
+                <option value="main">This wallet</option>
+                <option value="separate">A separate account, funded from private notes</option>
+                <option value="none">Nobody: webhosts are not paid for you</option>
+              </select>
+              <p class="vp-note" id="vpn-pay-note"></p>
+            </div>
+            <div class="vp-opt">
+              <span class="vp-label">Only some programs</span>
+              <label class="lock-check"><input type="checkbox" id="prog-on"><span>Run a proxy for single programs</span></label>
+              <p class="vp-note" id="prog-note"></p>
+            </div>
+            <div class="vp-opt" id="vpn-data-opt" hidden>
+              <label for="vpn-data">Data limit for a day</label>
+              <select id="vpn-data">
+                <option value="0">None</option>
+                <option value="5">5 GB</option>
+                <option value="10">10 GB</option>
+                <option value="20">20 GB</option>
+                <option value="50">50 GB</option>
+              </select>
+              <p class="vp-note" id="vpn-data-note"></p>
+            </div>
+            <div class="vp-opt" id="vpn-start-opt" hidden>
+              <span class="vp-label">When this computer starts</span>
+              <label class="lock-check"><input type="checkbox" id="start-login"><span>Open Umbra when you sign in</span></label>
+              <label class="lock-check"><input type="checkbox" id="start-hold"><span>Always on: nothing gets out until the VPN is up</span></label>
+              <p class="vp-note" id="start-note"></p>
+            </div>
+            <div class="vp-opt" id="vpn-fix-opt" hidden>
+              <span class="vp-label">If the VPN doesn't work</span>
+              <div class="btn-row"><button class="btn btn-gold" id="vpn-find" type="button">Find the problem</button></div>
+              <p class="form-msg" id="vpn-find-msg" role="status"></p>
+              <ul class="vp-found" id="vpn-found"></ul>
+              <p class="vp-note">Or repair a part yourself:</p>
+              <div class="btn-row">
+                <button class="btn btn-quiet" id="vpn-fix-helper" type="button">Reinstall VPN helper</button>
+                <button class="btn btn-quiet" id="vpn-fix-wg" type="button" hidden>Reinstall WireGuard</button>
+              </div>
+              <p class="vp-note" id="vpn-fix-note"></p>
+              <p class="form-msg" id="vpn-fix-msg" role="status"></p>
+            </div>
+            <p class="form-msg" id="vpn-more-msg" role="status"></p>
+          </section>
+
+          <details class="vp-how">
+            <summary>How the VPN works</summary>
+            <p>When your node meets a webhost, this computer's traffic goes through it over WireGuard, with a pre-shared key from the ML-KEM handshake. Each tunnel lasts a random 2–6 minutes. Umbra's own links never go through it, and neither does a payment that shows your address: coming out of a webhost, they would tie your wallet to everything else leaving it.</p>
+          </details>
         </div>
       </section>
 
@@ -816,11 +829,32 @@
         </div>
       </section>
     </main>
+
+    <!-- What Umbra is doing, line by line. Kept in memory only, and gone when the app closes. -->
+    <section class="dock" id="dock" aria-label="Console">
+      <div class="dock-bar">
+        <button class="dock-toggle" id="dock-toggle" type="button" aria-expanded="true" aria-controls="dock-log"><i aria-hidden="true"></i>Console</button>
+        <p class="dock-last" id="dock-last"></p>
+        <div class="dock-tools" id="dock-tools">
+          <select id="dock-show" aria-label="Show in the console">
+            <option value="all">Everything</option>
+            <option value="vpn">VPN</option>
+            <option value="net">Network</option>
+            <option value="chain">Blocks and payments</option>
+            <option value="error">Problems</option>
+          </select>
+          <button type="button" id="dock-copy">Copy</button>
+          <button type="button" id="dock-clear">Clear</button>
+        </div>
+      </div>
+      <ol class="dock-log" id="dock-log" tabindex="0" aria-label="What Umbra is doing"></ol>
+    </section>
   </div>
 
   <div class="toast" id="toast" role="status" hidden></div>
   <script src="app.js"></script>
   <script src="vpn-page.js"></script>
+  <script src="console.js"></script>
   <script src="wallet-extra.js"></script>
   <script src="browser-page.js"></script>
 </body>

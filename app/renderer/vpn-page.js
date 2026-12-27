@@ -148,24 +148,26 @@ const vpnPage = (() => {
     set(
       '#vp-place',
       t
-        ? name || 'A webhost that states no country'
+        ? name || 'No country stated'
         : !s.enabled
           ? 'Nothing: the VPN is off'
           : s.leaves === 'nowhere'
-            ? 'Nothing: the internet is held'
-            : 'Nothing: traffic leaves directly',
+            ? 'Nothing: all is held'
+            : 'Nothing: it leaves directly',
     );
     set(
       '#vp-place-note',
       t
         ? name
-          ? `The country its operator declares. Umbra does not look it up.${two ? ' It is the second webhost: the first one sees you, not this traffic.' : ''}`
+          ? two
+            ? 'As the second webhost declares. The first one sees you, not this traffic.'
+            : 'The country its operator declares. Umbra does not look it up.'
           : 'Its operator declares none, and Umbra does not look one up.'
         : !s.enabled
           ? 'Everything this computer sends leaves from your own address.'
           : s.leaves === 'nowhere'
-            ? "Until the next tunnel opens nothing leaves this computer but Umbra's own links, which look for a webhost."
-            : 'No tunnel is open and the kill switch is off: until the next webhost, websites see your own address.',
+            ? "Until the next tunnel opens only Umbra's own links leave this computer."
+            : 'The kill switch is off: until the next tunnel, websites see your own address.',
     );
     const ifn = (s.iface && s.iface.name) || 'umbra0';
     set('#vp-hop-if', ifn);
@@ -202,11 +204,7 @@ const vpnPage = (() => {
     );
     set(
       '#vp-isp',
-      t
-        ? `HTTPS to ${where || 'the webhost'}, in frames of set sizes`
-        : s.enabled
-          ? "Umbra's own links, as HTTPS"
-          : 'Everything, as it is',
+      t ? 'HTTPS to the webhost, in set sizes' : s.enabled ? "Umbra's own links, as HTTPS" : 'Everything, as it is',
     );
     set(
       '#vp-sites',
@@ -220,11 +218,7 @@ const vpnPage = (() => {
     );
     set(
       '#vp-tunnel',
-      t
-        ? two
-          ? 'WireGuard to the second webhost, passed on by the first'
-          : 'WireGuard, inside the link to the webhost'
-        : '–',
+      t ? (two ? 'WireGuard to the second, through the first' : 'WireGuard, inside the link to the webhost') : '–',
     );
     set('#vp-key', t ? 'ML-KEM-768, agreed for this tunnel only' : '–');
     set('#vp-opened', t && t.since ? time(t.since) : '–');
@@ -257,7 +251,17 @@ const vpnPage = (() => {
         ? leftMs > 0
           ? `This tunnel closes in ${span(leftMs)}, and the next webhost you meet takes over.`
           : 'This tunnel is closing; the next webhost you meet takes over.'
-        : '',
+        : status && status.enabled && status.why
+          ? `No tunnel right now: ${status.why}.`
+          : 'A tunnel lasts 2 to 6 minutes, and the next one opens before it ends.',
+    );
+    // the ring round the switch: what is left of this tunnel
+    $('#vp-dial-left').style.strokeDashoffset = String(100 - share * 100);
+    set(
+      '#vp-dial-sub',
+      leftMs !== null && $('.vp-power').dataset.look === 'on'
+        ? `next in ${clock(leftMs)}`
+        : $('.vp-power').dataset.sub || '',
     );
   }
 

@@ -166,6 +166,42 @@ jobs:
         working-directory: .
         run: bash scripts/build.sh
 
+  # The app as a customer has it, on a small network of its own: scripts/wholetest.js says how.
+  whole:
+    name: Everything at once
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Check out
+        working-directory: .
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 50 origin "${GITHUB_REF}"
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git checkout -q "${GITHUB_SHA}" 2>/dev/null || git checkout -q FETCH_HEAD
+          git log -1 --oneline
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install
+      # (Electron's sandbox needs unprivileged user namespaces, which Ubuntu 24.04 keeps from
+      # programs it has no profile for; a desktop install of the app has its own way in)
+      - name: Let Electron's sandbox start
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: The app, a press of its VPN switch, the helper, real WireGuard, webhosts
+        run: |
+          sudo apt-get install -y -q wireguard-tools nftables iptables iproute2 xvfb > /dev/null
+          node -e "require('electron')" # (fetches it the first time, and says so)
+          node -e "process.stdout.write(require('electron'))" > "$RUNNER_TEMP/electron"
+          sudo env "PATH=$PATH" UMBRA_ELECTRON="$(cat "$RUNNER_TEMP/electron")" UMBRA_WHOLE_REQUIRED=1 node scripts/wholetest.js
+
   # The desktop app in Electron itself: what the suites above cannot see, since they run in Node.
   electron:
     name: The app in Electron

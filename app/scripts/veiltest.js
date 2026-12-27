@@ -766,12 +766,13 @@ async function standin() {
   lw.mesh.switchBefore = [800, 1200];
   lw.mesh.visitor.pace = 60;
   await waitFor(() => (lw.mesh.stats.standInsTwo || 0) >= 3 && lw.mesh.stats.standIns >= 8, 90_000, 'both kinds');
+  // (one is open before the one before it ends: a change is counted once the new one has answered)
+  await waitFor(() => lw.mesh.stats.switches >= 5, 60_000, 'changes from one to the next');
   await waitFor(() => lw.mesh.stats.likeIn > 600_000, 60_000, 'some pages');
   const m = lw.mesh.stats;
   const two = m.standInsTwo;
   assert.ok(m.standIns - two >= 1, 'one hop as well as two');
   assert.ok(m.likeIn > 5 * m.likeOut && m.likeIn > 500_000, JSON.stringify(m));
-  assert.ok(m.switches >= 5, 'the next one is open before the one before it ends');
   const mine = opened.filter((x) => x.p === lw.p2p.id);
   const via = mine.filter((x) => x.d.via);
   assert.ok(
