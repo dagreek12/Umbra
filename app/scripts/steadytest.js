@@ -245,7 +245,10 @@ function alone() {
     await sleep(500);
     sock.close();
     const want = 2e6 / 8 / S.CELL;
-    for (const x of [...idle, ...busy]) assert.ok(Math.abs(x - want) < want * 0.06, `${x} cells a second, not ${want}`);
+    // never slower; faster only by what a stall just before a window adds to it: the line makes up
+    // at most 25 ticks of 20 ms (half a second of cells) and then goes on from now (steady.js)
+    for (const x of [...idle, ...busy])
+      assert.ok(x > want * 0.94 && x < want * 1.06 + (0.5 * want) / 3, `${x} cells a second, not ${want}`);
     assert.ok(back > sent * 0.95, `${back} of ${sent} came back`);
     ok(
       `${twoHop ? 'two webhosts' : 'one webhost'}: ${idle.map((x) => x.toFixed(0))} cells a second out and in while idle, ${busy.map((x) => x.toFixed(0))} while ${(bytes / 3.8 / 1e3).toFixed(0)} KB a second come back`,
