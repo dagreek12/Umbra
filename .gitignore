@@ -1,6 +1,8 @@
 # installed packages and build output
 node_modules/
 dist/
+# the native proof checker, built on each computer by npm install
+app/src/zk/native/build/
 
 # the website is kept outside this repository
 /website/

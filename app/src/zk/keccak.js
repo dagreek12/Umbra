@@ -273,7 +273,9 @@ function fieldKernel() {
   const pref = process.env.UMBRA_ZK_KERNEL || '';
   if (pref === 'off') return fkern;
   try {
-    fkern = require('./field-wasm').makeFieldKernel(SRC0, SRC1, SRC2, RC_BITS, G, roundsField);
+    // (the native code first, where it is here and agrees: native.js)
+    if (pref !== 'wasm') fkern = require('./native').fieldKernel(SRC0, SRC1, SRC2, RC_BITS, roundsField);
+    if (!fkern) fkern = require('./field-wasm').makeFieldKernel(SRC0, SRC1, SRC2, RC_BITS, G, roundsField);
   } catch (_) {
     fkern = null;
   }

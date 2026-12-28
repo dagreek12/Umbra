@@ -563,6 +563,9 @@ $$('form.panel').forEach((form) => {
     const action = ev.submitter && ev.submitter.value ? ev.submitter.value : form.dataset.action;
     const msg = $('.form-msg', form);
     const args = Object.fromEntries(new FormData(form));
+    // a private address in Send: paid from the private balance (wallet-extra.js)
+    if (action === 'send' && /^uz1/i.test(String(args.to || '').replace(/\s+/g, '')) && window.umbraSendPrivate)
+      return window.umbraSendPrivate(form, args);
     msg.className = 'form-msg';
     msg.textContent = 'Signing with ML-DSA…';
     try {

@@ -17,7 +17,7 @@ rm -rf "$DIST" && mkdir -p "$DIST"
 
 copy_app() { # everything in app/ except installed packages and local data
   mkdir -p "$2"
-  (cd "$ROOT/app" && tar --exclude=node_modules --exclude=dist --exclude='*.keystore.json' --exclude='.v*pass' -cf - .) | (cd "$2" && tar -xf -)
+  (cd "$ROOT/app" && tar --exclude=node_modules --exclude=dist --exclude=./src/zk/native/build --exclude='*.keystore.json' --exclude='.v*pass' -cf - .) | (cd "$2" && tar -xf -)
 }
 
 # node and webhost kit: the app as it is
@@ -38,7 +38,7 @@ for f in genesis.json network.json; do [ -f "$ROOT/editions/customer/$f" ] && cp
 # command-line wallet: the shared code it needs, plus its own files
 W="$DIST/umbra-wallet"
 mkdir -p "$W/scripts/lib" "$W/deploy"
-cp -a "$ROOT/app/src" "$W/src"
+(cd "$ROOT/app" && tar --exclude=src/zk/native/build -cf - src) | (cd "$W" && tar -xf -) # (the native checker is built where it is installed)
 cp "$ROOT/app/scripts/wallet.js" "$ROOT/app/scripts/vpn-helper.js" "$W/scripts/"
 cp -a "$ROOT/app/scripts/lib/." "$W/scripts/lib/"
 cp -a "$ROOT/app/deploy/vpn" "$W/deploy/vpn"

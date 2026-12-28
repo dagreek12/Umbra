@@ -235,7 +235,7 @@ class Transfer {
   }
 
   /** Per-proof public data: public bits, and each ring folded with two challenge coefficients. */
-  prepare(pub, coef) {
+  prepare(pub, coef, Z = null) {
     this._check(pub);
     const pb = this._pubBits(pub);
     const N = this.ringSize;
@@ -245,6 +245,19 @@ class Transfer {
     for (let i = 0; i < this.nIn; i++) {
       const g0 = coef(),
         g1 = coef();
+      if (Z) {
+        // (the same on the native code: src/zk/native.js)
+        const yb = Z.pairs(
+          pub.rings[i],
+          Buffer.from(g0.buffer, g0.byteOffset, 16),
+          Buffer.from(g1.buffer, g1.byteOffset, 16),
+        );
+        const y = new Int32Array(N * 4);
+        Buffer.from(y.buffer).set(yb);
+        gam.push([g0, g1]);
+        Y.push(y);
+        continue;
+      }
       const t0 = G.makeTable(g0, 0),
         t1 = G.makeTable(g1, 0);
       const ring = new Int32Array(N * 8);

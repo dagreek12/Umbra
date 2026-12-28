@@ -1746,11 +1746,18 @@ class Toy {
         .tx,
       /not switched on/,
     );
-    // experimental: validators don't vote for it unless their operator says so
-    assert.equal(U.signalFor(off.ch.state.upgrades, new Set()), 0b111111110100111);
-    // (asked to, they vote for the ceiling on the private pool first: bit 16, see featuretest.js)
+    // experimental, but voted for by default from 1.15.1: the ceiling on the private pool first (bit 16, see
+    // featuretest.js); --no-signal leaves them out
+    assert.equal(U.signalFor(off.ch.state.upgrades, new Set()), 0b10111111110100111);
+    assert.equal(
+      U.signalFor(off.ch.state.upgrades, U.skipSet('private-limit,private-expiry,shielded,private-room')),
+      0b111111110100111,
+    );
     assert.equal(U.signalFor(off.ch.state.upgrades, new Set(), U.alsoSet('shielded')), 0b10111111110100111);
-    assert.ok(!U.standardFeatures().includes('shielded') && U.FEATURES.shielded.experimental);
+    assert.ok(
+      !U.standardFeatures().includes('shielded') && U.FEATURES.shielded.experimental && U.FEATURES.shielded.voted,
+    );
+    assert.ok(!U.standardFeatures().includes('private-room') && U.FEATURES['private-room'].after === 'shielded');
     // (bits 3 and 4 were this feature in 0.6.0 and 0.6.1, under other rules: no feature may use them again)
     assert.ok(!Object.values(U.FEATURES).some((f) => f.bit === 3 || f.bit === 4));
     assert.equal(new Set(Object.values(U.FEATURES).map((f) => f.bit)).size, Object.keys(U.FEATURES).length);
@@ -3252,7 +3259,10 @@ class Toy {
       assert.equal(e._blockProofs({ ...block, txs: [bad], txCount: 1 }), null);
       assert.equal(e._blockProofs({ ...block, txs: block.txs.slice(1), txCount: block.txs.length - 1 }), null);
       // more private payments than a block may hold: refused by the chain, so no proof is looked at
-      const many = Array.from({ length: e.chain.maxShieldedPerBlock + 1 }, () => ({ ...good[0], id: hex(rnd(32)) }));
+      // (a devnet has every rule on, "private-room" too: twice the genesis room)
+      assert.equal(e.chain.shieldedRoom, 2 * SH.UNIT * e.chain.maxShieldedPerBlock);
+      const fit = Math.floor(e.chain.shieldedRoom / SH.unitsOfTx(good[0]));
+      const many = Array.from({ length: fit + 1 }, () => ({ ...good[0], id: hex(rnd(32)) }));
       assert.equal(e._blockProofs(rehash({ ...block, txs: many })), null);
       assert.equal(e.zkPool.backlog, 0);
       const calls = { n: 0 };

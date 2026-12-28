@@ -1,13 +1,14 @@
 {
   "name": "umbra",
   "productName": "Umbra",
-  "version": "1.15.0",
+  "version": "1.15.1",
   "description": "Privacy-first proof-of-stake chain with post-quantum cryptography, cover traffic and encounter-triggered VPN tunnels.",
   "main": "main.js",
   "license": "UNLICENSED",
   "private": true,
   "scripts": {
     "start": "electron .",
+    "postinstall": "node src/zk/native/build.js",
     "test": "node scripts/selftest.js && node scripts/featuretest.js",
     "test:features": "node scripts/featuretest.js",
     "test:zk": "node scripts/zktest.js",
@@ -53,6 +54,9 @@
       "renderer/**",
       "assets/**",
       "package.json"
+    ],
+    "asarUnpack": [
+      "src/zk/native/build/**"
     ],
     "icon": "assets/icon.png",
     "mac": {

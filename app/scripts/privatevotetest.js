@@ -47,6 +47,8 @@ const MAINNET = [
 ];
 // upgrades every validator votes for by itself: agreed on mainnet on the way, and here too
 const DECLINE = 'webhost-stake-2k,webhost-stake-10k';
+// from 1.15.1 a validator votes for these by default; one that should not names them in --no-signal
+const PRIVATE = 'private-limit,private-expiry,shielded,private-room';
 const PASS = 'vote test passphrase';
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'umbra-vote-'));
 let n = 0;
@@ -82,7 +84,7 @@ function wholeVote() {
   // here: five are more than two thirds.
   const step = () => {
     const who = ks.findIndex((k) => k.address === ch.expectedProposer(0));
-    ch.setSignal(DECLINE, who < votes ? 'shielded' : '');
+    ch.setSignal(who < votes ? DECLINE : `${DECLINE},${PRIVATE}`, '');
     const b = ch.buildProposal(ks[who], 0, ch.tip.timestamp + 4000);
     b.commit = {
       round: 0,
@@ -125,6 +127,12 @@ function wholeVote() {
   assert.ok(ch.featureOn('shielded') && ch.state.upgrades.active.shielded === undefined, 'from the next block on');
   step();
   assert.equal(ch.state.upgrades.active.shielded, 27_600);
+  // then twice the room for them (1.15.1): locked in a window after private payments (block 7,000)
+  assert.deepEqual([of('private-room').state, of('private-room').activatesAt], ['locked-in', 28_600]);
+  to(28_598);
+  assert.equal(ch.shieldedRoom, SH.UNIT * 32, 'the room of block 28,599');
+  step();
+  assert.equal(ch.shieldedRoom, 2 * SH.UNIT * 32, 'twice the room from block 28,600');
   assert.equal(ch.state.totalSupply(), PARAMS.TOTAL_SUPPLY);
   ok(
     `the vote on mainnet's own numbers, block by block (${ch.height.toLocaleString('en-US')} of them): 5 of 7 validators are not enough, 6 are; the ceiling locks in at the end of that window, the last block of a payment one window (67 minutes) later and private payments one more; each switches on 21,600 blocks (a day) after its lock-in, the ceiling first`,
@@ -202,9 +210,12 @@ async function realNodes() {
     for (const e of who) assert.equal(e.chain.getHeader(h).hash, hash, `block ${h} differs`);
   };
   try {
-    // 0 to 4 are asked to vote for private payments, 5 is not yet; 6 runs the release before
-    const vote = { signal: 'shielded' };
-    for (let i = 0; i < 7; i++) await start(i, i < 5 ? vote : {}, i === 6 && OldEngine ? OldEngine : UmbraEngine);
+    // 0 to 4 vote for private payments (this release does so by default), 5 leaves them out for
+    // now; 6 runs the release before, which votes for them only when asked
+    const vote = {};
+    const notYet = { noSignal: `${DECLINE},${PRIVATE}` };
+    for (let i = 0; i < 7; i++)
+      await start(i, i < 5 ? vote : i === 6 && OldEngine ? {} : notYet, i === 6 && OldEngine ? OldEngine : UmbraEngine);
     await waitFor(() => up().every((e) => e.p2p.peers.size >= 6), 60_000, 'every validator linked to every other');
     await passes(2 * W + 1);
     assert.equal(of('private-limit').state, 'signaling', 'five of seven votes (71%) lock nothing in');

@@ -58,6 +58,13 @@ jobs:
         run: node scripts/featuretest.js
       - name: Private payments (zero-knowledge proofs, chain rules, wallets, light wallets)
         run: node scripts/zktest.js
+      - name: Native proof checker against the reference (built by npm install)
+        run: node scripts/zknativetest.js
+      - name: Private payments without the native checker (the WebAssembly kernels)
+        if: matrix.node == 24
+        run: node scripts/zktest.js --quick
+        env:
+          UMBRA_ZK_NATIVE: '0'
       - name: Private payments without the WebAssembly kernels (the JavaScript reference path)
         if: matrix.node == 24
         run: node scripts/zktest.js --quick
@@ -289,6 +296,8 @@ jobs:
         with:
           node-version: 24
       - run: npm install --omit=dev --no-audit --no-fund
+      - name: Proofs are checked without the native checker here
+        run: node scripts/zknativetest.js
       - run: choco install wireguard -y --no-progress
       - run: node scripts/winvpntest.js
       - name: Setting the clock ("Find the problem") works, or says why not
@@ -325,6 +334,8 @@ jobs:
         with:
           node-version: 24
       - run: npm install --omit=dev
+      - name: Proofs are checked without the native checker here
+        run: node scripts/zknativetest.js
       - run: brew install wireguard-tools
       - name: The kill switch and the firewall, by what gets out
         run: sudo env "PATH=$PATH" node scripts/pftest.js

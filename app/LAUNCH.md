@@ -319,6 +319,27 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Private payments voted for by default, twice their room, a native proof checker (1.15.1)
+
+- **A validator on 1.15.1 votes for private payments without being asked**: for the ceiling on the
+  private pool, then the expiry, then private payments, then `private-room` (bit 18), each once the
+  one before has locked in. Each needs 80% of a 1,000-block window and switches on 21,600 blocks
+  after it locks in. A validator that should not vote for them starts with
+  `--no-signal private-limit,private-expiry,shielded,private-room`. PRIVATE-VOTE.md has the plan and
+  what can't be undone.
+- **`private-room`**: once on, a block holds twice the private payments its genesis says (on umbra-5
+  about 106 two-note payments of the second form instead of 53, some 26 a second). Before it is on,
+  nothing changes, and a block with more is refused as before.
+- **A native proof checker** (`src/zk/native/zkfast.c`, Linux on x86-64 with AES-NI and PCLMULQDQ):
+  `npm install` builds it if the computer has a C compiler; without one, proofs are checked as
+  before. It is used only after it gave the same answers as the reference at start-up, and
+  `UMBRA_ZK_NATIVE=0` leaves it out. A two-note payment checks in about 18 ms instead of 44 on one
+  core; one validator measured 45 private payments a second instead of 16
+  (`tools/loadtest-private.js`). It decides nothing: it computes values that `proof.js` compares.
+  `node scripts/zknativetest.js` compares it with the reference.
+- **The wallet's Send takes private addresses** (uz1…): once private payments are on, such a payment
+  goes from the private balance.
+
 ### Two hops by default, the same first webhosts, one owner's webhosts kept apart, a steady line (1.15.0)
 
 **Two hops unless one is chosen.** The app's switch is on and `vpn on` goes through two webhosts; `--one-hop` or
@@ -1182,9 +1203,9 @@ Nodes now prove that an account or record doesn't exist. They send its bucket of
 
 A payment can hide its sender, recipient and amount. Coins move into "notes"; spending a note carries a zero-knowledge proof built from SHA-3 only (no elliptic curves, no lattices, no trusted setup). `PRIVACY-DESIGN.md` has the research behind the choice, the algorithm, the measurements and the limits.
 
-- **It is off unless you switch it on.** The proof system follows published constructions, but this implementation has had no outside audit.
+- **It is off until the network switches it on.** From 1.15.1 validators vote for it by default (below). The proof system follows published constructions, but this implementation has had no outside audit.
   - A new network: add `"shielded"` to `params.features` in the ceremony file (`make-genesis.js` prints which upgrades are on from block 0), and set `params.maxShieldedPerBlock` if the default room of 32 a block doesn't suit its validators ("Throughput" above says how to choose).
-  - A running network: each validator that wants it starts with `--signal shielded`. It then locks in and activates like any upgrade (next section). Without that flag a validator never votes for it. From 1.12.0 the same flag votes for a ceiling on the private pool first (PRIVATE-VOTE.md).
+  - A running network: from 1.15.1 every validator votes for it by default, after the ceiling on the private pool and the expiry, and then for twice the room (`private-room`); `--no-signal private-limit,private-expiry,shielded,private-room` leaves them out. It then locks in and activates like any upgrade (next section). On 1.12.0 to 1.15.0 a validator votes for it only when started with `--signal shielded` (PRIVATE-VOTE.md).
   - The local devnet has it on, so you can try it in the app (Wallet > Private payments).
 - **Who can use it.** Every kind of wallet: the app as a full node, the app as a light wallet, and the command-line wallet (`wallet.js private`, `shield`, `send-private`, `unshield`, `combine`). A light wallet reads the records of private payments from nodes and checks each against the state the validators signed, so a node can keep it waiting but can't mislead it.
 - **What it costs.** A payment that spends up to 2 notes is 150 KB on the wire (its proof is 143 KB), takes a wallet 0.3 s to make and a validator 0.08 s to check, on a worker thread; the fee is at least 0.1 UMB and a block has room for 32, beside its ordinary payments. Up to 4 notes: 251 KB, 0.175 UMB, 18 a block. Up to 8 notes: 455 KB, 0.325 UMB, 9 a block. A payment that one note covers: 99 KB, 0.0625 UMB, 51 a block. Coins moved in from a public balance: 48 KB, 0.025 UMB, 128 a block. A wallet picks the smallest that fits, and combines notes first when a payment needs more than eight. A node keeps three blocks' worth of private payments waiting, counted by the room they would take, and refuses more.
