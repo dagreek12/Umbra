@@ -45,6 +45,8 @@ const PROTOCOL = 1;
 // like1: plays the far end of a wallet's stand-in VPN session (1.13.0, network/standin.js)
 // stream1: opens connections for a route of a wallet's own (1.14.0, network/streams.js)
 // quiet1: a light wallet with it is sent new blocks only where it asks for them ("follow"; 1.14.0)
+// steady1: keeps the line to a customer of its VPN steady, for those who ask (1.15.0, network/steady.js)
+// pong1: answers a ping, so that a wallet whose tunnel is silent can tell which webhost is gone (1.15.0)
 // lazy1: is told which votes, proposals and blocks a peer has and asks for the ones it lacks, instead of being sent them all (1.8.0, "Passing gossip on by telling" below)
 // pack1: takes gossip packed: deflated, and with the parts it already has given as copies from the messages it has them in (1.9.0, "Packed frames" below)
 const CAPS = [
@@ -64,6 +66,8 @@ const CAPS = [
   'dns1',
   'fresh1',
   'front1',
+  'steady1',
+  'pong1',
   'like1',
   'quiet1',
   'stream1',
@@ -88,6 +92,7 @@ const DEFAULT_CAPS = Object.freeze([
   'wallet1',
   'fresh1',
   'quiet1',
+  'pong1',
 ]);
 // Links beyond maxPeers that node.extra may let in (the engine: between webhosts that pass cells
 // on to each other, so that a cell's next webhost can be reached when both are full).
@@ -415,6 +420,10 @@ const LAZY_BIG = 32 * 1024; // from this size a message is looked for among the 
 
 const dnsCache = require('./dns-cache');
 const REGION_RE = /^[A-Z]{2}$/; // ISO 3166 country code
+const OWNER_RE = /^[0-9a-f]{16}$/; // a hash of what the operator of several webhosts calls himself
+/** Any name, the same for all his webhosts. Only its hash is sent; it says that two belong together, not whose they are. */
+const ownerTag = (name) =>
+  typeof name === 'string' && name.trim() ? C.toHex(C.hash('umbra-webhost-owner:' + name.trim())).slice(0, 16) : null;
 const cleanHost = (h) => String(h || '').replace(/^::ffff:/, '');
 
 /** The address a node proves is its wallet's ({wallet, walletPub, walletSig} over its node ID), or null. */
@@ -537,6 +546,7 @@ class Peer extends EventEmitter {
   _data(d) {
     this.bytesIn += d.length;
     this.node.netIn += d.length;
+    this.heardAt = Date.now();
     if (this.closed) return;
     this.chunks.push(d);
     this.have += d.length;
@@ -663,6 +673,7 @@ class Peer extends EventEmitter {
     this.listenPort = Number.isInteger(h.port) && h.port > 0 && h.port < 65536 ? h.port : null;
     this.url = isWsUrl(h.url) ? h.url : null; // disguised (HTTPS/WebSocket) entrance, if it has one
     this.region = typeof h.region === 'string' && REGION_RE.test(h.region) ? h.region : null; // self-declared country, optional
+    this.owner = typeof h.owner === 'string' && OWNER_RE.test(h.owner) ? h.owner : null; // the same for all of one operator's webhosts, optional
     this.caps = new Set(Array.isArray(h.caps) ? h.caps.filter((x) => typeof x === 'string' && CAPS.includes(x)) : []);
     this.height = h.height || 0;
     // wallet binding (optional): proves which on-chain address runs this node
@@ -1112,6 +1123,7 @@ class P2PNode extends EventEmitter {
     ws = null,
     publicUrl = null,
     region = null,
+    owner = null,
     caps = DEFAULT_CAPS,
     relay = true,
     chaffMs = 400,
@@ -1132,6 +1144,7 @@ class P2PNode extends EventEmitter {
       ws,
       publicUrl: isWsUrl(publicUrl) ? publicUrl : null,
       region: typeof region === 'string' && REGION_RE.test(region) ? region : null,
+      owner: ownerTag(owner),
     });
     this.id = identity.address;
     this.peers = new Map(); // nodeId -> Peer
@@ -1204,6 +1217,7 @@ class P2PNode extends EventEmitter {
     };
     if (this.publicUrl) h.url = this.publicUrl;
     if (this.region) h.region = this.region;
+    if (this.owner) h.owner = this.owner;
     h.caps = this.caps;
     if (this.wallet && (!this.showWallet || this.showWallet())) Object.assign(h, this._walletProof());
     return h;

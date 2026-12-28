@@ -2533,7 +2533,7 @@ async function waitFor(fn, ms, what) {
   ok('bad webhost addresses are refused before connecting');
 
   // 1) vpn on --via webhost 2, while only knowing webhost 1 as a seed
-  const vpn = cli(['vpn', 'on', '--kill-switch', '--via', hosts[1].url]);
+  const vpn = cli(['vpn', 'on', '--kill-switch', '--one-hop', '--via', hosts[1].url]);
   await waitFor(() => /VPN: connected via/.test(vpn.text), 60000, 'the CLI VPN to connect\n' + vpn.text);
   assert.match(vpn.text, /Using only the webhost at wss:\/\/localhost/);
   assert.match(vpn.text, /inside HTTPS to 127\.0\.0\.1 \(looks like a website visit\)/);

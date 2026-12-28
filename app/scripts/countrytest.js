@@ -128,6 +128,8 @@ async function waitFor(f, ms, what) {
     // (no WireGuard here: a tunnel counts as answering)
     if (lw.mesh.tunnel) lw.mesh.tunnel.heard = true;
   }, 50);
+  // (where two webhosts are used it begins at the last two, so that any of the Germans can be the second: network/entries.js)
+  lw.mesh.entries.list = [3, 4].map((i) => ({ a: ops[i].address, until: Date.now() + 1e9 }));
   await waitFor(() => lw.webhosts.size === 5, 30_000, 'the list of webhosts');
   await waitFor(() => lw.countryView().list.reduce((a, x) => a + x.n, 0) === 5, 30_000, 'where each says it is');
   assert.deepEqual(lw.countryView().list, [
@@ -184,6 +186,10 @@ async function waitFor(f, ms, what) {
     lw.mesh.leave();
     await waitFor(() => exitNow() && !!lw.mesh.tunnel.exit === twoHop, 30_000, 'a tunnel of that kind');
     lw.setVpnStay({ on: true });
+    // (one that this wallet's tunnels also begin at: with two hops it is not to be the first one then)
+    lw.mesh.stay.set(ops[3].address);
+    lw.mesh.leave();
+    await waitFor(() => exitNow() === ops[3].address, 30_000, 'the one to keep');
     const kept = exitNow();
     const sids = new Set();
     const hurry = setInterval(() => lw.mesh.leave(), 500);

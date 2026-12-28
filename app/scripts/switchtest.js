@@ -15,7 +15,7 @@ const ok = (m) => console.log(`  ✓ ${++n}. ${m}`);
 async function waitFor(f, ms, what) {
   const end = Date.now() + ms;
   while (!f()) {
-    if (Date.now() > end) throw new Error('timed out waiting for ' + what);
+    if (Date.now() > end) throw new Error('timed out waiting for ' + (typeof what === 'function' ? what() : what));
     await sleep(5);
   }
 }
@@ -198,7 +198,7 @@ function world(kinds, { standIn = true } = {}) {
     assert.ok(w.up() && w.mesh.tunnel === v && !w.mesh.decoy);
     for (const h of w.hosts) h.kind = 'good';
     await waitFor(() => w.mesh.decoy && w.mesh.decoy.heard, 8000, 'a decoy once there is room');
-    // over the data limit: none; the VPN off: none
+    // over the data limit: none
     w.mesh.standInOk = () => false;
     w.mesh.decoy.expires = 0;
     await waitFor(() => !w.mesh.decoys.size, 2000, 'the decoy to end');
@@ -206,10 +206,59 @@ function world(kinds, { standIn = true } = {}) {
     assert.ok(!w.mesh.decoys.size && w.up());
     w.mesh.standInOk = () => true;
     await waitFor(() => w.mesh.decoy, 8000, 'a decoy again');
-    w.vpn.enabled = false;
-    await waitFor(() => !w.mesh.decoys.size && !w.mesh.decoyVisitor.on, 2000, 'no decoy with the VPN off');
     w.stop();
     ok('the decoy: another webhost, a life like the real one, moves on by itself, and never touches the VPN');
+  }
+  {
+    // The VPN off and on: as many sessions, at as many webhosts, and the second one does not notice
+    const w = world(['good', 'good', 'good', 'good']);
+    w.vpn.enabled = false;
+    w.mesh.start();
+    const main = () => w.mesh.tunnel && w.mesh.tunnel.ok && !w.mesh.next && !w.mesh.prev && w.mesh.tunnel;
+    const steady = (on) => () => {
+      const t = main();
+      return t && (on ? w.up() : t.like && t.heard) && w.mesh.decoy && w.mesh.decoy.heard && w.mesh.decoys.size === 1;
+    };
+    // what a watcher can count: the sessions open at each webhost
+    const seen = () => w.hosts.map((h) => h.open.size).filter(Boolean);
+    await waitFor(steady(false), 8000, 'two sessions with the VPN off');
+    await waitFor(
+      () => seen().join() === '1,1',
+      2000,
+      () => `one session at each of two webhosts, not ${seen()}`,
+    );
+    assert.ok(w.mesh.decoyVisitor.on && w.mesh.visitor.on);
+    for (let i = 0; i < 12; i++) {
+      const d = w.mesh.decoy;
+      const on = i % 2 === 0;
+      w.vpn.enabled = on;
+      if (!on) w.vpn.status = { state: 'off' };
+      await waitFor(() => steady(on)() && main().vpn === on, 8000, `two sessions, the VPN ${on ? 'on' : 'off'}`);
+      await waitFor(
+        () => seen().join() === '1,1',
+        2000,
+        () => `one session at each of two webhosts, not ${seen()}`,
+      );
+      assert.equal(w.mesh.decoy, d, 'the second one goes on');
+    }
+    // with the VPN off the second one moves on by itself too, and ends with its webhost
+    const d = w.mesh.decoy;
+    d.switchAt = 0;
+    await waitFor(() => w.mesh.decoy !== d && steady(false)(), 8000, 'the next second session');
+    w.mesh._linkGone(w.by(w.mesh.decoy));
+    await waitFor(steady(false), 8000, 'another one');
+    w.mesh.standInOk = () => false;
+    w.mesh.decoy.expires = w.mesh.tunnel.expires = 0;
+    await waitFor(
+      () => !w.mesh.decoys.size && !(w.mesh.tunnel && w.mesh.tunnel.like),
+      4000,
+      'none over the data limit',
+    );
+    w.stop();
+    assert.ok(!w.mesh.decoyVisitor.on && !w.mesh.visitor.on);
+    ok(
+      'the VPN off or on, turned over twelve times: always two sessions, one at each of two webhosts, and the second one goes on',
+    );
   }
   console.log(`\nAll ${n} checks of switching and decoys passed.`);
   process.exit(0);

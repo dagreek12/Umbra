@@ -319,6 +319,32 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Two hops by default, the same first webhosts, one owner's webhosts kept apart, a steady line (1.15.0)
+
+**Two hops unless one is chosen.** The app's switch is on and `vpn on` goes through two webhosts; `--one-hop` or
+the switch gives one, and the wallet remembers it. The second webhost is not paid for a customer (see "Two hops").
+
+**The same first webhosts** (`src/network/entries.js`). With two hops, everything of a wallet's that has two
+webhosts or looks like it begins at the same two, for 30 to 60 days each: the VPN, its decoy, the sessions that
+stand in for it, browser profiles' own routes. Somebody who runs several webhosts could match what goes in at one
+with what comes out at another; with a new first webhost every few minutes each wallet would meet such a pair
+before long. The second webhost changes with every tunnel as before. One that is away is waited for 20
+seconds, then a further one stands in, and it is first again when it is back; at most six are tried in a period.
+With one hop none of this is used, as the same webhost would see everything for weeks.
+What it does not change: every node a wallet is linked to knows that its address runs Umbra.
+
+**One owner's webhosts are not used together** where that can be told: the same end of the name
+(`a.example.org`, `b.example.org`), the same /16 network, or the same `--owner` word. If nothing else is
+left they are used all the same, rather than none. **Webhost operators with several servers: start each with
+`--owner <any word>`, the same on all of them.** Its hash is sent to other nodes, which shows that they belong
+together; take a word nobody would guess. A dishonest operator can leave it out.
+
+**A steady line** (`src/network/steady.js`; off by default; VPN settings, `vpn on --steady 1`). Both ends of the
+link to the first webhost send cells of 1,500 bytes at moments only the clock decides: 1, 2 or 5 Mbit/s each
+way, 11 GB a day each way for each. Whoever watches the line sees that the VPN is on, and not when or how
+much it is used. The VPN is no faster than that. It needs a first webhost on 1.15.0. A webhost keeps up at
+most 20 at a time; `"vpnSteady": false` in network.json turns it off.
+
 ### Browser profiles, own routes, a hidden wallet, always on, countries, less data (1.14.0)
 
 **Firefox profiles** (`src/app/firefox.js`, `src/app/vpn-gate.js`; Browser page). Umbra opens the
@@ -422,10 +448,15 @@ opened before it ends, through one webhost or two at random. In it moves what re
 web pages an hour moves, in packets of WireGuard's sizes. Nothing is fetched from anywhere.
 
 - Of two webhosts, the first is not told that a session is a stand-in. The one at the end knows.
-- When the VPN goes on it takes the place of the stand-in, and when it goes off a stand-in follows.
-- Data, measured on a disguised link: about 1.4 GB a day for a wallet that is open all day, on top of
+- **There are always two sessions** (1.15.0), to different webhosts where there are enough: two stand-ins with
+  the VPN off, the VPN and one stand-in, its decoy, with it on. From 1.14.4 to 1.14.6 there was one with the VPN off
+  and two with it on, which told whoever watched that it was on.
+- When the VPN goes on it takes the place of the first stand-in, at a webhost that the second one does not use,
+  and when it goes off a stand-in follows. The second one goes on through both.
+- Data, measured on a disguised link: about 1.4 GB a day for each session of a wallet that is open all day (so 2.8 GB
+  with the VPN off, and 1.4 GB beside the VPN's own), on top of
   what a wallet used before. About half of it is the pages and half the tunnel being open all the time.
-  For the webhosts together it is about 2 GB a day per such wallet, since the first of two carries it in and out.
+  For the webhosts together it is about 2 GB a day per session, since the first of two carries it in and out.
 - It stops for a data limit: a wallet's for the day (VPN page, or `"dailyLimitGb"` in network.json;
   from 85% of it until midnight UTC), and a webhost's `--daily-limit` and `--rate-limit`. With them, and with webhosts older
   than 1.13.0, a wallet has the short tunnels it had before.

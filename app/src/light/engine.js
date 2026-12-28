@@ -23,6 +23,7 @@ const { PrivateRoute, routeOptions, ttlFor } = require('../network/route');
 const { Asker, MODES: ASK_MODES } = require('../network/ask');
 const { DailyBudget } = require('../network/bandwidth');
 const { addExitCountry } = require('../vpn/exit-country');
+const { addEntries } = require('../network/entries');
 const { FreshKeys } = require('../network/fresh-keys');
 const { hostOf } = require('../p2p/dns-cache');
 const { isWsUrl, linkLook } = require('../p2p/ws');
@@ -299,6 +300,8 @@ class LightEngine extends EventEmitter {
     this.mesh.standInHosts = (a) => this.route.plays(a);
     this.mesh.streamHosts = (a) => this.route.streams(a);
     this.mesh.stay = this._staying();
+    this.mesh.ownerOf = (a) => this.route.ownerOf(a);
+    this._entriesStart();
     this._ccStart();
     this._startDataLimit();
     this._payStart(this.net.vpnPay);
@@ -413,6 +416,7 @@ class LightEngine extends EventEmitter {
   stop() {
     clearInterval(this.timer);
     clearInterval(this.webhostTimer);
+    clearInterval(this._entriesTimer);
     clearTimeout(this.saveTimer);
     this.saveTimer = null;
     if (this.mesh) this.mesh.stop();
@@ -1203,6 +1207,7 @@ class LightEngine extends EventEmitter {
     return this._submit({ type: 'register_webhost', data });
   }
   vpnEnable({ killSwitch, twoHop, pad } = {}) {
+    this._hopsChosen(twoHop);
     // (hosts: with the kill switch their names are looked up before the firewall closes)
     const r = this.vpn.enable({
       killSwitch,
@@ -1252,6 +1257,8 @@ class LightEngine extends EventEmitter {
       data: this.dataView(),
       countries: this.countryView(), // ("country" is where the tunnel comes out)
       stay: !!(this.meta && this.meta.vpnStay),
+      oneHop: this._oneHop(),
+      steady: this._steady(),
       decoy: !!(this.mesh && this.mesh.decoy),
       probe: await this.vpn.probe(),
     };
@@ -1601,6 +1608,7 @@ addPublicRoute(LightEngine);
 addShieldedWallet(LightEngine); // private payments: the wallet (core/shielded-wallet.js)...
 addOwnDns(LightEngine);
 addExitCountry(LightEngine);
+addEntries(LightEngine);
 addPayAccount(LightEngine);
 addLightShielded(LightEngine); // ...and following them without the chain (light/shielded.js)
 // "check for updates" (only when asked; see core/updates.js)

@@ -328,7 +328,14 @@ async function main() {
   const js = (code) => app.ask({ op: 'js', code });
   const text = (q) => js(`document.querySelector(${JSON.stringify(q)}).textContent`);
   const lines = () => js(`window.umbraConsole.lines.map((l) => [l.t, l.tag, l.text])`);
-  const picture = async (name) => console.log(`PICTURE ${name} ${await app.ask({ op: 'picture' })}`);
+  // (to look at afterwards; nothing is judged by them, and a virtual screen cannot always be captured)
+  const picture = async (name) =>
+    console.log(
+      await app.ask({ op: 'picture' }).then(
+        (x) => `PICTURE ${name} ${x}`,
+        (e) => `no picture of "${name}": ${e.message.split('\n')[0]}`,
+      ),
+    );
   const began = Date.now();
   tell = async () => {
     console.error(
@@ -397,7 +404,11 @@ async function main() {
   );
 
   await waitFor(async () => /^next in [0-6]:[0-5][0-9]$/.test(await text('#vp-dial-sub')), 10_000, 'the countdown');
-  await waitFor(async () => (await lines()).some(([, , x]) => /^Decoy tunnel open/.test(x)), 60_000, 'the decoy');
+  await waitFor(
+    async () => (await lines()).some(([, , x]) => /^(Decoy tunnel|Second fake session) open/.test(x)),
+    60_000,
+    'the decoy',
+  );
   await sleep(3000);
   await picture('connected');
   assert.deepEqual(await js('window.moved'), []);

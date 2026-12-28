@@ -149,6 +149,10 @@ jobs:
         run: node scripts/privacytest.js
       - name: DNS by the app, trackers, webhosts' short-lived keys, padding, who signs for webhosts' pay
         run: node scripts/veiltest.js
+      - name: Where tunnels begin and end, and the steady line
+        run: |
+          node scripts/entrytest.js
+          node scripts/steadytest.js
       - name: Routes of their own through two webhosts, the hidden wallet, countries, resting, always on
         run: for t in doctortest switchtest findtest streamtest hiddentest countrytest resttest startuptest; do node scripts/$t.js || exit 1; done
       - name: Browser profiles and their sandbox (a Firefox that has been taken over, played by a script)

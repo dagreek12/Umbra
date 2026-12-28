@@ -396,7 +396,7 @@
                 <span>Kill switch<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
               </label>
               <label class="vp-chip" title="Go through two webhosts: the first sees you but not your traffic, the second sees the traffic but not you. Slower. Choose this before turning the VPN on.">
-                <input type="checkbox" id="vpn-two"><i aria-hidden="true"></i>
+                <input type="checkbox" id="vpn-two" checked><i aria-hidden="true"></i>
                 <span>Two hops<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
               </label>
               <label class="vp-chip" title="Add dummy packets around the start of each burst of traffic, so that its pattern says less about the site you open. Uses more data. Choose this before turning the VPN on.">
@@ -572,6 +572,16 @@
               <span class="vp-label">Only some programs</span>
               <label class="lock-check"><input type="checkbox" id="prog-on"><span>Run a proxy for single programs</span></label>
               <p class="vp-note" id="prog-note"></p>
+            </div>
+            <div class="vp-opt" id="vpn-steady-opt" hidden>
+              <label for="vpn-steady">Steady line</label>
+              <select id="vpn-steady">
+                <option value="0">Off</option>
+                <option value="1">1 Mbit/s</option>
+                <option value="2">2 Mbit/s</option>
+                <option value="5">5 Mbit/s</option>
+              </select>
+              <p class="vp-note" id="vpn-steady-note"></p>
             </div>
             <div class="vp-opt" id="vpn-data-opt" hidden>
               <label for="vpn-data">Data limit for a day</label>

@@ -81,6 +81,7 @@ const CELL_IN = 1; // [1][16-byte tunnel session][4-byte tag][cell]: a customer'
 const CELL_HOP = 2; // [2][cell]: from one webhost to the next
 const MODES = Object.freeze(['off', 'prefer', 'require', 'quiet']);
 const MODES_PUBLIC = Object.freeze(['off', 'prefer', 'require']);
+const OWNER_RE = /^[0-9a-f]{16}$/;
 const ADDR_RE = /^umb1[0-9a-f]{40}$/;
 
 const MIN_HOPS = 2; // fewer webhosts than this is no route
@@ -184,6 +185,7 @@ class PrivateRoute extends EventEmitter {
     this.relays = new Map(); // webhost address -> when a peer last said it passes cells on
     this.takesPublic = new Map(); // webhost address -> when a peer last said it takes payments that show their sender off the route
     this.takesStream = new Map(); // ...and that it opens connections for others
+    this.owners = new Map(); // address -> { tag, at }: whose a webhost says it is (1.15.0)
     this.places = new Map(); // address -> { cc, at }: the country a webhost says it is in
     this.takesLike = new Map(); // ...and that it plays the far end of a stand-in VPN session
     this.takesDns = new Map(); // ...and that it looks names up for them
@@ -322,6 +324,13 @@ class PrivateRoute extends EventEmitter {
   placeOf(a) {
     const x = this.places.get(a);
     return x && x.at >= Date.now() - RELAY_FRESH_MS ? x.cc : null;
+  }
+  /** Whose webhost it is, as its operator says ("--owner"): the same word for two of them is all it means. */
+  ownerOf(a) {
+    if (a === this.wallet.address) return this.p2p.owner || null;
+    for (const p of this.p2p.peers.values()) if (p.wallet === a) return p.owner || null;
+    const x = this.owners.get(a);
+    return x && x.at >= Date.now() - RELAY_FRESH_MS ? x.tag : null;
   }
   /** Whether this webhost is said to play the far end of a stand-in VPN session. */
   plays(a) {
@@ -1045,6 +1054,7 @@ class PrivateRoute extends EventEmitter {
       const like = new Set(); // ...which play the far end of a stand-in VPN session
       const st = new Set(); // ...which open connections for others
       const cc = new Map(); // ...and the country each says it is in (1.14.0)
+      const own = new Map(); // ...and whose it says it is (1.15.0)
       const dns = new Set(); // ...which look names up for them
       const pub = new Set(); // ...and which of them take payments that show their sender off it
       for (const p of this.p2p.peers.values())
@@ -1054,6 +1064,7 @@ class PrivateRoute extends EventEmitter {
           if (p.caps.has(CAP_ASK)) ask.add(p.wallet);
           if (p.caps.has(CAP_DNS)) dns.add(p.wallet);
           if (p.region) cc.set(p.wallet, p.region);
+          if (p.owner) own.set(p.wallet, p.owner);
           if (p.caps.has(CAP_STREAM) && p.caps.has('hop2')) st.add(p.wallet);
           if (p.caps.has(CAP_LIKE) && p.caps.has('hop2')) like.add(p.wallet);
         }
@@ -1061,11 +1072,12 @@ class PrivateRoute extends EventEmitter {
         list.push(this.wallet.address);
         pub.add(this.wallet.address);
         ask.add(this.wallet.address);
-        const own = this.p2p.caps || [];
+        const caps = this.p2p.caps || [];
+        if (this.p2p.owner) own.set(this.wallet.address, this.p2p.owner);
         if (this.p2p.region) cc.set(this.wallet.address, this.p2p.region);
-        if (own.includes(CAP_STREAM) && own.includes('hop2')) st.add(this.wallet.address);
-        if (own.includes(CAP_DNS)) dns.add(this.wallet.address);
-        if (own.includes(CAP_LIKE) && own.includes('hop2')) like.add(this.wallet.address);
+        if (caps.includes(CAP_STREAM) && caps.includes('hop2')) st.add(this.wallet.address);
+        if (caps.includes(CAP_DNS)) dns.add(this.wallet.address);
+        if (caps.includes(CAP_LIKE) && caps.includes('hop2')) like.add(this.wallet.address);
       }
       const told = sample(list, 500);
       peer.send('relays', {
@@ -1077,6 +1089,7 @@ class PrivateRoute extends EventEmitter {
         like: told.filter((a) => like.has(a)),
         st: told.filter((a) => st.has(a)),
         cc: told.filter((a) => cc.has(a)).map((a) => [a, cc.get(a)]),
+        own: told.filter((a) => own.has(a)).map((a) => [a, own.get(a)]),
       });
     } else if (t === 'relays') {
       // (an answer to this node's own question only: a list nobody asked for is not taken)
@@ -1102,6 +1115,14 @@ class PrivateRoute extends EventEmitter {
             this.places.delete(x[0]);
             this.places.set(x[0], { cc: x[1], at: now });
             if (this.places.size > RELAYS_MAX) this.places.delete(this.places.keys().next().value);
+          }
+      // (a peer that lies here can only make fewer pairs of webhosts fit, never more)
+      if (Array.isArray(d.own))
+        for (const x of d.own.slice(0, 500))
+          if (Array.isArray(x) && ADDR_RE.test(x[0]) && OWNER_RE.test(x[1])) {
+            this.owners.delete(x[0]);
+            this.owners.set(x[0], { tag: x[1], at: now });
+            if (this.owners.size > RELAYS_MAX) this.owners.delete(this.owners.keys().next().value);
           }
     }
   }

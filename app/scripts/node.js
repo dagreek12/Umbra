@@ -41,6 +41,8 @@
  *                          ({chainId, height, hash, checkpoint, time}): for a website that light
  *                          wallets get one from (they need one after more than two thirds of the
  *                          unstaking wait away; src/light/client.js)
+ *   --owner <name>          for whoever runs several webhosts: the same name on each, so that no VPN tunnel
+ *                           begins and ends at his. Only a hash of it is sent
  *   --region <CC>           this server's country (ISO code, e.g. DE) for the website's traffic map; optional
  *   --daily-limit <GB>      a webhost's bandwidth per UTC day: from 85% its cover traffic stops, at
  *                           100% it takes no new customer tunnels; blocks and votes always go on
@@ -143,6 +145,8 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
     !(Number.isInteger(+a['max-peers']) && +a['max-peers'] >= 4 && +a['max-peers'] <= 1000)
   )
     die('--max-peers needs a whole number from 4 to 1000, like 12');
+  if (a.owner !== undefined && (a.owner === true || !String(a.owner).trim()))
+    die('--owner needs a name, the same on each of your webhosts');
   if (a.region !== undefined && !/^[A-Za-z]{2}$/.test(String(a.region)))
     die('--region needs a two-letter country code, like DE or US');
   const seedList = a.seeds
@@ -260,6 +264,7 @@ const coverLevel = (v) => (COVER.includes(String(v)) ? String(v) : die(`--cover 
       verifyThreads:
         a['verify-threads'] !== undefined ? Math.max(0, Math.min(64, +a['verify-threads'] | 0)) : undefined,
       region: a.region ? String(a.region).toUpperCase() : undefined,
+      owner: a.owner !== undefined ? String(a.owner) : undefined,
       geoip: a.geoip ? String(a.geoip) : undefined,
       dailyLimitGb: a['daily-limit'] !== undefined ? +a['daily-limit'] : undefined,
       rateLimitMbit: a['rate-limit'] !== undefined ? +a['rate-limit'] : undefined,

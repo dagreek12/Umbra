@@ -249,7 +249,7 @@ A two-note proof takes a validator 0.08 s to check and a wallet 0.3 s to make (0
 
 ## Configuration
 
-**Node flags** (`node scripts/node.js --help`): `--data`, `--genesis`, `--port`, `--host`, `--seeds`, `--block-ms`, `--verify-threads`, `--cover off|low|medium|high|spam`, `--keep-signatures`, `--archive`, `--prune-bodies`, `--state-sync`, `--no-signal`, `--metrics-port`, `--region`, `--daily-limit`, `--rate-limit`, `--max-peers`, `--flood-gossip`, `--plain-gossip`, `--api-port`, `--api-host`, `--ws-listen`, `--ws-path`, `--public-url`, `--vpn-server`, `--no-vpn-server`, `--no-vpn-install`, `--create-wallet`, `--passphrase-file`.
+**Node flags** (`node scripts/node.js --help`): `--data`, `--genesis`, `--port`, `--host`, `--seeds`, `--block-ms`, `--verify-threads`, `--cover off|low|medium|high|spam`, `--keep-signatures`, `--archive`, `--prune-bodies`, `--state-sync`, `--no-signal`, `--metrics-port`, `--region`, `--owner`, `--daily-limit`, `--rate-limit`, `--max-peers`, `--flood-gossip`, `--plain-gossip`, `--api-port`, `--api-host`, `--ws-listen`, `--ws-path`, `--public-url`, `--vpn-server`, `--no-vpn-server`, `--no-vpn-install`, `--create-wallet`, `--passphrase-file`.
 
 A node whose wallet is registered as a webhost with a VPN serves the VPN by itself. It installs WireGuard where that is missing, and needs root for it, or a `sudo` that asks for no password. When it can't, its log says `THE VPN OF THIS WEBHOST IS NOT RUNNING` and why.
 
