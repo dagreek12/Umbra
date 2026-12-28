@@ -170,6 +170,7 @@ class NetMesh extends EventEmitter {
     // beside the VPN while it is on, beside the session in its place while it is off. Whoever watches this
     // computer's line sees two either way, and which one has traffic, if any, is not written on them.
     this.decoy = null; // the one in use
+    this.exitsGone = new Map(); // first webhost -> how often in a row it said that the second was gone
     this.turned = false; // the VPN was turned on or off, and the tunnel that belongs to that is not asked for yet
     this.decoys = new Map(); // sid -> it, the next one, and the one before
     this.decoyVisitor = new Visitor({ send: (pkt, asks) => this._likeSend(this.decoy, pkt, asks) });
@@ -295,23 +296,18 @@ class NetMesh extends EventEmitter {
     const others = fine.filter((x) => !cur || x.id !== cur.peerId);
     if (others.length) vpnHosts = others;
     else if (fine.length) vpnHosts = fine;
+    // The one that websites are to go on seeing. With two hops it is the second, so never the first.
+    const kept = vpnOn && eager && this.stay ? this.stay.get() : null;
     // Two hops, or what stands in for them: the same few first webhosts for weeks. (Not where the user named one.)
     let held = false;
     if (eager && all.length && !this.prefer && (like || this.vpn.twoHop)) {
-      const mine = this._entriesAmong(fine.length ? fine : all);
+      const mine = this._entriesAmong((fine.length ? fine : all).filter((x) => !(vpnOn && x.wallet === kept)));
       if (mine) {
         const away = mine.filter((x) => !cur || x.id !== cur.peerId);
         vpnHosts = away.length ? away : mine;
         held = !mine.length;
       }
     }
-    // The VPN was just turned on or off: not at the webhost that the second session is at, so that there is one at each
-    // of two before and after.
-    if (eager && !cur && this.turned && this.decoy) {
-      const free = vpnHosts.filter((x) => x.id !== this.decoy.peerId);
-      if (free.length) vpnHosts = free;
-    }
-    const kept = vpnOn && eager && this.stay ? this.stay.get() : null;
     if (!vpnOn) this.stayFrom = 0;
     else if (!this.stayFrom) this.stayFrom = now;
     if (kept && this.vpn.twoHop) {
@@ -323,6 +319,12 @@ class NetMesh extends EventEmitter {
       if (same.length) vpnHosts = same;
       // (not linked to it yet: it gets a moment, and then another one will do)
       else if (!cur && now - this.stayFrom < STAY_WAIT_MS && this.getWebhosts().has(kept)) vpnHosts = [];
+    }
+    // The VPN was just turned on or off: not at the webhost that the second session is at, so that there is one at each
+    // of two before and after.
+    if (eager && !cur && this.turned && this.decoy && !(kept && !this.vpn.twoHop)) {
+      const free = vpnHosts.filter((x) => x.id !== this.decoy.peerId);
+      if (free.length) vpnHosts = free;
     }
     // Nobody else in time: the webhost in use, which is known to work, with a new tunnel and new keys. Without
     // that the tunnel would just end, and with the kill switch on so would the internet.
@@ -615,10 +617,23 @@ class NetMesh extends EventEmitter {
     if (used && this.prev) this._end(this.prev);
   }
 
+  /**
+   * The first webhost says that the second is gone: that one rests, and the first is asked again at once,
+   * for another (with it resting too there may be nobody left to begin at for twenty seconds, and no internet).
+   * One that says so again and again with nothing ever coming through is no good itself.
+   */
+  _exitGone(t) {
+    if (this.badExits.size > 1000) this.badExits.clear();
+    this.badExits.set(t.exit.address, Date.now());
+    const times = t.heard ? 1 : (this.exitsGone.get(t.hostAddr) || 0) + 1;
+    if (this.exitsGone.size > 1000) this.exitsGone.clear();
+    this.exitsGone.set(t.hostAddr, times);
+    this._dead(t, 'its second webhost is gone', times <= 2);
+  }
   /** A tunnel that leads nowhere any more: given up at once, and the next one looked for now, not at the next tick. */
-  _dead(t, why) {
+  _dead(t, why, spare = false) {
     this._say(`Tunnel through webhost ${t.label} is dead: ${why}`);
-    this._strike(t.hostAddr);
+    if (!spare) this._strike(t.hostAddr);
     const inUse = t === this.tunnel;
     this._end(t, why);
     if (inUse && this.prev) this._end(this.prev);
@@ -1308,7 +1323,7 @@ class NetMesh extends EventEmitter {
     } else if (t === 'tun-gone') {
       const tun = this._mine(d.sid, peer); // (the entry lost its link to the exit: this tunnel leads nowhere now)
       if (tun && tun.stream) this._routeOver(tun, 'its second webhost is gone');
-      else if (tun && tun.exit) this._dead(tun, 'its second webhost is gone');
+      else if (tun && tun.exit) this._exitGone(tun);
     } else if (t === 'hop-open') {
       await this._hopServe(d, peer);
     } else if (t === 'hop-ok') {

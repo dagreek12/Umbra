@@ -186,6 +186,10 @@ async function waitFor(f, ms, what) {
     lw.mesh.leave();
     await waitFor(() => exitNow() && !!lw.mesh.tunnel.exit === twoHop, 30_000, 'a tunnel of that kind');
     lw.setVpnStay({ on: true });
+    // (one that this wallet's tunnels also begin at: with two hops it is not to be the first one then)
+    lw.mesh.stay.set(ops[3].address);
+    lw.mesh.leave();
+    await waitFor(() => exitNow() === ops[3].address, 30_000, 'the one to keep');
     const kept = exitNow();
     const sids = new Set();
     const hurry = setInterval(() => lw.mesh.leave(), 500);

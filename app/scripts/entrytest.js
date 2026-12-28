@@ -273,6 +273,32 @@ function rules() {
   }
   ok("a browser profile's own route begins there too");
 
+  // the second webhost is gone: that one rests, not the first, and there is another tunnel at once
+  {
+    const m = lw.mesh;
+    await waitFor(
+      () => m.tunnel && m.tunnel.ok && m.tunnel.vpn && m.tunnel.heard && !m.next && !m.prev,
+      20_000,
+      'a tunnel in use',
+    );
+    const t = m.tunnel;
+    const from = Date.now();
+    await m._direct('tun-gone', { sid: t.sid }, lw.p2p.peers.get(t.peerId));
+    assert.ok(!m.resting(t.hostAddr) && m.badExits.has(t.exit.address));
+    await waitFor(() => m.tunnel && m.tunnel !== t && m.tunnel.ok && m.tunnel.vpn, 8000, 'another tunnel');
+    assert.notEqual(m.tunnel.exit.address, t.exit.address);
+    const took = Date.now() - from;
+    // but one that says so three times running, and never carried anything, rests too
+    m.exitsGone.clear();
+    for (let i = 0; i < 3; i++) {
+      assert.ok(!m.resting(t.hostAddr));
+      m._exitGone({ sid: 'x', peerId: 'x', hostAddr: t.hostAddr, exit: t.exit, heard: false, label: 'x' });
+    }
+    assert.ok(m.resting(t.hostAddr));
+    m.forgetRefusals();
+    ok(`the second webhost gone: another tunnel after ${took} ms`);
+  }
+
   // few webhosts: the second one still changes every time (found by scripts/wholetest.js, with three)
   {
     const all = lw.mesh.getWebhosts();
