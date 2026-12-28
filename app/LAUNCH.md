@@ -319,6 +319,12 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Exchanges: payments out of the private pool are deposits (1.15.2)
+
+The wallet RPC lists a private payment that pays coins out to one of its addresses as a deposit
+(`"from": null`) and sweeps it (WALLET-RPC.md). Exchange nodes should run 1.15.2 before private
+payments switch on. Nothing else changes.
+
 ### Private payments voted for by default, twice their room, a native proof checker (1.15.1)
 
 - **A validator on 1.15.1 votes for private payments without being asked**: for the ceiling on the

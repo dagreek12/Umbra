@@ -86,7 +86,10 @@ async function rejects(p, code, what) {
     founderPubKey: V.pubKey,
     bootstrap: [{ address: V.address, pubKey: V.pubKey, webhost: { endpoint: `127.0.0.1:${BASE}`, kemPub: V.kemPub } }],
     sites: ['https://www.wikipedia.org'],
-    params: { features: ['strict-blocks', 'fee-by-size', 'proposer-rotation', 'hash-locks'], stateTreeBits: 20 },
+    params: {
+      features: ['strict-blocks', 'fee-by-size', 'proposer-rotation', 'hash-locks', 'shielded'],
+      stateTreeBits: 20,
+    },
   });
   const start = async (o, i, extra = {}) => {
     const e = new UmbraEngine(o.dir, {
@@ -291,6 +294,44 @@ async function rejects(p, code, what) {
     );
   }
 
+  // coins paid out of the private pool to a deposit address (1.15.2): their recipient and amount
+  // are public, so they are a deposit like any other, from nobody the chain names; then swept
+  {
+    const pd = await X1.call('getnewaddress', 'private payer');
+    await v.shield({ amount: '40' });
+    await waitFor(() => v.shieldedOverview().balance >= 39, 60000, 'coins in the private pool');
+    const out = await v.unshield({ amount: '12.5', to: pd });
+    await waitFor(
+      async () => (await X1.call('listtransactions', '*', 100)).some((t) => t.address === pd),
+      60000,
+      'the private payout listed',
+    );
+    const t = (await X1.call('listtransactions', '*', 100)).find((r) => r.address === pd);
+    assert.strictEqual(t.category, 'receive');
+    assert.strictEqual(t.amount, 12.5);
+    assert.strictEqual(t.from, null, 'the payer of a private payment is not public');
+    assert.strictEqual(t.label, 'private payer');
+    assert.ok(t.confirmations >= 1 && t.status === 'confirmed');
+    const inBlock = x.chain.getBlock(t.blockheight).txs[t.blockindex];
+    assert.ok(inBlock.type === 'shielded' && inBlock.id === t.txid && (!out.id || out.id === t.txid));
+    assert.strictEqual(await X1.call('getreceivedbyaddress', pd), 12.5);
+    assert.strictEqual((await X1.call('gettransaction', t.txid)).amount, 12.5);
+    await waitFor(async () => (await X1.call('getbalances')).on_deposit_addresses === 0, 30000, 'it swept too');
+    // coins moved into the pool by someone else, and payments between notes, are nobody's deposit
+    const all = await X1.call('listtransactions', '*', 1000, 0, true);
+    const privIds = new Set();
+    for (let h = 1; h <= x.chain.height; h++)
+      for (const y of x.chain.getBlock(h).txs) if (y.type === 'shielded') privIds.add(y.id);
+    assert.deepStrictEqual(
+      all.filter((r) => privIds.has(r.txid)).map((r) => r.txid),
+      [t.txid],
+      'only the payout to its address',
+    );
+    ok(
+      'a payment out of the private pool to a deposit address is listed as a deposit (from: null), counted and swept; other private payments are not listed',
+    );
+  }
+
   // a deposit that arrives while the sweep of an earlier one is still on its way: both are
   // swept, the second once the first sweep is in a block. (Until 1.9.0 the second stayed on
   // its address until someone paid that address again. Here the node cannot take the first
@@ -428,7 +469,7 @@ async function rejects(p, code, what) {
       await X2.call('sendtoaddress', payee, '12.345678', '', '', false, 'wd-1'),
       (await X2.call('listtransactions', '*', 10_000)).find((t) => t.request_id === 'wd-1').txid,
     );
-    assert.strictEqual((await X2.call('listaddresses')).length, 5); // (the main one, three customers', and "twice")
+    assert.strictEqual((await X2.call('listaddresses')).length, 6); // (the main one, three customers', "private payer" and "twice")
 
     // a crash after signing, before sending: the same transaction goes out at the next start
     xr2.stop();
