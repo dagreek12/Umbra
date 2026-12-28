@@ -966,8 +966,8 @@ const UNSTAKE_WAIT = 40; // blocks that unstaked coins wait on this test network
       assert.ok(vk.all && vk.key.startsWith('uv1') && vk.addresses === 2);
       const eye = nodes[2];
       // (one character changed inside the key: at the very end, base64url can leave bits that are not read)
-      const at = vk.key.length - 12;
-      const typo = vk.key.slice(0, at) + (vk.key[at] === 'A' ? 'B' : 'A') + vk.key.slice(at + 1);
+      const pos = vk.key.length - 12;
+      const typo = vk.key.slice(0, pos) + (vk.key[pos] === 'A' ? 'B' : 'A') + vk.key.slice(pos + 1);
       assert.throws(() => eye.watchWallet({ key: typo }), /mistake|incomplete/);
       const ownBefore = eye.shieldedOverview();
       const w0 = eye.watchWallet({ key: vk.key, label: 'the command line' });
