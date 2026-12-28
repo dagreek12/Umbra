@@ -307,6 +307,9 @@ function rules() {
       [...all].filter(([a]) => mine.includes(at(a)) || at(a) === [0, 1, 2, 3, 4, 5].find((i) => !mine.includes(i))),
     );
     lw.mesh.getWebhosts = () => few;
+    // (whoever's they are: that one owner's are kept apart comes first, and can leave a single one)
+    const owners = lw.mesh.ownerOf;
+    lw.mesh.ownerOf = () => null;
     const real = lw.mesh.tunnel;
     const ends = [];
     for (let i = 0; i < 40; i++) {
@@ -318,8 +321,28 @@ function rules() {
       lw.mesh.tunnel = { ...real, exit: x };
     }
     lw.mesh.tunnel = real;
+    lw.mesh.ownerOf = owners;
     lw.mesh.getWebhosts = get;
-    ok('with only three webhosts the second one still changes with every tunnel');
+    // ...and where the VPN ends at the other of the two, the second session is at the third
+    await waitFor(
+      () => lw.mesh.tunnel && lw.mesh.tunnel.vpn && !lw.mesh.next && !lw.mesh.prev,
+      10_000,
+      'a tunnel in use',
+    );
+    const [asked, open] = [[], lw.mesh._open];
+    lw.mesh._open = (p, ...x) => asked.push([at(p.wallet), x[2]]);
+    lw.mesh.getWebhosts = () => few;
+    const [was, held] = [lw.mesh.tunnel, lw.mesh.decoys];
+    lw.mesh.decoys = new Map();
+    const d = lw.mesh.decoy;
+    lw.mesh.decoy = null;
+    const other = mine.find((i) => i !== at(was.hostAddr));
+    lw.mesh.tunnel = { ...was, exit: { address: ops[other].address } };
+    lw.mesh._tendDecoy(Date.now(), true, [...lw.p2p.peers.values()]);
+    Object.assign(lw.mesh, { tunnel: was, decoys: held, decoy: d, _open: open, getWebhosts: get });
+    assert.equal(asked.length, 1);
+    assert.ok(asked[0][1] && !mine.includes(asked[0][0]), JSON.stringify(asked));
+    ok('with only three webhosts the second one still changes with every tunnel, and there is a decoy');
   }
 
   // another start of the app

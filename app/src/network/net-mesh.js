@@ -506,7 +506,9 @@ class NetMesh extends EventEmitter {
     );
     // (it begins where the VPN does when that has two hops, at the one that the VPN is not using now)
     const mine = !vpnOn || (this.vpn.twoHop && !this.prefer) ? this._entriesAmong(can, peers) : null;
-    const from = mine || can;
+    // (with few webhosts the VPN may end at the other one of the two: then any that is free, rather than no second
+    // session. While the VPN is moving on, both are taken for a moment only)
+    const from = mine && (mine.length || this.next || this.prev) ? mine : can;
     const others = from.filter((x) => !this.decoy || x.id !== this.decoy.peerId);
     const [p] = sample(others.length ? others : from, 1);
     if (p) this._open(p, false, true, true);
