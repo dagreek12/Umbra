@@ -62,6 +62,7 @@ const VPN_LIFE_MS = [120e3, 360e3]; // how long a tunnel with the VPN lasts, and
 // before stays for those it has, as long as a webhost keeps a tunnel
 const ROUTE_NEW_MS = [8 * 60_000, 15 * 60_000];
 const ROUTE_LIFE_MS = 60 * 60_000;
+const EXITS_LEAST = 3; // second webhosts to choose among, before a rule that is only a preference counts
 const LINES_MAX = 20; // steady lines a webhost keeps up at once
 const ROUTES_MAX = 24;
 const ROUTE_OPEN_MS = 12_000;
@@ -169,6 +170,7 @@ class NetMesh extends EventEmitter {
     // beside the VPN while it is on, beside the session in its place while it is off. Whoever watches this
     // computer's line sees two either way, and which one has traffic, if any, is not written on them.
     this.decoy = null; // the one in use
+    this.turned = false; // the VPN was turned on or off, and the tunnel that belongs to that is not asked for yet
     this.decoys = new Map(); // sid -> it, the next one, and the one before
     this.decoyVisitor = new Visitor({ send: (pkt, asks) => this._likeSend(this.decoy, pkt, asks) });
     this.hops = !!hops && !this.plain; // passes tunnels on, as entry or exit (a webhost's choice: "twoHop" in network.json)
@@ -305,7 +307,7 @@ class NetMesh extends EventEmitter {
     }
     // The VPN was just turned on or off: not at the webhost that the second session is at, so that there is one at each
     // of two before and after.
-    if (eager && !cur && this.decoy) {
+    if (eager && !cur && this.turned && this.decoy) {
       const free = vpnHosts.filter((x) => x.id !== this.decoy.peerId);
       if (free.length) vpnHosts = free;
     }
@@ -393,6 +395,7 @@ class NetMesh extends EventEmitter {
         (!t.ok && now - t.opened > this._patience(t))
       ) {
         if (!t.ok && vpnOn && this.p2p.peers.has(t.peerId)) this._refusal(t, 'did not answer');
+        if (withoutVpn || silent) this.turned = true;
         this._end(t);
       } else if (t.ok && (!this.rate || this.rate.room('out'))) {
         // (filler frames, unless --rate-limit leaves no room for them at this moment)
@@ -945,7 +948,10 @@ class NetMesh extends EventEmitter {
     };
     if (decoy) this.decoys.set(sid, tun);
     else if (next) this.next = tun;
-    else this.tunnel = tun;
+    else {
+      this.tunnel = tun;
+      this.turned = false;
+    }
     const msg = { sid, salt: salt.toString('hex'), ct: C.toHex(cipherText), life: Math.round(life) };
     // (padding against traffic patterns, on the stretch between this computer and the webhost it is linked to)
     if (vpnOn && this.steady())
@@ -994,17 +1000,21 @@ class NetMesh extends EventEmitter {
       (!like && !fits && this.again && fit.find(([a]) => a === this.again)) || (kept && fit.find(([a]) => a === kept));
     if (same) return { address: same[0], ...same[1] };
     // Not one of the same owner, as far as can be told, nor one that this wallet's tunnels begin at,
-    // and rather one it has no link to: that one does not even know that this computer exists. (Each
-    // only while it leaves somebody: with few webhosts two hops that may be one owner's beat none)
+    // and rather one it has no link to: that one does not even know that this computer exists. The first
+    // rule holds while it leaves somebody (two hops that may be one owner's beat none), the other two while
+    // they leave enough to change among: the same last webhost every time would see all that is opened.
+    // And not the one that the VPN ends at now.
+    const last = !like && !fits && this.tunnel && this.tunnel.exit ? this.tunnel.exit.address : null;
     const me = this._known(entry.wallet, wh.get(entry.wallet), entry);
     let from = fit;
-    for (const ok of [
-      ([a, w]) => !related(me, this._known(a, w, linked.get(a))),
-      ([a]) => !this.entries || this.oneHop() || !this.entries.has(a),
-      ([a]) => !linked.has(a),
+    for (const [least, ok] of [
+      [1, ([a, w]) => !related(me, this._known(a, w, linked.get(a)))],
+      [EXITS_LEAST, ([a]) => !this.entries || this.oneHop() || !this.entries.has(a)],
+      [EXITS_LEAST, ([a]) => !linked.has(a)],
+      [1, ([a]) => a !== last],
     ]) {
       const left = from.filter(ok);
-      if (left.length) from = left;
+      if (left.length >= least) from = left;
     }
     const [one] = sample(from, 1);
     return one ? { address: one[0], ...one[1] } : null;
@@ -1355,7 +1365,10 @@ class NetMesh extends EventEmitter {
       }
       if (tun.like) {
         // (the VPN was turned on meanwhile: this one is in its way)
-        if (this.vpn && this.vpn.enabled) return void this._end(tun);
+        if (this.vpn && this.vpn.enabled) {
+          this.turned = true;
+          return void this._end(tun);
+        }
         if (!plays) {
           // (it said that it plays along, and does not: a plain chance tunnel, no longer than one)
           tun.like = false;

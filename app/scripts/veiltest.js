@@ -802,9 +802,9 @@ async function standin() {
       lw.mesh._sealForExit({ keys: { publicKey: 'A'.repeat(44) }, like }, exit, 200_000).box.ct.length;
     assert.equal(len(true), len(false));
   }
-  // the VPN is turned on: it takes the place, and no stand-in runs beside it; off again, and they go on
+  // the VPN is turned on: it takes the place of the first one, and only the second stays beside it, as its decoy;
+  // off again, and they go on
   // (turned on in the very moment in which one stand-in takes over from another: both must go)
-  const held = () => nodes.flatMap((e) => [...e.mesh.hosting.values()].filter((h) => h.peerId === lw.p2p.id));
   lw.mesh._watchTunnel = () => {};
   await waitFor(() => lw.mesh.prev && lw.mesh.tunnel && lw.mesh.tunnel.ok, 20_000, 'one to take over from another');
   const both = [lw.mesh.prev.sid, lw.mesh.tunnel.sid];
@@ -816,7 +816,12 @@ async function standin() {
   await sleep(700);
   const n0 = lw.mesh.stats.standIns;
   assert.ok(!nodes.some((e) => both.some((sid) => e.mesh.hosting.has(sid))), 'no webhost still keeps either');
-  assert.ok(!held().some((h) => h.like), 'nor any other');
+  const second = () => new Set(lw.mesh.decoys.keys());
+  const others = () =>
+    nodes.flatMap((e) =>
+      [...e.mesh.hosting].filter(([sid, h]) => h.peerId === lw.p2p.id && h.like && !second().has(sid)),
+    );
+  await waitFor(() => !others().length, 3000, 'any other but the second to end');
   assert.ok(![lw.mesh.tunnel, lw.mesh.next, lw.mesh.prev].some((t) => t && t.ok && t.like));
   await sleep(1500);
   assert.equal(lw.mesh.stats.standIns, n0);

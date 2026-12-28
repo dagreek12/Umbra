@@ -273,6 +273,29 @@ function rules() {
   }
   ok("a browser profile's own route begins there too");
 
+  // few webhosts: the second one still changes every time (found by scripts/wholetest.js, with three)
+  {
+    const all = lw.mesh.getWebhosts();
+    const get = lw.mesh.getWebhosts;
+    const few = new Map(
+      [...all].filter(([a]) => mine.includes(at(a)) || at(a) === [0, 1, 2, 3, 4, 5].find((i) => !mine.includes(i))),
+    );
+    lw.mesh.getWebhosts = () => few;
+    const real = lw.mesh.tunnel;
+    const ends = [];
+    for (let i = 0; i < 40; i++) {
+      const [entry] = [...lw.p2p.peers.values()].filter((p) => at(p.wallet) === mine[i % 2]);
+      const x = lw.mesh._pickExit(entry);
+      assert.notEqual(x.address, entry.wallet);
+      if (ends.length) assert.notEqual(x.address, ends.at(-1), 'not the same one twice running');
+      ends.push(x.address);
+      lw.mesh.tunnel = { ...real, exit: x };
+    }
+    lw.mesh.tunnel = real;
+    lw.mesh.getWebhosts = get;
+    ok('with only three webhosts the second one still changes with every tunnel');
+  }
+
   // another start of the app
   await lw.vpnDisable();
   clearInterval(lw.beat);
