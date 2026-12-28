@@ -33,10 +33,12 @@
 /**
  * experimental: known to this release but not signalled for (or switched on in a new
  * genesis) unless an operator names it.
+ * voted: experimental, but voted for by default from 1.15.1 (the decision of 28 December 2026 to
+ *   switch private payments on for mainnet); --no-signal leaves it out. Still not in a new genesis.
  * after: another feature that has to be agreed on first. A validator asked to vote for this
  *   one votes for that one until it has locked in, so that the two can only switch on in
  *   that order.
- * @type {Readonly<Record<string, Readonly<{bit: number, title: string, about: string, experimental?: boolean, after?: string}>>>}
+ * @type {Readonly<Record<string, Readonly<{bit: number, title: string, about: string, experimental?: boolean, voted?: boolean, after?: string}>>>}
  */
 const FEATURES = Object.freeze({
   'pay-holders': Object.freeze({
@@ -67,6 +69,7 @@ const FEATURES = Object.freeze({
     about:
       'Payments that hide who paid whom and how much, proved correct with a zero-knowledge proof built from hash functions only (PRIVACY-DESIGN.md). Experimental until it has had an outside audit: validators signal for it only when their operator asks them to.',
     experimental: true,
+    voted: true,
     after: 'private-expiry',
   }),
   'strict-blocks': Object.freeze({
@@ -136,6 +139,7 @@ const FEATURES = Object.freeze({
     about:
       'Private notes hold at most 1,000,000 UMB together: a payment that would put more in is refused, and coins can always be taken out. It bounds what a fault in the new proof system could cost the people using it, until it has had an outside audit. Raising the ceiling takes another vote. A validator that is asked to vote for private payments votes for this first.',
     experimental: true,
+    voted: true,
   }),
   'private-expiry': Object.freeze({
     bit: 17,
@@ -143,7 +147,17 @@ const FEATURES = Object.freeze({
     about:
       'Every private payment names the last block it may be in, about six hours ahead and rounded to the hour. One that got lost on the way can then never turn up later, after its sender has paid again. A validator that is asked to vote for private payments votes for this first, after the ceiling.',
     experimental: true,
+    voted: true,
     after: 'private-limit',
+  }),
+  'private-room': Object.freeze({
+    bit: 18,
+    title: 'Twice the room for private payments',
+    about:
+      'A block holds twice as many private payments as its genesis says (on umbra-5 about 106 two-note payments a block instead of 53, some 26 a second). Validators that check proofs with the native code of 1.15.1 do that with a third of the work. One without it, or with fewer than four cores, can fall behind when blocks are full of them. Voted for after private payments, and by default from 1.15.1.',
+    experimental: true,
+    voted: true,
+    after: 'shielded',
   }),
 });
 
@@ -252,7 +266,7 @@ function votesFor(u, skip, also) {
   const out = new Set();
   for (const [name, f] of Object.entries(FEATURES)) {
     if (agreed(u, name) || (skip && skip.has(name))) continue;
-    if (f.experimental && !asked.has(name)) continue;
+    if (f.experimental && !f.voted && !asked.has(name)) continue;
     if (f.after && !agreed(u, f.after)) continue;
     out.add(name);
   }
@@ -308,8 +322,11 @@ function status(u, height, P, skip, also) {
       state: 'signaling',
       window: { from: windowStart, to: windowStart + W - 1, seen, signaled: u.counts[f.bit] || 0, needed: need },
       thisNodeSignals: votes.has(name),
-      // asked to vote for this one, and waiting for the one that has to come first
-      ...(f.after && !agreed(u, f.after) && also && also.has(name) && !(skip && skip.has(name))
+      // voted for (by default or asked to), and waiting for the one that has to come first
+      ...(f.after &&
+      !agreed(u, f.after) &&
+      (!f.experimental || f.voted || (also && also.has(name))) &&
+      !(skip && skip.has(name))
         ? { waitsFor: f.after }
         : {}),
     };

@@ -1,8 +1,14 @@
 # Switching private payments on for mainnet
 
 The plan for the vote on private payments (`shielded`) on umbra-5. What the payments are and
-how they work is in PRIVACY-DESIGN.md. Until validators are started with `--signal shielded`,
-nothing here happens: installing 1.13.0 votes for nothing new.
+how they work is in PRIVACY-DESIGN.md.
+
+**From 1.15.1 a validator votes for private payments by default** (decided 28 December 2026).
+Installing 1.15.1 or later on a validator is its vote: for the ceiling, the expiry, private
+payments, and twice the room for them (`private-room`), in that order. An operator who does not
+want this starts the validator with `--no-signal private-limit,private-expiry,shielded,private-room`
+(or just `--no-signal private-limit`: without the ceiling it votes for none of them). Releases up to
+1.15.0 vote for none of them unless started with `--signal shielded`.
 
 ## What is being decided
 
@@ -22,6 +28,11 @@ nothing here happens: installing 1.13.0 votes for nothing new.
   weakness found later would apply to payments made before it was found.
 - **One person can fill the pool.** Whoever puts in 1,000,000 UMB leaves no room for others
   until it comes out again. The fee doesn't prevent that.
+- **Twice the room** (`private-room`, bit 18, 1.15.1). Once private payments are on, a block holds
+  twice as many of them as the genesis says: on umbra-5 64 two-note payments' worth of room, some
+  106 two-note payments of the second proof form, about 26 a second. It is voted for after private
+  payments and switches on a day after them. Twice and not more, so a validator without the native
+  checker (1.15.1, x86-64 with AES-NI) still checks a full block in under two cores' worth of time.
 
 ## Before the vote
 
@@ -40,11 +51,9 @@ nothing here happens: installing 1.13.0 votes for nothing new.
 
 ## The vote
 
-Restart each validator with the flag added, one at a time, waiting until each signs again:
-
-    node scripts/node.js … --signal shielded
-
-(or `"signal": "shielded"` in its network.json).
+Update each validator to 1.15.1 or later, one at a time, waiting until each signs again. Nothing
+needs to be added. (On 1.13.0 to 1.15.0 the same vote is cast with `--signal shielded`, or
+`"signal": "shielded"` in network.json.)
 
 | When | What happens |
 |---|---|
@@ -52,7 +61,8 @@ Restart each validator with the flag added, one at a time, waiting until each si
 | 80% of a 1,000-block window has the vote | The ceiling locks in; the validators go on to vote for the expiry by themselves |
 | The next window, 67 minutes later | The expiry locks in; they go on to vote for private payments |
 | The one after | Private payments lock in |
-| 21,600 blocks (a day) after each lock-in | The ceiling switches on, then the expiry, then private payments |
+| The one after that | Twice the room locks in (1.15.1 and later) |
+| 21,600 blocks (a day) after each lock-in | The ceiling switches on, then the expiry, then private payments, then the room |
 
 So it takes a little over a day from the last restart. Windows end at blocks that are
 multiples of 1,000. The order is fixed: a validator on this release doesn't vote for private
@@ -65,14 +75,15 @@ locking in by doing nothing.
 Watch it with `node scripts/wallet.js upgrades`, the node's `upgrades` line, or the app under
 Security.
 
-**To call it off before a lock-in:** restart validators without the flag. **After a lock-in**
+**To call it off before a lock-in:** restart validators with
+`--no-signal private-limit,private-expiry,shielded,private-room`. **After a lock-in**
 it can only be stopped by a release that every validator installs, or by pausing.
 
 ## Stopping private payments in an emergency
 
 Restart validators with:
 
-    node scripts/node.js … --signal shielded --pause-private
+    node scripts/node.js … --pause-private
 
 (or `"pausePrivate": true` in network.json). A paused validator puts no private payment into
 its blocks and doesn't vote for a new block that has one.

@@ -71,11 +71,12 @@
  *   --no-signal <list|all>  validators: network upgrades NOT to vote for, by name (pay-holders, shared-accounts,
  *                           memos) or "all". By default a validator signals every upgrade this release knows
  *                           (see "Network upgrades" in LAUNCH.md)
- *   --signal <list>         validators: experimental upgrades to vote FOR, by name (shielded: private
- *                           payments; hash-locks: payments that wait for a secret, for trading
- *                           with other chains). Experimental upgrades are never signalled unless named here.
- *                           "shielded" first votes for "private-limit", the ceiling on coins held privately,
- *                           and for private payments themselves once that has locked in
+ *   --signal <list>         validators: experimental upgrades to vote FOR, by name (hash-locks: payments that
+ *                           wait for a secret, for trading with other chains). Experimental upgrades are not
+ *                           signalled unless named here, except private payments: from 1.15.1 a validator
+ *                           votes by default for "private-limit" (the ceiling on coins held privately), then
+ *                           "private-expiry", "shielded" and "private-room", each once the one before has
+ *                           locked in. --no-signal private-limit,private-expiry,shielded,private-room leaves them out
  *   --pause-private         validators: stop private payments at once (a fault was found): none in this
  *                           validator's blocks, and no vote for a new block that has any. With a third of
  *                           the stake doing so none gets into a block. Leave it out again to go on

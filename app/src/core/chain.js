@@ -1166,13 +1166,7 @@ class Chain {
     // (at least 4, so that the largest private payment fits a block)
     if (!Number.isInteger(this.maxShieldedPerBlock) || this.maxShieldedPerBlock < 4 || this.maxShieldedPerBlock > 256)
       throw new Error('maxShieldedPerBlock must be 4-256');
-    this.shieldedRoom = SH.UNIT * this.maxShieldedPerBlock;
-    this.maxShieldedTxs = Math.floor(this.shieldedRoom / SH.MIN_UNITS); // the most private payments a block can hold
-    this.maxBlockTxs = this.maxTxsPerBlock + this.maxShieldedTxs; // the most transactions a block can hold
-    // Waiting private payments a node holds, by the room they would take in blocks (their
-    // size follows it: about 18 KB a unit): three blocks' worth, at least 64 two-note payments'.
-    this.maxShieldedPendingUnits = Math.max(64 * SH.UNIT, 3 * this.shieldedRoom);
-    this.maxShieldedPending = Math.floor(this.maxShieldedPendingUnits / SH.MIN_UNITS); // (as a count, at most)
+    this.shieldedRoomBase = SH.UNIT * this.maxShieldedPerBlock; // (twice as much once "private-room" is on: the getters below)
     // The stake that makes a validator is the genesis's to say: who signs blocks follows from
     // it, so a network keeps it for good. A genesis that names none has 100,000 UMB (every
     // network made before 1.2.0); make-genesis writes 2,000 UMB from 1.2.0 on.
@@ -1678,6 +1672,28 @@ class Chain {
     return due.length
       ? `stateRoot mismatch: the network switched on an upgrade this release doesn't know (locked in at block ${Math.min(...due)}). Update Umbra to keep following the chain`
       : 'stateRoot mismatch';
+  }
+
+  /** The room for private payments in the next block, in units (core/shielded.js). */
+  get shieldedRoom() {
+    return this.shieldedRoomBase * (this.featureOn('private-room') ? 2 : 1);
+  }
+  /** The most private payments a block can hold, and the most transactions. */
+  get maxShieldedTxs() {
+    return Math.floor(this.shieldedRoom / SH.MIN_UNITS);
+  }
+  get maxBlockTxs() {
+    return this.maxTxsPerBlock + this.maxShieldedTxs;
+  }
+  /**
+   * Waiting private payments a node holds, by the room they would take in blocks (their size
+   * follows it: about 18 KB a unit): three blocks' worth, at least 64 two-note payments'.
+   */
+  get maxShieldedPendingUnits() {
+    return Math.max(64 * SH.UNIT, 3 * this.shieldedRoom);
+  }
+  get maxShieldedPending() {
+    return Math.floor(this.maxShieldedPendingUnits / SH.MIN_UNITS); // (as a count, at most)
   }
 
   /* ---------- upgrades (core/upgrades.js) ---------- */

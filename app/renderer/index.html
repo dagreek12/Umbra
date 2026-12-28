@@ -153,7 +153,8 @@
 
           <form class="panel" data-action="send">
             <h3>Send</h3>
-            <label>Recipient address<input name="to" placeholder="umb1…" required spellcheck="false"></label>
+            <label>Recipient address<input name="to" placeholder="umb1… or a private address uz1…" required spellcheck="false"></label>
+            <p class="hint" id="send-private-hint" hidden>Private payments are on: a private address (uz1…) is paid from your private balance, and the ledger shows no sender, recipient or amount.</p>
             <label>Amount (UMB)<input name="amount" type="number" min="0" step="any" required></label>
             <button class="btn btn-gold">Send UMB</button>
             <p class="form-msg" role="status"></p>

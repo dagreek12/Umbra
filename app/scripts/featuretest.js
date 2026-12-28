@@ -36,7 +36,10 @@ const ok = (msg) => console.log(`  ✓ ${++n}. ${msg}`);
 const UMB = (x) => Math.round(x * DECIMALS);
 
 /** A chain with `count` validators; step(txs, {signal}) makes and commits one block. */
-function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}) {
+// (the votes for private payments that every validator casts from 1.15.1 are left out of test chains unless asked
+// for: they would lock in alongside whatever a test looks at)
+const PRIVATE_VOTES = 'private-limit,private-expiry,shielded,private-room';
+function testChain({ params = {}, count = 4, noSignal = {}, stakes = null, privateVotes = false } = {}) {
   const ks = Array.from({ length: count }, () => newKeypair());
   const g = Chain.buildGenesis({
     chainId: 'feature-test',
@@ -58,7 +61,8 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null } = {}
   const step = (txs = [], { signal } = {}) => {
     for (const tx of txs) ch.submitTx(tx);
     const signer = ks.find((k) => k.address === ch.expectedProposer(0));
-    ch.setSignal(noSignal[signer.address] || 'none');
+    const skip = [noSignal[signer.address], privateVotes ? null : PRIVATE_VOTES].filter(Boolean).join(',');
+    ch.setSignal(skip || 'none');
     let b = ch.buildProposal(signer, 0, (ts += 1000));
     if (signal !== undefined) {
       // a proposer that puts something else in the field (an older or a hostile release)
@@ -439,7 +443,7 @@ const patterns = cs.split('\n').filter((l) => l.includes('new Regex(') || l.incl
   {
     // asked for private payments, a validator votes for the ceiling on them first, and for
     // private payments themselves only from the block after the ceiling has locked in
-    const t = testChain({ params: { features: U.standardFeatures(), upgradeWindow: 10, upgradeDelay: 25 } });
+    const t = testChain({ params: { features: U.standardFeatures(), upgradeWindow: 10, upgradeDelay: 25 }, privateVotes: true });
     const bit = (name) => 1 << U.FEATURES[name].bit;
     const of = (name) => t.ch.upgradeStatus().features.find((f) => f.name === name);
     t.ch.setSignal('none', 'shielded');
@@ -456,7 +460,11 @@ const patterns = cs.split('\n').filter((l) => l.includes('new Regex(') || l.incl
     for (let h = 21; h <= 30; h++) t.step();
     assert.equal(t.ch.tip.signal, bit('shielded'));
     assert.equal(of('shielded').activatesAt, 55);
-    for (let h = 31; h <= 54; h++) t.step();
+    // then for the doubled room (1.15.1), which can only switch on after private payments
+    for (let h = 31; h <= 40; h++) t.step();
+    assert.equal(t.ch.tip.signal, bit('private-room'));
+    assert.equal(of('private-room').activatesAt, 65);
+    for (let h = 41; h <= 54; h++) t.step();
     assert.ok(!t.ch.tip.signal && of('private-expiry').state === 'active' && of('shielded').state === 'locked-in');
     t.step();
     const { active } = t.ch.state.upgrades;
@@ -472,7 +480,18 @@ const patterns = cs.split('\n').filter((l) => l.includes('new Regex(') || l.incl
     assert.equal(U.signalFor(u, new Set(), U.alsoSet('shielded')) & both, bit('private-limit'));
     assert.equal(U.signalFor(u, U.skipSet('private-limit'), U.alsoSet('shielded')) & both, 0);
     assert.equal(U.signalFor(u, new Set(), U.alsoSet('private-limit')) & both, bit('private-limit'));
-    assert.equal(U.signalFor(u, new Set(), new Set()) & both, 0, 'nobody votes for either without being asked to');
+    // from 1.15.1 every validator votes for them unless its operator leaves them out (--no-signal)
+    assert.equal(U.signalFor(u, new Set(), new Set()) & both, bit('private-limit'), 'voted for by default');
+    const all4 = 'private-limit,private-expiry,shielded,private-room';
+    assert.equal(U.signalFor(u, U.skipSet(all4), new Set()) & (both | bit('private-room')), 0);
+    // the room doubles once it is on, and not before
+    {
+      const room = t.ch.shieldedRoomBase;
+      assert.equal(t.ch.shieldedRoom, room);
+      for (let h = 56; h <= 64; h++) t.step();
+      assert.equal(t.ch.shieldedRoom, 2 * room, 'block 65 has twice the room');
+      assert.equal(t.ch.maxBlockTxs, t.ch.maxTxsPerBlock + Math.floor((2 * room) / require('../src/core/shielded').MIN_UNITS));
+    }
     ok(
       'an upgrade that comes after another: a validator asked to vote for private payments votes for the ceiling on them first, then for their last block, and the three can only switch on in that order',
     );
@@ -512,6 +531,7 @@ const patterns = cs.split('\n').filter((l) => l.includes('new Regex(') || l.incl
         'signaling', // hash locks: experimental too
         'signaling', // the ceiling on coins held privately: voted for with private payments
         'signaling', // the last block of a private payment: the same
+        'signaling', // twice the room for them (1.15.1): after private payments
       ],
     );
     // the experimental one (private payments) is known but not voted for unless an operator asks
@@ -630,6 +650,7 @@ const patterns = cs.split('\n').filter((l) => l.includes('new Regex(') || l.incl
         'signaling',
         'signaling',
         'signaling',
+        'signaling',
       ],
     );
     // a genesis can switch features on from the start; unknown names are refused
@@ -637,7 +658,7 @@ const patterns = cs.split('\n').filter((l) => l.includes('new Regex(') || l.incl
     assert.ok(t4.ch.featureOn('shared-accounts') && t4.ch.featureOn('memos') && !t4.ch.featureOn('pay-holders'));
     assert.equal(t4.ch.tip.height, 0);
     assert.equal(
-      U.signalFor(t4.ch.state.upgrades, new Set()),
+      U.signalFor(t4.ch.state.upgrades, U.skipSet(PRIVATE_VOTES)),
       0b111111110100001,
       'only what is not on yet is signalled',
     );

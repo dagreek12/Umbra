@@ -459,6 +459,15 @@ class UmbraEngine extends EventEmitter {
       waiting: Math.max(64, this.chain.maxShieldedPending),
       waitingUnits: this.chain.maxShieldedPendingUnits,
     });
+    {
+      const NZ = require('../zk/native');
+      this._log(
+        'node',
+        NZ.native()
+          ? 'Proofs of private payments are checked with the native code (src/zk/native)'
+          : `Proofs of private payments are checked without the native code (${NZ.why()})`,
+      );
+    }
     const noSignal = n.noSignal ?? this.opts.noSignal;
     const signal = n.signal ?? this.opts.signal; // experimental upgrades this validator does vote for
     if (noSignal || signal) this.chain.setSignal(noSignal || 'none', signal || ''); // see core/upgrades.js
@@ -1354,6 +1363,11 @@ class UmbraEngine extends EventEmitter {
   }
 
   _onCommitted(block, via, res) {
+    // the proof workers may hold as much as the node does: more once "private-room" is on
+    if (this.zkPool) {
+      this.zkPool.maxWaiting = Math.max(64, this.chain.maxShieldedPending);
+      this.zkPool.maxUnits = this.chain.maxShieldedPendingUnits;
+    }
     const mc = (this.metricsCounters = this.metricsCounters || { blocks: 0, txs: 0, payments: 0 });
     mc.blocks++;
     mc.txs += block.txs.length;

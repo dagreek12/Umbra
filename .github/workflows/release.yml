@@ -140,6 +140,14 @@ jobs:
           AZURE_SIGN_ACCOUNT: ${{ secrets.AZURE_SIGN_ACCOUNT }}
           AZURE_SIGN_PROFILE: ${{ secrets.AZURE_SIGN_PROFILE }}
           AZURE_SIGN_PUBLISHER: ${{ secrets.AZURE_SIGN_PUBLISHER }}
+      - name: The native proof checker is in the Linux app, outside its archive, and loads there
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: dist/umbra-app/dist/linux-unpacked
+        run: |
+          ls -l resources/app.asar.unpacked/src/zk/native/build/Release/zkfast.node
+          exe=$(find . -maxdepth 1 -type f -executable -iname 'umbra*' | head -1)
+          ELECTRON_RUN_AS_NODE=1 "$exe" -e "const N = require(process.cwd() + '/resources/app.asar/src/zk/native.js'); console.log('native checker:', N.native() ? 'in use' : N.why()); if (!N.native()) process.exit(1)"
       - name: List this platform's installers with their SHA-256
         shell: bash
         working-directory: dist/umbra-app/dist

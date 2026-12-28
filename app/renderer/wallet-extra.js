@@ -578,7 +578,7 @@ async function renderUpgrades() {
               : f.state === 'locked-in'
                 ? `Agreed; switches on at block ${nf0.format(f.activatesAt)}`
                 : f.window
-                  ? `${f.waitsFor ? 'This node votes for it once the one it depends on is agreed: ' : f.experimental && !f.thisNodeSignals ? 'Experimental: this node does not vote for it. ' : 'Being voted on: '}${f.window.signaled} of ${f.window.seen} blocks so far (needs ${f.window.needed} of ${u.window})`
+                  ? `${f.waitsFor ? 'This node votes for it once the one it depends on is agreed: ' : f.experimental && !f.thisNodeSignals ? 'Experimental: this node does not vote for it (left out with --no-signal, or not voted by default). ' : 'Being voted on: '}${f.window.signaled} of ${f.window.seen} blocks so far (needs ${f.window.needed} of ${u.window})`
                   : 'Not on',
         }),
       ]),
@@ -759,6 +759,7 @@ async function renderPrivate() {
   }
   // a light wallet first finds out from the network whether private payments are on, and where the pool stands
   const usable = v.on && v.available && !v.starting;
+  $('#send-private-hint').hidden = !usable;
   $('#private-body').hidden = !usable;
   $('#private-off').hidden = usable;
   if (!usable) {
@@ -1119,6 +1120,20 @@ $('#p-send').addEventListener('submit', async (ev) => {
   );
   if (sent) ev.target.reset();
 });
+// Send with a private address in it: the same as "Pay a private address", from the private balance
+window.umbraSendPrivate = async (form, args) => {
+  const msg = $('.form-msg', form);
+  const amount = args.amount;
+  say(msg, 'Making the proof. This takes a moment…');
+  const sent = await privatePay(
+    'sendShielded',
+    { to: String(args.to).replace(/\s+/g, ''), amount },
+    (r) =>
+      `Sent ${umb(+amount)} privately (${proofTime(r)}). On the ledger it shows no sender, recipient or amount.${leftBy(r)}`,
+  );
+  say(msg, $('#p-msg').textContent, sent ? 'ok' : 'err');
+  if (sent) form.reset();
+};
 $('#p-unshield').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const f = new FormData(ev.target);

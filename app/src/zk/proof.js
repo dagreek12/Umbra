@@ -222,6 +222,7 @@ function commit(S, iv, rootSeed, W) {
  * above; the tests make every proof both ways.
  */
 const KN = require('./kernel');
+const NATIVE = require('./native');
 /** Expand tree nodes level by level: every known node of a level, two at a time. */
 function nodesK(kn, known, nleaf = NLEAF) {
   const todo = [];
@@ -367,6 +368,31 @@ function reconstructK(S, kn, iv, chall3, proof, pdOff, corr, W) {
         }
   }
   return { cols, hcom: K.xof(256, [S.T_HCOM, ...hs], COM) };
+}
+
+/** The same on the native code (native/zkfast.c), which also keeps the columns as bytes. */
+const u32 = (a) => Buffer.from(Uint32Array.from(a).buffer);
+function reconstructN(Z, S, iv, chall3, proof, pdOff, corrB, W) {
+  const deltas = [],
+    opens = [];
+  for (let t = 0; t < S.tau; t++) {
+    deltas.push(deltaOf(S, chall3, t));
+    opens.push(pdOff + openAt(S, t));
+  }
+  const tags = Buffer.concat([S.T_NODE, S.T_LEAF, S.T_PRG, S.T_TREE, S.T_HCOM]);
+  const [colsB, hcom] = Z.reconstruct(
+    proof,
+    Buffer.from(iv),
+    W * 4,
+    useAes(S, W * 4) ? 1 : 0,
+    u32(S.ks),
+    u32(S.base),
+    u32(deltas),
+    u32(opens),
+    Buffer.from(corrB),
+    tags,
+  );
+  return { cols: wordsOf(colsB, 0, 128 * W), colsB, hcom };
 }
 
 /** The opening of tree t for hidden leaf delta: the 8 sibling seeds on its path, and its commitment. */
@@ -784,35 +810,46 @@ function verifyInner(stmt, pub, proof, msg, opts = {}) {
   if (S.grind && !grindOk(S, chall3)) return false; // (checked again below, by hashing)
   const corr = wordsOf(corrB, 0, (TAU - 1) * W);
   const mu = muOf(S, stmt, pub, msg);
-  const kn = kernelFor(W, opts);
-  const r = kn
-    ? reconstructK(S, kn, iv, chall3, proof, pdOff, corr, W)
-    : reconstruct(S, iv, chall3, proof, pdOff, corr, W);
+  const Z = !opts.noKernel && !opts.noNative && NATIVE.native();
+  const kn = !Z && kernelFor(W, opts);
+  const r = Z
+    ? reconstructN(Z, S, iv, chall3, proof, pdOff, corrB, W)
+    : kn
+      ? reconstructK(S, kn, iv, chall3, proof, pdOff, corr, W)
+      : reconstruct(S, iv, chall3, proof, pdOff, corr, W);
   // the same hashes the prover made, from what the verifier can compute
   const chall1 = K.xof(256, [S.T_C1, mu, r.hcom, corrB, iv], 32);
   const tr = G.makeTable(G.fromBytes(chall1, 0), 0),
     tr2 = G.makeTable(G.fromBytes(chall1, 16), 0);
   const ut = wordsOf(utB, 0, 8),
     vt = new Int32Array(128 * 8);
+  if (Z) bytesOf(vt).set(Z.uhash(r.colsB, W * 4, chall1.subarray(0, 16), chall1.subarray(16, 32)));
   for (let col = 0; col < 128; col++) {
-    uhash(tr, tr2, r.cols, col * W, W, vt, col * 8); // hash(Q col) = hash(V col) + Delta_col * hash(u)
+    if (!Z) uhash(tr, tr2, r.cols, col * W, W, vt, col * 8); // hash(Q col) = hash(V col) + Delta_col * hash(u)
     if ((Delta[col >> 5] >>> (col & 31)) & 1) for (let w = 0; w < 8; w++) vt[col * 8 + w] ^= ut[w];
   }
   const hv = K.xof(256, [S.T_HV, bytesOf(vt)], 32);
   const chall2 = K.xof(256, [S.T_C2, chall1, utB, hv, dB], 32);
   if (!chall3Of(S, chall2, SB, ctr).equals(chall3)) return false;
 
-  const rows = rowsFromCols(r.cols, W, rowsN); // q_i = v_i + u_i Delta
-  const dW = wordsOf(dB, 0, Lpad >> 5);
-  for (let i = 0; i < Lpad; i++) if ((dW[i >> 5] >>> (i & 31)) & 1) G.add(rows, 4 * i, Delta, 0); // now v_i + w_i Delta
   const eps = new Int32Array(4);
   G.inv(Delta, 0, eps, 0);
-  const te = G.makeTable(eps, 0);
-  const N = new Int32Array(Lpad * 4); // q_i / Delta = w_i + v_i * eps
-  for (let i = 0; i < Lpad * 4; i += 4) G.mulTab(te, rows, i, N, i);
+  let rows, N;
+  if (Z) {
+    const [rb, nb] = Z.rows(r.colsB, W * 4, rowsN, Buffer.from(dB), bytesOf(Delta), bytesOf(eps));
+    rows = wordsOf(rb, 0, rowsN * 4);
+    N = wordsOf(nb, 0, Lpad * 4);
+  } else {
+    rows = rowsFromCols(r.cols, W, rowsN); // q_i = v_i + u_i Delta
+    const dW = wordsOf(dB, 0, Lpad >> 5);
+    for (let i = 0; i < Lpad; i++) if ((dW[i >> 5] >>> (i & 31)) & 1) G.add(rows, 4 * i, Delta, 0); // now v_i + w_i Delta
+    const te = G.makeTable(eps, 0);
+    N = new Int32Array(Lpad * 4); // q_i / Delta = w_i + v_i * eps
+    for (let i = 0; i < Lpad * 4; i += 4) G.mulTab(te, rows, i, N, i);
+  }
   const coef = coefStream(S, chall2);
   const keys = [coef(), coef(), coef(), coef()];
-  const prep = stmt.prepare(pub, coef);
+  const prep = stmt.prepare(pub, coef, Z || null);
   const R = evalAll(stmt, N, prep, keys);
   // expected S(eps) = R(eps) / eps + M(eps), with M(eps) = sum_k q*_k eps^(k+1)
   const want = new Int32Array(4),

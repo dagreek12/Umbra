@@ -785,7 +785,13 @@ async function standin() {
   assert.equal(lw.mesh.standIn, true, 'every wallet, whatever network.json says');
   lw.mesh.switchBefore = [800, 1200];
   lw.mesh.visitor.pace = 60;
-  await waitFor(() => (lw.mesh.stats.standInsTwo || 0) >= 3 && lw.mesh.stats.standIns >= 8, 90_000, 'both kinds');
+  // (which kind each is, is chosen at random: wait until both have been seen, not for a number of them)
+  const twoOf = () => lw.mesh.stats.standInsTwo || 0;
+  await waitFor(
+    () => twoOf() >= 3 && lw.mesh.stats.standIns - twoOf() >= 1 && lw.mesh.stats.standIns >= 8,
+    150_000,
+    'both kinds',
+  );
   // (one is open before the one before it ends: a change is counted once the new one has answered)
   await waitFor(() => lw.mesh.stats.switches >= 5, 60_000, 'changes from one to the next');
   await waitFor(() => lw.mesh.stats.likeIn > 600_000, 60_000, 'some pages');
