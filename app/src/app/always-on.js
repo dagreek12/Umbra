@@ -57,12 +57,14 @@ class AlwaysOn {
    */
   constructor({ file, helper, owner, login, hosts, waitMs = 4000 }) {
     Object.assign(this, { file, helper, owner, login, hosts, waitMs });
-    this.set = { hold: false, twoHop: false, pad: false, addresses: {} };
+    this.set = { hold: false, twoHop: true, pad: false, addresses: {} };
     this.holding = false; // everything is held now, and the wallet is not unlocked yet
     this.why = null; // why nothing could be held
     try {
       const j = JSON.parse(fs.readFileSync(file, 'utf8'));
-      for (const k of ['hold', 'twoHop', 'pad']) this.set[k] = j[k] === true;
+      for (const k of ['hold', 'pad']) this.set[k] = j[k] === true;
+      // ("twoHop": false was there for everybody who never chose, before two became the usual)
+      this.set.twoHop = j.oneHop !== true;
       for (const [h, ip] of Object.entries(j.addresses || {}).slice(0, HOSTS_MAX))
         if (NAME.test(h) && typeof ip === 'string' && IP4.test(ip)) this.set.addresses[h] = ip;
     } catch (_) {
@@ -71,7 +73,7 @@ class AlwaysOn {
   }
   _save() {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    fs.writeFileSync(this.file, JSON.stringify(this.set), { mode: 0o600 });
+    fs.writeFileSync(this.file, JSON.stringify({ ...this.set, oneHop: !this.set.twoHop }), { mode: 0o600 });
   }
   view() {
     let login = false;

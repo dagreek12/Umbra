@@ -154,6 +154,7 @@ const METHODS = [
   'setVpnDns',
   'setVpnPay',
   'setDataLimit',
+  'setVpnSteady',
   'setVpnCountry',
   'setVpnStay',
   'vpnDisable',

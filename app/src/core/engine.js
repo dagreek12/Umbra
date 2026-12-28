@@ -54,6 +54,7 @@ const { NetMesh, CAP_HOP } = require('../network/net-mesh');
 const { PrivateRoute, routeOptions, ttlFor, CAP: ROUTE_CAP, CAP_PUBLIC } = require('../network/route');
 const { Asker, CAP: ASK_CAP, CAP_DNS } = require('../network/ask');
 const { CAP: CAP_FRONT } = require('../network/front');
+const { CAP: CAP_STEADY } = require('../network/steady');
 const { CAP: CAP_LIKE } = require('../network/standin');
 const { CAP: CAP_STREAM, Exit } = require('../network/streams');
 const { FreshKeys } = require('../network/fresh-keys');
@@ -67,6 +68,7 @@ const { consId, blockId, blockHeightOf } = require('../network/gossip-ids');
 const { decodeTx } = require('./txcodec');
 const { Upstream } = require('../vpn/dns');
 const { addPayAccount } = require('./pay-account');
+const { addEntries } = require('../network/entries');
 const { addOwnDns } = require('../vpn/own-dns');
 const { VpnController, ownerOf } = require('../vpn/controller');
 const { keepLinksOutside, showsSender } = require('../vpn/outside');
@@ -559,6 +561,7 @@ class UmbraEngine extends EventEmitter {
         ...(passesOn && n.dnsForOthers !== false ? [CAP_DNS] : []),
         ...(!this.plain && n.twoHop !== false ? [CAP_HOP] : []),
         ...(!this.plain && n.vpnPadding !== false ? [CAP_FRONT] : []),
+        ...(!this.plain && n.vpnSteady !== false ? [CAP_STEADY] : []),
         ...(!this.plain ? [CAP_LIKE] : []),
         ...(this._opensForOthers(n) ? [CAP_STREAM] : []),
       ],
@@ -573,6 +576,7 @@ class UmbraEngine extends EventEmitter {
       ws: n.ws || null,
       publicUrl: n.publicUrl || null,
       region: n.region || null,
+      owner: n.owner || null,
       getHeight: () => this.chain.height,
     });
     // This node's wallet is shown to its peers only while it is a validator or a webhost, whose
@@ -760,6 +764,7 @@ class UmbraEngine extends EventEmitter {
           .filter(Boolean),
     });
     this.mesh.pads = n.vpnPadding !== false;
+    this.mesh.steadies = n.vpnSteady !== false;
     this._loadReceipts();
     this.mesh.on('receipt', (r) => this._onReceipt(r));
     // Private payments leave through a chance tunnel and are passed on by webhosts; when
@@ -799,6 +804,8 @@ class UmbraEngine extends EventEmitter {
     this.route.fresh = this.mesh.fresh = this.fresh;
     this.mesh.standInHosts = (a) => this.route.plays(a);
     this.mesh.standInOk = () => !this.p2p.quiet;
+    this.mesh.ownerOf = (a) => this.route.ownerOf(a);
+    if (this.opts.standIn) this._entriesStart();
     this._payStart(n.vpnPay);
     this.fresh.start();
     this.names = passesOn && n.dnsForOthers !== false ? new Upstream({ server: n.dnsServer || undefined }) : null;
@@ -1094,6 +1101,7 @@ class UmbraEngine extends EventEmitter {
     clearTimeout(this._exTimer);
     clearInterval(this.pruneTimer);
     clearInterval(this.trafficTimer);
+    clearInterval(this._entriesTimer);
     clearInterval(this.bwTimer);
     clearInterval(this.rateTimer);
     if (this.budget) this.budget.save();
@@ -2740,10 +2748,18 @@ class UmbraEngine extends EventEmitter {
         reason:
           'The system VPN routes your traffic through real webhost servers, so it works once the app is connected to a network.',
       };
-    return { available: true, ...this.vpn.info(), pay: this.vpnPayView(), probe: await this.vpn.probe() };
+    return {
+      available: true,
+      ...this.vpn.info(),
+      oneHop: this._oneHop(),
+      steady: this._steady(),
+      pay: this.vpnPayView(),
+      probe: await this.vpn.probe(),
+    };
   }
   async vpnEnable({ killSwitch, twoHop, pad } = {}) {
     if (!this.vpn) throw new Error('the system VPN needs network mode');
+    this._hopsChosen(twoHop);
     // (hosts: with the kill switch their names are looked up before the firewall closes)
     return this.vpn.enable({
       killSwitch,
@@ -3029,6 +3045,7 @@ addShieldedWallet(UmbraEngine);
 addShieldedNode(UmbraEngine);
 addOwnDns(UmbraEngine);
 addPayAccount(UmbraEngine);
+addEntries(UmbraEngine);
 addPublicRoute(UmbraEngine);
 require('./explorer').addExplorer(UmbraEngine); // public API views and the explorer index
 // "check for updates" (only when asked; see core/updates.js)

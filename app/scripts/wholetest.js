@@ -397,7 +397,7 @@ async function main() {
   );
 
   await waitFor(async () => /^next in [0-6]:[0-5][0-9]$/.test(await text('#vp-dial-sub')), 10_000, 'the countdown');
-  await waitFor(async () => (await lines()).some(([, , x]) => /^Decoy tunnel open/.test(x)), 60_000, 'the decoy');
+  await waitFor(async () => (await lines()).some(([, , x]) => /^(Decoy tunnel|Second fake session) open/.test(x)), 60_000, 'the decoy');
   await sleep(3000);
   await picture('connected');
   assert.deepEqual(await js('window.moved'), []);

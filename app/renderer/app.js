@@ -727,6 +727,8 @@ function renderVpn(v) {
   on.disabled = false;
   $('#vpn-kill').disabled = $('#vpn-two').disabled = $('#vpn-pad').disabled = !!v.enabled || !!turning;
   if (v.enabled) $('#vpn-two').checked = !!v.twoHop;
+  else if (!S.vpnHops && v.oneHop !== undefined) $('#vpn-two').checked = !v.oneHop; // (as it was last time)
+  if (v.oneHop !== undefined) S.vpnHops = true;
   if (v.enabled) $('#vpn-pad').checked = !!v.pad;
   renderVpnMore(v);
   on.checked = turning ? turning === 'on' : !!v.enabled;
@@ -983,6 +985,14 @@ function renderVpnMore(v) {
   $('#vpn-stay-note').textContent = v.stay
     ? 'Tunnels still change every few minutes, but end at the same webhost while it can be reached. It sees more of what you open, and websites can tell your visits belong together.'
     : 'Websites see another address every few minutes. That says less about you, but some sign you out for it.';
+  $('#vpn-steady-opt').hidden = v.steady === undefined;
+  if (v.steady !== undefined) {
+    set('#vpn-steady', String(v.steady));
+    const gb = Math.round(v.steady * 10.8);
+    $('#vpn-steady-note').textContent = v.steady
+      ? `Your provider sees the same amount all the time while the VPN is on, whatever you do. It uses about ${gb} GB a day each way, and the VPN is no faster than ${v.steady} Mbit/s. It needs webhosts on 1.15.0 or later.`
+      : 'Send the same amount all the time while the VPN is on, so that nobody watching your line can tell when you are active. It is slow and uses a lot of data: about 11 GB a day each way for each Mbit/s.';
+  }
   const d = v.data;
   $('#vpn-data-opt').hidden = !d;
   if (d) {
@@ -995,7 +1005,7 @@ function renderVpnMore(v) {
     }
     set('#vpn-data', String(d.limitGb));
     $('#vpn-data-note').textContent =
-      'This wallet keeps up fake sessions that look like the VPN: in its place while it is off, and as a decoy beside it while it is on, to another webhost. That makes it harder to tell from outside when you use the VPN, and through whom. They use about 1.4 GB a day if the wallet is open all day.' +
+      'This wallet keeps up fake sessions that look like the VPN: two while it is off, and one as a decoy beside it while it is on, so there are always two. That makes it harder to tell from outside when you use the VPN, and through whom. If the wallet is open all day they use about 2.8 GB a day with the VPN off, and 1.4 GB with it on.' +
       (!d.limitGb
         ? ''
         : d.held
@@ -1021,6 +1031,7 @@ for (const [id, call] of [
   ['#vpn-pay', (x) => api('setVpnPay', { mode: x })],
   ['#vpn-cc', (x) => api('setVpnCountry', { cc: x || null })],
   ['#vpn-data', (x) => api('setDataLimit', { gb: +x })],
+  ['#vpn-steady', (x) => api('setVpnSteady', { mbit: +x })],
 ])
   $(id).addEventListener('change', async (e) => {
     const msg = $('#vpn-more-msg');
