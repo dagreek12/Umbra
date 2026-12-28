@@ -29,6 +29,7 @@ const dgram = require('dgram');
 const net = require('net');
 const https = require('https');
 const { matcher } = require('./trackers');
+const { random } = require('../core/rand');
 
 const MODES = Object.freeze(['off', 'prefer', 'require']);
 const MAX_MSG = 4096;
@@ -275,20 +276,22 @@ class LocalDns {
     if (this.port) return this.port;
     for (let i = 0; ; i++)
       try {
-        await this._listen();
+        // (a free UDP port may be taken for TCP: another one, then. Windows sets aside whole blocks of the
+        // ports it gives out, for TCP alone, and gives one of those after another: so from below them)
+        await this._listen(this.wantPort || (i ? 20_000 + Math.floor(random() * 12_000) : 0));
         break;
       } catch (e) {
         this.stop();
-        if (this.wantPort || i >= 5) throw e; // (a free UDP port may be taken for TCP: another one, then)
+        if (this.wantPort || i >= 9) throw e;
       }
     this.agent = agentOf();
     return this.port;
   }
-  async _listen() {
+  async _listen(want) {
     this.udp = dgram.createSocket('udp4');
     await new Promise((resolve, reject) => {
       this.udp.once('error', reject);
-      this.udp.bind({ port: this.wantPort, address: '127.0.0.1', exclusive: true }, () => resolve(undefined));
+      this.udp.bind({ port: want, address: '127.0.0.1', exclusive: true }, () => resolve(undefined));
     });
     const port = this.udp.address().port;
     this.udp.removeAllListeners('error');

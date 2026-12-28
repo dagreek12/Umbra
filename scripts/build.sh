@@ -25,6 +25,12 @@ copy_app "$ROOT/app" "$DIST/umbra-node"
 
 # desktop app: the same code plus the customer edition's files
 copy_app "$ROOT/app" "$DIST/umbra-app"
+# One version everywhere: an app that calls itself by an old number offers its own release as an update.
+for e in customer wallet-cli; do
+  a="$(grep -m1 '"version"' "$ROOT/app/package.json")"
+  b="$(grep -m1 '"version"' "$ROOT/editions/$e/package.json")"
+  [ "$a" = "$b" ] || { echo "editions/$e/package.json has $b, app/package.json has $a" >&2; exit 1; }
+done
 cp "$ROOT/editions/customer/edition.json" "$ROOT/editions/customer/package.json" "$ROOT/editions/customer/README.md" "$DIST/umbra-app/"
 # the network it joins out of the box (mainnet umbra-5): its genesis and a light-wallet network.json
 for f in genesis.json network.json; do [ -f "$ROOT/editions/customer/$f" ] && cp "$ROOT/editions/customer/$f" "$DIST/umbra-app/"; done
