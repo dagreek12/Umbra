@@ -96,10 +96,22 @@ function readLines(file) {
   return out;
 }
 
-/** The payments a transaction makes: [[to, micro], ...] (transfers and batch payments). */
+/**
+ * The payments a transaction makes to public addresses: [[to, micro], ...] (transfers, batch
+ * payments, and from 1.15.2 private payments that pay coins out of the private pool: their
+ * recipient and amount are public, core/shielded.js).
+ */
 function outputsOf(tx) {
   if (tx.type === 'transfer' && typeof tx.to === 'string') return [[tx.to, tx.amount]];
   if (tx.type === 'multi_transfer' && tx.data && Array.isArray(tx.data.outputs)) return tx.data.outputs;
+  if (
+    tx.type === 'shielded' &&
+    tx.data &&
+    Number.isSafeInteger(tx.data.out) &&
+    tx.data.out > 0 &&
+    typeof tx.to === 'string'
+  )
+    return [[tx.to, tx.data.out]];
   return [];
 }
 
@@ -293,7 +305,8 @@ class WalletRpc {
     b.txs.forEach((tx, pos) => {
       // a hash lock pays its own address; a claim or refund pays out of it (core/htlc.js)
       const hl = HL.HTLC_TYPES.has(tx.type) ? this._readHtlc(tx, b) : null;
-      const from = hl ? hl.from : tx.from;
+      // (a private payment's payer is not public: what it signs with says nothing about who paid)
+      const from = hl ? hl.from : tx.type === 'shielded' ? null : tx.from;
       const ours = this.addrs.has(from);
       const mine = this.pending.get(tx.id);
       if (mine) {

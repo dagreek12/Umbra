@@ -299,6 +299,14 @@ Batches of up to 100 calls are answered in order.
 Stop the node, replace the node package, start it with the same options. The folder is taken
 over as it is: the chain, the keystore and `<data>/walletd/`.
 
+- **1.15.2 lists payments out of the private pool as deposits.** From 1.15.1 validators vote
+  for private payments by default (PRIVATE-VOTE.md), so they can switch on on mainnet. A private
+  payment that pays coins out to one of your addresses shows its recipient and amount on the chain;
+  the RPC now lists it like any deposit, as `"category": "receive"` with `"from": null` (its payer is
+  not public), and sweeps it. Payments between notes, and coins going into the pool, are nobody's
+  deposit and are not listed. Update exchange nodes to 1.15.2 before private payments switch on: a
+  node on 1.15.0 or older also stops where the rule `private-room` switches on (LAUNCH.md). Nothing
+  else changes: same calls, same files; until private payments are on, the same answers.
 - **1.7.1 changes nothing in the RPC either.** It is about validators that are stopped and
   started again (LAUNCH.md has it). An exchange node is no validator and signs no votes; it
   only gains a `consensus` folder in its data folder, with a record file that stays empty.
@@ -330,8 +338,8 @@ node tools/rpc-upgrade.js new . /tmp/rpc-upgrade
 
 ## What it doesn't list
 
-- **Private payments** (experimental, off on mainnet): coins leaving the private pool to one of
-  your addresses add to the balance but aren't listed as deposits.
+- **Private payments between notes**, and coins your addresses move into the private pool: they
+  show no recipient. (From 1.15.2 coins leaving the pool to one of your addresses are listed, above.)
 - **Payouts from shared accounts** (multi-signature): the same.
 - **Block rewards and webhost pay**: an exchange node shouldn't validate or host; these aren't
   deposits.
