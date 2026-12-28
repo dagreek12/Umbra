@@ -46,6 +46,7 @@ const PROTOCOL = 1;
 // stream1: opens connections for a route of a wallet's own (1.14.0, network/streams.js)
 // quiet1: a light wallet with it is sent new blocks only where it asks for them ("follow"; 1.14.0)
 // steady1: keeps the line to a customer of its VPN steady, for those who ask (1.15.0, network/steady.js)
+// pong1: answers a ping, so that a wallet whose tunnel is silent can tell which webhost is gone (1.15.0)
 // lazy1: is told which votes, proposals and blocks a peer has and asks for the ones it lacks, instead of being sent them all (1.8.0, "Passing gossip on by telling" below)
 // pack1: takes gossip packed: deflated, and with the parts it already has given as copies from the messages it has them in (1.9.0, "Packed frames" below)
 const CAPS = [
@@ -66,6 +67,7 @@ const CAPS = [
   'fresh1',
   'front1',
   'steady1',
+  'pong1',
   'like1',
   'quiet1',
   'stream1',
@@ -90,6 +92,7 @@ const DEFAULT_CAPS = Object.freeze([
   'wallet1',
   'fresh1',
   'quiet1',
+  'pong1',
 ]);
 // Links beyond maxPeers that node.extra may let in (the engine: between webhosts that pass cells
 // on to each other, so that a cell's next webhost can be reached when both are full).
@@ -543,6 +546,7 @@ class Peer extends EventEmitter {
   _data(d) {
     this.bytesIn += d.length;
     this.node.netIn += d.length;
+    this.heardAt = Date.now();
     if (this.closed) return;
     this.chunks.push(d);
     this.have += d.length;

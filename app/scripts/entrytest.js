@@ -150,6 +150,17 @@ function rules() {
     nodes.push(e);
   }
   await waitFor(() => nodes.every((e) => e.p2p.peers.size >= 5 && e.chain.height >= 2), 60_000, 'the nodes');
+  // a webhost loses its power: nobody hears from it, and every link to it still seems to be there
+  const dark = new Set();
+  const powerOff = (i) => {
+    dark.add(ops[i].address);
+    nodes[i].p2p.server.close();
+    nodes[i].p2p.dial = () => {};
+    for (const p of nodes[i].p2p.peers.values()) {
+      p.socket.pause();
+      p.socket.write = () => true;
+    }
+  };
   const guard = { available: true, on: false, armed: false, reason: null };
   const light = async (again = false) => {
     const vpn = new VpnController({
@@ -181,7 +192,12 @@ function rules() {
     lw.mesh.proveMs = lw.mesh.silentMs = 1e9;
     lw.mesh._known = (a, w, peer) => ({ hosts: [], owner: lw.mesh.ownerOf(a) });
     lw.beat = setInterval(() => {
-      for (const t of [lw.mesh.tunnel, ...lw.mesh.decoys.values()]) if (t) t.heard = true;
+      for (const t of [lw.mesh.tunnel, ...lw.mesh.decoys.values()]) {
+        if (!t) continue;
+        // (through one that has lost its power nothing comes back)
+        if (dark.has(t.hostAddr) || (t.exit && dark.has(t.exit.address))) t.since = t.since || Date.now();
+        else t.heard = true;
+      }
     }, 30);
     // everything it asks a webhost for: [which kind, where it begins, where it ends]
     lw.asked = [];
@@ -370,6 +386,58 @@ function rules() {
   assert.ok(lw.asked.filter((x) => x[0] !== 'a decoy' && x[0] !== 'a fake').every((x) => x[2] === null));
   ok(
     'the same two after the app was closed; with one hop, which the wallet remembers, the VPN goes round all webhosts as before',
+  );
+
+  // power cuts, with three webhosts as in scripts/wholetest.js: first the second webhost of the VPN, which is
+  // the other of the two that tunnels begin at
+  await lw.vpnDisable();
+  await lw.vpnEnable({ killSwitch: true, twoHop: true });
+  const m = lw.mesh;
+  m.proveMs = 8000;
+  m.silentMs = 15_000;
+  m.ownerOf = () => null;
+  const webhosts = m.getWebhosts;
+  const third = [0, 1, 2, 3, 4, 5].find((i) => !mine.includes(i));
+  const three = new Map([...webhosts()].filter(([a]) => mine.includes(at(a)) || at(a) === third));
+  m.getWebhosts = () => three;
+  const inUse = () => m.tunnel && m.tunnel.ok && m.tunnel.vpn && m.tunnel.heard && !m.next && !m.prev && m.tunnel;
+  const h3 = setInterval(
+    () => inUse() && !mine.includes(at(m.tunnel.exit ? m.tunnel.exit.address : '')) && m.leave(),
+    200,
+  );
+  await waitFor(
+    () => inUse() && m.tunnel.exit && mine.includes(at(m.tunnel.exit.address)),
+    60_000,
+    'a tunnel that ends at the other one',
+  );
+  clearInterval(h3);
+  const good = () => {
+    const t = inUse();
+    return t && t.exit && !dark.has(t.hostAddr) && !dark.has(t.exit.address);
+  };
+  const off1 = at(m.tunnel.exit.address);
+  const t1 = Date.now();
+  powerOff(off1);
+  await waitFor(
+    good,
+    40_000,
+    () => 'another tunnel after the second webhost lost its power: ' + JSON.stringify(lw.asked.slice(-6)),
+  );
+  const s1 = (Date.now() - t1) / 1000;
+  // then the first one, with all the others there again
+  m.getWebhosts = webhosts;
+  const off2 = at(m.tunnel.hostAddr);
+  const t2 = Date.now();
+  powerOff(off2);
+  await waitFor(
+    good,
+    60_000,
+    () => 'another tunnel after the first webhost lost its power: ' + JSON.stringify(lw.asked.slice(-6)),
+  );
+  const s2 = (Date.now() - t2) / 1000;
+  assert.ok(!m.p2p.peers.size || [...m.badExits.keys()].every((a) => dark.has(a)), 'nobody else is blamed');
+  ok(
+    `power cuts: another tunnel ${s1.toFixed(0)} s after the second webhost went dark, and ${s2.toFixed(0)} s after both that tunnels begin at had`,
   );
 
   console.log(`\nAll ${n} checks passed.`);

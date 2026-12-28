@@ -91,6 +91,9 @@ const HOST_REST_MAX = 16 * 60_000; // twice as long each time it happens again, 
 const SEARCH_MS = 12_000; // so long another webhost is looked for; then the one in use is asked once more
 const LAST_CALL_MS = 18_000; // before a tunnel's end
 const KEEPALIVE = 32; // a WireGuard packet with nothing in it: no answer is due
+const EXIT_SHORT_MS = 60_000; // ...and for this long where there is no other
+const DOUBT_MS = 3000; // a tunnel is silent for this long: are its webhosts still there?
+const GONE_MS = 4000; // no answer to a ping: gone
 const EXIT_REST_MS = 10 * 60_000; // an exit that could not be reached is left alone for this long
 const WG_RELAY = 0x10; // binary channel: [0x10][16-byte session id][WireGuard UDP packet]
 const rand = (a, b) => a + random() * (b - a);
@@ -292,7 +295,7 @@ class NetMesh extends EventEmitter {
     // Another webhost than the one in use, that has not just failed; else the one in use once more
     // (a new tunnel with new keys); and one that has just failed only when there is no other.
     const all = vpnHosts;
-    const fine = vpnHosts.filter((x) => !this.resting(x.wallet, now));
+    const fine = vpnHosts.filter((x) => !this.resting(x.wallet, now) && this._there(x, now) !== false);
     const others = fine.filter((x) => !cur || x.id !== cur.peerId);
     if (others.length) vpnHosts = others;
     else if (fine.length) vpnHosts = fine;
@@ -394,7 +397,8 @@ class NetMesh extends EventEmitter {
         withoutVpn ||
         silent ||
         !this.p2p.peers.has(t.peerId) ||
-        (!t.ok && now - t.opened > this._patience(t))
+        (!t.ok &&
+          (now - t.opened > this._patience(t) || (t.keys && this._there(this.p2p.peers.get(t.peerId), now) === false)))
       ) {
         if (!t.ok && vpnOn && this.p2p.peers.has(t.peerId)) this._refusal(t, 'did not answer');
         if (withoutVpn || silent) this.turned = true;
@@ -416,7 +420,8 @@ class NetMesh extends EventEmitter {
       if (now > s.expires + 10_000 || (s.mux && now - s.used > ROUTE_IDLE_MS)) this._closeHosted(sid, s);
       // (its customer is gone, and gives a tunnel up with the link: the second webhost need not keep it)
       else if (s.hop && !this.p2p.peers.has(s.peerId)) this._closeHosted(sid, s);
-      else if (s.hop && (s.hop.peerId ? !this.p2p.peers.has(s.hop.peerId) : now > s.hop.until)) this._hopFailed(sid, s);
+      else if (s.hop && ((s.hop.peerId && !this.p2p.peers.has(s.hop.peerId)) || (!s.hop.ok && now > s.hop.until)))
+        this._hopFailed(sid, s); // (also where the link seems to be there, and its other end does not answer)
       else if (s.exit && !this.p2p.peers.has(s.peerId)) this._closeHosted(sid, s);
     }
     for (const [sid, c] of this.closedSids) if (now - c.at > 600_000) this.closedSids.delete(sid);
@@ -441,7 +446,8 @@ class NetMesh extends EventEmitter {
       `No tunnel from ${t.exit ? `webhost ${t.exit.address.slice(0, 12)}… through ` : ''}webhost ${t.label}: ${one[why] || 'its VPN is not running'}`,
     );
     if (t.exit) {
-      // (two hops: the second webhost is the one that has the VPN or not)
+      // (two hops: the second webhost is the one that has the VPN or not, unless the first one is not even there)
+      if (this._there(this.p2p.peers.get(t.peerId)) === false) return void this._strike(t.hostAddr);
       if (this.badExits.size > 1000) this.badExits.clear();
       this.badExits.set(t.exit.address, Date.now());
       return;
@@ -486,6 +492,7 @@ class NetMesh extends EventEmitter {
         now > t.expires ||
         !this.p2p.peers.has(t.peerId) ||
         (!t.ok && now - t.opened > this._patience(t)) ||
+        this._there(this.p2p.peers.get(t.peerId), now) === false ||
         (t.ok && t.since && now - t.since > this.silentMs) ||
         (t.ok && t !== d && d && d.heard)
       )
@@ -502,6 +509,7 @@ class NetMesh extends EventEmitter {
         x.caps &&
         x.caps.has(CAP_LIKE) &&
         !taken.has(x.wallet) &&
+        this._there(x, now) !== false &&
         x.wallet !== this.wallet.address,
     );
     // (it begins where the VPN does when that has two hops, at the one that the VPN is not using now)
@@ -663,10 +671,60 @@ class NetMesh extends EventEmitter {
     const t = this.tunnel;
     if (t && t.peerId === p.id && (t.vpn || t.like)) this._dead(t, 'the link to that webhost broke');
   }
+  /**
+   * Whether the node at the other end of a link is there: true, false, or null where that cannot be told
+   * (older than 1.15.0, or not asked long enough). A computer that lost its power leaves its links open.
+   */
+  _there(p, now = Date.now()) {
+    if (!p) return false;
+    if (p.heardAt >= (p.pingedAt || now - 5000)) return true;
+    return p.pingedAt && p.caps && p.caps.has('pong1') && now - p.pingedAt > GONE_MS ? false : null;
+  }
+  /** Something of this wallet's does not answer: which of its webhosts are still there? */
+  _whoIsThere(now) {
+    const waits = (t) => t && (t.ok ? now - (t.heard ? t.since || now : t.vpnSince || now) : now - t.opened) > DOUBT_MS;
+    const doubt = [this.tunnel, this.next, ...this.decoys.values()].some(
+      (t) => t && (t.vpn || t.like || t.keys) && waits(t),
+    );
+    for (const p of [...this.p2p.peers.values()]) {
+      if (!this._isWebhost(p.wallet) || !p.caps || !p.caps.has('pong1')) continue;
+      const answered = p.pingedAt && p.heardAt >= p.pingedAt;
+      if (!doubt && (answered || !p.pingedAt)) {
+        p.pingedAt = 0;
+        continue;
+      }
+      if (p.pingedAt && !answered && now - p.pingedAt > 3 * GONE_MS) {
+        p.close('it does not answer'); // (so that it is dialled anew)
+        continue;
+      }
+      if (doubt && (!p.pingedAt || (answered && now - p.pingedAt > GONE_MS))) {
+        p.pingedAt = now;
+        p.send('ping', { t: now });
+      }
+    }
+  }
+  _endGone(t, now) {
+    const p = t.exit && [...this.p2p.peers.values()].find((x) => x.wallet === t.exit.address);
+    return !!p && this._there(p, now) === false;
+  }
+  /** A tunnel through two webhosts that leads nowhere: whose fault? The first one's, the second one's, or not known. */
+  _blame(t, now = Date.now()) {
+    const first = this._there(this.p2p.peers.get(t.peerId), now);
+    // (the second is known to be gone: then it is not the first one, unless that is gone too)
+    const there = first === null && this._endGone(t, now) ? true : first;
+    if (t.exit && there !== false) {
+      if (this.badExits.size > 1000) this.badExits.clear();
+      this.badExits.set(t.exit.address, now);
+    }
+    return there;
+  }
   /** VPN tunnels: is the one in use alive, and has the new one proved itself? */
   _watchTunnel(now) {
+    this._whoIsThere(now);
+    // (the second webhost too, where this wallet happens to have a link of its own to it)
+    const gone = (t) => this._there(this.p2p.peers.get(t.peerId), now) === false || this._endGone(t, now);
     const n = this.next;
-    if (n && !n.ok && now - n.opened > this._patience(n)) {
+    if (n && !n.ok && (now - n.opened > this._patience(n) || gone(n))) {
       if (!n.like) this._refusal(n, 'did not answer');
       this._end(n);
     }
@@ -680,16 +738,24 @@ class NetMesh extends EventEmitter {
         this._say(`Webhost ${t.label} answers through the tunnel: your traffic goes through it`);
       }
       if (old) this._end(old);
-      if (t.since && now - t.since > this.silentMs) this._dead(t, 'nothing came back through it');
+      if (t.since && (now - t.since > this.silentMs || gone(t))) this._silent(t, now);
       return;
     }
-    if (now - t.vpnSince <= this.proveMs) return;
+    if (now - t.vpnSince <= this.proveMs && !gone(t)) return;
     if (old && t.vpn) this._say(`Nothing came back through webhost ${t.label}: back to the one before`);
     if (old && now < old.expires && this.p2p.peers.has(old.peerId)) {
       // the new one is no good: back to the one that was, and another webhost next time
       this._strike(t.hostAddr);
       this._take(old, t).catch(() => {});
-    } else this._dead(t, 'nothing came back through it');
+    } else this._silent(t, now);
+  }
+  _silent(t, now) {
+    const there = this._blame(t, now);
+    this._dead(
+      t,
+      there === false ? 'its webhost does not answer any more' : 'nothing came back through it',
+      !!t.exit && there === true,
+    );
   }
   /** Move the VPN to tunnel t. from: the one in use until now, if any. False when it could not be done. */
   async _take(t, from) {
@@ -996,7 +1062,7 @@ class NetMesh extends EventEmitter {
     const first = at(wh.get(entry.wallet));
     const now = Date.now();
     const linked = new Map([...this.p2p.peers.values()].map((p) => [p.wallet, p]));
-    const fit = [...wh].filter(
+    const could = [...wh].filter(
       ([a, w]) =>
         a !== entry.wallet &&
         a !== this.wallet.address &&
@@ -1006,11 +1072,15 @@ class NetMesh extends EventEmitter {
         w.endpoint &&
         (fits ? fits(a) : like || !this.wants || this.wants(a)) &&
         (!like || !!(this.standInHosts && this.standInHosts(a))) &&
-        now - (this.badExits.get(a) || 0) > EXIT_REST_MS &&
+        now - (this.badExits.get(a) || 0) > EXIT_SHORT_MS &&
+        (!linked.has(a) || this._there(linked.get(a), now) !== false) &&
         (this.sameHost || (at(w) !== first && at(w) !== entry.remoteHost)) &&
         // (one this wallet is linked to says whether it can; of the others the entry finds out)
         (!linked.has(a) || (linked.get(a).caps && linked.get(a).caps.has(CAP_HOP))),
     );
+    // (one that failed is left alone for long, but tried again sooner where there is no other)
+    const rested = could.filter(([a]) => now - (this.badExits.get(a) || 0) > EXIT_REST_MS);
+    const fit = rested.length ? rested : could;
     // (the one that websites have seen so far, if that is wished)
     const kept = !like && !fits && this.stay && this.stay.get();
     const same =
@@ -1322,6 +1392,8 @@ class NetMesh extends EventEmitter {
       if (tun.keys && !tun.like && !tun.exit) this._refusal(tun, 'are full, or at their limit for today');
       if (tun === this.next) this.next = null;
       else this.tunnel = null; // that webhost is at its bandwidth limit today: the next meeting tries another
+    } else if (t === 'ping') {
+      if (this.p2p.caps.includes('pong1')) peer.send('pong', {});
     } else if (t === 'tun-gone') {
       const tun = this._mine(d.sid, peer); // (the entry lost its link to the exit: this tunnel leads nowhere now)
       if (tun && tun.stream) this._routeOver(tun, 'its second webhost is gone');
