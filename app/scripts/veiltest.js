@@ -259,6 +259,26 @@ async function names() {
   assert.equal(await again.start(), port);
   const clash = new D.LocalDns({ port });
   await assert.rejects(clash.start(), /EADDRINUSE/);
+  // every port that the system gives out is refused for TCP (Windows sets aside blocks of them): one from below
+  {
+    const Server = require('net').Server.prototype;
+    const listen = Server.listen;
+    let refused = 0;
+    Server.listen = function (o, ...x) {
+      if (o.port < 32_768) return listen.call(this, o, ...x);
+      refused++;
+      setImmediate(() => this.emit('error', Object.assign(new Error('listen EACCES'), { code: 'EACCES' })));
+      return this;
+    };
+    const other = new D.LocalDns({ port: 0 });
+    try {
+      const got = await other.start();
+      assert.ok(refused === 1 && got >= 20_000 && got < 32_000, `${refused} ${got}`);
+    } finally {
+      Server.listen = listen;
+      other.stop();
+    }
+  }
   again.stop();
   s.close();
   // lists people bring along
