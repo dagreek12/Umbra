@@ -166,11 +166,15 @@ const vpnPage = (() => {
             ? 'As the second webhost declares. The first one sees you, not this traffic.'
             : 'The country its operator declares. Umbra does not look it up.'
           : 'Its operator declares none, and Umbra does not look one up.'
-        : !s.enabled
-          ? 'Everything this computer sends leaves from your own address.'
-          : s.leaves === 'nowhere'
-            ? "Until the next tunnel opens only Umbra's own links leave this computer."
-            : 'The kill switch is off: until the next tunnel, websites see your own address.',
+        : look === 'connecting'
+          ? $('#vpn-kill').checked
+            ? "Until a tunnel opens only Umbra's own links leave this computer."
+            : 'The kill switch is off: until a tunnel opens, websites see your own address.'
+          : !s.enabled
+            ? 'Everything this computer sends leaves from your own address.'
+            : s.leaves === 'nowhere'
+              ? "Until the next tunnel opens only Umbra's own links leave this computer."
+              : 'The kill switch is off: until the next tunnel, websites see your own address.',
     );
     const ifn = (s.iface && s.iface.name) || 'umbra0';
     set('#vp-hop-if', ifn);
