@@ -76,11 +76,22 @@ if (SMOKE) {
     app.exit(1);
   });
 }
-// Whether this is the only Umbra running on this user's data folder. A second one still
-// starts; it just does not clear away "leftovers" of the VPN at start, which would be the
-// first one's tunnel (src/vpn/controller.js, tidy()).
+// Whether this is the only Umbra running on this user's data folder. Opened a second time (its
+// icon pressed again, or "Open Umbra when you sign in" while it is open), the one that runs comes
+// to the front and the second ends: two of them on one wallet would each run a node, a VPN and a
+// window of their own on the same files. (VPN_TIDY: the one that runs clears away leftovers of
+// the VPN at start, src/vpn/controller.js, tidy().)
 const FIRST_INSTANCE = app.requestSingleInstanceLock();
 const VPN_TIDY = FIRST_INSTANCE ? { vpnTidy: 'desktop' } : {};
+const SECOND = !FIRST_INSTANCE && !SMOKE;
+if (SECOND) app.quit();
+else
+  app.on('second-instance', () => {
+    if (!win || win.isDestroyed()) return void (app.isReady() && createWindow());
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
 
 /**
  * Before the app ends with the VPN on: the helper is asked to take the tunnel and its
@@ -448,6 +459,7 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  if (SECOND) return; // (it is ending: the Umbra that runs came to the front)
   try {
     const net = loadNetworkConfig();
     if (SMOKE && net) Object.assign(net, { seeds: [], listen: false }); // (the test's wallet stays off the real network)
@@ -844,9 +856,12 @@ app.whenReady().then(async () => {
   });
 });
 
+// The window closed: Umbra ends, on macOS too. (Kept running there, as Mac apps often are, it
+// stopped its node and VPN all the same, and a window opened again from the Dock showed a wallet
+// that no longer ran.)
 app.on('window-all-closed', () => {
   if (engine) engine.stop();
-  if (process.platform !== 'darwin') app.quit();
+  app.quit();
 });
 
 // Quitting with the VPN on waits for the helper to take it down (see vpnOff).

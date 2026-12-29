@@ -1,5 +1,5 @@
 'use strict';
-/* global $, $$, api, copyText, nf, nf0, short, toast, S, FormData */
+/* global $, $$, api, copyText, nf, nf0, short, toast, S, FormData, whileBusy */
 /*
  * Wallet screens added in 0.6.0: receiving privately (fresh addresses, payment requests,
  * QR codes, private notes), paying a request, contacts, shared accounts, the recovery
@@ -111,7 +111,13 @@ async function renderReceive() {
             cls: 'btn-link',
             type: 'button',
             text: 'Request',
-            onclick: async () => showRequest(await api('paymentRequest', { index: a.index }), a.label),
+            onclick: async () => {
+              try {
+                showRequest(await api('paymentRequest', { index: a.index }), a.label);
+              } catch (e) {
+                say($('#receive-msg'), sentence(e.message), 'err');
+              }
+            },
           }),
           a.index && a.balance > 0
             ? el('button', {
@@ -119,8 +125,9 @@ async function renderReceive() {
                 type: 'button',
                 text: 'Move to main',
                 title: 'Moves these coins to your main account. This links the two addresses in public.',
-                onclick: async () => {
+                onclick: async (ev) => {
                   if (!confirmLink()) return;
+                  ev.currentTarget.disabled = true; // (one move: the list is drawn again with the new balance)
                   try {
                     const t = await api('sweep', { index: a.index });
                     say($('#receive-msg'), `Moving to your main account (${t.id.slice(0, 10)}…).`, 'ok');
@@ -172,9 +179,11 @@ $('#pay-form').request.addEventListener('input', () => {
   clearTimeout(payTimer);
   payTimer = setTimeout(checkRequest, 250);
 });
+let requestAsked = 0;
 async function checkRequest() {
   const f = $('#pay-form');
   const text = f.request.value.trim();
+  const n = ++requestAsked; // (only the answer for what is in the box now is shown)
   const info = $('#pay-info');
   if (!text) {
     info.textContent = '';
@@ -183,17 +192,22 @@ async function checkRequest() {
   }
   try {
     const r = await api('readRequest', { request: text });
+    if (n !== requestAsked) return;
     info.textContent = `Pays ${r.contact ? r.contact + ' · ' : ''}${r.address}${r.label ? ' · "' + r.label + '"' : ''}${r.amount ? ' · ' + nf.format(r.amount) + ' UMB' : ''}`;
     if (r.amount && !f.amount.value) f.amount.value = r.amount;
     $('#pay-note-wrap').hidden = !r.canAttachNote;
   } catch (e) {
+    if (n !== requestAsked) return;
     info.textContent = sentence(e.message);
     $('#pay-note-wrap').hidden = true;
   }
 }
-$('#pay-form').addEventListener('submit', async (ev) => {
+$('#pay-form').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const f = ev.target;
+  return whileBusy(f, () => payRequest(f));
+});
+async function payRequest(f) {
   const msg = $('.form-msg', f);
   say(msg, 'Signing with ML-DSA…');
   try {
@@ -209,7 +223,7 @@ $('#pay-form').addEventListener('submit', async (ev) => {
   } catch (e) {
     say(msg, sentence(e.message), 'err');
   }
-});
+}
 
 /* ---------- contacts ---------- */
 async function renderContacts() {
@@ -246,7 +260,11 @@ async function renderContacts() {
               text: 'Remove',
               'aria-label': `Remove ${x.name}`,
               onclick: async () => {
-                await api('removeContact', { address: x.address });
+                try {
+                  await api('removeContact', { address: x.address });
+                } catch (e) {
+                  say($('#contact-msg'), sentence(e.message), 'err');
+                }
                 renderContacts();
               },
             }),
@@ -282,6 +300,9 @@ $('#contact-form').addEventListener('submit', async (ev) => {
 
 /* ---------- shared accounts ---------- */
 async function renderShared() {
+  // (the list is drawn anew every few seconds: not while someone types a proposal in it)
+  const box = $('#shared-list');
+  if (box.contains(document.activeElement) || [...box.querySelectorAll('input')].some((i) => i.value)) return;
   let r;
   try {
     r = await api('sharedAccounts');
@@ -335,7 +356,10 @@ async function renderShared() {
                     cls: 'btn btn-gold',
                     type: 'button',
                     text: 'Approve',
-                    onclick: () => sharedAct('sharedApprove', { account: a.address, id: p.id }),
+                    onclick: (ev) => {
+                      ev.currentTarget.disabled = true;
+                      sharedAct('sharedApprove', { account: a.address, id: p.id });
+                    },
                   })
                 : null,
               p.by === me
@@ -343,7 +367,10 @@ async function renderShared() {
                     cls: 'btn btn-quiet',
                     type: 'button',
                     text: 'Withdraw',
-                    onclick: () => sharedAct('sharedCancel', { account: a.address, id: p.id }),
+                    onclick: (ev) => {
+                      ev.currentTarget.disabled = true;
+                      sharedAct('sharedCancel', { account: a.address, id: p.id });
+                    },
                   })
                 : null,
             ]),
@@ -357,12 +384,15 @@ async function renderShared() {
               cls: 'inline-form',
               onsubmit: (ev) => {
                 ev.preventDefault();
-                const f = new FormData(ev.target);
-                sharedAct('sharedPropose', {
-                  account: a.address,
-                  to: f.get('to').trim(),
-                  amount: f.get('amount'),
-                }).then((ok) => ok && ev.target.reset());
+                const form = ev.target;
+                const f = new FormData(form);
+                whileBusy(form, () =>
+                  sharedAct('sharedPropose', {
+                    account: a.address,
+                    to: f.get('to').trim(),
+                    amount: f.get('amount'),
+                  }),
+                ).then((ok) => ok && form.reset());
               },
             },
             [
@@ -393,9 +423,12 @@ async function sharedAct(method, args) {
     return false;
   }
 }
-$('#shared-create').addEventListener('submit', async (ev) => {
+$('#shared-create').addEventListener('submit', (ev) => {
   ev.preventDefault();
-  const f = new FormData(ev.target);
+  whileBusy(ev.target, () => sharedCreate(ev.target));
+});
+async function sharedCreate(form) {
+  const f = new FormData(form);
   try {
     const r = await api('sharedCreate', {
       members: f.get('members'),
@@ -403,12 +436,12 @@ $('#shared-create').addEventListener('submit', async (ev) => {
       amount: f.get('amount') || undefined,
     });
     say($('#shared-msg'), `Creating ${r.account}. Send its address to the other members so they can follow it.`, 'ok');
-    ev.target.reset();
+    form.reset();
     setTimeout(renderShared, 1500);
   } catch (e) {
     say($('#shared-msg'), sentence(e.message), 'err');
   }
-});
+}
 $('#shared-follow').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   try {
@@ -678,10 +711,12 @@ const backupParts = (files) => {
     .filter(Boolean)
     .join(', ');
 };
-$('#backup-form').addEventListener('submit', async (ev) => {
+$('#backup-form').addEventListener('submit', (ev) => {
   ev.preventDefault();
+  whileBusy(ev.currentTarget, () => backupNow(ev.currentTarget));
+});
+async function backupNow(form) {
   const msg = $('#backup-msg');
-  const form = ev.currentTarget;
   say(msg, 'Checking your passphrase…');
   try {
     const r = await api('backupWallet', { password: new FormData(form).get('password') });
@@ -695,7 +730,7 @@ $('#backup-form').addEventListener('submit', async (ev) => {
   } catch (e) {
     say(msg, e.message === 'wrong passphrase' ? "That is not this wallet's passphrase." : sentence(e.message), 'err');
   }
-});
+}
 $('#backup-check').addEventListener('click', async () => {
   const msg = $('#backup-msg');
   const password = new FormData($('#backup-form')).get('password');
@@ -1124,6 +1159,7 @@ $('#p-send').addEventListener('submit', async (ev) => {
 window.umbraSendPrivate = async (form, args) => {
   const msg = $('.form-msg', form);
   const amount = args.amount;
+  if (privateBusy) return say(msg, 'Another private payment is being made. Try again when it is done.', 'err');
   say(msg, 'Making the proof. This takes a moment…');
   const sent = await privatePay(
     'sendShielded',
@@ -1243,6 +1279,8 @@ $('#hide-form').addEventListener('submit', async (e) => {
     msg.textContent = 'The two new passphrases are not the same.';
     return;
   }
+  if (f.dataset.busy) return;
+  f.dataset.busy = '1';
   try {
     await api('hideWallet', { password: f.password.value, show: f.show.value });
     f.reset();
@@ -1250,5 +1288,7 @@ $('#hide-form').addEventListener('submit', async (e) => {
     msg.textContent = 'Umbra is restarting. The passphrase you type decides which wallet opens.';
   } catch (err) {
     msg.textContent = err.message.charAt(0).toUpperCase() + err.message.slice(1) + '.';
+  } finally {
+    delete f.dataset.busy;
   }
 });

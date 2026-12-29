@@ -190,7 +190,7 @@ h4 { font-family: var(--display); font-weight: 600; }
 .line.tunnel { background: var(--gold); }
 .line.contact { background: rgba(179, 164, 255, 0.55); height: 1px; padding: 0; display: inline-block; }
 
-.side { border-left: 1px solid var(--hair); padding: 30px 26px 18px; display: flex; flex-direction: column; gap: 24px; min-height: 0; background: var(--ground); }
+.side { border-left: 1px solid var(--hair); padding: 30px 26px 18px; display: flex; flex-direction: column; gap: 24px; min-height: 0; overflow-y: auto; background: var(--ground); }
 .balance { font-family: var(--code); font-size: 30px; white-space: nowrap; line-height: 1.1; margin: 2px 0 6px; letter-spacing: -0.02em; color: var(--gold); }
 .balance .unit, .big .unit { font-family: var(--display); font-weight: 500; font-size: 0.45em; color: var(--muted); letter-spacing: 0.04em; }
 .balance-block .muted { margin: 0; font-size: 14px; }
@@ -207,9 +207,10 @@ h4 { font-family: var(--display); font-weight: 600; }
 .figures dt { color: var(--muted); font-size: 12.5px; }
 .figures dd { margin: 2px 0 0; font-size: 21px; font-family: var(--code); }
 
-.feed-wrap { display: flex; flex-direction: column; min-height: 0; flex: 1; border-top: 1px solid var(--hair); padding-top: 16px; }
+/* (in a short window the column scrolls rather than leave the activity list no room) */
+.feed-wrap { display: flex; flex-direction: column; min-height: 150px; flex: 1; border-top: 1px solid var(--hair); padding-top: 16px; }
 .feed-head { margin: 0 0 8px; font-family: var(--display); font-weight: 600; font-size: 15px; }
-.feed { list-style: none; margin: 0; padding: 0; overflow-y: auto; font-size: 13px; line-height: 1.45; display: grid; gap: 7px; align-content: start;
+.feed { list-style: none; margin: 0; padding: 0; flex: 1; min-height: 0; overflow-y: auto; font-size: 13px; line-height: 1.45; display: grid; gap: 7px; align-content: start;
   mask-image: linear-gradient(to bottom, #000 75%, transparent); }
 .feed li { display: grid; grid-template-columns: 58px 1fr; gap: 8px; color: #cfc9e2; }
 .feed time { color: var(--muted); font-family: var(--code); font-size: 12px; padding-top: 1px; }

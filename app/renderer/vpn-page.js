@@ -145,15 +145,18 @@ const vpnPage = (() => {
     const place = $('#vp-place');
     const name = t ? country(t.country) : null;
     place.className = 'vp-place' + (t && name ? '' : s.leaves === 'direct' && s.enabled ? ' bad' : ' none');
+    const look = $('.vp-power').dataset.look; // (what the switch shows: it runs ahead of the status)
     set(
       '#vp-place',
       t
         ? name || 'No country stated'
-        : !s.enabled
-          ? 'Nothing: the VPN is off'
-          : s.leaves === 'nowhere'
-            ? 'Nothing: all is held'
-            : 'Nothing: it leaves directly',
+        : look === 'connecting'
+          ? 'Looking for a webhost'
+          : !s.enabled
+            ? 'Nothing: the VPN is off'
+            : s.leaves === 'nowhere'
+              ? 'Nothing: all is held'
+              : 'Nothing: it leaves directly',
     );
     set(
       '#vp-place-note',
@@ -163,11 +166,15 @@ const vpnPage = (() => {
             ? 'As the second webhost declares. The first one sees you, not this traffic.'
             : 'The country its operator declares. Umbra does not look it up.'
           : 'Its operator declares none, and Umbra does not look one up.'
-        : !s.enabled
-          ? 'Everything this computer sends leaves from your own address.'
-          : s.leaves === 'nowhere'
-            ? "Until the next tunnel opens only Umbra's own links leave this computer."
-            : 'The kill switch is off: until the next tunnel, websites see your own address.',
+        : look === 'connecting'
+          ? $('#vpn-kill').checked
+            ? "Until a tunnel opens only Umbra's own links leave this computer."
+            : 'The kill switch is off: until a tunnel opens, websites see your own address.'
+          : !s.enabled
+            ? 'Everything this computer sends leaves from your own address.'
+            : s.leaves === 'nowhere'
+              ? "Until the next tunnel opens only Umbra's own links leave this computer."
+              : 'The kill switch is off: until the next tunnel, websites see your own address.',
     );
     const ifn = (s.iface && s.iface.name) || 'umbra0';
     set('#vp-hop-if', ifn);
@@ -247,13 +254,15 @@ const vpnPage = (() => {
     );
     set(
       '#vp-next',
-      t && leftMs !== null
-        ? leftMs > 0
-          ? `This tunnel closes in ${span(leftMs)}, and the next webhost you meet takes over.`
-          : 'This tunnel is closing; the next webhost you meet takes over.'
-        : status && status.enabled && status.why
-          ? `No tunnel right now: ${status.why}.`
-          : 'A tunnel lasts 2 to 6 minutes, and the next one opens before it ends.',
+      look === 'leaving'
+        ? 'The tunnel closes now, and no other opens.'
+        : t && leftMs !== null
+          ? leftMs > 0
+            ? `This tunnel closes in ${span(leftMs)}, and the next webhost you meet takes over.`
+            : 'This tunnel is closing; the next webhost you meet takes over.'
+          : status && status.enabled && status.why
+            ? `No tunnel right now: ${status.why}.`
+            : 'A tunnel lasts 2 to 6 minutes, and the next one opens before it ends.',
     );
     // the ring round the switch: what is left of this tunnel
     $('#vp-dial-left').style.strokeDashoffset = String(100 - share * 100);

@@ -336,6 +336,42 @@ async function main() {
         (e) => `no picture of "${name}": ${e.message.split('\n')[0]}`,
       ),
     );
+  // Every page, as a person goes through them: what went wrong in the window (errors, promises
+  // nobody caught), words that should never show ("undefined", "NaN", "[object"), and anything
+  // that sticks out sideways. A picture of each to look at afterwards.
+  const PAGES = ['overview', 'wallet', 'vpn', 'browser', 'mesh', 'ledger', 'security'];
+  const SCAN = `((v) => {
+    const bad = [];
+    const root = document.querySelector('#view-' + v);
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) {
+      const el = n.parentElement;
+      if (!el || el.offsetParent === null) continue;
+      if (/\\b(undefined|NaN|null)\\b|\\[object|Infinity/.test(n.textContent)) bad.push('says "' + n.textContent.trim().slice(0, 80) + '"');
+    }
+    for (const i of root.querySelectorAll('input, textarea')) if (/undefined|NaN/.test(i.value)) bad.push('input ' + i.id + ' = ' + i.value);
+    const vw = document.documentElement.clientWidth;
+    for (const e of root.querySelectorAll('*')) {
+      if (e.offsetParent === null) continue;
+      const b = e.getBoundingClientRect();
+      if (b.width && b.right > vw + 1) bad.push('sticks out: ' + e.tagName + (e.id ? '#' + e.id : '') + ' to ' + Math.round(b.right) + ' of ' + vw);
+    }
+    if (document.documentElement.scrollWidth > vw + 1) bad.push('the page scrolls sideways');
+    return bad;
+  })`;
+  const sweep = async (when, back = 'vpn') => {
+    const found = [];
+    for (const v of PAGES) {
+      await app.ask({ op: 'press', on: `.nav[data-view=${v}]` });
+      await sleep(1500);
+      for (const x of await js(`${SCAN}(${JSON.stringify(v)})`)) found.push(`${when}, ${v}: ${x}`);
+      await picture(`${when}-${v}`);
+    }
+    await app.ask({ op: 'press', on: `.nav[data-view=${back}]` });
+    await sleep(1000);
+    for (const x of await js('window.caught.splice(0)')) found.push(`${when}: ${x}`);
+    return found;
+  };
   const began = Date.now();
   tell = async () => {
     console.error(
@@ -366,6 +402,12 @@ async function main() {
     60_000,
     'the wallet to open',
   );
+  await js(`(() => {
+    window.caught = [];
+    addEventListener('error', (e) => window.caught.push('error: ' + e.message));
+    addEventListener('unhandledrejection', (e) => window.caught.push('not caught: ' + ((e.reason && e.reason.message) || e.reason)));
+  })()`);
+  const gui = await sweep('vpn-off-at-start');
   await app.ask({ op: 'press', on: '.nav[data-view=vpn]' });
   await waitFor(async () => (await text('#vpn-title')) === 'VPN is off', 20_000, 'the VPN page');
   await sleep(4000);
@@ -384,6 +426,8 @@ async function main() {
   await waitFor(async () => (await text('#vpn-title')) !== 'VPN is off', 1500, 'the page to say that it was pressed');
   const first = await text('#vpn-title');
   await picture('connecting');
+  if (first === 'Connecting' && /VPN is off/.test(await text('#vp-place')))
+    gui.push(`connecting: the page says "${await text('#vp-place')}"`);
   await waitFor(async () => (await text('#vpn-title')) === 'VPN is on', 120_000, 'a tunnel');
   const took = Date.now() - pressed;
   assert.ok(first === 'Connecting' || took < 1500, first);
@@ -431,6 +475,11 @@ async function main() {
   ok(
     `it changed by itself from ${now} to ${changed} after ${((after - pressed) / 60_000).toFixed(1)} minutes, and nothing left from the PC's own address`,
   );
+  // every page with the VPN on (the page moves while it is away: only what happens on it counts)
+  gui.push(...(await sweep('vpn-on')));
+  assert.equal(await text('#vpn-title'), 'VPN is on');
+  await js('window.moved = []');
+  ok('every page with the VPN on was gone through');
 
   /* the webhost in use dies */
   const dead = VPNS.indexOf(changed[0]);
@@ -451,11 +500,42 @@ async function main() {
   /* off, and the console */
   const off = Date.now();
   await app.ask({ op: 'press', on: '.vp-power' });
+  // while it turns off: what the page says, as often as it can be read, and a second press, which
+  // must do nothing then
+  const seen = [];
+  for (const end = Date.now() + 30_000; Date.now() < end; await sleep(150)) {
+    const t = await text('#vpn-title');
+    const state = [t, await text('#vpn-state'), await text('#vp-dial-sub'), await text('#vp-next')].join(' | ');
+    if (t === 'Turning off' && /takes over/.test(state))
+      gui.push(`turning off, vpn: still says "${await text('#vp-next')}"`);
+    if (seen[seen.length - 1] !== state) seen.push(state);
+    if (t === 'Turning off' && !seen.pressed) {
+      seen.pressed = true;
+      await app.ask({ op: 'press', on: '.vp-power' });
+      for (const x of await js(`${SCAN}('vpn')`)) gui.push(`turning off, vpn: ${x}`);
+      await picture('vpn-turning-off');
+    }
+    if (t === 'VPN is off') break;
+  }
+  console.log('      while turning off, the page said:\n' + seen.map((x) => '        ' + x).join('\n'));
+  assert.ok(
+    seen.every((x) => /^(VPN is on|Changing webhost|Turning off|VPN is off|Connecting) \|/.test(x)),
+    'no other state on the way off',
+  );
   await waitFor(async () => (await text('#vpn-title')) === 'VPN is off', 30_000, 'the VPN to be off');
+  await sleep(1500);
+  assert.equal(
+    await js(`document.querySelector('#vpn-on').checked`),
+    false,
+    'the second press did not turn it on again',
+  );
   await waitFor(async () => (await from(off))[PC], 15_000, 'pages from the own address again');
   await picture('off');
+  gui.push(...(await sweep('vpn-off-after')));
   const errs = await app.ask({ op: 'errors' });
   assert.deepEqual(errs, [], 'no error in the window');
+  assert.deepEqual(gui, [], 'every page, VPN off, on, turning off and off again');
+  ok('every page with the VPN off, on, turning off and off again: no error, nothing undefined, nothing sticks out');
   const log = await lines();
   console.log(
     log

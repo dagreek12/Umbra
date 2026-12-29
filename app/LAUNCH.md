@@ -319,6 +319,18 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Interface fixes (1.15.3)
+
+- A payment can't be sent twice by a double press; opening Umbra again brings the running one to
+  the front instead of a second copy on the same wallet; closing the window ends Umbra on macOS too.
+- A proposal being typed in a shared account is no longer wiped every 5 seconds; on the Browser
+  page, the confirmation for switching off "Keep sign-ins" no longer stands in for Delete's.
+- Light wallets know the rules their genesis switches on before they sync (the unstake wait showed
+  30 blocks instead of 21 days).
+- VPN page: the right words while connecting and while turning off. Ledger: no "undefined",
+  readable ages. Overview: the activity list fills its column and scrolls in a short window.
+- The full test goes through every page with the VPN off, on, turning off and off again.
+
 ### Exchanges: payments out of the private pool are deposits (1.15.2)
 
 The wallet RPC lists a private payment that pays coins out to one of its addresses as a deposit

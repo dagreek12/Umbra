@@ -34,6 +34,24 @@ let lastRefresh = 0;
 let refreshing = false;
 let refreshAgain = false;
 
+/**
+ * Runs fn with the form's buttons disabled, so that a second press (a double click, Enter held
+ * down) can't send a payment twice. A press while it runs does nothing.
+ */
+async function whileBusy(form, fn) {
+  if (form.dataset.busy) return undefined;
+  form.dataset.busy = '1';
+  const buttons = [...form.querySelectorAll('button')];
+  const was = buttons.map((b) => b.disabled);
+  buttons.forEach((b) => (b.disabled = true));
+  try {
+    return await fn();
+  } finally {
+    delete form.dataset.busy;
+    buttons.forEach((b, i) => (b.disabled = was[i]));
+  }
+}
+
 /* ================= gate ================= */
 async function boot() {
   let st;
@@ -484,7 +502,9 @@ function renderWallet() {
       )
       .join('');
     $('#alloc-key').innerHTML = o.allocation
-      .map((a, i) => `<li><i style="background:${ALLOC_COLORS[i]}"></i>${a.label} <b>${nf0.format(a.value)}</b></li>`)
+      .map(
+        (a, i) => `<li><i style="background:${ALLOC_COLORS[i]}"></i>${esc(a.label)} <b>${nf0.format(a.value)}</b></li>`,
+      )
       .join('');
   }
   // (said before anyone stakes, not only after: what is staked takes this long to get back)
@@ -565,36 +585,43 @@ $$('form.panel').forEach((form) => {
     const args = Object.fromEntries(new FormData(form));
     // a private address in Send: paid from the private balance (wallet-extra.js)
     if (action === 'send' && /^uz1/i.test(String(args.to || '').replace(/\s+/g, '')) && window.umbraSendPrivate)
-      return window.umbraSendPrivate(form, args);
-    msg.className = 'form-msg';
-    msg.textContent = 'Signing with ML-DSA…';
-    try {
-      const r = await api(action, args);
-      const done = {
-        send: 'Sent',
-        stake: 'Staked',
-        unstake: 'Unstaking',
-        registerWebhost: 'Registered',
-        addSite: 'Site added',
-        requestFaucet: 'Requested',
-      }[action];
-      msg.className = 'form-msg ok';
-      msg.textContent = r.routed
-        ? `${done}. Transaction ${r.id.slice(0, 10)}… goes by the private route and is in a block within a minute or so. Keep the app open until it has left.`
-        : r.id
-          ? `${done}. Transaction ${r.id.slice(0, 10)}… will be in the next block.${action === 'unstake' && S.overview ? ` The UMB returns to your balance after ${unstakeWaitText(S.overview.params)}.` : ''}`
-          : `${done}. If a faucet is online, test UMB arrives within a few blocks.`;
-      form.reset();
-    } catch (e) {
-      msg.className = 'form-msg err';
-      msg.textContent = e.message.charAt(0).toUpperCase() + e.message.slice(1) + '.';
-    }
+      return whileBusy(form, () => window.umbraSendPrivate(form, args));
+    if (form.dataset.busy) return undefined;
+    return whileBusy(form, async () => {
+      msg.className = 'form-msg';
+      msg.textContent = 'Signing with ML-DSA…';
+      try {
+        const r = await api(action, args);
+        const done = {
+          send: 'Sent',
+          stake: 'Staked',
+          unstake: 'Unstaking',
+          registerWebhost: 'Registered',
+          addSite: 'Site added',
+          requestFaucet: 'Requested',
+        }[action];
+        msg.className = 'form-msg ok';
+        msg.textContent = r.routed
+          ? `${done}. Transaction ${r.id.slice(0, 10)}… goes by the private route and is in a block within a minute or so. Keep the app open until it has left.`
+          : r.id
+            ? `${done}. Transaction ${r.id.slice(0, 10)}… will be in the next block.${action === 'unstake' && S.overview ? ` The UMB returns to your balance after ${unstakeWaitText(S.overview.params)}.` : ''}`
+            : `${done}. If a faucet is online, test UMB arrives within a few blocks.`;
+        form.reset();
+      } catch (e) {
+        msg.className = 'form-msg err';
+        msg.textContent = e.message.charAt(0).toUpperCase() + e.message.slice(1) + '.';
+      }
+    });
   });
 });
 
 $('#cover-intensity').addEventListener('change', async (e) => {
-  await api('setLiveCover', { enabled: $('#live-cover').checked, intensity: e.target.value });
-  if ($('#live-cover').checked) toast(`Decoy intensity set to ${e.target.value}.`);
+  try {
+    await api('setLiveCover', { enabled: $('#live-cover').checked, intensity: e.target.value });
+    if ($('#live-cover').checked) toast(`Decoy intensity set to ${e.target.value}.`);
+  } catch (err) {
+    toast(err.message.charAt(0).toUpperCase() + err.message.slice(1) + '.');
+  }
   renderIsp();
 });
 ['#isp-real', '#isp-target'].forEach((id) => $(id).addEventListener('input', () => renderIsp()));
@@ -625,13 +652,19 @@ async function renderIsp() {
 }
 
 $('#live-cover').addEventListener('change', async (e) => {
-  await api('setLiveCover', { enabled: e.target.checked, intensity: $('#cover-intensity').value });
+  const on = e.target.checked;
+  try {
+    await api('setLiveCover', { enabled: on, intensity: $('#cover-intensity').value });
+    toast(
+      on
+        ? 'Live cover traffic is on. This device now loads a listed site every 15–45 seconds.'
+        : 'Live cover traffic is off.',
+    );
+  } catch (err) {
+    e.target.checked = !on; // (it did not change)
+    toast(err.message.charAt(0).toUpperCase() + err.message.slice(1) + '.');
+  }
   renderIsp();
-  toast(
-    e.target.checked
-      ? 'Live cover traffic is on. This device now loads a listed site every 15–45 seconds.'
-      : 'Live cover traffic is off.',
-  );
 });
 
 function toast(text) {
@@ -1259,12 +1292,16 @@ $('#vpn-check').addEventListener('click', async (e) => {
   btn.disabled = false;
 });
 
-$('#unjail-btn').addEventListener('click', async () => {
+$('#unjail-btn').addEventListener('click', async (ev) => {
+  const btn = ev.currentTarget;
+  if (btn.disabled) return;
+  btn.disabled = true;
   try {
     const r = await api('unjail');
     toast(`Unjail sent. Transaction ${r.id.slice(0, 10)}… will be in the next block.`);
   } catch (e) {
     toast(e.message);
+    btn.disabled = false; // (sent: the next reading of the wallet says when it may be pressed again)
   }
 });
 
@@ -1318,8 +1355,26 @@ function renderMesh() {
 }
 
 /* ================= ledger ================= */
+/** How long ago, in the largest unit that fits: "12 s", "5 min", "3 h", "11 d". */
+function ageText(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 120) return `${s} s`;
+  if (s < 7200) return `${Math.round(s / 60)} min`;
+  if (s < 172800) return `${Math.round(s / 3600)} h`;
+  return `${nf0.format(Math.round(s / 86400))} d`;
+}
+// (blocks come every few seconds and each redraws the list: only the newest answer is drawn)
+let ledgerAsked = 0;
+let blockAsked = 0;
 async function renderLedger(freshHeight) {
-  const blocks = await api('blocks', { limit: 40 });
+  const n = ++ledgerAsked;
+  let blocks;
+  try {
+    blocks = await api('blocks', { limit: 40 });
+  } catch (_) {
+    return; // (locked, or closing: the next block draws it)
+  }
+  if (n !== ledgerAsked) return;
   const now = Date.now();
   $('#l-meta').textContent =
     S.overview && S.overview.light
@@ -1331,7 +1386,7 @@ async function renderLedger(freshHeight) {
       return `<tr data-h="${+b.height}" class="${b.height === S.selectedBlock ? 'sel' : ''} ${b.height === freshHeight ? 'fresh' : ''} ${you ? 'me' : ''}">
       <td class="num">${nf0.format(b.height)}</td><td class="code">${esc(String(b.hash).slice(0, 16))}…</td>
       <td class="code">${b.proposer === 'genesis' ? 'genesis' : esc(short(b.proposer, 12))}${you ? '<span class="tag">you</span>' : ''}</td>
-      <td class="num">${+b.txCount || 0}</td><td class="num">${Math.max(0, Math.round((now - b.timestamp) / 1000))} s</td></tr>`;
+      <td class="num">${+b.txCount || 0}</td><td class="num">${ageText(now - b.timestamp)}</td></tr>`;
     })
     .join('');
   $$('#t-blocks tr').forEach((tr) => tr.addEventListener('click', () => showBlock(+tr.dataset.h)));
@@ -1361,7 +1416,15 @@ function hashLockRow(t) {
 async function showBlock(h) {
   S.selectedBlock = h;
   $$('#t-blocks tr').forEach((tr) => tr.classList.toggle('sel', +tr.dataset.h === h));
-  const b = await api('block', { height: h });
+  const n = ++blockAsked;
+  let b;
+  try {
+    b = await api('block', { height: h });
+  } catch (e) {
+    if (n === blockAsked) $('#block-detail').textContent = `Block ${nf0.format(h)} could not be read: ${e.message}.`;
+    return;
+  }
+  if (n !== blockAsked) return; // (another block was chosen meanwhile)
   const txs = b.txs.length
     ? b.txs
         .map((t) =>
@@ -1384,7 +1447,7 @@ async function showBlock(h) {
         .join('')
     : '<p class="muted">No transactions in this block.</p>';
   $('#block-detail').innerHTML = `<h3>Block ${nf0.format(b.height)}</h3>
-    <dl><dt>Hash</dt><dd>${esc(b.hash)}</dd><dt>Previous</dt><dd>${esc(b.prevHash)}</dd><dt>Proposer</dt><dd>${esc(b.proposer)}</dd>
+    <dl><dt>Hash</dt><dd>${esc(b.hash)}</dd><dt>Previous</dt><dd>${b.prevHash ? esc(b.prevHash) : '—'}</dd><dt>Proposer</dt><dd>${esc(b.proposer)}</dd>
     <dt>State root</dt><dd>${esc(b.stateRoot || '—')}</dd><dt>Signature</dt><dd>${b.sigBytes ? nf0.format(b.sigBytes) + ' bytes' : b.height ? 'checked by your light wallet' : 'none (genesis)'}</dd>
     <dt>Finality</dt><dd>${b.commitSigs ? `${+b.commitSigs} validator signatures (round ${+b.round})` : 'genesis'}</dd>
     <dt>Time</dt><dd>${new Date(b.timestamp).toLocaleString()}</dd></dl>${txs}`;
@@ -1593,7 +1656,11 @@ function startOrbit() {
       ctx.strokeRect(x - 9, y - 9, 18, 18);
       ctx.fillStyle = '#f1edfb';
       ctx.font = `600 14px ${DISPLAY}`;
-      ctx.fillText('you', cx + Math.cos(a) * (R2 + 46), cy + Math.sin(a) * (R2 + 46) + 4);
+      // (beside the square, on the side away from the edge: below it the legend would cover it)
+      const left = Math.cos(a) > 0.3;
+      ctx.textAlign = left ? 'right' : 'left';
+      ctx.fillText('you', x + (left ? -16 : 16), y + 5);
+      ctx.textAlign = 'center';
     }
   }
   requestAnimationFrame(frame);
