@@ -1656,7 +1656,11 @@ function startOrbit() {
       ctx.strokeRect(x - 9, y - 9, 18, 18);
       ctx.fillStyle = '#f1edfb';
       ctx.font = `600 14px ${DISPLAY}`;
-      ctx.fillText('you', cx + Math.cos(a) * (R2 + 46), cy + Math.sin(a) * (R2 + 46) + 4);
+      // (beside the square, on the side away from the edge: below it the legend would cover it)
+      const left = Math.cos(a) > 0.3;
+      ctx.textAlign = left ? 'right' : 'left';
+      ctx.fillText('you', x + (left ? -16 : 16), y + 5);
+      ctx.textAlign = 'center';
     }
   }
   requestAnimationFrame(frame);

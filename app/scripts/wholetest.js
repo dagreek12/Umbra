@@ -426,6 +426,8 @@ async function main() {
   await waitFor(async () => (await text('#vpn-title')) !== 'VPN is off', 1500, 'the page to say that it was pressed');
   const first = await text('#vpn-title');
   await picture('connecting');
+  if (first === 'Connecting' && /VPN is off/.test(await text('#vp-place')))
+    gui.push(`connecting: the page says "${await text('#vp-place')}"`);
   await waitFor(async () => (await text('#vpn-title')) === 'VPN is on', 120_000, 'a tunnel');
   const took = Date.now() - pressed;
   assert.ok(first === 'Connecting' || took < 1500, first);
@@ -503,7 +505,9 @@ async function main() {
   const seen = [];
   for (const end = Date.now() + 30_000; Date.now() < end; await sleep(150)) {
     const t = await text('#vpn-title');
-    const state = [t, await text('#vpn-state'), await text('#vp-dial-sub')].join(' | ');
+    const state = [t, await text('#vpn-state'), await text('#vp-dial-sub'), await text('#vp-next')].join(' | ');
+    if (t === 'Turning off' && /takes over/.test(state))
+      gui.push(`turning off, vpn: still says "${await text('#vp-next')}"`);
     if (seen[seen.length - 1] !== state) seen.push(state);
     if (t === 'Turning off' && !seen.pressed) {
       seen.pressed = true;

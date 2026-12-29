@@ -145,15 +145,18 @@ const vpnPage = (() => {
     const place = $('#vp-place');
     const name = t ? country(t.country) : null;
     place.className = 'vp-place' + (t && name ? '' : s.leaves === 'direct' && s.enabled ? ' bad' : ' none');
+    const look = $('.vp-power').dataset.look; // (what the switch shows: it runs ahead of the status)
     set(
       '#vp-place',
       t
         ? name || 'No country stated'
-        : !s.enabled
-          ? 'Nothing: the VPN is off'
-          : s.leaves === 'nowhere'
-            ? 'Nothing: all is held'
-            : 'Nothing: it leaves directly',
+        : look === 'connecting'
+          ? 'Nothing yet: looking for a webhost'
+          : !s.enabled
+            ? 'Nothing: the VPN is off'
+            : s.leaves === 'nowhere'
+              ? 'Nothing: all is held'
+              : 'Nothing: it leaves directly',
     );
     set(
       '#vp-place-note',
@@ -247,13 +250,15 @@ const vpnPage = (() => {
     );
     set(
       '#vp-next',
-      t && leftMs !== null
-        ? leftMs > 0
-          ? `This tunnel closes in ${span(leftMs)}, and the next webhost you meet takes over.`
-          : 'This tunnel is closing; the next webhost you meet takes over.'
-        : status && status.enabled && status.why
-          ? `No tunnel right now: ${status.why}.`
-          : 'A tunnel lasts 2 to 6 minutes, and the next one opens before it ends.',
+      look === 'leaving'
+        ? 'The tunnel closes now, and no other opens.'
+        : t && leftMs !== null
+          ? leftMs > 0
+            ? `This tunnel closes in ${span(leftMs)}, and the next webhost you meet takes over.`
+            : 'This tunnel is closing; the next webhost you meet takes over.'
+          : status && status.enabled && status.why
+            ? `No tunnel right now: ${status.why}.`
+            : 'A tunnel lasts 2 to 6 minutes, and the next one opens before it ends.',
     );
     // the ring round the switch: what is left of this tunnel
     $('#vp-dial-left').style.strokeDashoffset = String(100 - share * 100);
