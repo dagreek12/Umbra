@@ -1131,8 +1131,11 @@ class LightEngine extends EventEmitter {
   }
   _wtFeature(name) {
     // a light wallet sees which features are active (by proof); one that is only locked in
-    // counts once it activates
-    return !!(this.upgradesLeaf && this.upgradesLeaf[name] !== undefined);
+    // counts once it activates. A feature its genesis switches on is on from block 0: that needs
+    // no proof (the genesis is trusted), and is known before the first answer from the network.
+    if (this.upgradesLeaf && this.upgradesLeaf[name] !== undefined) return true;
+    const g = this.genesis && this.genesis.params && this.genesis.params.features;
+    return Array.isArray(g) && g.includes(name);
   }
   _wtHeight() {
     return this.lc ? this.lc.height : 0;

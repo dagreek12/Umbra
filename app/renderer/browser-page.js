@@ -8,6 +8,7 @@ const browserPage = (() => {
   let view = null;
   let editing = null; // the profile whose settings are open, or null for a new one
   let sure = null; // the profile whose "Delete" was pressed once
+  let sureForget = null; // the profile whose Save, with "Keep sign-ins" switched off, was pressed once
   const el = (tag, cls, text) => {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -99,6 +100,7 @@ const browserPage = (() => {
   function form(p) {
     editing = p;
     sure = null;
+    sureForget = null;
     $('#br-form').hidden = false;
     $('#br-form-title').textContent = p ? `Settings of ${p.name}` : 'New profile';
     $('#br-save').textContent = p ? 'Save' : 'Create profile';
@@ -110,7 +112,7 @@ const browserPage = (() => {
     $('#br-strict').checked = p ? p.strict : false;
     $('#br-stay').checked = p ? p.stay : true;
     $('#br-box').checked = p ? p.sandbox : true;
-    $('#br-box-note').textContent = BOX[view.box](p ? p.downloads : 'Umbra, in your downloads');
+    $('#br-box-note').textContent = (BOX[view.box] || BOX.own)(p ? p.downloads : 'Umbra, in your downloads');
     const names = Object.keys(view.colors);
     const mine = p ? p.color : names[view.profiles.length % names.length];
     const legend = $('#br-colors legend');
@@ -154,10 +156,11 @@ const browserPage = (() => {
       sandbox: $('#br-box').checked,
     };
     const p = editing;
-    if (p && p.keep && !o.keep && sure !== p.id) {
-      sure = p.id;
+    if (p && p.keep && !o.keep && sureForget !== p.id) {
+      sureForget = p.id;
       return say('This deletes what the profile has saved so far. Press Save again to do it.');
     }
+    sureForget = null;
     $('#br-form').hidden = true;
     if (!(await run(p ? 'browserChange' : 'browserCreate', p ? { ...o, id: p.id } : o))) $('#br-form').hidden = false;
     return undefined;
