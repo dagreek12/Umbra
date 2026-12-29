@@ -151,7 +151,7 @@ const vpnPage = (() => {
       t
         ? name || 'No country stated'
         : look === 'connecting'
-          ? 'Nothing yet: looking for a webhost'
+          ? 'Looking for a webhost'
           : !s.enabled
             ? 'Nothing: the VPN is off'
             : s.leaves === 'nowhere'
