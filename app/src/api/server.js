@@ -60,6 +60,21 @@ function route(engine, url) {
   return [404, { error: 'not found' }];
 }
 
+/** The /64 an IPv6 address is in, as "2001:db8:1:2::/64" (anything that does not parse: as it is). */
+function sixFour(ip) {
+  const [head, tail = ''] = ip.split('%')[0].split('::');
+  const a = head ? head.split(':') : [];
+  const b = tail ? tail.split(':') : [];
+  if (a.length + b.length > 8 || [...a, ...b].some((x) => !/^[0-9a-f]{1,4}$/i.test(x))) return ip;
+  const all = [...a, ...Array(8 - a.length - b.length).fill('0'), ...b];
+  return (
+    all
+      .slice(0, 4)
+      .map((x) => x.toLowerCase().replace(/^0+(?=.)/, ''))
+      .join(':') + '::/64'
+  );
+}
+
 function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
   const hits = new Map();
   const cache = new Map(); // path + query -> { at, code, body }, for the block at `cacheHeight`
@@ -76,6 +91,10 @@ function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
       const last = fwd.split(',').pop().trim();
       if (last && last.length <= 64) ip = last;
     }
+    // An IPv6 visitor is counted by its /64: one home or one server is given a whole /64, and
+    // counted address by address, it could take a new one for each request (and with 100,000 of
+    // them clear everyone's count).
+    if (ip.includes(':') && !ip.startsWith('::ffff:')) ip = sixFour(ip);
     if (hits.size > 100_000 && !hits.has(ip)) hits.clear(); // (a flood from many addresses: start counting again)
     hits.set(ip, (hits.get(ip) || 0) + 1);
     const takesGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
@@ -162,4 +181,7 @@ function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
   return server;
 }
 
-module.exports = { startApi };
+module.exports = {
+  sixFour,
+  startApi,
+};
