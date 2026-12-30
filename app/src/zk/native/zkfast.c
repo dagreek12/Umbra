@@ -217,10 +217,10 @@ HOT static napi_value reconstruct(napi_env env, napi_callback_info info) {
   uint8_t nodes[512 * 16], known[512], com[256 * 32], hs[32 * 32], seeds[256 * 16];
   __m128i (*rk)[11] = aligned_alloc(64, 256 * 11 * 16);
   if (!rk) { free(rows); napi_throw_error(env, NULL, "zkfast: out of memory"); return NULL; }
-  if (!colsV || !hcomV || !rows) { free(rows); napi_throw_error(env, NULL, "zkfast: out of memory"); return NULL; }
+  if (!colsV || !hcomV || !rows) { free(rows), free(rk); napi_throw_error(env, NULL, "zkfast: out of memory"); return NULL; }
   for (size_t t = 0; t < tau; t++) {
     const uint32_t k = ks[t], nleaf = 1u << k, delta = deltas[t], pd = opens[t];
-    if (k < 1 || k > 8 || delta >= nleaf || base[t] + k > 128 || (uint64_t)pd + k * 16 + 32 > np) {
+    if (k < 1 || k > 8 || delta >= nleaf || base[t] > 128 - k || (uint64_t)pd + k * 16 + 32 > np) { /* (no sum that can wrap) */
       free(rows), free(rk);
       napi_throw_error(env, NULL, "zkfast: bad tree");
       return NULL;

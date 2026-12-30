@@ -319,6 +319,14 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Security hardening (1.15.4)
+
+- The wallet answers only the app's own window; every app window refuses permissions (camera,
+  microphone, location, notifications), web views and new windows.
+- The public API counts an IPv6 visitor by its /64, so a range of addresses can't get round its limit.
+- The native proof checker: one bounds check rewritten so no sum can wrap, and no leak when memory
+  runs out.
+
 ### Interface fixes (1.15.3)
 
 - A payment can't be sent twice by a double press; opening Umbra again brings the running one to

@@ -5,7 +5,7 @@ if (!process.env.UV_THREADPOOL_SIZE)
   process.env.UV_THREADPOOL_SIZE = String(
     Math.max(2, Math.min(64, (require('os').availableParallelism?.() ?? require('os').cpus().length) - 1)),
   );
-const { app, BrowserWindow, ipcMain, shell, dialog, clipboard, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, clipboard, powerMonitor, session } = require('electron');
 const os = require('os');
 const { execFile } = require('child_process');
 const path = require('path');
@@ -458,8 +458,19 @@ function createWindow() {
   });
 }
 
+// No window of the app gets a webview, or permissions such as the camera, the microphone, the
+// location or notifications: none of them needs any, so nothing that got into one could ask.
+// (The clipboard is written by the main process, src/app ... copyText, and needs no permission.)
+app.on('web-contents-created', (_e, wc) => {
+  wc.on('will-attach-webview', (ev) => ev.preventDefault());
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https:\/\//.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+});
 app.whenReady().then(async () => {
   if (SECOND) return; // (it is ending: the Umbra that runs came to the front)
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   try {
     const net = loadNetworkConfig();
     if (SMOKE && net) Object.assign(net, { seeds: [], listen: false }); // (the test's wallet stays off the real network)
@@ -568,7 +579,9 @@ app.whenReady().then(async () => {
     ensureSpare(shownDir);
   }
 
-  ipcMain.handle('umbra:invoke', async (_e, method, args) => {
+  ipcMain.handle('umbra:invoke', async (e, method, args) => {
+    // (only the app's own window: the hidden link page, or any other, has no say over the wallet)
+    if (!win || win.isDestroyed() || e.sender !== win.webContents) return { ok: false, error: 'not this window' };
     if (!METHODS.includes(method)) return { ok: false, error: 'unknown method' };
     if (initError) return { ok: false, error: initError };
     try {
