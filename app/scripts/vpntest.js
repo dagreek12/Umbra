@@ -86,8 +86,11 @@ async function waitFor(fn, ms, what) {
     };
     await Promise.all([h.run(upCmd), h.run({ op: 'down' })]);
     // (on Linux the firewall goes on before the interface comes up, and off after it is down;
-    // before a loaded table is taken away, the helper reads what it has counted: nft -j)
-    assert.deepEqual(slow, [
+    // before a loaded table is taken away, the helper reads what it has counted: nft -j. The marks
+    // for two tunnels taking turns come after the interface, and go before it: each its own step)
+    const marks = slow.slice(6, slow.indexOf('wg-quick down start'));
+    assert.ok(marks.length && marks.every((l, i) => (i % 2 ? / end$/ : / start$/).test(l)), marks.join(','));
+    assert.deepEqual([...slow.slice(0, 6), ...slow.slice(6 + marks.length)].filter((l) => !/^(ip|sysctl|nft delete) /.test(l)), [
       'nft --version start',
       'nft --version end',
       'nft -f start',
@@ -556,9 +559,16 @@ async function waitFor(fn, ms, what) {
       });
       return { h, run, st, confDir };
     };
-    const loaded = (run) => run.filter((r) => r.cmd === 'nft' && r.args[0] === '-f').map((r) => r.input);
+    // (the firewall's scripts; not the marks of two tunnels taking turns, which are a table of their own)
+    const loaded = (run) =>
+      run.filter((r) => r.cmd === 'nft' && r.args[0] === '-f' && !/umbra_turns/.test(r.input || '')).map((r) => r.input);
     // (what the helper did, without its looks at the firewall's counters: nft -j, before a table is replaced)
-    const acts = (run) => run.filter((r) => !(r.cmd === 'nft' && r.args[0] === '-j'));
+    // (nor the marks of two tunnels taking turns: their table, rules and routes, set up once a tunnel is up)
+    const mark = (r) =>
+      r.cmd === 'sysctl' ||
+      (r.cmd === 'ip' && (r.args.includes('rule') || r.args.includes('-batch') || r.args.includes('flush'))) ||
+      (r.cmd === 'nft' && (/umbra_turns/.test(r.input || '') || r.args.includes('umbra_turns')));
+    const acts = (run) => run.filter((r) => !(r.cmd === 'nft' && r.args[0] === '-j') && !mark(r));
     const last = (run) => loaded(run)[loaded(run).length - 1];
     const GONE = 'table inet umbra_guard\ndelete table inet umbra_guard\n';
 
@@ -839,7 +849,8 @@ async function waitFor(fn, ms, what) {
       await h.run(upCmd());
       await h.run({ op: 'clear-peer' });
       await h.run({ op: 'down', disarm: true });
-      assert.ok(!run.some((x) => x.cmd === 'nft'), JSON.stringify(o));
+      // (no firewall; the marks of two tunnels taking turns are a table of their own, not a firewall)
+      assert.ok(!run.some((x) => x.cmd === 'nft' && !mark(x)), JSON.stringify(o));
       assert.equal((await h.run({ op: 'status' })).guard.available, false);
       await assert.rejects(h.run({ op: 'guard', on: true }), /cannot be used here/);
     }
@@ -1026,7 +1037,7 @@ async function waitFor(fn, ms, what) {
     {
       const { h, run } = mk();
       await h.run(upCmd({ guard: false }));
-      assert.ok(h.state.up && !run.some((x) => x.cmd === 'nft' && x.args[0] === '-f'), 'the app asked for no firewall');
+      assert.ok(h.state.up && !run.some((x) => x.cmd === 'nft' && x.args[0] === '-f' && !mark(x)), 'the app asked for no firewall');
     }
     // nothing the app sends reaches the rules unchecked
     {
@@ -1074,6 +1085,7 @@ async function waitFor(fn, ms, what) {
         armed: true,
         guard: true,
         up: true,
+        turned: true, // (the marks of two tunnels taking turns are set up: a helper after this one takes them away)
         nodes: ['198.51.100.7:443'],
         inbound: [],
       });
@@ -1081,8 +1093,11 @@ async function waitFor(fn, ms, what) {
       fs.mkdirSync(next.confDir, { recursive: true });
       fs.writeFileSync(path.join(next.confDir, 'umbra0.conf'), 'left behind');
       await next.h.adopt();
-      assert.ok(next.run[0].line.startsWith('wg-quick down') && !fs.existsSync(path.join(next.confDir, 'umbra0.conf')));
-      assert.equal(next.run[1].line, 'nft list table inet umbra_guard');
+      // (then what two tunnels taking turns had set up goes: the marks, their rules and tables, umbra1)
+      const after = next.run.filter((x) => !mark(x) && !(x.cmd === 'ip' && x.args[0] === 'link'));
+      assert.ok(after[0].line.startsWith('wg-quick down') && !fs.existsSync(path.join(next.confDir, 'umbra0.conf')));
+      assert.ok(next.run.some((x) => x.line === 'nft delete table inet umbra_turns'));
+      assert.equal(after[1].line, 'nft list table inet umbra_guard');
       assert.equal(loaded(next.run).length, 0, 'the rules are left exactly as they are');
       const st = await next.h.run({ op: 'status' });
       assert.ok(st.guard.on && st.guard.armed && st.guard.adopted && st.owner === 'aabbccdd00112233' && !st.up);
@@ -1146,8 +1161,16 @@ async function waitFor(fn, ms, what) {
     const at = (f) => run.findIndex(f);
     await h.run({ op: 'guard', on: true });
     const A = tun('B', '10.0.0.2', 40001);
+    run.length = 0;
     await h.run({ op: 'up', ...A, killSwitch: true });
     assert.equal((await h.run({ op: 'status' })).turns, true);
+    // from the first tunnel on, each connection that begins in a tunnel carries its mark, and goes by its table
+    const marks = run.find((r) => r.cmd === 'nft' && /table inet umbra_turns \{/.test(r.input || ''));
+    assert.ok(marks && /ct state new oifname "umbra0" ct mark & 0xffff == 0 ct mark set ct mark \| 0x5180/.test(marks.input), 'marked');
+    assert.ok(/ct mark & 0xffff == 0x5181 meta mark set 0x5181/.test(marks.input));
+    for (const l of ['ip -4 rule add priority 5180 fwmark 0x5180/0xffff lookup 51828', 'ip -4 rule add priority 5181 fwmark 0x5181/0xffff lookup 51829'])
+      assert.ok(run.some((r) => r.line === l), l);
+    assert.ok(run.some((r) => r.cmd === 'ip' && /route replace 192\.0\.0\.0\/3 dev umbra0 table 51828/.test(r.input || '')), 'its table');
     // the next one: made, shaken hands with, then the move
     run.length = 0;
     const B = tun('C', '10.0.0.9', 40002, ['0.0.0.0/1', '128.0.0.0/2', '224.0.0.0/3']);
@@ -1158,13 +1181,13 @@ async function waitFor(fn, ms, what) {
     const addr = at((r) => r.line === 'ip -4 address replace 10.0.0.9/32 dev umbra1');
     const fw = at((r) => r.cmd === 'nft' && r.args[0] === '-f');
     const shake = run.filter((r) => r.line === 'wg show umbra1 latest-handshakes').length;
-    const stick = at((r) => r.line === 'ip -4 rule add priority 5180 from 10.0.0.2/32 lookup 51828');
+    const filled = at((r) => r.cmd === 'ip' && r.args.includes('-batch') && /table 51829/.test(r.input));
     const moved = at((r) => r.cmd === 'ip' && r.args.includes('-batch') && /dev umbra1\n/.test(r.input) && !/table/.test(r.input));
     assert.ok(made >= 0 && made < peerSet && peerSet < addr && addr < fw, run.map((r) => r.line).join('\n'));
     assert.ok(shake >= 4, 'it waited for the handshake');
-    assert.ok(fw < stick && stick < moved, 'open connections were held where they are before new ones moved');
-    const kept = run.find((r) => r.cmd === 'ip' && r.args.includes('-batch') && /table 51828/.test(r.input));
-    assert.ok(kept && /route replace 192\.0\.0\.0\/3 dev umbra0 table 51828/.test(kept.input), 'the old routes, in their table');
+    assert.ok(fw < filled && filled < moved, 'its table is there before the main routes lead to it');
+    assert.ok(!run.some((r) => /flush table 51828/.test(r.line)), 'the old one keeps its table: its connections go by it');
+    assert.ok(run.some((r) => r.line === 'sysctl -qw net.ipv4.conf.umbra1.rp_filter=2'));
     const main = run[moved].input;
     assert.ok(/route replace 224\.0\.0\.0\/3 dev umbra1/.test(main) && /route del 192\.0\.0\.0\/3/.test(main));
     assert.ok(/ip daddr \{ 10\.0\.0\.9, 10\.0\.0\.2 \}/.test(run[fw].input), 'both tunnels in the firewall');
@@ -1180,7 +1203,6 @@ async function waitFor(fn, ms, what) {
     assert.equal(run.length, 0);
     assert.equal((await h.run({ op: 'drop', address: '10.0.0.2', publicKey: A.peer.publicKey })).dropped, true);
     for (const l of [
-      'ip -4 rule del priority 5180 from 10.0.0.2/32',
       'ip -4 route flush table 51828',
       `wg set umbra0 peer ${A.peer.publicKey} remove`,
       'ip -4 address del 10.0.0.2/32 dev umbra0',
@@ -1193,7 +1215,7 @@ async function waitFor(fn, ms, what) {
     await h.run({ op: 'take', ...C });
     assert.ok(!run.some((r) => r.line.startsWith('ip link add')));
     assert.ok(run.some((r) => r.line.startsWith(`wg set umbra0 peer ${C.peer.publicKey}`)));
-    assert.ok(run.some((r) => r.line === 'ip -4 rule add priority 5180 from 10.0.0.9/32 lookup 51829'));
+    assert.ok(run.some((r) => r.cmd === 'ip' && /table 51828/.test(r.input || '')), 'its table filled again');
     assert.equal((await h.run({ op: 'stats' })).ifname, 'umbra0');
     // the next one turns out no good and the one before is taken back: nothing is set up again, and
     // the one that failed is what is kept now (and dropped by name)
@@ -1202,8 +1224,6 @@ async function waitFor(fn, ms, what) {
     run.length = 0;
     const back = await h.run({ op: 'take', ...C });
     assert.ok(back.turned && !run.some((r) => r.cmd === 'wg' && r.args[0] === 'set'), run.map((r) => r.line).join('\n'));
-    assert.ok(run.some((r) => r.line === 'ip -4 rule del priority 5180 from 10.0.0.17/32'));
-    assert.ok(run.some((r) => r.line === 'ip -4 rule add priority 5180 from 10.0.0.33/32 lookup 51829'));
     st = await h.run({ op: 'status' });
     assert.ok(st.address === '10.0.0.17' && st.old.address === '10.0.0.33');
     assert.equal((await h.run({ op: 'drop', address: '10.0.0.33', publicKey: D.peer.publicKey })).dropped, true);
@@ -1213,9 +1233,15 @@ async function waitFor(fn, ms, what) {
     await h.run({ op: 'clear-peer' });
     run.length = 0;
     await h.run({ op: 'take', ...tun('G', '10.0.0.49', 40006) });
-    assert.ok(!run.some((r) => /rule (add|del)/.test(r.line)), 'no turn: the one in use is set up anew');
+    assert.ok(!run.some((r) => /link add|table 5182/.test(r.line + (r.input || ''))), 'no turn: the one in use is set up anew');
     st = await h.run({ op: 'status' });
     assert.ok(st.address === '10.0.0.49' && st.old.address === '10.0.0.17', JSON.stringify(st));
+    // two webhosts that give this computer the same address: connections go by their mark, not their address
+    await h.run({ op: 'drop', address: '10.0.0.17', publicKey: K('D'.toLowerCase()) });
+    const same = await h.run({ op: 'take', ...tun('H', '10.0.0.49', 40007) });
+    assert.ok(same.turned, 'a turn with one address on both');
+    st = await h.run({ op: 'status' });
+    assert.ok(st.address === '10.0.0.49' && st.old && st.old.address === '10.0.0.49', JSON.stringify(st));
     // off: the second interface and every rule of it go
     run.length = 0;
     await h.run({ op: 'down', disarm: true });

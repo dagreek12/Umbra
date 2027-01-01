@@ -802,7 +802,11 @@ class NetMesh extends EventEmitter {
   }
   /** Whether the tunnel in use is kept for its connections once the next one has proved itself. */
   _lingers() {
-    return !!(this.vpn && typeof this.vpn.turns === 'function' && this.vpn.helperTurns);
+    // With the VPN on: as the VPN's own tunnel does on this computer, so that the decoy beside it looks
+    // the same. With it off, the sessions that stand in for it look like the VPN of this release, whose
+    // helper keeps the tunnel before for its connections.
+    if (!(this.vpn && this.vpn.enabled)) return true;
+    return !!(typeof this.vpn.turns === 'function' && this.vpn.helperTurns);
   }
   /**
    * The tunnel before, once the new one has proved itself: kept for the connections it has where the

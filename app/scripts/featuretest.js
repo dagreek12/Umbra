@@ -1824,8 +1824,15 @@ const patterns = cs.split('\n').filter((l) => l.includes('new Regex(') || l.incl
     assert.equal(await get({ 'x-forwarded-for': '198.51.100.7' }), 404, 'another visitor is still answered');
     a.close();
     b.close();
+    // --api-unlimited: no limit per visitor (an API for the operator's own tools)
+    await new Promise((r) => a.once('close', r));
+    const u = startApi(engine, { port, host: '127.0.0.1', unlimited: true });
+    await new Promise((r) => u.once('listening', r));
+    for (let i = 0; i < 300; i++) last = await get({ 'x-forwarded-for': '203.0.113.5' });
+    assert.equal(last, 404, 'still answered after 300 in a minute');
+    u.close();
     ok(
-      'the public API: a port already taken is reported in the log and the node goes on without it; behind a proxy on the same machine, each visitor has its own limit of 240 requests a minute',
+      'the public API: a port already taken is reported in the log and the node goes on without it; behind a proxy on the same machine, each visitor has its own limit of 240 requests a minute, and none with --api-unlimited',
     );
   }
 

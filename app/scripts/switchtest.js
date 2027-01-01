@@ -212,6 +212,8 @@ function world(kinds, { standIn = true } = {}) {
   {
     // The VPN off and on: as many sessions, at as many webhosts, and the second one does not notice
     const w = world(['good', 'good', 'good', 'good']);
+    // (the session before lingers as the VPN's would: here only for a moment, so that the count below holds)
+    w.mesh._lingerFor = () => 150;
     w.vpn.enabled = false;
     w.mesh.start();
     const main = () => w.mesh.tunnel && w.mesh.tunnel.ok && !w.mesh.next && !w.mesh.prev && w.mesh.tunnel;
@@ -310,7 +312,7 @@ function world(kinds, { standIn = true } = {}) {
     assert.ok(!d.over && d.drainUntil > Date.now(), 'the one before lingers');
     d.drainUntil = Math.min(d.drainUntil, Date.now() + 200); // (sometimes it lingers for minutes, as the VPN's may)
     await waitFor(() => d.over, 3000, 'and then goes');
-    // a helper without it: closed at once, as before
+    // a helper without it: closed at once, as before (and the decoy with it, below)
     w.vpn.helperTurns = false;
     const y = w.mesh.tunnel;
     y.switchAt = 0;

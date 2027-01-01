@@ -74,6 +74,37 @@ const IFACES = [IFACE, 'umbra1'];
 const IF_SET = `{ ${IFACES.map((n) => `"${n}"`).join(', ')} }`;
 const TURN_TABLE = { umbra0: 51828, umbra1: 51829 };
 const TURN_PRIO = 5180;
+/*
+ * Linux: each connection that begins in a tunnel is marked with that tunnel (conntrack, by the
+ * interface its first packet goes to), and its later packets are routed by that mark through its
+ * tunnel's own table. (Not by source address: two webhosts may well give this computer the same
+ * address in their tunnels.) Connections that begin outside the tunnels, to the local network or to
+ * Umbra's own nodes, are not marked and go by the main routes as before.
+ */
+const TURN_MARK = { umbra0: 0x5180, umbra1: 0x5181 };
+const TURNS_NFT = 'umbra_turns';
+function turnsScript() {
+  const hex = (n) => '0x' + n.toString(16);
+  const keep = IFACES.map((n) => `    ct mark & 0xffff == ${hex(TURN_MARK[n])} meta mark set ${hex(TURN_MARK[n])}`);
+  return [
+    `table inet ${TURNS_NFT}`,
+    `delete table inet ${TURNS_NFT}`,
+    `table inet ${TURNS_NFT} {`,
+    '  chain out {',
+    '    type route hook output priority mangle; policy accept;',
+    ...IFACES.map(
+      (n) => `    ct state new oifname "${n}" ct mark & 0xffff == 0 ct mark set ct mark | ${hex(TURN_MARK[n])}`,
+    ),
+    ...keep,
+    '  }',
+    '  chain seen {',
+    '    type filter hook prerouting priority mangle; policy accept;',
+    ...keep,
+    '  }',
+    '}',
+    '',
+  ].join('\n');
+}
 const SHAKE_MS = 2500; // how long the next tunnel has to shake hands before new connections move to it anyway
 const GUARD = 'umbra_guard';
 // (the main rules every Mac comes with evaluate every anchor below com.apple)
@@ -382,6 +413,8 @@ class VpnHelper {
     this.carried = {};
     this.cur = IFACE; // (Linux) the interface new connections go into: umbra0 or umbra1
     this.turned = false; // (Linux) "take" has set up a second interface or its rules
+    this.spareMade = false; // (Linux) umbra1 was made (by this helper, or by one that was killed: not known, so null at adopt)
+    this.marks = null; // (Linux) connections are marked with their tunnel: true, false (it could not be done), null (not yet)
     this.old = null; // (Linux) the tunnel before, kept for the connections it has: {ifname, peer, address, allowed}
   }
 
@@ -438,6 +471,12 @@ class VpnHelper {
       const dev = this._ifname();
       for (const c of add) await this.exec('ip', ['-4', 'route', 'replace', c, 'dev', dev]);
       for (const c of del) await this.exec('ip', ['-4', 'route', 'del', c, 'dev', dev]).catch(() => {});
+      // (and in its own table, which its connections go by)
+      if (this.marks) {
+        const t = String(TURN_TABLE[dev]);
+        for (const c of add) await this.exec('ip', ['-4', 'route', 'replace', c, 'dev', dev, 'table', t]);
+        for (const c of del) await this.exec('ip', ['-4', 'route', 'del', c, 'dev', dev, 'table', t]).catch(() => {});
+      }
     }
   }
 
@@ -908,7 +947,10 @@ class VpnHelper {
       await this.exec('wg-quick', ['down', file]).catch(() => {});
       fs.rmSync(file, { force: true });
       // (and the second interface and its rules, where it had set them up)
-      if (saved.turned) await this._turnsDown().catch(() => {});
+      if (saved.turned) {
+        this.spareMade = null;
+        await this._turnsDown().catch(() => {});
+      }
     }
     await this._macDnsBack().catch(() => {});
     if (!['linux', 'darwin'].includes(this.platform) || this.guard.available === false) return;
@@ -1038,8 +1080,62 @@ class VpnHelper {
 
   /** Whether "take" can keep two tunnels side by side here (else it does what "set-peer" does). */
   _turns() {
-    return this.platform === 'linux' || this.platform === 'darwin';
+    return (this.platform === 'linux' && this.marks !== false) || this.platform === 'darwin';
   }
+
+  /** The routes of one tunnel, in its own table (what connections marked with it go by). */
+  async _fill(ifname, allowed) {
+    const table = TURN_TABLE[ifname];
+    const lines = allowed.filter((c) => c !== '::/0').map((c) => `route replace ${c} dev ${ifname} table ${table}`);
+    await this.exec('ip', ['-4', 'route', 'flush', 'table', String(table)]).catch(() => {});
+    await this._ipBatch(lines);
+  }
+
+  /**
+   * Linux, once the first tunnel is up: connections are marked from the start, so that every one of
+   * them can stay in its tunnel at the first change too. Where it cannot be set up (no nftables),
+   * "take" does what "set-peer" does.
+   */
+  async _marksUp() {
+    if (this.platform !== 'linux' || this.marks === false) return;
+    try {
+      fs.mkdirSync(this.confDir, { recursive: true, mode: 0o700 });
+      const file = path.join(this.confDir, 'umbra-turns.nft');
+      fs.writeFileSync(file, turnsScript(), { mode: 0o600 });
+      try {
+        await this.exec('nft', ['-f', file]);
+      } finally {
+        fs.rmSync(file, { force: true });
+      }
+      this.turned = true;
+      this._remember();
+      for (const n of IFACES) {
+        await this.exec('ip', ['-4', 'rule', 'del', 'priority', String(TURN_PRIO + (TURN_MARK[n] & 1))]).catch(() => {});
+        await this.exec('ip', [
+          '-4',
+          'rule',
+          'add',
+          'priority',
+          String(TURN_PRIO + (TURN_MARK[n] & 1)),
+          'fwmark',
+          `0x${TURN_MARK[n].toString(16)}/0xffff`,
+          'lookup',
+          String(TURN_TABLE[n]),
+        ]);
+      }
+      await this._fill(IFACE, this.allowed || []);
+      await this._loose(IFACE);
+      this.marks = true;
+    } catch (_) {
+      this.marks = false;
+      await this._turnsDown().catch(() => {});
+    }
+  }
+  /** Replies of a connection come in by the tunnel it is in, which need not be the one the main routes name. */
+  async _loose(ifname) {
+    await this.exec('sysctl', ['-qw', `net.ipv4.conf.${ifname}.rp_filter=2`]).catch(() => {});
+  }
+
 
   /** Routes as one batch for ip: each line is a whole command ("route replace ..."). */
   async _ipBatch(lines) {
@@ -1055,18 +1151,9 @@ class VpnHelper {
         await this.exec('route', ['-q', '-n', 'add', '-inet', '-ifscope', ifn, c, '-interface', ifn]).catch(() => {});
       return;
     }
-    const table = TURN_TABLE[ifname];
-    await this._ipBatch([
-      `route flush table ${table}`,
-      ...allowed.filter((c) => c !== '::/0').map((c) => `route replace ${c} dev ${ifname} table ${table}`),
-    ]).catch(async () => {
-      // (a flush of a table that holds nothing yet says so as an error on some versions of ip)
-      await this._ipBatch(
-        allowed.filter((c) => c !== '::/0').map((c) => `route replace ${c} dev ${ifname} table ${table}`),
-      );
-    });
-    await this.exec('ip', ['-4', 'rule', 'del', 'priority', String(TURN_PRIO), 'from', `${address}/32`]).catch(() => {});
-    await this.exec('ip', ['-4', 'rule', 'add', 'priority', String(TURN_PRIO), 'from', `${address}/32`, 'lookup', String(table)]);
+    // (Linux: its connections carry its mark, and its table has its routes since it was set up)
+    void address;
+    void allowed;
   }
 
   /** What _stick set up for this interface, taken away again. */
@@ -1083,8 +1170,7 @@ class VpnHelper {
         await this.exec('route', ['-q', '-n', 'delete', '-inet', '-ifscope', ifn, c, '-interface', ifn]).catch(() => {});
       return;
     }
-    if (address)
-      await this.exec('ip', ['-4', 'rule', 'del', 'priority', String(TURN_PRIO), 'from', `${address}/32`]).catch(() => {});
+    void address;
     await this.exec('ip', ['-4', 'route', 'flush', 'table', String(TURN_TABLE[ifname])]).catch(() => {});
   }
 
@@ -1159,6 +1245,7 @@ class VpnHelper {
     let there = true;
     await this.exec('ip', ['link', 'show', 'dev', to]).catch(() => (there = false));
     if (!there) await this.exec('ip', ['link', 'add', 'dev', to, 'type', 'wireguard']);
+    if (to === 'umbra1') this.spareMade = true;
     let mtu = '';
     try {
       mtu = fs.readFileSync(`/sys/class/net/${this.cur}/mtu`, 'utf8').trim();
@@ -1166,6 +1253,7 @@ class VpnHelper {
       /* the size the system chooses */
     }
     await this.exec('ip', ['link', 'set', 'dev', to, ...(/^\d{3,5}$/.test(mtu) ? ['mtu', mtu] : []), 'up']);
+    await this._loose(to);
   }
 
   /**
@@ -1263,8 +1351,13 @@ class VpnHelper {
     }
     // open connections stay where they are, then new ones go to the next tunnel
     const was = { ifname: from, peer: this.state.peer, address: this.state.address, allowed: this.allowed };
-    if (was.peer && was.address) await this._stick(from, was.address, was.allowed || next);
-    await this._unstick(to, back ? cmd.address : null, back ? o.allowed : null);
+    if (this.platform === 'linux') {
+      // (its table before the main routes change: a connection that begins in it is routed by it at once)
+      await this._fill(to, next);
+    } else {
+      if (was.peer && was.address) await this._stick(from, was.address, was.allowed || next);
+      await this._unstick(to, back ? cmd.address : null, back ? o.allowed : null);
+    }
     await this._routesTo(to, next, this.allowed);
     this.cur = to;
     this.old = was.peer && was.address ? was : null;
@@ -1305,13 +1398,16 @@ class VpnHelper {
       this.turned = false;
       return;
     }
-    if (o) await this._unstick(o.ifname, o.address);
+    void o;
+    await this.exec('nft', ['delete', 'table', 'inet', TURNS_NFT]).catch(() => {});
     for (const n of IFACES) await this._unstick(n, null);
-    // (rules left by a helper that was killed: every one at this priority is ours)
-    for (let i = 0; i < 4; i++)
-      if (!(await this.exec('ip', ['-4', 'rule', 'del', 'priority', String(TURN_PRIO)]).then(() => true, () => false)))
-        break;
-    await this.exec('ip', ['link', 'del', 'dev', 'umbra1']).catch(() => {});
+    // (rules left by a helper that was killed: every one at these priorities is ours)
+    for (const prio of [TURN_PRIO, TURN_PRIO + 1])
+      for (let i = 0; i < 4; i++)
+        if (!(await this.exec('ip', ['-4', 'rule', 'del', 'priority', String(prio)]).then(() => true, () => false)))
+          break;
+    if (this.spareMade !== false) await this.exec('ip', ['link', 'del', 'dev', 'umbra1']).catch(() => {});
+    this.spareMade = false;
     this.cur = IFACE;
     this.turned = false;
   }
@@ -1422,6 +1518,7 @@ class VpnHelper {
             guardError = e.message;
           }
         this.state.dnsBy = await this._dns(cmd);
+        await this._marksUp();
         this._remember();
         return {
           ok: true,
@@ -1517,6 +1614,8 @@ class VpnHelper {
         const back = this.old && this.old.peer.publicKey === cmd.peer.publicKey && this.old.address === cmd.address;
         if (
           !this._turns() ||
+          // (macOS keeps connections by their address: two tunnels with one address cannot be told apart there)
+          (this.platform === 'darwin' && !back && cmd.address === this.state.address) ||
           // (no tunnel in use, as after one that went dead: the next one takes its place, and the one
           // before, if there is one, goes on for its connections)
           (!this.state.peer && !back) ||
@@ -1672,6 +1771,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  turnsScript,
   VpnHelper,
   guardScript,
   pfScript,

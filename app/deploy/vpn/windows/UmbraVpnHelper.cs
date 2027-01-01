@@ -661,6 +661,8 @@ namespace Umbra
                 ulong luid = Routes.Luid(name);
                 if (luid != 0) foreach (string r in oldRouted) Routes.Remove(luid, r);
                 Sync(name, WgConf(false, oldKey, oldAddress, null, null));
+                // (its address goes too: Windows refuses to give one address to two interfaces, and the next webhost may hand it out again)
+                Netsh("interface", "ipv4", "delete", "address", "name=" + name, "address=" + oldAddress);
             }
             catch (Exception) { /* the interface went meanwhile */ }
             oldIf = oldAddress = oldKey = null;
