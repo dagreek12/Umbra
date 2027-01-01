@@ -174,9 +174,11 @@ class VpnController extends EventEmitter {
     this.killSwitch = false;
     this.keys = wg.genKeypair(); // the tunnel's WireGuard key: a new one for each tunnel (onTunnel)
     this.helperVersion = null; // what the helper said it is
+    this.helperTurns = false; // the helper keeps two tunnels side by side ("take", Linux, version 7)
     // two webhosts to a tunnel (network/net-mesh.js, "Two hops"): the entry sees this computer,
     // the exit sees the traffic
     this.twoHop = false;
+    this.threeHop = false; // three webhosts (network/net-mesh.js, "Three hops"): entry, middle, exit
     this.pad = false; // padding against traffic patterns (network/front.js)
     this.why = null; // why no tunnel can open right now, where that is known
     this.status = { state: 'off', via: null, since: null, error: null };
@@ -327,6 +329,7 @@ class VpnController extends EventEmitter {
     try {
       const st = await this.helper.handle({ op: 'status' });
       this.helperVersion = st.version || 1;
+      this.helperTurns = !!st.turns;
       if (st.guard) this._note(st);
       // (a helper from before the firewall: it works as it always did, and can be installed again for the rest)
       else this.fw = { available: false, on: false, reason: 'old-helper', dnsBy: null };
@@ -385,7 +388,7 @@ class VpnController extends EventEmitter {
     this.enabled = false; // (at once: no tunnel that opens now is taken)
     return this._turn(() => this._disable());
   }
-  async _enable({ killSwitch = false, twoHop = false, pad = false, hosts = [] } = {}) {
+  async _enable({ killSwitch = false, twoHop = false, threeHop = false, pad = false, hosts = [] } = {}) {
     if (!this.platformSupported()) throw new Error('The system-wide VPN works on Windows, macOS and Linux');
     if (this.tidying) await this.tidying.catch(() => {});
     const p = await this.probe();
@@ -397,10 +400,11 @@ class VpnController extends EventEmitter {
     this.enabled = true;
     this.killSwitch = !!killSwitch;
     this.twoHop = !!twoHop;
-    this.pad = !!pad;
+    this.threeHop = !!twoHop && !!threeHop;
+    this.pad = pad === 'off' ? 'off' : !!pad; // (light padding unless 'off'; true: stronger)
     this.why = null;
     this._say(
-      `Turning the VPN on: ${this.twoHop ? 'two hops' : 'one hop'}, kill switch ${this.killSwitch ? 'on' : 'off'}`,
+      `Turning the VPN on: ${this.threeHop ? 'three hops' : this.twoHop ? 'two hops' : 'one hop'}, kill switch ${this.killSwitch ? 'on' : 'off'}`,
     );
     if (this.killSwitch && this.firewall && this.fw.available) {
       const names = [...new Set(hosts)].filter(Boolean).slice(0, 64);
@@ -537,7 +541,16 @@ class VpnController extends EventEmitter {
           ...(this.owner ? { owner: this.owner } : {}),
         });
       } else if (st.up)
-        said = await this._send({ op: 'set-peer', peer, privateKey: pair.privateKey, address, dns, ...dnsPort });
+        // (a helper that keeps two tunnels side by side: the next one beside this one, and new
+        // connections move to it once it has shaken hands; those that are open stay where they are)
+        said = await this._send({
+          op: st.turns ? 'take' : 'set-peer',
+          peer,
+          privateKey: pair.privateKey,
+          address,
+          dns,
+          ...dnsPort,
+        });
       else
         said = await this._send({
           op: 'up',
@@ -557,7 +570,11 @@ class VpnController extends EventEmitter {
       this.stood = true;
       this.keys = pair;
       this.why = null;
-      this._say(`WireGuard is set up to ${label} (${Date.now() - begun} ms)`);
+      this._say(
+        said && said.turned
+          ? `WireGuard is set up to ${label} beside the tunnel before (${Date.now() - begun} ms${said.shook ? `, handshake after ${said.shakeMs} ms` : ', no handshake yet'}): new connections go to it, open ones finish where they are`
+          : `WireGuard is set up to ${label} (${Date.now() - begun} ms)`,
+      );
       this._set({
         state: 'connected',
         via: label,
@@ -609,6 +626,29 @@ class VpnController extends EventEmitter {
           : `it could not start: ${e.message}`;
       return null;
     }
+  }
+
+  /**
+   * Whether a tunnel that has been taken over can be kept for the connections it has: the helper
+   * keeps two side by side (network/net-mesh.js then ends it when they are done, with dropOld).
+   */
+  turns() {
+    return this.enabled && this.helperTurns;
+  }
+
+  /** The tunnel before is done with: its connections have ended, or it has. Only that one goes. */
+  dropOld(use) {
+    if (!this.helperTurns || !use || !use.wgInfo || !wg.isIPv4(use.wgInfo.ip) || !wg.isKey(use.wgInfo.pub))
+      return Promise.resolve(false);
+    const run = async () => {
+      if (!this.routing) return false;
+      const r = this._note(await this.helper.handle({ op: 'drop', address: use.wgInfo.ip, publicKey: use.wgInfo.pub }));
+      if (r && r.dropped) this._say(`The tunnel through ${use.label} is closed: the connections in it are done`);
+      return !!(r && r.dropped);
+    };
+    const p = this.changing.then(run, run).catch(() => false);
+    this.changing = p;
+    return p;
   }
 
   async onTunnelClosed() {
@@ -687,6 +727,7 @@ class VpnController extends EventEmitter {
       enabled: this.enabled,
       killSwitch: this.killSwitch,
       twoHop: this.twoHop,
+      threeHop: this.threeHop,
       pad: this.pad,
       why: this.why,
       helperVersion: this.helperVersion,

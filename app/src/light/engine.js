@@ -1209,12 +1209,13 @@ class LightEngine extends EventEmitter {
     if (wgPort !== undefined) data.wg = { port: +wgPort };
     return this._submit({ type: 'register_webhost', data });
   }
-  vpnEnable({ killSwitch, twoHop, pad } = {}) {
+  vpnEnable({ killSwitch, twoHop, threeHop, pad } = {}) {
     this._hopsChosen(twoHop);
     // (hosts: with the kill switch their names are looked up before the firewall closes)
     const r = this.vpn.enable({
       killSwitch,
       twoHop,
+      threeHop,
       pad,
       hosts: this.mesh && this.mesh.keepHosts ? this.mesh.keepHosts() : [],
     });

@@ -1,6 +1,7 @@
 'use strict';
 /**
- * Padding against traffic patterns in the VPN (optional; the VPN page, "vpn on --pad").
+ * Padding against traffic patterns in the VPN: light by default since 1.16.0, stronger on the VPN page
+ * ("vpn on --pad"), none with "vpn on --no-pad".
  *
  * Whoever watches the line between a computer and its webhost sees no address and no name,
  * but does see when packets go which way, how many, and about how large they are. The start
@@ -28,6 +29,9 @@ const { randomInt } = require('crypto');
 
 const CAP = 'front1';
 const BUDGET = Object.freeze({ client: 400, host: 1000 }); // dummy packets at most, per burst
+// Light padding (1.16.0, on unless switched off): a quarter as much, for everyone, and for the sessions that
+// stand in for the VPN alike, so that padding no longer marks the few who chose it or which session is real
+const LIGHT = Object.freeze({ client: 100, host: 250 });
 const WIDTH = [1, 14]; // seconds
 const QUIET_MS = 3000;
 const BEGIN = 6;
@@ -112,4 +116,4 @@ class Front {
   }
 }
 
-module.exports = { Front, schedule, isDummy, CAP, BUDGET, MAX_QUEUED, ALLOWANCE };
+module.exports = { Front, schedule, isDummy, CAP, BUDGET, MAX_QUEUED, ALLOWANCE, LIGHT };

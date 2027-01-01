@@ -238,6 +238,13 @@ const ask = (gate, host, port, { hello = [5, 1, 0], cmd = 1, send = '', v6 = fal
     const folder = path.join(dir, 'firefox', 'umbra-' + a.id);
     assert.deepEqual(started[0].args, ['--new-instance', '--no-remote', '--profile', folder]);
     assert.deepEqual(Object.keys(started[0].o.env).sort(), ['LANG', 'PATH'], 'no proxy or debugging of this computer');
+    {
+      // with a country chosen for the VPN: its clock (and none for a direct profile)
+      const g = mk({ country: () => 'JP' });
+      const n = started.length;
+      await g.launch({ id: b.id }).catch(() => {});
+      if (started.length > n) assert.equal(started[n].o.env.TZ, undefined, 'direct: the computer\'s own clock');
+    }
     const js = fs.readFileSync(path.join(folder, 'user.js'), 'utf8');
     const port = f.list[0].port;
     assert.ok(js.includes(`user_pref("network.proxy.socks_port", ${port});`) && js.includes('"network.proxy.type", 1'));
@@ -605,6 +612,47 @@ const ask = (gate, host, port, { hello = [5, 1, 0], cmd = 1, send = '', v6 = fal
     site.close();
   }
   assert.ok(prefsOf({ way: 'vpn', keep: true }, 1)['network.proxy.failover_direct'] === false);
+  {
+    // 1.16.0: nothing about where the computer is, or what it has, in any profile; more in a strict one
+    const plain = prefsOf({ way: 'vpn', keep: true }, 1);
+    const strict = prefsOf({ way: 'vpn', keep: true, strict: true }, 1);
+    for (const k of ['geo.enabled', 'browser.send_pings', 'beacon.enabled', 'dom.battery.enabled']) assert.equal(plain[k], false, k);
+    assert.ok(plain['media.navigator.enabled'] && !strict['media.navigator.enabled'] && strict['webgl.disabled']);
+    // the clock of the country chosen for the VPN: on Linux and macOS, not for a direct or strict profile, nor on Windows
+    const { zoneFor } = require('../src/app/firefox');
+    assert.equal(zoneFor('DE'), 'Europe/Berlin');
+    assert.equal(zoneFor('constructor'), null);
+    assert.equal(zoneFor(null), null);
+  }
+  {
+    // 1.16.0: a profile's own route without "stay": each website through one of up to six routes, the same
+    // one for all of a site, each ending elsewhere
+    const { SpreadRoute, siteOf, SPREAD } = require('../src/app/own-route');
+    assert.equal(siteOf('www.example.com'), 'example.com');
+    assert.equal(siteOf('a.b.bbc.co.uk'), 'bbc.co.uk');
+    assert.equal(siteOf('1.2.3.4'), '1.2.3.4');
+    assert.equal(siteOf('Example.COM.'), 'example.com');
+    const made = [];
+    const r = new SpreadRoute({
+      make: (used) => {
+        const o = { used, got: [], now: true, closed: false, connect: async (h) => (o.got.push(h), h), close: () => (o.closed = true) };
+        made.push(o);
+        return o;
+      },
+    });
+    const names = ['www.a.com', 'img.a.com', 'b.org', 'c.net', 'd.io', 'e.de', 'f.fr', 'g.it', 'h.es', 'i.nl', 'j.se', 'k.dk'];
+    for (const h of names) await r.connect(h, 443);
+    assert.ok(made.length <= SPREAD && made.length >= 2, String(made.length));
+    const where = (h) => made.findIndex((o) => o.got.includes(h));
+    assert.equal(where('www.a.com'), where('img.a.com'), 'one site, one exit');
+    assert.ok(made.every((o) => o.used === made[0].used), 'the ends are kept apart within the profile');
+    // (another opening of the profile spreads them another way: the key is drawn anew)
+    const r2 = new SpreadRoute({ make: () => ({ connect: async () => 0, close() {} }) });
+    assert.ok(names.some((h) => r._slot(h) !== r2._slot(h)));
+    r.close();
+    assert.ok(made.every((o) => o.closed));
+    ok('a profile\'s own route spreads the websites it opens over up to six exits, one site always through the same one, drawn anew each time');
+  }
   fs.rmSync(root, { recursive: true, force: true });
   console.log(`\nAll ${n} browser checks passed.`);
   process.exit(0);

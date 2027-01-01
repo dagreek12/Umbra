@@ -23,7 +23,7 @@ const T = require('../src/vpn/trackers');
 const A = require('../src/network/ask');
 const O = require('../src/network/onion');
 const F = require('../src/network/fresh-keys');
-const { Front, schedule, isDummy, BUDGET, ALLOWANCE } = require('../src/network/front');
+const { Front, schedule, isDummy, BUDGET, LIGHT, ALLOWANCE } = require('../src/network/front');
 const { Visitor, Site, FULL } = require('../src/network/standin');
 const { NetMesh } = require('../src/network/net-mesh');
 const { UmbraEngine } = require('../src/core/engine');
@@ -536,7 +536,7 @@ async function padding() {
   const uses = [];
   const vpn = Object.assign(new EventEmitter(), {
     enabled: true,
-    pad: true,
+    pad: false, // (light padding, the default since 1.16.0)
     twoHop: false,
     keys: null,
     info: () => ({}),
@@ -585,6 +585,17 @@ async function padding() {
   a._open(pHost);
   await waitFor(() => a.tunnel && a.tunnel.relay && a.tunnel.front, 3000, 'the tunnel');
   assert.ok([...b.hosting.values()][0].front, 'the webhost pads too');
+  assert.equal(a.tunnel.front.budget, LIGHT.client, 'light by default');
+  assert.equal([...b.hosting.values()][0].front.budget, LIGHT.host);
+  for (const [pad, kind] of [
+    [false, 'light'],
+    [true, 'full'],
+    ['off', 'off'],
+  ]) {
+    const m = side(cust, { vpn: Object.assign(new EventEmitter(), { enabled: false, pad }) });
+    assert.equal(m._padKind(), kind, String(pad));
+    m.stop();
+  }
   const wgHere = dgram.createSocket('udp4');
   const back = [];
   wgHere.on('message', (m) => back.push(m));

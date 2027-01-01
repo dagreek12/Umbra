@@ -57,12 +57,12 @@ class AlwaysOn {
    */
   constructor({ file, helper, owner, login, hosts, waitMs = 4000 }) {
     Object.assign(this, { file, helper, owner, login, hosts, waitMs });
-    this.set = { hold: false, twoHop: true, pad: false, addresses: {} };
+    this.set = { hold: false, twoHop: true, threeHop: false, pad: false, addresses: {} };
     this.holding = false; // everything is held now, and the wallet is not unlocked yet
     this.why = null; // why nothing could be held
     try {
       const j = JSON.parse(fs.readFileSync(file, 'utf8'));
-      for (const k of ['hold', 'pad']) this.set[k] = j[k] === true;
+      for (const k of ['hold', 'pad', 'threeHop']) this.set[k] = j[k] === true;
       // ("twoHop": false was there for everybody who never chose, before two became the usual)
       this.set.twoHop = j.oneHop !== true;
       for (const [h, ip] of Object.entries(j.addresses || {}).slice(0, HOSTS_MAX))
@@ -131,7 +131,7 @@ class AlwaysOn {
   handOver() {
     if (!this.set.hold) return null;
     this.holding = false;
-    return { killSwitch: true, twoHop: this.set.twoHop, pad: this.set.pad };
+    return { killSwitch: true, twoHop: this.set.twoHop, threeHop: this.set.threeHop, pad: this.set.pad };
   }
   /** Let the computer online without the VPN, this once. */
   async release() {
@@ -140,9 +140,9 @@ class AlwaysOn {
     return this.view();
   }
   /** What the VPN was turned on with, for next time. */
-  used({ twoHop, pad } = {}) {
-    if (!!twoHop === this.set.twoHop && !!pad === this.set.pad) return;
-    Object.assign(this.set, { twoHop: !!twoHop, pad: !!pad });
+  used({ twoHop, threeHop, pad } = {}) {
+    if (!!twoHop === this.set.twoHop && !!pad === this.set.pad && !!threeHop === this.set.threeHop) return;
+    Object.assign(this.set, { twoHop: !!twoHop, threeHop: !!twoHop && !!threeHop, pad: !!pad });
     if (this.set.hold) this._save();
   }
   change({ login, hold } = {}) {

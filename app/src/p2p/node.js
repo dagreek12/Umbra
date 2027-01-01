@@ -38,6 +38,7 @@ const PROTOCOL = 1;
 // mix1: passes private payments on as cells when it is a registered webhost, and says which webhosts it is linked to do (1.7.0, network/route.js)
 // mix2: takes payments that show their sender off the private route too (1.11.0)
 // hop2: passes VPN tunnels on to another webhost, or takes them from one, when it is a registered webhost (1.11.0, network/net-mesh.js "Two hops")
+// hop3: passes a second sealed request on as an entry, and is the middle of three hops (1.16.0, network/net-mesh.js "Three hops")
 // ask1: passes sealed questions of light wallets on to another webhost, and answers those passed to it, when it is a registered webhost (1.12.0, network/ask.js)
 // dns1: looks names up for light wallets' VPNs, asked as ask1 (1.13.0, vpn/dns.js)
 // fresh1: keeps and passes on the webhosts' signed short-lived keys (1.13.0, network/fresh-keys.js)
@@ -62,6 +63,7 @@ const CAPS = [
   'mix1',
   'mix2',
   'hop2',
+  'hop3',
   'ask1',
   'dns1',
   'fresh1',

@@ -50,7 +50,7 @@ const { Keystore, newKeypair, serializePlain, deserializePlain, loadNodeKey, wri
 const { BlockStore } = require('../storage/blockstore');
 const { decodeBlock } = require('../storage/blockcodec');
 const { Mesh } = require('../network/mesh');
-const { NetMesh, CAP_HOP } = require('../network/net-mesh');
+const { NetMesh, CAP_HOP, CAP_HOP3 } = require('../network/net-mesh');
 const { PrivateRoute, routeOptions, ttlFor, CAP: ROUTE_CAP, CAP_PUBLIC } = require('../network/route');
 const { Asker, CAP: ASK_CAP, CAP_DNS } = require('../network/ask');
 const { CAP: CAP_FRONT } = require('../network/front');
@@ -568,7 +568,7 @@ class UmbraEngine extends EventEmitter {
         ...caps,
         ...(passesOn ? [ROUTE_CAP, CAP_PUBLIC, ASK_CAP] : []),
         ...(passesOn && n.dnsForOthers !== false ? [CAP_DNS] : []),
-        ...(!this.plain && n.twoHop !== false ? [CAP_HOP] : []),
+        ...(!this.plain && n.twoHop !== false ? [CAP_HOP, CAP_HOP3] : []),
         ...(!this.plain && n.vpnPadding !== false ? [CAP_FRONT] : []),
         ...(!this.plain && n.vpnSteady !== false ? [CAP_STEADY] : []),
         ...(!this.plain ? [CAP_LIKE] : []),
@@ -838,7 +838,13 @@ class UmbraEngine extends EventEmitter {
         this.consensus.again((msg) => this.p2p.gossip('cons', this._compact(msg), (q) => q === p));
     };
     this.p2p.on('peer', (p) => {
-      this._log('net', `Connected to peer ${p.id.slice(0, 14)}... at ${p.remoteHost} (post-quantum handshake ok)`);
+      // (the address only of a node that others can dial anyway: one that listens, or that this node
+      // dialled. A wallet's, which may be a webhost's customer, is never written down: 1.16.0)
+      const open = !!p.initiator || !!p.listenPort;
+      this._log(
+        'net',
+        `Connected to ${open ? 'peer' : 'a wallet,'} ${p.id.slice(0, 14)}...${open ? ` at ${p.remoteHost}` : ''} (post-quantum handshake ok)`,
+      );
       p.send('status', { height: this.chain.height });
       validatorBack(p);
     });

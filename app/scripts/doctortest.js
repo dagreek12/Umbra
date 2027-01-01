@@ -10,7 +10,7 @@ const good = {
   service: 'running',
   smartAppControl: false,
   helper: true,
-  helperVersion: 6,
+  helperVersion: 7,
   wireguard: true,
   enabled: true,
   state: 'waiting',
@@ -49,6 +49,10 @@ const ids = (o) =>
   assert.equal(ids({ ...off, helper: false, service: 'none', smartAppControl: true }), 'helper');
   assert.equal(ids({ ...off, wireguard: false }), 'wireguard:wireguard');
   assert.equal(ids({ helperVersion: 5, state: 'connected' }), 'old-helper:helper');
+  // (Linux: a helper from before two tunnels taking turns works, and a newer one is suggested)
+  assert.equal(ids({ helperVersion: 6, state: 'connected', platform: 'linux' }), 'old-helper:helper');
+  assert.match(find({ helperVersion: 6, state: 'connected', platform: 'linux' })[0].title, /keeps connections open/);
+  assert.equal(ids({ helperVersion: 6, state: 'connected' }), '', 'on Windows there is nothing newer to have');
   ok('the helper and WireGuard: missing, stopped, old, or blocked by Smart App Control (no button for that)');
 
   assert.equal(ids({ ...off, firewall: { on: true } }), 'blocked:unblock');

@@ -766,6 +766,8 @@ function renderVpn(v) {
   else if (!S.vpnHops && v.oneHop !== undefined) $('#vpn-two').checked = !v.oneHop; // (as it was last time)
   if (v.oneHop !== undefined) S.vpnHops = true;
   if (v.enabled) $('#vpn-pad').checked = !!v.pad;
+  if (v.enabled) $('#vpn-three').checked = !!v.threeHop;
+  $('#vpn-three').disabled = !!v.enabled || !!turning;
   renderVpnMore(v);
   on.checked = turning ? turning === 'on' : !!v.enabled;
   // from the press until the first tunnel stands: "Connecting…", which another press ends
@@ -1097,6 +1099,7 @@ $('#vpn-on').addEventListener('change', async (e) => {
       ? api('vpnEnable', {
           killSwitch: $('#vpn-kill').checked,
           twoHop: $('#vpn-two').checked,
+          threeHop: $('#vpn-two').checked && $('#vpn-three').checked,
           pad: $('#vpn-pad').checked,
         })
       : api('vpnDisable'));

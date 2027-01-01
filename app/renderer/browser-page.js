@@ -91,7 +91,7 @@ const browserPage = (() => {
   const note = () => {
     $('#br-way-note').textContent = {
       vpn: 'With the VPN off, or Umbra closed, pages don\'t load. To stay signed in, turn on "Keep the same address" on the VPN page.',
-      own: "Through two webhosts of its own: the first knows you, the second which sites you open. It doesn't need the VPN helper. With Umbra closed, pages don't load.",
+      own: "Through webhosts of its own: each website goes out through one of up to six, so no exit sees all the sites you open (unless it keeps one address to stay signed in). It doesn't need the VPN helper. With Umbra closed, pages don't load.",
       direct: 'Websites and your internet provider see it as they see your usual browser, unless the VPN is on.',
     }[$('#br-way').value];
     $('#br-stay-wrap').hidden = $('#br-way').value !== 'own';

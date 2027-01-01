@@ -53,10 +53,22 @@ const { sample } = require('../core/sample');
 const { hostOf } = require('../p2p/dns-cache');
 
 const { Steady, unpack, isCell, CAP: CAP_STEADY, RATES, MAX_QUEUED: LINE_FULL } = require('./steady');
-const { Front, isDummy, CAP: CAP_FRONT, BUDGET, MAX_QUEUED } = require('./front');
+const { Front, isDummy, CAP: CAP_FRONT, BUDGET, LIGHT, MAX_QUEUED } = require('./front');
 const { Visitor, Site, CAP: CAP_LIKE } = require('./standin');
 const { Pipe, Mux, CAP: CAP_STREAM } = require('./streams');
 const CAP_HOP = 'hop2';
+/*
+ * Three hops (1.16.0, "vpn on --three-hop"): entry -> middle -> exit. WireGuard runs to the exit as
+ * with two. The customer seals the exit's request as before, and seals for the middle only which
+ * exit to pass it to; the entry passes both on unread ("via2"). So the entry knows the customer and
+ * the middle, the middle knows the entry and the exit, and the exit knows the middle and the traffic:
+ * no webhost knows both the customer and the exit. The middle hands back the exit's answer as it
+ * is, so to the entry it looks like any exit's. Two-hop requests to an entry that passes via2 on
+ * carry a random one of the same size, so that the entry cannot tell two hops from three. The
+ * entry and the middle need this release (hop3); the exit does not.
+ */
+const CAP_HOP3 = 'hop3';
+const BOX_LEN = 192; // what is sealed for an exit or a middle, padded to this
 const VPN_LIFE_MS = [120e3, 360e3]; // how long a tunnel with the VPN lasts, and one that stands in for it
 // Routes of their own (network/streams.js). New connections go to a new tunnel after a while; the one
 // before stays for those it has, as long as a webhost keeps a tunnel
@@ -80,6 +92,19 @@ const HOPS_PER_ENTRY = 256; // tunnels one webhost may pass on to this one at a 
  * until something has come back through the new one, and taken up again if nothing does. A
  * tunnel that has gone dead is given up at once, and traffic waits for the next.
  */
+/*
+ * Two tunnels taking turns (1.16.0). Where the VPN helper keeps two tunnels side by side
+ * (vpn/controller.js turns()), the one before is not closed once the new one has proved itself:
+ * connections that were open in it finish there, and it is closed when nothing but keepalives has
+ * gone through it for a while, or when the webhost's time for it is nearly up. Webhosts keep a
+ * tunnel for as long as it is asked for, up to ten minutes (every release): a tunnel asks for
+ * DRAIN_MS more than it is used for. Sessions that stand in for the VPN linger the same way.
+ */
+const DRAIN_MS = 240_000;
+const DRAIN_IDLE_MS = 20_000;
+const DRAIN_JITTER_MS = 40_000; // ...and then a random while more, drawn for each tunnel, so that the close does not say when it went quiet
+const DRAIN_SPARE_MS = 5000; // closed this long before the webhost's time for it is up
+const ASK_MAX_MS = 600_000;
 const SWITCH_BEFORE_MS = [25_000, 40_000]; // before its end: the next one is looked for
 const PROVE_MS = 8000; // how long a new tunnel has for its first packet back
 const SILENT_MS = 15_000; // packets go in and nothing comes out: dead
@@ -187,6 +212,10 @@ class NetMesh extends EventEmitter {
     this.strikes = new Map(); // webhost -> how many times in a row
     this.refused = new Map(); // webhost -> [when, why] it gave this wallet no tunnel for the VPN
     this.switchBefore = SWITCH_BEFORE_MS; // (tests are quicker)
+    this.drainMs = DRAIN_MS;
+    this.drainIdleMs = DRAIN_IDLE_MS;
+    this.drainJitterMs = DRAIN_JITTER_MS;
+    this.drain = null; // the tunnel before, kept for the connections it has (two tunnels taking turns)
     this.proveMs = PROVE_MS;
     this.silentMs = SILENT_MS;
     p2p.on('peer-gone', (p) => this._linkGone(p));
@@ -289,7 +318,13 @@ class NetMesh extends EventEmitter {
         : peers.filter((x) => {
             if (this.steady() && !(x.caps && x.caps.has(CAP_STEADY))) return false;
             const w = this._isWebhost(x.wallet) && this.getWebhosts().get(x.wallet);
-            if (this.vpn.twoHop) return w && (!this.prefer || this.prefer(x)) && !!this._pickExit(x);
+            if (this.vpn.twoHop)
+              return (
+                w &&
+                (!this.prefer || this.prefer(x)) &&
+                (!this.vpn.threeHop || (x.caps && x.caps.has(CAP_HOP3))) &&
+                !!this._pickExit(x)
+              );
             return w && w.wg && (!this.prefer || this.prefer(x)) && (!this.wants || this.wants(x.wallet));
           });
     // Another webhost than the one in use, that has not just failed; else the one in use once more
@@ -350,7 +385,9 @@ class NetMesh extends EventEmitter {
             ? 'a steady line needs a webhost that runs version 1.15.0 or later, and none is linked yet. You can switch the steady line off under VPN settings'
             : this.wants
               ? 'no webhost in the country you chose can be reached right now'
-              : 'two hops need a linked webhost and another one, at a different place, that both run version 1.11.0 or later. To use one hop for now, turn the VPN off, switch "Two hops" off (vpn on --one-hop) and turn the VPN on again',
+              : this.vpn.threeHop
+                ? 'three hops need a linked webhost and two others, each at a different place; the first two must run version 1.16.0 or later. To use two hops for now, turn the VPN off, switch "Three hops" off and turn the VPN on again'
+                : 'two hops need a linked webhost and another one, at a different place, that both run version 1.11.0 or later. To use one hop for now, turn the VPN off, switch "Two hops" off (vpn on --one-hop) and turn the VPN on again',
       );
     // (one hop, wherever: said after a moment, as finding the first one takes a few seconds)
     if (
@@ -415,6 +452,7 @@ class NetMesh extends EventEmitter {
       }
     }
     this._tendDecoy(now, vpnOn, peers);
+    this._tendDrain(now);
     for (const [sid, s] of this.hosting) {
       if (s.mux && s.mux.conns.size) s.used = now;
       if (now > s.expires + 10_000 || (s.mux && now - s.used > ROUTE_IDLE_MS)) this._closeHosted(sid, s);
@@ -475,7 +513,7 @@ class NetMesh extends EventEmitter {
   }
   /** Whether one of this wallet's tunnels goes over the link to this node. */
   using(peerId) {
-    return [this.tunnel, this.next, this.prev, ...this.decoys.values(), ...this.routes.values()].some(
+    return [this.tunnel, this.next, this.prev, this.drain, ...this.decoys.values(), ...this.routes.values()].some(
       (t) => t && t.peerId === peerId,
     );
   }
@@ -494,7 +532,7 @@ class NetMesh extends EventEmitter {
         (!t.ok && now - t.opened > this._patience(t)) ||
         this._there(this.p2p.peers.get(t.peerId), now) === false ||
         (t.ok && t.since && now - t.since > this.silentMs) ||
-        (t.ok && t !== d && d && d.heard)
+        (t.ok && t !== d && d && d.heard && this._decoyDone(t, now))
       )
         this._end(t);
     const v = this.tunnel;
@@ -502,7 +540,7 @@ class NetMesh extends EventEmitter {
     if (this.plain || !this.standIn || !this.standInOk() || !v || !v.ok || v.moving) return;
     if (vpnOn ? !v.vpn : !v.like) return;
     if ([...this.decoys.values()].some((t) => !t.ok) || (this.decoy && now < this.decoy.switchAt)) return;
-    const taken = new Set([v, this.next, this.prev].flatMap((t) => (t ? [t.hostAddr, t.exit && t.exit.address] : [])));
+    const taken = new Set([v, this.next, this.prev, this.drain].flatMap((t) => (t ? [t.hostAddr, t.exit && t.exit.address] : [])));
     const can = peers.filter(
       (x) =>
         this._isWebhost(x.wallet) &&
@@ -520,6 +558,12 @@ class NetMesh extends EventEmitter {
     const others = from.filter((x) => !this.decoy || x.id !== this.decoy.peerId);
     const [p] = sample(others.length ? others : from, 1);
     if (p) this._open(p, false, true, true);
+  }
+  /** A second session that the next one has taken over from: over now, or where the VPN's lingers, after a while like it. */
+  _decoyDone(t, now) {
+    if (!this._lingers() || now > t.hardEnd - DRAIN_SPARE_MS - this.drainIdleMs) return true;
+    if (!t.drainUntil) t.drainUntil = now + this._lingerFor(now, t);
+    return now > t.drainUntil;
   }
   /**
    * Those of these peers that this wallet's tunnels begin at, or null where any will do. all: every
@@ -621,7 +665,9 @@ class NetMesh extends EventEmitter {
       }
     }
     const used = this.tunnel === t;
-    for (const k of ['tunnel', 'next', 'prev']) if (this[k] === t) this[k] = null;
+    // (the VPN helper may still keep it beside the one in use: only this one goes)
+    if (t.vpn && t.use && !used && this.vpn && typeof this.vpn.dropOld === 'function') this.vpn.dropOld(t.use);
+    for (const k of ['tunnel', 'next', 'prev', 'drain']) if (this[k] === t) this[k] = null;
     // (the one before was kept only in case this one proved no good: with this one gone nobody
     // would close it, and its webhosts would keep it for minutes)
     if (used && this.prev) this._end(this.prev);
@@ -737,7 +783,7 @@ class NetMesh extends EventEmitter {
         t.said = true;
         this._say(`Webhost ${t.label} answers through the tunnel: your traffic goes through it`);
       }
-      if (old) this._end(old);
+      if (old) this._drainOrEnd(old, now);
       if (t.since && (now - t.since > this.silentMs || gone(t))) this._silent(t, now);
       return;
     }
@@ -749,6 +795,53 @@ class NetMesh extends EventEmitter {
       this._take(old, t).catch(() => {});
     } else this._silent(t, now);
   }
+  /** Padding against traffic patterns: 'light' unless the VPN was turned on with stronger ('full') or none ('off'). */
+  _padKind() {
+    const p = this.vpn ? this.vpn.pad : false;
+    return p === 'off' ? 'off' : p ? 'full' : 'light';
+  }
+  /** Whether the tunnel in use is kept for its connections once the next one has proved itself. */
+  _lingers() {
+    return !!(this.vpn && typeof this.vpn.turns === 'function' && this.vpn.helperTurns);
+  }
+  /**
+   * The tunnel before, once the new one has proved itself: kept for the connections it has where the
+   * VPN helper keeps two tunnels side by side, and closed otherwise. A session that stands in for the
+   * VPN (or the second session beside it) lingers where the VPN would, for a time drawn to look like it.
+   */
+  _drainOrEnd(old, now) {
+    this.prev = null;
+    const can = this._lingers() && (old.like || (old.vpn && this.vpn.turns()));
+    if (!can || now > old.hardEnd - DRAIN_SPARE_MS - this.drainIdleMs) return this._end(old);
+    if (this.drain) this._end(this.drain, 'the next tunnel needs its place');
+    old.drainFrom = now;
+    old.lastData = Math.max(old.lastData || 0, now);
+    old.jitter = rand(0, this.drainJitterMs);
+    if (old.like) old.drainUntil = now + this._lingerFor(now, old);
+    this.drain = old;
+  }
+  /** How long a session that is not the VPN lingers: mostly about as long as browsing takes to go quiet, sometimes long. */
+  _lingerFor(now, t) {
+    const room = Math.max(0, t.hardEnd - DRAIN_SPARE_MS - now);
+    const quiet = this.drainIdleMs;
+    const v = random() < 0.75 ? rand(quiet, quiet * 1.75) : rand(quiet * 1.75, Math.max(quiet * 1.75, room));
+    return Math.min(room, v + rand(0, this.drainJitterMs));
+  }
+  _tendDrain(now) {
+    const d = this.drain;
+    if (!d) return;
+    const why =
+      now > d.hardEnd - DRAIN_SPARE_MS
+        ? "the webhost's time for it is up"
+        : !this.p2p.peers.has(d.peerId)
+          ? 'the link to its webhost is gone'
+          : d.like
+            ? now > d.drainUntil && 'its connections are done'
+            : !(this.vpn && this.vpn.enabled)
+              ? 'the VPN is off'
+              : now - d.lastData > this.drainIdleMs + (d.jitter || 0) && 'its connections are done';
+    if (why) this._end(d, why);
+  }
   _silent(t, now) {
     const there = this._blame(t, now);
     this._dead(
@@ -759,6 +852,8 @@ class NetMesh extends EventEmitter {
   }
   /** Move the VPN to tunnel t. from: the one in use until now, if any. False when it could not be done. */
   async _take(t, from) {
+    // (two tunnels side by side at most: the one before the one in use goes first)
+    if (this.drain && this.drain !== t && this.drain !== from) this._end(this.drain, 'the next tunnel needs its place');
     if (!t.like) {
       t.moving = true;
       try {
@@ -793,7 +888,8 @@ class NetMesh extends EventEmitter {
   }
   /** This wallet's tunnel with this session number: the one in use, the next, or the one before. */
   _mine(sid, peer) {
-    for (const t of [this.tunnel, this.next, this.prev]) if (t && t.sid === sid && t.peerId === peer.id) return t;
+    for (const t of [this.tunnel, this.next, this.prev, this.drain])
+      if (t && t.sid === sid && t.peerId === peer.id) return t;
     const t = this.routes.get(sid) || this.decoys.get(sid);
     return t && t.peerId === peer.id ? t : null;
   }
@@ -964,6 +1060,7 @@ class NetMesh extends EventEmitter {
     const p = t && t.ok && t.like && this.p2p.peers.get(t.peerId);
     if (!p || p.queued > MAX_QUEUED) return;
     if (asks && !t.since) t.since = Date.now();
+    if (t.front) t.front.saw(pkt.length);
     const before = this.p2p.netOut;
     p.sendBinary(Buffer.concat([Buffer.from([WG_RELAY]), Buffer.from(t.sid, 'hex'), pkt]), true);
     if (this.rate) this.rate.usedOnLink(this.p2p.netOut - before);
@@ -999,8 +1096,13 @@ class NetMesh extends EventEmitter {
     like = like && !vpnOn;
     // (a stand-in has one hop or two, evenly, where two can be had)
     const wantsTwo = vpnOn ? this.vpn.twoHop : like && random() < 0.5;
+    // (three where the VPN is asked for three; a stand-in goes as the VPN of this computer would)
+    const wantsThree = wantsTwo && !!(this.vpn && this.vpn.twoHop && this.vpn.threeHop);
     const exit = wantsTwo ? this._pickExit(peer, like) : null;
     if (vpnOn && wantsTwo && !exit) return; // (never one hop where two were asked for)
+    const middle =
+      wantsThree && exit && peer.caps && peer.caps.has(CAP_HOP3) ? this._pickMiddle(peer, exit.address) : null;
+    if (vpnOn && wantsThree && !middle) return; // (nor two where three were asked for)
     if (vpnOn && this.steady() && !(peer.caps && peer.caps.has(CAP_STEADY))) return; // (nor a line that is not steady)
     const two = !!exit;
     const life = vpnOn
@@ -1008,6 +1110,8 @@ class NetMesh extends EventEmitter {
       : like
         ? rand(this.likeLife[0], this.likeLife[1])
         : rand(this.lifeMs[0], this.lifeMs[1]);
+    // (what the webhost is asked for: time to finish the connections that are open at the end as well)
+    const ask = vpnOn || like ? Math.min(ASK_MAX_MS, life + this.drainMs) : life;
     const tun = {
       sid,
       peerId: peer.id,
@@ -1017,6 +1121,8 @@ class NetMesh extends EventEmitter {
       ok: false,
       opened: Date.now(),
       expires: Date.now() + life,
+      hardEnd: Date.now() + ask, // the webhost keeps it until then
+      lastData: 0, // when something other than a keepalive last went through it
       bytes: 0,
       vpn: false,
       c2s: P.hkdf(sharedSecret, salt, 'umbra/tunnel/c2s/' + sid, 32),
@@ -1035,12 +1141,23 @@ class NetMesh extends EventEmitter {
       this.tunnel = tun;
       this.turned = false;
     }
-    const msg = { sid, salt: salt.toString('hex'), ct: C.toHex(cipherText), life: Math.round(life) };
+    const msg = { sid, salt: salt.toString('hex'), ct: C.toHex(cipherText), life: Math.round(ask) };
     // (padding against traffic patterns, on the stretch between this computer and the webhost it is linked to)
     if (vpnOn && this.steady())
       tun.steady = msg.steady = this.steady(); // (then nothing is left for padding to hide)
-    else if (vpnOn && this.vpn.pad && peer.caps && peer.caps.has(CAP_FRONT)) tun.pad = msg.pad = true;
-    if (two) msg.via = this._sealForExit(tun, exit, Math.round(life));
+    else if ((vpnOn || like) && this._padKind() !== 'off' && peer.caps && peer.caps.has(CAP_FRONT)) {
+      // (light unless stronger was chosen; a session that stands in for the VPN asks as the VPN would)
+      tun.pad = this._padKind();
+      msg.pad = tun.pad === 'full' ? true : 'light';
+    }
+    if (two && middle) {
+      const x = this._sealForExit(tun, exit, Math.round(ask));
+      msg.via = this._sealForMiddle(tun, middle, x, Math.round(ask));
+    } else if (two) {
+      msg.via = this._sealForExit(tun, exit, Math.round(ask));
+      // (an entry that passes on a second request gets one here too, of random bytes: it cannot tell)
+      if (peer.caps && peer.caps.has(CAP_HOP3)) msg.via.via2 = this._decoyVia2(msg.via);
+    }
     else if (vpnOn || like) {
       if (like) msg.like = true; // (to the webhost that answers it, and to nobody else)
       msg.wgPub = tun.keys.publicKey;
@@ -1138,9 +1255,74 @@ class NetMesh extends EventEmitter {
       ct: C.toHex(cipherText),
       box: C.aeadSeal(
         k.out,
-        Buffer.from(JSON.stringify({ wgPub: tun.keys.publicKey, life, k: tun.stream ? 2 : tun.like ? 1 : 0 })),
+        // (as long as a middle's, 1.16.0: the entry cannot tell two hops from three by it)
+        Buffer.from(
+          JSON.stringify({ wgPub: tun.keys.publicKey, life, k: tun.stream ? 2 : tun.like ? 1 : 0 }).padEnd(BOX_LEN, ' '),
+        ),
         sid,
       ),
+    };
+  }
+
+  /** The second webhost of three: another place than the entry and the exit, of another owner as far as can be told. */
+  _pickMiddle(entry, exitAddr) {
+    const wh = this.getWebhosts();
+    const at = (w) => hostOf((w && w.endpoint) || '');
+    const linked = new Map([...this.p2p.peers.values()].map((p) => [p.wallet, p]));
+    const places = new Set([at(wh.get(entry.wallet)), entry.remoteHost, at(wh.get(exitAddr))]);
+    const me = this._known(entry.wallet, wh.get(entry.wallet), entry);
+    const ex = this._known(exitAddr, wh.get(exitAddr), linked.get(exitAddr));
+    const now = Date.now();
+    let could = [...wh].filter(
+      ([a, w]) =>
+        a !== entry.wallet &&
+        a !== exitAddr &&
+        a !== this.wallet.address &&
+        w &&
+        w.kemPub &&
+        w.endpoint &&
+        now - (this.badExits.get(a) || 0) > EXIT_SHORT_MS &&
+        (this.sameHost || !places.has(at(w))) &&
+        (!linked.has(a) || (linked.get(a).caps && linked.get(a).caps.has(CAP_HOP3))),
+    );
+    const apart = could.filter(([a, w]) => {
+      const k = this._known(a, w, linked.get(a));
+      return !related(me, k) && !related(ex, k);
+    });
+    if (apart.length) could = apart;
+    // (one known to pass on three first: of the others the entry finds out)
+    const sure = could.filter(([a]) => linked.has(a));
+    const [one] = sample(sure.length ? sure : could, 1);
+    return one ? { address: one[0], ...one[1] } : null;
+  }
+
+  /** What the entry passes on to the middle: which exit to pass the exit's request to (sealed), and that request. */
+  _sealForMiddle(tun, middle, x, life) {
+    const { cipherText, sharedSecret } = C.provider().kem.encapsulate(
+      this.fresh ? this.fresh.pubFor(middle.address, middle.kemPub) : C.fromHex(middle.kemPub),
+    );
+    const salt = nodeCrypto.randomBytes(32);
+    const sid = nodeCrypto.randomBytes(16).toString('hex');
+    const k = this._hopKeys(sharedSecret, salt, sid);
+    tun.middle = { address: middle.address, sid };
+    // (the exit's address and session in a box as long as a two-hop request's, so that its length says nothing)
+    const inner = JSON.stringify({ k: 3, life, to: x.to, sid: x.sid });
+    return {
+      to: middle.address,
+      sid,
+      salt: salt.toString('hex'),
+      ct: C.toHex(cipherText),
+      box: C.aeadSeal(k.out, Buffer.from(inner.padEnd(BOX_LEN, ' ')), sid),
+      via2: { salt: x.salt, ct: x.ct, box: x.box },
+    };
+  }
+  /** A second request of random bytes, as long as a real one. */
+  _decoyVia2(via) {
+    const rnd = (n) => nodeCrypto.randomBytes(n).toString('hex');
+    return {
+      salt: rnd(32),
+      ct: rnd(via.ct.length / 2),
+      box: { iv: rnd(via.box.iv.length / 2), tag: rnd(via.box.tag.length / 2), ct: rnd(via.box.ct.length / 2) },
     };
   }
 
@@ -1164,12 +1346,30 @@ class NetMesh extends EventEmitter {
       hex(b.tag, 32) &&
       hex(b.ct, 1024);
     if (!fine) return this._hopFailed(sid, s);
+    // (a second request, for the webhost after the next: passed on unread, as the first)
+    const v2 = via.via2;
+    const b2 = v2 && v2.box;
+    const two =
+      v2 &&
+      hex(v2.salt, 64) &&
+      hex(v2.ct, 2176) &&
+      b2 &&
+      hex(b2.iv, 24) &&
+      hex(b2.tag, 32) &&
+      hex(b2.ct, 1024) &&
+      v2.salt.length === 64;
     s.hop = {
       sid: via.sid,
       to: via.to,
       peerId: null,
       until: Date.now() + HOP_WAIT_MS,
-      msg: { sid: via.sid, salt: via.salt, ct: via.ct, box: { iv: b.iv, tag: b.tag, ct: b.ct } },
+      msg: {
+        sid: via.sid,
+        salt: via.salt,
+        ct: via.ct,
+        box: { iv: b.iv, tag: b.tag, ct: b.ct },
+        ...(two ? { via2: { salt: v2.salt, ct: v2.ct, box: { iv: b2.iv, tag: b2.tag, ct: b2.ct } } } : {}),
+      },
     };
     this.hopBack.set(via.sid, sid);
     for (const p of this.p2p.peers.values()) if (p.ready && p.wallet === via.to) return this._hopLinked(p);
@@ -1193,7 +1393,9 @@ class NetMesh extends EventEmitter {
   }
   /** As an entry: the exit cannot be had (or is gone). */
   _hopFailed(sid, s) {
-    this.p2p.sendTo(s.peerId, s.hop && s.hop.ok ? 'tun-gone' : 'tun-busy', { sid, why: 'exit' });
+    // (the middle of three tells the entry as an exit would)
+    if (s.middle) this.p2p.sendTo(s.peerId, 'hop-no', { sid });
+    else this.p2p.sendTo(s.peerId, s.hop && s.hop.ok ? 'tun-gone' : 'tun-busy', { sid, why: 'exit' });
     this._closeHosted(sid, s);
   }
   /** As an exit: a tunnel that another webhost passes on. Who its customer is, is not said. */
@@ -1216,6 +1418,22 @@ class NetMesh extends EventEmitter {
       const [k, ask] = this.fresh ? this.fresh.openWith(own) : own({ kemSecret: this.wallet.kemSecretKey });
       const life = Math.min(Math.max(+ask.life || 30_000, 5_000), ask.k === 2 ? ROUTE_LIFE_MS : 600_000);
       s.expires = Date.now() + life;
+      if (ask.k === 3) {
+        // the middle of three: pass the exit's request on, and its answer back as it is
+        const v2 = d.via2;
+        if (
+          !v2 ||
+          typeof ask.to !== 'string' ||
+          typeof ask.sid !== 'string' ||
+          !/^[0-9a-f]{32}$/.test(ask.sid) ||
+          ask.to === peer.wallet ||
+          !this._isWebhost(ask.to)
+        )
+          throw new Error('no exit named');
+        s.middle = true;
+        this.stats.middles = (this.stats.middles || 0) + 1;
+        return void this._hopOpen(d.sid, s, { to: ask.to, sid: ask.sid, salt: v2.salt, ct: v2.ct, box: v2.box });
+      }
       let info;
       const once = nodeCrypto.randomBytes(32); // (in every answer, so that all are of one length)
       if (ask.k === 1) {
@@ -1355,6 +1573,7 @@ class NetMesh extends EventEmitter {
         }
         this._lineFor(d.sid, session, peer, d.steady);
       } else if (d.pad === true && this.pads) this._padFor(d.sid, session, peer, BUDGET.host);
+      else if (d.pad === 'light' && this.pads) this._padFor(d.sid, session, peer, LIGHT.host);
       if (d.via) return void this._hopOpen(d.sid, session, d.via); // (answered when the exit has)
       const reply = { sid: d.sid };
       if (d.like === true) {
@@ -1406,7 +1625,8 @@ class NetMesh extends EventEmitter {
       s.hop.ok = true;
       this.stats.hosted++;
       this.stats.passedOn = (this.stats.passedOn || 0) + 1;
-      this.p2p.sendTo(s.peerId, 'tun-ok', { sid, hop: d.box });
+      if (s.middle) this.p2p.sendTo(s.peerId, 'hop-ok', { sid, box: d.box });
+      else this.p2p.sendTo(s.peerId, 'tun-ok', { sid, hop: d.box });
     } else if (t === 'hop-no') {
       const [sid, s] = this._hopOf(d, peer);
       if (s) this._hopFailed(sid, s);
@@ -1444,6 +1664,7 @@ class NetMesh extends EventEmitter {
       tun.ok = true;
       this.sessions++;
       this.stats.tunnelsOpened++;
+      if (tun.like && tun.pad) this._padFor(tun.sid, tun, peer, tun.pad === 'full' ? BUDGET.client : LIGHT.client);
       if (tun.decoy) {
         if (!plays) return void this._end(tun);
         this.decoy = tun; // (the one before ends once something came back through this one)
@@ -1484,12 +1705,15 @@ class NetMesh extends EventEmitter {
         tun.vpn = true;
         tun.vpnSince = Date.now();
         if (tun.steady) this._lineFor(tun.sid, tun, peer, tun.steady);
-        else if (tun.pad) this._padFor(tun.sid, tun, peer, BUDGET.client);
+        else if (tun.pad) this._padFor(tun.sid, tun, peer, tun.pad === 'full' ? BUDGET.client : LIGHT.client);
         // local UDP endpoint for WireGuard; packets travel inside the encrypted (disguised) link
         tun.relay = dgram.createSocket('udp4');
         tun.relay.on('message', (pkt, rinfo) => {
           tun.wgPort = rinfo.port;
-          if (pkt.length !== KEEPALIVE && !tun.since) tun.since = Date.now();
+          if (pkt.length !== KEEPALIVE) {
+            tun.lastData = Date.now();
+            if (!tun.since) tun.since = tun.lastData;
+          }
           this.stats.relayOut = (this.stats.relayOut || 0) + 1;
           if (tun.line) return void tun.line.put(pkt);
           if (tun.front && pkt.length !== KEEPALIVE) tun.front.saw(pkt.length);
@@ -1606,6 +1830,7 @@ class NetMesh extends EventEmitter {
       if (isDummy(pkt)) return void this._padIn(peer, buf);
       t.heard = true;
       t.since = 0;
+      if (pkt.length !== KEEPALIVE) t.lastData = Date.now();
       // client: hand to local WireGuard
       if (t.wgPort) t.relay.send(pkt, t.wgPort, '127.0.0.1');
       this.stats.relayIn = (this.stats.relayIn || 0) + 1;
@@ -1700,7 +1925,8 @@ class NetMesh extends EventEmitter {
     x.front = new Front({
       budget,
       room: () => {
-        if (peer.closed || !(x === this.tunnel || x === this.next || x === this.prev || this.hosting.get(sid) === x)) {
+        const mine = x === this.tunnel || x === this.next || x === this.prev || this.decoys.get(sid) === x;
+        if (peer.closed || !(mine || this.hosting.get(sid) === x)) {
           x.front.stop();
           return false;
         }
@@ -1791,4 +2017,4 @@ class NetMesh extends EventEmitter {
   }
 }
 
-module.exports = { NetMesh, CAP_HOP };
+module.exports = { NetMesh, CAP_HOP, CAP_HOP3 };

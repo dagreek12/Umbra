@@ -9,7 +9,7 @@
  *   "main"      as before: the wallet signs
  *   "separate"  an account of its own signs. It gets 100 UMB, the least a customer must hold,
  *               out of private notes, so nothing on the chain leads from the wallet to it. The
- *               coins stay this wallet's. After 30 to 40 days another one takes its place, and
+ *               coins stay this wallet's. After 5 to 8 days (30 to 40 until 1.16.0) another one takes its place, and
  *               the coins of the old one go back into private notes some hours or days later.
  *   "none"      nothing is signed: the webhost carries this wallet's tunnels and is not paid
  *               for them
@@ -32,6 +32,7 @@ const { DECIMALS } = require('./params');
 const MODES = Object.freeze(['main', 'separate', 'none']);
 const LABEL = 'VPN pay account';
 const DAY = 24 * 3600_000;
+const RENEW_DAYS = [5, 8]; // a new account after this many days, drawn for each
 const TICK_MS = 60_000;
 const RETRY_MS = 30 * 60_000;
 const between = (a, b) => a + nodeCrypto.randomInt(Math.max(1, Math.floor(b - a)));
@@ -126,7 +127,8 @@ const methods = {
       if (a && a.renewAt < now && this._payReady() && !(this.mesh && this.mesh.tunnel && this.mesh.tunnel.vpn)) this._payRetire(p);
       if (!p.acct) {
         const r = this.newReceiveAddress({ label: LABEL });
-        p.acct = { i: r.index, renewAt: now + between(30 * DAY, 40 * DAY) };
+        // (the fewer days an account covers, the fewer hours the chain can tie together: 1.16.0)
+        p.acct = { i: r.index, renewAt: now + between(RENEW_DAYS[0] * DAY, RENEW_DAYS[1] * DAY) };
         this._wtSaveMeta();
       }
       const acct = this._wtAccount(this._wtKey(p.acct.i).address);

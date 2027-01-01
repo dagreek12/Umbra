@@ -10,7 +10,8 @@
  *   keep      true: sign-ins, history and tabs are there next time. false: a private window, and
  *             the whole folder is deleted when it closes
  *   way       vpn: pages load through the VPN or not at all (src/app/vpn-gate.js). own: through two
- *             webhosts of its own, with the VPN on or off (src/app/own-route.js). direct: as any browser
+ *             webhosts of its own, with the VPN on or off, each website through one of up to six such
+ *             routes unless it stays at one end (src/app/own-route.js, 1.16.0). direct: as any browser
  *   stay      (own) end at the same webhost each time, so that websites see one address and do not
  *             sign the user out. That webhost then learns more of what this profile opens
  *   strict    websites are shown the same screen, clock and language for everyone (Firefox's
@@ -42,6 +43,67 @@ const WAYS = Object.freeze(['vpn', 'own', 'direct']);
 const MAX = 50;
 const CLOSING_MS = 6000;
 const ID = /^[0-9a-f]{16}$/;
+
+/*
+ * The clock that websites see (1.16.0). With a country chosen for the VPN (VPN page, "Country"), a
+ * profile that goes through the VPN or its own route shows that country's time, so that the time
+ * zone does not point somewhere else than the address. Firefox takes it from TZ on Linux and macOS;
+ * on Windows, and for a country not listed, it keeps the computer's ("strict" shows UTC anyway).
+ */
+const ZONES = Object.freeze({
+  AR: 'America/Argentina/Buenos_Aires',
+  AT: 'Europe/Vienna',
+  AU: 'Australia/Sydney',
+  BE: 'Europe/Brussels',
+  BG: 'Europe/Sofia',
+  BR: 'America/Sao_Paulo',
+  CA: 'America/Toronto',
+  CH: 'Europe/Zurich',
+  CL: 'America/Santiago',
+  CZ: 'Europe/Prague',
+  DE: 'Europe/Berlin',
+  DK: 'Europe/Copenhagen',
+  EE: 'Europe/Tallinn',
+  ES: 'Europe/Madrid',
+  FI: 'Europe/Helsinki',
+  FR: 'Europe/Paris',
+  GB: 'Europe/London',
+  GR: 'Europe/Athens',
+  HK: 'Asia/Hong_Kong',
+  HR: 'Europe/Zagreb',
+  HU: 'Europe/Budapest',
+  IE: 'Europe/Dublin',
+  IL: 'Asia/Jerusalem',
+  IN: 'Asia/Kolkata',
+  IS: 'Atlantic/Reykjavik',
+  IT: 'Europe/Rome',
+  JP: 'Asia/Tokyo',
+  KR: 'Asia/Seoul',
+  LT: 'Europe/Vilnius',
+  LU: 'Europe/Luxembourg',
+  LV: 'Europe/Riga',
+  MD: 'Europe/Chisinau',
+  MX: 'America/Mexico_City',
+  MY: 'Asia/Kuala_Lumpur',
+  NL: 'Europe/Amsterdam',
+  NO: 'Europe/Oslo',
+  NZ: 'Pacific/Auckland',
+  PL: 'Europe/Warsaw',
+  PT: 'Europe/Lisbon',
+  RO: 'Europe/Bucharest',
+  RS: 'Europe/Belgrade',
+  SE: 'Europe/Stockholm',
+  SG: 'Asia/Singapore',
+  SI: 'Europe/Ljubljana',
+  SK: 'Europe/Bratislava',
+  TH: 'Asia/Bangkok',
+  TR: 'Europe/Istanbul',
+  TW: 'Asia/Taipei',
+  UA: 'Europe/Kyiv',
+  US: 'America/New_York',
+  ZA: 'Africa/Johannesburg',
+});
+const zoneFor = (cc) => (typeof cc === 'string' && Object.prototype.hasOwnProperty.call(ZONES, cc) ? ZONES[cc] : null);
 
 const clean = (name) =>
   String(name || '')
@@ -109,6 +171,17 @@ function prefsOf(p, port, downloads = null) {
     'media.peerconnection.ice.no_host': true,
     'privacy.resistFingerprinting': !!p.strict,
     'privacy.resistFingerprinting.letterboxing': !!p.strict,
+    // nothing that says where the computer is or what it is, and no pings after a click (1.16.0)
+    'geo.enabled': false,
+    'geo.provider.network.url': '',
+    'browser.send_pings': false,
+    'beacon.enabled': false,
+    'dom.battery.enabled': false,
+    'dom.gamepad.enabled': false,
+    'dom.vr.enabled': false,
+    'media.navigator.enabled': !p.strict, // (which cameras and microphones there are)
+    'webgl.disabled': !!p.strict, // (the graphics card, by what it draws)
+    'network.http.referer.XOriginPolicy': p.strict ? 2 : 0,
     // sessions
     'browser.privatebrowsing.autostart': !p.keep,
     'browser.startup.page': p.keep ? 3 : 0,
@@ -227,8 +300,10 @@ class FirefoxProfiles {
     route = undefined,
     downloads = path.join(home, 'Downloads'),
     tool = undefined,
+    country = () => null,
   }) {
     Object.assign(this, { dir, vpn, inside, onChange, platform, env, home, start, lookup, route, downloads, tool });
+    this.country = country; // the country chosen for the VPN, or null
     this.file = path.join(dir, 'profiles.json');
     this.open = new Map(); // id -> { child, gate, at }
     this.program = null; // chosen by the user
@@ -522,6 +597,8 @@ class FirefoxProfiles {
       const env = { ...this.env };
       for (const k of Object.keys(env))
         if (/^(MOZ_|ELECTRON_|XRE_|SSLKEYLOGFILE$|(HTTP|HTTPS|ALL|NO)_PROXY$)/i.test(k)) delete env[k];
+      const zone = p.way !== 'direct' && !p.strict && this.platform !== 'win32' ? zoneFor(this.country()) : null;
+      if (zone) env.TZ = zone;
       const run = tool
         ? sandbox.wrap({
             tool,
@@ -577,4 +654,10 @@ class FirefoxProfiles {
   }
 }
 
-module.exports = { FirefoxProfiles, prefsOf, places, COLORS };
+module.exports = {
+  zoneFor,
+  FirefoxProfiles,
+  prefsOf,
+  places,
+  COLORS,
+};

@@ -161,6 +161,14 @@ function examine(f) {
         : 'It can lose the connection when the webhost changes.',
       REPAIR,
     );
+  else if (f.helperVersion && f.helperVersion < 7 && f.platform === 'linux')
+    add(
+      'old-helper',
+      'maybe',
+      'A newer VPN helper keeps connections open when the webhost changes',
+      'With it, downloads, calls and pages that are open finish in the tunnel they began in, and new ones go through the next webhost with no pause.',
+      REPAIR,
+    );
 
   if (f.others.length)
     add(

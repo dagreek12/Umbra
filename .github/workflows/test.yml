@@ -161,7 +161,7 @@ jobs:
           node scripts/entrytest.js
           node scripts/steadytest.js
       - name: Routes of their own through two webhosts, the hidden wallet, countries, resting, always on
-        run: for t in doctortest switchtest findtest streamtest hiddentest countrytest resttest startuptest; do node scripts/$t.js || exit 1; done
+        run: for t in doctortest switchtest threehoptest findtest streamtest hiddentest countrytest resttest startuptest; do node scripts/$t.js || exit 1; done
       - name: Browser profiles and their sandbox (a Firefox that has been taken over, played by a script)
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -391,7 +391,7 @@ jobs:
         if: always()
         run: |
           bad=0
-          for t in doctortest switchtest findtest streamtest hiddentest countrytest resttest startuptest featuretest veiltest; do
+          for t in doctortest switchtest threehoptest findtest streamtest hiddentest countrytest resttest startuptest featuretest veiltest; do
             echo "== $t"; node scripts/$t.js || { echo "FAILED: $t"; bad=1; }
           done
           exit $bad

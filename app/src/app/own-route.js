@@ -116,4 +116,63 @@ class OwnRoute {
   }
 }
 
-module.exports = { OwnRoute };
+/*
+ * A different exit for each website (1.16.0, a profile's own route without "stay"). The sites a
+ * profile opens are spread over up to SPREAD routes, each ending at another webhost: a site always
+ * goes through the same one for as long as the profile is open (so it is not signed out), and no
+ * exit sees more than its share of them. Which site goes where is drawn anew each time the profile
+ * opens, with a key that is never written down. (The site is what the request is for: an embedded
+ * tracker goes its own way, not the page's.)
+ */
+const nodeCrypto = require('crypto');
+const SPREAD = 6;
+// (names under which anyone may have a name of their own: the site is one label more)
+const SHARED = new Set(
+  'co.uk org.uk ac.uk gov.uk com.au net.au org.au co.jp ne.jp or.jp co.nz com.br com.cn com.mx co.in co.kr co.za com.tr com.tw com.hk com.sg github.io pages.dev vercel.app netlify.app herokuapp.com blogspot.com'.split(' '),
+);
+/** The site a name belongs to: example.com for www.example.com; an address is itself. */
+function siteOf(host) {
+  const h = String(host || '').toLowerCase().replace(/\.$/, '');
+  if (/^[\d.]+$/.test(h) || h.includes(':')) return h;
+  const l = h.split('.');
+  if (l.length <= 2) return h;
+  return SHARED.has(l.slice(-2).join('.')) ? l.slice(-3).join('.') : l.slice(-2).join('.');
+}
+class SpreadRoute {
+  /** make(used): an OwnRoute that ends at none of `used` (the ends of this profile's other routes). */
+  constructor({ make, spread = SPREAD }) {
+    this.make = make;
+    this.spread = spread;
+    this.key = nodeCrypto.randomBytes(32);
+    this.used = new Set();
+    this.routes = new Array(spread).fill(null);
+    this.closed = false;
+  }
+  _slot(host) {
+    const h = nodeCrypto.createHmac('sha256', this.key).update(siteOf(host)).digest();
+    return h.readUInt32BE(0) % this.spread;
+  }
+  async connect(host, port) {
+    if (this.closed) throw new Error('closed');
+    const i = this._slot(host);
+    if (!this.routes[i]) this.routes[i] = this.make(this.used);
+    try {
+      return await this.routes[i].connect(host, port);
+    } catch (e) {
+      // (too few webhosts for a route of its own: through one of the others that is open)
+      if (e.reply || this.closed) throw e;
+      const other = this.routes.find((r, k) => r && k !== i && r.now);
+      if (!other) throw e;
+      this.routes[i].close();
+      this.routes[i] = null;
+      return other.connect(host, port);
+    }
+  }
+  close() {
+    this.closed = true;
+    for (const r of this.routes) if (r) r.close();
+    this.routes.fill(null);
+  }
+}
+
+module.exports = { OwnRoute, SpreadRoute, siteOf, SPREAD };

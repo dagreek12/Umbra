@@ -319,6 +319,35 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Two tunnels taking turns, three hops, light padding, an exit per website (1.16.0)
+
+- **The VPN changes webhost without cutting anything.** The next tunnel comes up beside the one in
+  use and shakes hands first; then new connections go into it, and those that were open finish in
+  the tunnel they began in. That one is closed once only keepalives have gone through it for 20
+  seconds, plus a random wait of up to 40 seconds drawn for each tunnel, or when its webhost's time
+  for it is nearly up (a tunnel now asks webhosts for up to ten minutes, which every release
+  allows; new connections still move every 2 to 6 minutes). The firewall lets both through the
+  whole time. The decoy tunnel and the sessions that stand in for the VPN linger the same way. It
+  needs the VPN helper of this release (version 7): install it again from the VPN page, or
+  `deploy/vpn/install-helper-*.sh`. An older helper changes webhost as before. On Linux the two
+  tunnels are `umbra0` and `umbra1` with a routing rule per source address; on macOS a second utun
+  with routes scoped to the old one; on Windows a second WireGuard tunnel and interface metrics.
+- **Three hops** (VPN settings, `vpn on --three-hop`): entry, middle, exit. No webhost knows both
+  who you are and where your traffic leaves; WireGuard still runs to the exit. The entry and the
+  middle need 1.16.0; the exit does not. A two-hop request now looks the same to the entry.
+- **Light padding by default**, a quarter of the strong setting, also for the decoy and stand-in
+  sessions. "Strong padding" on the VPN page (`--pad`), none with `--no-pad`.
+- **An exit per website** in Browser profiles on their own route: up to six exits, one site always
+  through the same one while the profile is open. A profile that keeps one address still uses one.
+- **Firefox profiles** turn off location, pings, beacons, battery and gamepads; strict ones also
+  hide cameras and microphones and turn off WebGL. With a country chosen for the VPN, a profile
+  shows that country's time zone (Linux and macOS).
+- **Webhosts keep less**: a node no longer writes a wallet's internet address in its log, only the
+  addresses of nodes that anyone can dial anyway. What a webhost holds of a customer is in memory
+  only and for the tunnel's life (session, link, WireGuard key, bytes), plus the receipts it is paid
+  by, which name the customer's pay account and not its address.
+- **The separate pay account** changes every 5 to 8 days instead of 30 to 40.
+
 ### Security hardening (1.15.4)
 
 - The wallet answers only the app's own window; every app window refuses permissions (camera,
