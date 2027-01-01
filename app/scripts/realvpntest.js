@@ -130,6 +130,8 @@ const roles = {
           umbra0: await one('umbra0'),
           umbra1: await one('umbra1'),
           rules: String(await realExec('ip', ['-4', 'rule', 'show'])),
+          t0: String(await realExec('ip', ['-4', 'route', 'show', 'table', '51828']).catch(() => '')),
+          t1: String(await realExec('ip', ['-4', 'route', 'show', 'table', '51829']).catch(() => '')),
         };
       }
       if (c.op !== 'fetch') return h.handle(c);
@@ -377,7 +379,9 @@ async function main() {
     assert.ok(took.turned && took.shook, JSON.stringify(took));
     await sleep(500);
     const l1 = await pc.ask({ op: 'look' });
-    assert.ok(new RegExp(`from ${a.address.replace(/\./g, '\\.')} lookup 51828`).test(l1.rules), l1.rules);
+    // (connections go by the mark of the tunnel they began in, each tunnel's routes in a table of its own)
+    assert.ok(/fwmark 0x5180\/0xffff lookup 51828/.test(l1.rules) && /fwmark 0x5181\/0xffff lookup 51829/.test(l1.rules), l1.rules);
+    assert.ok(/dev umbra0/.test(l1.t0) && /dev umbra1/.test(l1.t1), l1.t0 + l1.t1);
     // a new connection: through the next tunnel
     const rx1 = l1.umbra1.rx;
     assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
@@ -395,14 +399,14 @@ async function main() {
     // the one before is dropped by name: its rule goes, the next one stays
     assert.equal((await pc.ask({ op: 'drop', address: a.address, publicKey: a.peer.publicKey })).dropped, true);
     const l4 = await pc.ask({ op: 'look' });
-    assert.ok(!l4.rules.includes(`from ${a.address}`), l4.rules);
+    assert.ok(!/dev umbra0/.test(l4.t0), 'its table is empty: ' + l4.t0);
     assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
     // and the turn after that goes back to umbra0
     const c = await join('f'.repeat(32));
     assert.ok((await pc.ask({ op: 'take', ...c })).turned);
     assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
     const l5 = await pc.ask({ op: 'look' });
-    assert.ok(new RegExp(`from ${b.address.replace(/\./g, '\\.')} lookup 51829`).test(l5.rules), l5.rules);
+    assert.ok(/dev umbra0/.test(l5.t0) && /dev umbra1/.test(l5.t1), 'both tables: ' + l5.t0 + l5.t1);
     await pc.ask({ op: 'down', disarm: true });
     assert.equal(spawnSync('ip', ['-n', 'umr-pc', 'link', 'show', 'umbra1']).status, 1, 'the second interface is gone');
     const l6 = await pc.ask({ op: 'look' });

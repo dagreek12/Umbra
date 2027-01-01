@@ -1315,7 +1315,7 @@ async function waitFor(fn, ms, what) {
     assert.throws(() => guardScript({ address: ['10.0.0.1', '10.0.0.2', '10.0.0.3'] }), /invalid/);
     assert.throws(() => guardScript({ endpoint: ['203.0.113.5:51820', 'x'] }), /invalid/);
     ok(
-      'two tunnels taking turns: the next one is set up and shakes hands beside the one in use, the firewall lets both through, open connections stay by their address (Linux: a rule and a table; macOS: routes scoped to the old utun) and new ones move; a late or wrong word drops nothing; going back sets nothing up again; off takes it all away',
+      'two tunnels taking turns: the next one is set up and shakes hands beside the one in use, the firewall lets both through, open connections stay in theirs (Linux: by a mark of the tunnel they began in, also with one address on both; macOS: routes scoped to the old utun) and new ones move; a late or wrong word drops nothing; going back sets nothing up again; off takes it all away',
     );
   }
 
