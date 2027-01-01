@@ -64,7 +64,8 @@ const roles = {
       log: (k, t) => log.push(`${k}: ${t}`),
     });
     await keeper.start();
-    http.createServer((q, r) => r.end('the server itself')).listen(8080);
+    // (a server killed just before may hold the port for a moment: that page is for the first part only)
+    http.createServer((q, r) => r.end('the server itself')).on('error', () => {}).listen(8080);
     say({ up: !!server, log, uid: process.getuid() });
     serve(async (c) => {
       if (c.op === 'add') return server.addPeer(c.sid, c.pub, c.psk, 60_000);

@@ -138,7 +138,7 @@ async function run() {
       vpn,
       now: () => clock,
       platform: 'linux',
-      read: async (name) => ({ name, mtu: 1420, ...c }),
+      read: async (name) => (name === 'umbra0' ? { name, mtu: 1420, ...c } : null), // (umbra1: only while two tunnels take turns)
     });
     vpn.set({
       enabled: true,
