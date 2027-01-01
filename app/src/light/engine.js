@@ -250,6 +250,8 @@ class LightEngine extends EventEmitter {
     this.mesh = new NetMesh({
       p2p: this.p2p,
       getWebhosts: () => this.webhosts,
+      // (where each webhost says it is: the hops of a tunnel in different countries where there are enough)
+      countryOf: (a) => (typeof this._ccOf === 'function' ? this._ccOf(a) : null),
       wallet: this.wallet,
       coverStats: () => this.cover.stats,
       vpn: this.vpn,

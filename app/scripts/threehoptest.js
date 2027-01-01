@@ -182,6 +182,24 @@ const person = () => {
   await waitFor(() => t3.over || !c.tunnel, 5000, 'the refusal');
   assert.ok(!t3.ok);
   ok('an entry from before three hops is not asked, and a middle that does not pass them on gives no tunnel: never fewer hops than asked for');
+  // countries: the exit in another country than the entry, the middle in a third, where there are
+  {
+    const where = { [wallets.entry]: 'DE', [wallets.middle]: 'DE', [wallets.exit]: 'NL', [wallets.other]: 'FR' };
+    const m2 = mk(person(), { vpn, countryOf: (a) => where[a] || null });
+    for (const [k, v] of c.p2p.peers) m2.p2p.peers.set(k, v);
+    const entryPeer = m2.p2p.peers.get(ids.entry);
+    const exits = new Set();
+    for (let i = 0; i < 20; i++) exits.add(m2._pickExit(entryPeer).address);
+    assert.ok(!exits.has(wallets.middle), 'never one in the entry\'s country while there is another');
+    caps.other = ['hop2', 'hop3'];
+    m2.p2p.peers.get(ids.other).caps = new Set(['hop2', 'hop3']);
+    m2.p2p.peers.get(ids.middle).caps = new Set(['hop2', 'hop3']);
+    const mids = new Set();
+    for (let i = 0; i < 20; i++) mids.add(m2._pickMiddle(entryPeer, wallets.exit).address);
+    assert.deepEqual([...mids], [wallets.other], 'the middle in a third country');
+    m2.stop();
+    ok('the hops of a tunnel in different countries where there are enough: the exit not in the entry\'s, the middle in a third');
+  }
   s.close();
   wgServer.close();
   for (const k of all) meshes[k].stop();

@@ -155,6 +155,7 @@ class NetMesh extends EventEmitter {
     sameHost = false,
     region = null,
     standIn = false,
+    countryOf = null,
   }) {
     super();
     Object.assign(this, {
@@ -172,6 +173,9 @@ class NetMesh extends EventEmitter {
       // with this wallet's key), and no tunnels hosted
       plain: !!plain,
     });
+    // where a webhost says it is ("DE"), or null: the hops of a tunnel in different countries, where
+    // there are enough to choose from (1.16.0), so that no one country's law reaches both ends
+    this.countryOf = typeof countryOf === 'function' ? countryOf : () => null;
     // how long a tunnel without the VPN lasts: 15 to 45 seconds (tests on fast chains give their own)
     this.lifeMs =
       Array.isArray(lifeMs) && lifeMs.length === 2 && lifeMs[0] > 0 && lifeMs[1] >= lifeMs[0] ? lifeMs : [15e3, 45e3];
@@ -1216,8 +1220,11 @@ class NetMesh extends EventEmitter {
     const last = !like && !fits && this.tunnel && this.tunnel.exit ? this.tunnel.exit.address : null;
     const me = this._known(entry.wallet, wh.get(entry.wallet), entry);
     let from = fit;
+    const here = this.countryOf(entry.wallet);
     for (const [least, ok] of [
       [1, ([a, w]) => !related(me, this._known(a, w, linked.get(a)))],
+      // (a country other than the entry's: not where a country was chosen for the exit, which decides that)
+      [1, ([a]) => !here || !!this.wants || this.countryOf(a) !== here],
       [EXITS_LEAST, ([a]) => !this.entries || this.oneHop() || !this.entries.has(a)],
       [EXITS_LEAST, ([a]) => !linked.has(a)],
       [1, ([a]) => a !== last],
@@ -1295,6 +1302,10 @@ class NetMesh extends EventEmitter {
       return !related(me, k) && !related(ex, k);
     });
     if (apart.length) could = apart;
+    // (a third country, where there is one)
+    const cc = new Set([this.countryOf(entry.wallet), this.countryOf(exitAddr)].filter(Boolean));
+    const away = could.filter(([a]) => !cc.has(this.countryOf(a)));
+    if (away.length) could = away;
     // (one known to pass on three first: of the others the entry finds out)
     const sure = could.filter(([a]) => linked.has(a));
     const [one] = sample(sure.length ? sure : could, 1);

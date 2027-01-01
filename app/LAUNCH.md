@@ -330,8 +330,11 @@ Version 0.4.0:
   whole time. The decoy tunnel and the sessions that stand in for the VPN linger the same way. It
   needs the VPN helper of this release (version 7): install it again from the VPN page, or
   `deploy/vpn/install-helper-*.sh`. An older helper changes webhost as before. On Linux the two
-  tunnels are `umbra0` and `umbra1` with a routing rule per source address; on macOS a second utun
-  with routes scoped to the old one; on Windows a second WireGuard tunnel and interface metrics.
+  tunnels are `umbra0` and `umbra1`, and each connection carries a mark of the tunnel it began in
+  (conntrack) by which it is routed, so two webhosts that give this computer the same address are
+  no trouble; on macOS a second utun with routes scoped to the old one; on Windows a second
+  WireGuard tunnel and interface metrics (on those two a change to a tunnel with the same address
+  is made as before).
 - **Three hops** (VPN settings, `vpn on --three-hop`): entry, middle, exit. No webhost knows both
   who you are and where your traffic leaves; WireGuard still runs to the exit. The entry and the
   middle need 1.16.0; the exit does not. A two-hop request now looks the same to the entry.
@@ -347,6 +350,10 @@ Version 0.4.0:
   only and for the tunnel's life (session, link, WireGuard key, bytes), plus the receipts it is paid
   by, which name the customer's pay account and not its address.
 - **The separate pay account** changes every 5 to 8 days instead of 30 to 40.
+- **A tunnel's hops in different countries** where there are enough webhosts: the exit not in the
+  entry's country, the middle of three in a third (unless a country is chosen for the exit).
+- **`--api-unlimited`** (nodes with `--api-port`): no limit of 240 requests a minute per visitor, for
+  an API that only your own tools or website reach.
 
 ### Security hardening (1.15.4)
 
