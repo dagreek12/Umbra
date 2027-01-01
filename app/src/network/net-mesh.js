@@ -540,7 +540,8 @@ class NetMesh extends EventEmitter {
     if (this.plain || !this.standIn || !this.standInOk() || !v || !v.ok || v.moving) return;
     if (vpnOn ? !v.vpn : !v.like) return;
     if ([...this.decoys.values()].some((t) => !t.ok) || (this.decoy && now < this.decoy.switchAt)) return;
-    const taken = new Set([v, this.next, this.prev, this.drain].flatMap((t) => (t ? [t.hostAddr, t.exit && t.exit.address] : [])));
+    // (not the tunnel before, which lingers for its connections: with two first webhosts there would be none left)
+    const taken = new Set([v, this.next, this.prev].flatMap((t) => (t ? [t.hostAddr, t.exit && t.exit.address] : [])));
     const can = peers.filter(
       (x) =>
         this._isWebhost(x.wallet) &&
