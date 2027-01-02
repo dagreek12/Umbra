@@ -384,8 +384,24 @@ async function main() {
       '|',
       await text('#vpn-msg'),
     );
-    for (const [t, tag, x] of (await lines()).slice(-60))
+    for (const [t, tag, x] of (await lines()).filter(([, tag]) => tag !== 'Block').slice(-80))
       console.error(`  ${((t - began) / 1000).toFixed(1)}s ${tag}: ${x}`);
+    // (where this computer's packets go: rules, routes, and what each tunnel carried; no keys are printed)
+    for (const args of [
+      ['ip', '-4', 'rule', 'show'],
+      ['ip', '-4', 'route', 'show', 'table', 'all'],
+      ['wg', 'show', 'all', 'transfer'],
+      ['wg', 'show', 'all', 'latest-handshakes'],
+    ])
+      console.error(
+        `$ ${args.join(' ')}\n` +
+          String(spawnSync('ip', ['netns', 'exec', 'umw-pc', ...args], { encoding: 'utf8' }).stdout || '')
+            .split('\n')
+            .filter((l) => !/^\s*$/.test(l))
+            .map((l) => l.replace(/[A-Za-z0-9+/]{43}=/g, '<key>'))
+            .slice(0, 40)
+            .join('\n'),
+      );
     console.error('asked from:', JSON.stringify(await from(began)), 'nodes:', JSON.stringify(await states()));
     console.error('errors:', JSON.stringify(await app.ask({ op: 'errors' })), app.noise.slice(-12).join('\n'));
   };

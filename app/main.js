@@ -19,7 +19,7 @@ const { setBrowserFetch } = require('./src/network/cover-traffic');
 const linkWindow = require('./src/app/link-window');
 const { PrivacyLock } = require('./src/app/privacy-lock');
 const { FirefoxProfiles } = require('./src/app/firefox');
-const { OwnRoute } = require('./src/app/own-route');
+const { OwnRoute, SpreadRoute } = require('./src/app/own-route');
 const { ProgramProxy } = require('./src/app/program-proxy');
 const { Keystore } = require('./src/core/wallet');
 const { Vault, ensureSpare, sameTimes, hideWallet, FILE: SPARE } = require('./src/app/hidden-wallet');
@@ -538,13 +538,15 @@ app.whenReady().then(async () => {
       if (engine && engine.running && guard.set.lockMinutes > 0) guard.lock();
     });
   const routeEnds = new Set(); // (each route ends at another webhost, as far as there are enough)
-  const ownRoute = (stay = null) =>
+  const ownRoute = (stay = null, used = routeEnds) =>
     new OwnRoute({
       stay,
       mesh: () => (engine.running ? engine.mesh : null),
-      used: routeEnds,
+      used,
       blocked: (name) => !!(engine.vpn && engine.vpn.names && engine.vpn.names.block && engine.vpn.names.blocked(name)),
     });
+  // (a profile's own route that need not end at one webhost: a different exit for each website)
+  const profileRoute = (stay = null) => (stay ? ownRoute(stay) : new SpreadRoute({ make: (used) => ownRoute(null, used) }));
   browsers = new FirefoxProfiles({
     dir: path.join(app.getPath('userData'), 'browser'),
     vpn: () =>
@@ -554,7 +556,8 @@ app.whenReady().then(async () => {
     inside: (ip) => !!engine.vpn && engine.vpn.inside(ip),
     onChange: () => send('umbra:browsers', {}),
     downloads: app.getPath('downloads'),
-    route: ownRoute,
+    route: profileRoute,
+    country: () => (engine && typeof engine.vpnCountry === 'function' ? engine.vpnCountry() : null),
   });
   proxy = new ProgramProxy({ file: path.join(app.getPath('userData'), 'program-proxy.json'), route: () => ownRoute() });
   const attach = () => {

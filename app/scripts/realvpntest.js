@@ -36,8 +36,24 @@ const serve = (handle) =>
   });
 
 const roles = {
-  web: () =>
-    http.createServer((q, r) => r.end(q.socket.remoteAddress)).listen(80, '198.51.100.10', () => say({ up: true })),
+  web: () => {
+    // (an echo for UDP: the steady beat of packets across a change of tunnel)
+    const echo = require('dgram').createSocket('udp4');
+    echo.on('message', (m, from) => echo.send(m, from.port, from.address));
+    echo.bind(9, '198.51.100.10');
+    http
+      .createServer((q, r) => {
+        // a download that takes eight seconds: 1 KB every 50 ms
+        if (q.url !== '/slow') return r.end(q.socket.remoteAddress);
+        let i = 0;
+        const t = setInterval(() => {
+          r.write(Buffer.alloc(1024, 120));
+          if (++i >= 160) (clearInterval(t), r.end());
+        }, 50);
+        r.on('close', () => clearInterval(t));
+      })
+      .listen(80, '198.51.100.10', () => say({ up: true }));
+  },
   server: async (dir) => {
     let server = null;
     const log = [];
@@ -48,7 +64,8 @@ const roles = {
       log: (k, t) => log.push(`${k}: ${t}`),
     });
     await keeper.start();
-    http.createServer((q, r) => r.end('the server itself')).listen(8080);
+    // (a server killed just before may hold the port for a moment: that page is for the first part only)
+    http.createServer((q, r) => r.end('the server itself')).on('error', () => {}).listen(8080);
     say({ up: !!server, log, uid: process.getuid() });
     serve(async (c) => {
       if (c.op === 'add') return server.addPeer(c.sid, c.pub, c.psk, 60_000);
@@ -61,8 +78,62 @@ const roles = {
     // (its settings in /etc/wireguard, as on a customer's computer: Ubuntu lets wg-quick read no others)
     const h = new VpnHelper({ ...(dir ? { confDir: dir } : {}), platform: 'linux', has: () => false, firewall: false });
     say({ up: true });
+    const runs = {};
     serve(async (c) => {
       if (c.op === 'listen') return void http.createServer((q, r) => r.end('a customer')).listen(8081);
+      if (c.op === 'stream') {
+        // a download in the background: when each piece came, and whether it ended well
+        const s = (runs.stream = { at: [], bytes: 0, done: false, error: null });
+        http
+          .get(c.url, { agent: false }, (r) =>
+            r
+              .on('data', (d) => (s.at.push(Date.now()), (s.bytes += d.length)))
+              .on('end', () => (s.done = true))
+              .on('error', (e) => (s.error = e.message)),
+          )
+          .on('error', (e) => (s.error = e.message));
+        return true;
+      }
+      if (c.op === 'beat') {
+        // a UDP packet every c.ms, each answered by the echo: which ones came back
+        const b = (runs.beat = { sent: 0, back: new Set(), sock: require('dgram').createSocket('udp4') });
+        b.sock.on('message', (m) => b.back.add(m.readUInt32BE(0)));
+        b.timer = setInterval(() => {
+          const m = Buffer.alloc(8);
+          m.writeUInt32BE(b.sent++, 0);
+          b.sock.send(m, 9, '198.51.100.10', () => {});
+        }, c.ms);
+        return true;
+      }
+      if (c.op === 'beatStop') {
+        const b = runs.beat;
+        clearInterval(b.timer);
+        await new Promise((r) => setTimeout(r, 500));
+        b.sock.close();
+        const lost = [];
+        for (let i = 0; i < b.sent; i++) if (!b.back.has(i)) lost.push(i);
+        return { sent: b.sent, lost };
+      }
+      if (c.op === 'streamInfo') {
+        const s = runs.stream;
+        let gap = 0;
+        for (let i = 1; i < s.at.length; i++) gap = Math.max(gap, s.at[i] - s.at[i - 1]);
+        return { bytes: s.bytes, done: s.done, error: s.error, gap };
+      }
+      if (c.op === 'look') {
+        // what went through each interface, and the rules (no keys are printed by either)
+        const one = async (ifn) => {
+          const o = String(await realExec('wg', ['show', ifn, 'transfer']).catch(() => '')).trim().split(/\s+/);
+          return o.length >= 3 ? { rx: +o[1], tx: +o[2] } : null;
+        };
+        return {
+          umbra0: await one('umbra0'),
+          umbra1: await one('umbra1'),
+          rules: String(await realExec('ip', ['-4', 'rule', 'show'])),
+          t0: String(await realExec('ip', ['-4', 'route', 'show', 'table', '51828']).catch(() => '')),
+          t1: String(await realExec('ip', ['-4', 'route', 'show', 'table', '51829']).catch(() => '')),
+        };
+      }
       if (c.op !== 'fetch') return h.handle(c);
       return new Promise((resolve, reject) => {
         const q = http.get(c.url || 'http://198.51.100.10/', { timeout: 6000, agent: false }, (r) => {
@@ -270,6 +341,81 @@ async function main() {
     srv.kill();
     ok(
       `the node as ${who ? 'an ordinary user with sudo' : 'root'}: a page came through its tunnel, through the next one with new keys, and nothing of the server itself; two customers at once, neither reaching the other`,
+    );
+  }
+  // Two tunnels taking turns (helper version 7): a download that runs across the change goes on in
+  // the tunnel it began in, a new connection goes through the next one, and a UDP packet every 20 ms
+  // loses nothing at the moment of the change.
+  {
+    const dir = fs.mkdtempSync(path.join(tmp, 't'));
+    const srv = await start('umr-srv', null, 'server', dir);
+    const pc = await start('umr-pc', null, 'customer');
+    const join = async (sid) => {
+      const keys = wg.genKeypair();
+      const psk = wg.genKeypair().privateKey;
+      const w = await srv.ask({ op: 'add', sid, pub: keys.publicKey, psk });
+      return {
+        privateKey: keys.privateKey,
+        address: w.ip,
+        peer: {
+          publicKey: w.pub,
+          psk,
+          endpoint: `192.0.2.1:${w.port}`,
+          allowed: wg.allowedExcludingAll(['192.0.2.1']).filter((c) => c !== '::/0'),
+        },
+      };
+    };
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const a = await join('d'.repeat(32));
+    await pc.ask({ op: 'up', ...a, killSwitch: false });
+    assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
+    await pc.ask({ op: 'stream', url: 'http://198.51.100.10/slow' });
+    await pc.ask({ op: 'beat', ms: 20 });
+    await sleep(1500);
+    const b = await join('e'.repeat(32));
+    const began = Date.now();
+    const took = await pc.ask({ op: 'take', ...b });
+    const tookMs = Date.now() - began;
+    assert.ok(took.turned && took.shook, JSON.stringify(took));
+    await sleep(500);
+    const l1 = await pc.ask({ op: 'look' });
+    // (connections go by the mark of the tunnel they began in, each tunnel's routes in a table of its own)
+    assert.ok(/fwmark 0x5180\/0xffff lookup 51828/.test(l1.rules) && /fwmark 0x5181\/0xffff lookup 51829/.test(l1.rules), l1.rules);
+    assert.ok(/dev umbra0/.test(l1.t0) && /dev umbra1/.test(l1.t1), l1.t0 + l1.t1);
+    // a new connection: through the next tunnel
+    const rx1 = l1.umbra1.rx;
+    assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
+    const l2 = await pc.ask({ op: 'look' });
+    assert.ok(l2.umbra1.rx > rx1, 'the new connection came through the next tunnel');
+    // the download: on to its end, in the tunnel it began in
+    await sleep(7000);
+    const st = await pc.ask({ op: 'streamInfo' });
+    assert.ok(st.done && !st.error && st.bytes === 160 * 1024, JSON.stringify(st));
+    assert.ok(st.gap < 600, `the download never stopped for long (${st.gap} ms at most)`);
+    const l3 = await pc.ask({ op: 'look' });
+    assert.ok(l3.umbra0.rx - l1.umbra0.rx > 100 * 1024, 'it came through the tunnel it began in');
+    const beat = await pc.ask({ op: 'beatStop' });
+    assert.ok(beat.sent > 300 && beat.lost.length === 0, `UDP across the change: ${JSON.stringify(beat).slice(0, 200)}`);
+    // the one before is dropped by name: its rule goes, the next one stays
+    assert.equal((await pc.ask({ op: 'drop', address: a.address, publicKey: a.peer.publicKey })).dropped, true);
+    const l4 = await pc.ask({ op: 'look' });
+    assert.ok(!/dev umbra0/.test(l4.t0), 'its table is empty: ' + l4.t0);
+    assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
+    // and the turn after that goes back to umbra0
+    const c = await join('f'.repeat(32));
+    assert.ok((await pc.ask({ op: 'take', ...c })).turned);
+    assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
+    const l5 = await pc.ask({ op: 'look' });
+    assert.ok(/dev umbra0/.test(l5.t0) && /dev umbra1/.test(l5.t1), 'both tables: ' + l5.t0 + l5.t1);
+    await pc.ask({ op: 'down', disarm: true });
+    assert.equal(spawnSync('ip', ['-n', 'umr-pc', 'link', 'show', 'umbra1']).status, 1, 'the second interface is gone');
+    const l6 = await pc.ask({ op: 'look' });
+    assert.ok(!/lookup 5182[89]/.test(l6.rules), l6.rules);
+    pc.kill();
+    await srv.ask({ op: 'stop' });
+    srv.kill();
+    ok(
+      `two tunnels taking turns: the next one shook hands before the move (${took.shakeMs} ms of ${tookMs} ms), a download across the change went on in the tunnel it began in (no pause over ${st.gap} ms), a new connection went through the next one, ${beat.sent} UDP packets every 20 ms lost none, and off leaves nothing behind`,
     );
   }
   clean();

@@ -213,7 +213,7 @@ async function webhost(i) {
     assert.match(install(), /helper installed/, 'a service from before is repaired');
     assert.match(install(), /helper installed/, 'and installing it once more is no trouble');
     const st = await waitFor(() => h({ op: 'status' }), 20_000, 'the helper to answer');
-    assert.deepEqual([st.version, st.up, st.guard.on, st.guard.available, st.wireguard], [6, false, false, true, true]);
+    assert.deepEqual([st.version, st.up, st.guard.on, st.guard.available, st.wireguard], [7, false, false, true, true]);
     // only administrators may read its folder: the key of the tunnel passes through it
     const acl = ps('-Command', `(Get-Acl "$env:ProgramFiles\\Umbra VPN").Access.IdentityReference.Value -join ','`);
     assert.ok(!/Users|Everyone/i.test(acl), acl);
@@ -372,6 +372,36 @@ async function webhost(i) {
     console.log(`    (handshakes came ${soon.join(', ')} ms after each move)`);
     assert.ok(Math.max(...soon) < 8000, 'sooner than the app gives a new tunnel up');
     ok('ten moves between the two webhosts: a tunnel stands after each, before the app would give it up');
+
+    // two tunnels taking turns (version 7): the next one as a second WireGuard tunnel, shaken hands with
+    // before new connections move to it; the one in use keeps its routes, behind a higher metric
+    {
+      const st0 = await h({ op: 'status' });
+      assert.equal(st0.turns, true);
+      const w = st0.address === good.address ? next : good;
+      const was = st0.address === good.address ? good : next;
+      const t = await h({ op: 'take', privateKey: w.client.privateKey, address: w.address, peer: { ...w.peer, allowed } });
+      assert.ok(t.turned && t.shook, JSON.stringify(t));
+      assert.ok(Object.keys(os.networkInterfaces()).includes('umbra1'), 'a second interface');
+      assert.equal(routeTo('8.8.8.8'), 'umbra1', 'new connections go into the next tunnel');
+      const metric = (n) =>
+        +ps('-Command', `(Get-NetIPInterface -InterfaceAlias ${n} -AddressFamily IPv4).InterfaceMetric`).trim();
+      assert.ok(metric('umbra0') > metric('umbra1'), 'the one before is kept, behind a higher metric');
+      const st1 = await h({ op: 'status' });
+      assert.ok(st1.address === w.address && st1.old && st1.old.address === was.address, JSON.stringify(st1));
+      assert.equal((await h({ op: 'stats' })).ifname, 'umbra1');
+      // a word about another tunnel drops nothing; the right one drops the one before
+      assert.equal((await h({ op: 'drop', address: w.address, publicKey: w.peer.publicKey })).dropped, false);
+      assert.equal((await h({ op: 'drop', address: was.address, publicKey: was.peer.publicKey })).dropped, true);
+      assert.equal((await h({ op: 'status' })).old, null);
+      // and the turn after that goes back to umbra0
+      const t2 = await h({ op: 'take', privateKey: was.client.privateKey, address: was.address, peer: { ...was.peer, allowed } });
+      assert.ok(t2.turned && t2.shook, JSON.stringify(t2));
+      assert.equal(routeTo('8.8.8.8'), 'umbra0');
+      assert.equal((await h({ op: 'drop', address: w.address, publicKey: w.peer.publicKey })).dropped, true);
+      console.log(`    (the next tunnel shook hands ${t.shakeMs} and ${t2.shakeMs} ms after it was set up)`);
+      ok('two tunnels taking turns: the next one comes up as a second interface and shakes hands before new connections move to it; the one before keeps its routes behind a higher metric until it is dropped by name');
+    }
 
     // the app answers DNS itself, on port 53 of 127.0.0.1 (src/vpn/dns.js)
     {

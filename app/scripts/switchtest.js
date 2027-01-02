@@ -212,6 +212,8 @@ function world(kinds, { standIn = true } = {}) {
   {
     // The VPN off and on: as many sessions, at as many webhosts, and the second one does not notice
     const w = world(['good', 'good', 'good', 'good']);
+    // (the session before lingers as the VPN's would: here only for a moment, so that the count below holds)
+    w.mesh._lingerFor = () => 150;
     w.vpn.enabled = false;
     w.mesh.start();
     const main = () => w.mesh.tunnel && w.mesh.tunnel.ok && !w.mesh.next && !w.mesh.prev && w.mesh.tunnel;
@@ -258,6 +260,67 @@ function world(kinds, { standIn = true } = {}) {
     assert.ok(!w.mesh.decoyVisitor.on && !w.mesh.visitor.on);
     ok(
       'the VPN off or on, turned over twelve times: always two sessions, one at each of two webhosts, and the second one goes on',
+    );
+  }
+  {
+    // two tunnels taking turns: the one before is kept while something goes through it, and closed
+    // (and let go of by the helper, by name) once it goes quiet or its webhost's time is nearly up
+    const w = world(['good', 'good', 'good']);
+    const dropped = [];
+    Object.assign(w.vpn, { helperTurns: true, turns: () => true, dropOld: (use) => dropped.push(use) });
+    w.mesh.drainIdleMs = 400;
+    w.mesh.drainJitterMs = 300;
+    w.mesh.start();
+    await waitFor(() => w.up() && w.mesh.decoy && w.mesh.decoy.heard, 8000, 'a first tunnel and a decoy');
+    const t = w.mesh.tunnel;
+    assert.ok(t.hardEnd - t.expires >= 200_000 && t.hardEnd - t.opened <= 600_000, 'the webhost is asked for time to finish');
+    const busy = setInterval(() => {
+      if (w.mesh.drain === t) w.by(t).sendBinary(Buffer.concat([Buffer.from([0x10]), Buffer.from(t.sid, 'hex')]));
+    }, 50);
+    t.switchAt = 0;
+    await waitFor(() => w.up() && w.mesh.tunnel !== t && w.mesh.drain === t, 8000, 'the next one, with this one kept');
+    await sleep(1200);
+    assert.ok(w.mesh.drain === t && !t.over && !dropped.length, 'kept while something goes through it');
+    assert.equal(w.by(t).open.has(t.sid), true, 'its webhost keeps it too');
+    clearInterval(busy);
+    await waitFor(() => t.over, 3000, 'closed once quiet');
+    assert.ok(!w.mesh.drain && dropped.length === 1 && dropped[0] === t.use, 'and the helper let go of it');
+    assert.ok(!w.by(t).open.has(t.sid), 'its webhost was told');
+    assert.equal(w.vpn.gaps, 0);
+    // its webhost's time nearly up: closed, however busy
+    const u = w.mesh.tunnel;
+    u.switchAt = 0;
+    await waitFor(() => w.up() && w.mesh.drain === u, 8000, 'the next one');
+    const busy2 = setInterval(() => w.by(u).sendBinary(Buffer.concat([Buffer.from([0x10]), Buffer.from(u.sid, 'hex')])), 50);
+    u.hardEnd = Date.now() + 5200;
+    await waitFor(() => u.over, 3000, 'closed before the webhost would');
+    clearInterval(busy2);
+    // the next turn while one is still kept: it goes first (two side by side at most)
+    const v = w.mesh.tunnel;
+    v.switchAt = 0;
+    await waitFor(() => w.up() && w.mesh.drain === v, 8000, 'kept');
+    const x = w.mesh.tunnel;
+    v.lastData = Date.now() + 60_000;
+    x.switchAt = 0;
+    await waitFor(() => w.up() && w.mesh.tunnel !== x && w.mesh.drain === x, 8000, 'the next');
+    assert.ok(v.over, 'the one kept before went first');
+    // the decoy lingers the same way once the next one has taken over
+    const d = w.mesh.decoy;
+    d.switchAt = 0;
+    await waitFor(() => w.mesh.decoy && w.mesh.decoy !== d && w.mesh.decoy.heard, 8000, 'the next decoy');
+    await waitFor(() => d.drainUntil || d.over, 2000, 'the next tick');
+    assert.ok(!d.over && d.drainUntil > Date.now(), 'the one before lingers');
+    d.drainUntil = Math.min(d.drainUntil, Date.now() + 200); // (sometimes it lingers for minutes, as the VPN's may)
+    await waitFor(() => d.over, 3000, 'and then goes');
+    // a helper without it: closed at once, as before (and the decoy with it, below)
+    w.vpn.helperTurns = false;
+    const y = w.mesh.tunnel;
+    y.switchAt = 0;
+    await waitFor(() => w.up() && w.mesh.tunnel !== y && y.over, 8000, 'closed once the next one answers');
+    assert.ok(!w.mesh.drain || w.mesh.drain !== y);
+    w.stop();
+    ok(
+      'two tunnels taking turns: the one before is kept while its connections are busy, closed once they are quiet or its webhost\'s time is nearly up, and let go of by name; two at most; the decoy lingers like it; an older helper closes it at once',
     );
   }
   console.log(`\nAll ${n} checks of switching and decoys passed.`);

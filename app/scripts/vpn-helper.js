@@ -5,8 +5,8 @@
  *
  * The desktop app is NOT root, but switching the computer's traffic into a
  * WireGuard tunnel needs root. This small daemon runs as root, listens on a local
- * socket that only the installing user's group can open, and accepts exactly seven
- * commands: up, set-peer, clear-peer, down, status, guard, nodes. Every field is
+ * socket that only the installing user's group can open, and accepts exactly ten
+ * commands: up, set-peer, take, drop, clear-peer, down, status, stats, guard, nodes. Every field is
  * validated against strict patterns, and the WireGuard config and the firewall rules are
  * written by the helper itself; commands run with execFile (no shell), so nothing the
  * app sends can become a shell command.
@@ -56,13 +56,56 @@ const dgram = require('dgram');
 const path = require('path');
 const { execFile } = require('child_process');
 
-const VERSION = 6; // 2: the firewall ("guard", "nodes"); 3: counts ("stats"); 4: "set-peer" takes a new address and key; 5: "dnsPort"; 6: no new command (Linux: keys reach wg at all, 1.14.3; Windows: every packet is looked at)
+const VERSION = 7; // 2: the firewall ("guard", "nodes"); 3: counts ("stats"); 4: "set-peer" takes a new address and key; 5: "dnsPort"; 6: no new command (Linux: keys reach wg at all, 1.14.3; Windows: every packet is looked at); 7: "take" and "drop", two tunnels taking turns (Linux, 1.16.0)
 // What the firewall counts, for the app's VPN page: packets it stopped from leaving outside
 // the tunnel ("kept"), and what went into the tunnel and came out of it, by kind. Counts
 // only: no address and no port is kept, and nothing of a packet is looked at but its protocol
 // and whether it is DNS.
 const COUNTERS = ['kept', 'out_tcp', 'out_udp', 'out_dns', 'out_other', 'in_tcp', 'in_udp', 'in_dns', 'in_other'];
 const IFACE = 'umbra0';
+/*
+ * Two tunnels taking turns (Linux, version 7). The next webhost's tunnel comes up on the other
+ * interface while the one in use goes on, and new connections move to it once it has shaken
+ * hands: there is no moment without a tunnel. Connections that were open stay in the tunnel they
+ * began in, by their source address (a rule of their own, and the old routes in a table of their
+ * own), until the app says they are done ("drop"). Both names are in the firewall at all times.
+ */
+const IFACES = [IFACE, 'umbra1'];
+const IF_SET = `{ ${IFACES.map((n) => `"${n}"`).join(', ')} }`;
+const TURN_TABLE = { umbra0: 51828, umbra1: 51829 };
+const TURN_PRIO = 5180;
+/*
+ * Linux: each connection that begins in a tunnel is marked with that tunnel (conntrack, by the
+ * interface its first packet goes to), and its later packets are routed by that mark through its
+ * tunnel's own table. (Not by source address: two webhosts may well give this computer the same
+ * address in their tunnels.) Connections that begin outside the tunnels, to the local network or to
+ * Umbra's own nodes, are not marked and go by the main routes as before.
+ */
+const TURN_MARK = { umbra0: 0x5180, umbra1: 0x5181 };
+const TURNS_NFT = 'umbra_turns';
+function turnsScript() {
+  const hex = (n) => '0x' + n.toString(16);
+  const keep = IFACES.map((n) => `    ct mark & 0xffff == ${hex(TURN_MARK[n])} meta mark set ${hex(TURN_MARK[n])}`);
+  return [
+    `table inet ${TURNS_NFT}`,
+    `delete table inet ${TURNS_NFT}`,
+    `table inet ${TURNS_NFT} {`,
+    '  chain out {',
+    '    type route hook output priority mangle; policy accept;',
+    ...IFACES.map(
+      (n) => `    ct state new oifname "${n}" ct mark & 0xffff == 0 ct mark set ct mark | ${hex(TURN_MARK[n])}`,
+    ),
+    ...keep,
+    '  }',
+    '  chain seen {',
+    '    type filter hook prerouting priority mangle; policy accept;',
+    ...keep,
+    '  }',
+    '}',
+    '',
+  ].join('\n');
+}
+const SHAKE_MS = 2500; // how long the next tunnel has to shake hands before new connections move to it anyway
 const GUARD = 'umbra_guard';
 // (the main rules every Mac comes with evaluate every anchor below com.apple)
 const ANCHOR = 'com.apple/umbra_guard';
@@ -133,9 +176,12 @@ const installed = (name) =>
 function guardScript({ dns = null, dnsPort = null, nodes = [], inbound = [], endpoint = null, address = null } = {}) {
   if (dns !== null && !okIp(dns)) throw new Error('invalid DNS server');
   if (!okPort(dnsPort)) throw new Error('invalid DNS port');
-  if (address !== null && !okIp(address)) throw new Error('invalid tunnel address');
+  const addrs = address === null ? [] : Array.isArray(address) ? [...new Set(address)] : [address];
+  if (!addrs.every(okIp) || addrs.length > 2 || (address !== null && !addrs.length))
+    throw new Error('invalid tunnel address');
   if (!okNodes(nodes) || !okNodes(inbound)) throw new Error('invalid node list');
-  if (endpoint !== null && !okEp(endpoint)) throw new Error('invalid endpoint');
+  const eps = endpoint === null ? [] : Array.isArray(endpoint) ? [...new Set(endpoint)] : [endpoint];
+  if (!eps.every(okEp) || eps.length > 2 || (endpoint !== null && !eps.length)) throw new Error('invalid endpoint');
   const pair = (e) => e.replace(/:(\d+)$/, ' . $1');
   const set = (name, list) => [
     `  set ${name} {`,
@@ -144,7 +190,7 @@ function guardScript({ dns = null, dnsPort = null, nodes = [], inbound = [], end
     '  }',
   ];
   const refuse = ['    meta l4proto tcp reject with tcp reset', '    reject with icmpx type admin-prohibited'];
-  const remote = endpoint && !endpoint.startsWith('127.') ? endpoint.split(':') : null;
+  const remotes = eps.filter((e) => !e.startsWith('127.')).map((e) => e.split(':'));
   const lines = [
     // (make sure it exists, delete it, write it again: one transaction)
     `table inet ${GUARD}`,
@@ -161,10 +207,10 @@ function guardScript({ dns = null, dnsPort = null, nodes = [], inbound = [], end
     '  }',
     '  chain guard_permit {',
     '    oifname "lo" accept',
-    `    meta nfproto ipv4 oifname "${IFACE}" accept`,
+    `    meta nfproto ipv4 oifname ${IF_SET} accept`,
     '    ip daddr . tcp dport @umbra_nodes accept',
     '    ip daddr . tcp sport @umbra_inbound accept',
-    ...(remote ? [`    ip daddr ${remote[0]} udp dport ${remote[1]} accept`] : []),
+    ...remotes.map(([ip, port]) => `    ip daddr ${ip} udp dport ${port} accept`),
     '    ip daddr @local_nets meta l4proto { tcp, udp } th dport != { 53, 853 } accept',
     '    ip daddr @local_nets meta l4proto != { tcp, udp } accept',
     '    udp sport 68 udp dport 67 accept',
@@ -204,7 +250,7 @@ function guardScript({ dns = null, dnsPort = null, nodes = [], inbound = [], end
     '  }',
     '  chain guard_post {',
     '    type filter hook postrouting priority filter; policy accept;',
-    `    meta nfproto ipv4 oifname "${IFACE}" jump guard_count_out`,
+    `    meta nfproto ipv4 oifname ${IF_SET} jump guard_count_out`,
     '    jump guard_permit',
     '    counter name kept',
     '    drop',
@@ -212,12 +258,12 @@ function guardScript({ dns = null, dnsPort = null, nodes = [], inbound = [], end
     '  chain guard_seen {',
     // (it only counts: nothing is decided here)
     '    type filter hook prerouting priority filter; policy accept;',
-    `    meta nfproto ipv4 iifname "${IFACE}" jump guard_count_in`,
+    `    meta nfproto ipv4 iifname ${IF_SET} jump guard_count_in`,
     '  }',
     '  chain guard_source {',
     // what enters the tunnel carries the tunnel's address (the far end takes nothing else)
     '    type nat hook postrouting priority srcnat; policy accept;',
-    `    meta nfproto ipv4 oifname "${IFACE}" masquerade`,
+    `    meta nfproto ipv4 oifname ${IF_SET} masquerade`,
     '  }',
   ];
   if (dns)
@@ -226,21 +272,21 @@ function guardScript({ dns = null, dnsPort = null, nodes = [], inbound = [], end
       '    type nat hook output priority dstnat; policy accept;',
       dnsPort
         ? `    meta nfproto ipv4 oifname != "lo" meta l4proto { tcp, udp } th dport 53 redirect to :${dnsPort}`
-        : `    meta nfproto ipv4 oifname != { "lo", "${IFACE}" } meta l4proto { tcp, udp } th dport 53 dnat ip to ${dns}`,
+        : `    meta nfproto ipv4 oifname != { "lo", ${IFACES.map((n) => `"${n}"`).join(', ')} } meta l4proto { tcp, udp } th dport 53 dnat ip to ${dns}`,
       '  }',
       '  chain guard_dns_in {',
       // (DNS passing through from a container or a virtual machine; not what is asked of this computer itself)
       '    type nat hook prerouting priority dstnat; policy accept;',
-      `    meta nfproto ipv4 iifname != { "lo", "${IFACE}" } fib daddr type != local meta l4proto { tcp, udp } th dport 53 dnat ip to ${dns}`,
+      `    meta nfproto ipv4 iifname != { "lo", ${IFACES.map((n) => `"${n}"`).join(', ')} } fib daddr type != local meta l4proto { tcp, udp } th dport 53 dnat ip to ${dns}`,
       '  }',
     );
-  if (address)
+  if (addrs.length)
     lines.push(
       '  chain guard_in {',
       '    type filter hook prerouting priority raw; policy accept;',
       // (not on the loopback, where nothing from outside arrives: the answers of the app's own
       // DNS server come back there under the address of the server that was asked)
-      `    iifname != { "lo", "${IFACE}" } ip daddr ${address} fib saddr type != local drop`,
+      `    iifname != { "lo", ${IFACES.map((n) => `"${n}"`).join(', ')} } ip daddr ${addrs.length > 1 ? `{ ${addrs.join(', ')} }` : addrs[0]} fib saddr type != local drop`,
       '  }',
     );
   lines.push('}', '');
@@ -253,24 +299,30 @@ function guardScript({ dns = null, dnsPort = null, nodes = [], inbound = [], end
  * judged by the rules as they are now, also one of a connection that was allowed a moment ago.
  */
 function pfScript({ nodes = [], inbound = [], endpoint = null, address = null, ifname = null } = {}) {
-  if (address !== null && !okIp(address)) throw new Error('invalid tunnel address');
+  const list = (v) => (v === null ? [] : Array.isArray(v) ? [...new Set(v)] : [v]);
+  const addrs = list(address);
+  const ifs = list(ifname);
+  const eps = list(endpoint);
+  if (!addrs.every(okIp) || addrs.length > 2 || (address !== null && !addrs.length))
+    throw new Error('invalid tunnel address');
   if (!okNodes(nodes) || !okNodes(inbound)) throw new Error('invalid node list');
-  if (endpoint !== null && !okEp(endpoint)) throw new Error('invalid endpoint');
-  if (ifname !== null && !/^utun\d{1,4}$/.test(ifname)) throw new Error('invalid tunnel interface');
+  if (!eps.every(okEp) || eps.length > 2 || (endpoint !== null && !eps.length)) throw new Error('invalid endpoint');
+  if (!ifs.every((n) => /^utun\d{1,4}$/.test(n)) || ifs.length > 2 || (ifname !== null && !ifs.length))
+    throw new Error('invalid tunnel interface');
   const two = (e) => e.split(':');
-  const remote = endpoint && !endpoint.startsWith('127.') ? two(endpoint) : null;
+  const remotes = eps.filter((e) => !e.startsWith('127.')).map(two);
   const local =
     '{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24, 239.0.0.0/8, 255.255.255.255 }';
   return [
     'pass out quick on lo0 all no state',
-    ...(ifname ? [`pass out quick on ${ifname} inet all no state`] : []),
+    ...ifs.map((n) => `pass out quick on ${n} inet all no state`),
     ...[...new Set(nodes)]
       .map(two)
       .map(([ip, port]) => `pass out quick inet proto tcp from any to ${ip} port ${port} no state`),
     ...[...new Set(inbound)]
       .map(two)
       .map(([ip, port]) => `pass out quick inet proto tcp from any port ${port} to ${ip} no state`),
-    ...(remote ? [`pass out quick inet proto udp from any to ${remote[0]} port ${remote[1]} no state`] : []),
+    ...remotes.map(([ip, port]) => `pass out quick inet proto udp from any to ${ip} port ${port} no state`),
     'block return out quick proto { tcp, udp } from any to any port { 53, 853 } label "kept"',
     `pass out quick inet from any to ${local} no state`,
     'pass out quick inet proto udp from any port 68 to any port 67 no state',
@@ -278,8 +330,17 @@ function pfScript({ nodes = [], inbound = [], endpoint = null, address = null, i
     'pass out quick inet6 proto udp from fe80::/10 port 546 to { fe80::/10, ff02::/16 } port 547 no state',
     'block return out quick all label "kept"',
     // (someone on the local network feeling for the tunnel's address from outside: see guardScript)
-    ...(ifname && address
-      ? ['pass in quick on lo0 all no state', `block drop in quick on ! ${ifname} inet from any to ${address}`]
+    ...(ifs.length && addrs.length
+      ? [
+          'pass in quick on lo0 all no state',
+          // (pf's "on !" takes one interface: with two tunnels, what reaches an address of theirs on any other is dropped)
+          ...(ifs.length === 1
+            ? addrs.map((a) => `block drop in quick on ! ${ifs[0]} inet from any to ${a}`)
+            : [
+                ...ifs.map((n) => `pass in quick on ${n} inet from any to { ${addrs.join(', ')} } no state`),
+                `block drop in quick inet from any to { ${addrs.join(', ')} }`,
+              ]),
+        ]
       : []),
     '',
   ].join('\n');
@@ -350,6 +411,11 @@ class VpnHelper {
     this.relay = null; // (macOS) port 53 of 127.0.0.1, handed on to the app's own DNS server
     // what tables that have since been replaced or removed had counted (a new table starts at zero)
     this.carried = {};
+    this.cur = IFACE; // (Linux) the interface new connections go into: umbra0 or umbra1
+    this.turned = false; // (Linux) "take" has set up a second interface or its rules
+    this.spareMade = false; // (Linux) umbra1 was made (by this helper, or by one that was killed: not known, so null at adopt)
+    this.marks = null; // (Linux) connections are marked with their tunnel: true, false (it could not be done), null (not yet)
+    this.old = null; // (Linux) the tunnel before, kept for the connections it has: {ifname, peer, address, allowed}
   }
 
   /**
@@ -368,11 +434,11 @@ class VpnHelper {
    * it. Routes, and WireGuard's own "wg" command, know the tunnel by this name only (on macOS
    * "wg set umbra0" finds nothing: wg-quick alone knows the other name).
    */
-  _ifname() {
-    if (this.platform !== 'darwin') return IFACE;
+  _ifname(name = this.cur) {
+    if (this.platform !== 'darwin') return name;
     let ifn = '';
     try {
-      ifn = fs.readFileSync(path.join(this.nameDir, `${IFACE}.name`), 'utf8').trim();
+      ifn = fs.readFileSync(path.join(this.nameDir, `${name}.name`), 'utf8').trim();
     } catch (_) {
       /* no such file: the interface is not up */
     }
@@ -402,8 +468,15 @@ class VpnHelper {
       for (const c of del)
         await this.exec('route', ['-q', '-n', 'delete', '-inet', c, '-interface', ifn]).catch(() => {});
     } else {
-      for (const c of add) await this.exec('ip', ['-4', 'route', 'replace', c, 'dev', IFACE]);
-      for (const c of del) await this.exec('ip', ['-4', 'route', 'del', c, 'dev', IFACE]).catch(() => {});
+      const dev = this._ifname();
+      for (const c of add) await this.exec('ip', ['-4', 'route', 'replace', c, 'dev', dev]);
+      for (const c of del) await this.exec('ip', ['-4', 'route', 'del', c, 'dev', dev]).catch(() => {});
+      // (and in its own table, which its connections go by)
+      if (this.marks) {
+        const t = String(TURN_TABLE[dev]);
+        for (const c of add) await this.exec('ip', ['-4', 'route', 'replace', c, 'dev', dev, 'table', t]);
+        for (const c of del) await this.exec('ip', ['-4', 'route', 'del', c, 'dev', dev, 'table', t]).catch(() => {});
+      }
     }
   }
 
@@ -537,8 +610,8 @@ class VpnHelper {
       }
     if (this.platform === 'linux' && this.has('resolvectl'))
       try {
-        await this.exec('resolvectl', ['dns', IFACE, c.dns]);
-        await this.exec('resolvectl', ['domain', IFACE, '~.']);
+        await this.exec('resolvectl', ['dns', this._ifname(), c.dns]);
+        await this.exec('resolvectl', ['domain', this._ifname(), '~.']);
         return 'resolved';
       } catch (_) {
         /* not running: the firewall, if there is one */
@@ -570,8 +643,8 @@ class VpnHelper {
           await this.exec('route', ['-q', '-n', 'add', '-inet', c, '-interface', ifn]);
         }
       } else {
-        await this.exec('ip', ['-4', 'address', 'replace', `${cmd.address}/32`, 'dev', IFACE]);
-        if (was) await this.exec('ip', ['-4', 'address', 'del', `${was}/32`, 'dev', IFACE]).catch(() => {});
+        await this.exec('ip', ['-4', 'address', 'replace', `${cmd.address}/32`, 'dev', this._ifname()]);
+        if (was) await this.exec('ip', ['-4', 'address', 'del', `${was}/32`, 'dev', this._ifname()]).catch(() => {});
       }
       this.state.address = cmd.address;
     }
@@ -722,15 +795,20 @@ class VpnHelper {
     dnsPort = (this.iface && this.iface.dnsPort) || null,
     endpoint = null,
     address = null,
+    names = null, // (macOS) the tunnels to let out, where they are not the one in use and the one before
   } = {}) {
     const mac = this.platform === 'darwin';
     let ifname = null;
-    if (mac && address)
-      try {
-        ifname = this._ifname();
-      } catch (_) {
-        /* not up yet: written again once it is */
-      }
+    if (mac && address) {
+      const ifs = [];
+      for (const n of names || [this.cur, this.old && this.old.ifname])
+        try {
+          if (n) ifs.push(this._ifname(n));
+        } catch (_) {
+          /* not up yet: written again once it is */
+        }
+      ifname = ifs.length ? ifs : null;
+    }
     const script = mac
       ? pfScript({ nodes: this.guard.nodes, inbound: this.guard.inbound, endpoint, address, ifname })
       : guardScript({
@@ -838,6 +916,7 @@ class VpnHelper {
             armed: this.guard.armed,
             guard: this.guard.on,
             up: this.state.up,
+            ...(this.turned ? { turned: true } : {}),
             ...(this.guard.token ? { token: this.guard.token } : {}),
             nodes: this.guard.nodes,
             inbound: this.guard.inbound,
@@ -867,6 +946,11 @@ class VpnHelper {
     if (fs.existsSync(file)) {
       await this.exec('wg-quick', ['down', file]).catch(() => {});
       fs.rmSync(file, { force: true });
+      // (and the second interface and its rules, where it had set them up)
+      if (saved.turned) {
+        this.spareMade = null;
+        await this._turnsDown().catch(() => {});
+      }
     }
     await this._macDnsBack().catch(() => {});
     if (!['linux', 'darwin'].includes(this.platform) || this.guard.available === false) return;
@@ -979,8 +1063,358 @@ class VpnHelper {
     for (const s of r.links) s.destroy();
   }
 
+
+  /* ---------- Linux: two tunnels taking turns ---------- */
+
+  /** This computer's addresses in its tunnels: the one in use, and the one before while it is kept. */
+  _addrs() {
+    const a = [this.state.address, this.old && this.old.address].filter(Boolean);
+    return a.length ? [...new Set(a)] : null;
+  }
+
+  /** The WireGuard endpoints the firewall lets through: this one, and that of the tunnel before while it is kept. */
+  _eps(ep) {
+    const a = [ep, this.old && this.old.peer.endpoint].filter(Boolean);
+    return a.length > 1 ? [...new Set(a)] : a[0] || null;
+  }
+
+  /** Whether "take" can keep two tunnels side by side here (else it does what "set-peer" does). */
+  _turns() {
+    return (this.platform === 'linux' && this.marks !== false) || this.platform === 'darwin';
+  }
+
+  /** The routes of one tunnel, in its own table (what connections marked with it go by). */
+  async _fill(ifname, allowed) {
+    const table = TURN_TABLE[ifname];
+    const lines = allowed.filter((c) => c !== '::/0').map((c) => `route replace ${c} dev ${ifname} table ${table}`);
+    await this.exec('ip', ['-4', 'route', 'flush', 'table', String(table)]).catch(() => {});
+    await this._ipBatch(lines);
+  }
+
+  /**
+   * Linux, once the first tunnel is up: connections are marked from the start, so that every one of
+   * them can stay in its tunnel at the first change too. Where it cannot be set up (no nftables),
+   * "take" does what "set-peer" does.
+   */
+  async _marksUp() {
+    if (this.platform !== 'linux' || this.marks === false) return;
+    try {
+      fs.mkdirSync(this.confDir, { recursive: true, mode: 0o700 });
+      const file = path.join(this.confDir, 'umbra-turns.nft');
+      fs.writeFileSync(file, turnsScript(), { mode: 0o600 });
+      try {
+        await this.exec('nft', ['-f', file]);
+      } finally {
+        fs.rmSync(file, { force: true });
+      }
+      this.turned = true;
+      this._remember();
+      for (const n of IFACES) {
+        await this.exec('ip', ['-4', 'rule', 'del', 'priority', String(TURN_PRIO + (TURN_MARK[n] & 1))]).catch(() => {});
+        await this.exec('ip', [
+          '-4',
+          'rule',
+          'add',
+          'priority',
+          String(TURN_PRIO + (TURN_MARK[n] & 1)),
+          'fwmark',
+          `0x${TURN_MARK[n].toString(16)}/0xffff`,
+          'lookup',
+          String(TURN_TABLE[n]),
+        ]);
+      }
+      await this._fill(IFACE, this.allowed || []);
+      await this._loose(IFACE);
+      this.marks = true;
+    } catch (_) {
+      this.marks = false;
+      await this._turnsDown().catch(() => {});
+    }
+  }
+  /** Replies of a connection come in by the tunnel it is in, which need not be the one the main routes name. */
+  async _loose(ifname) {
+    await this.exec('sysctl', ['-qw', `net.ipv4.conf.${ifname}.rp_filter=2`]).catch(() => {});
+  }
+
+
+  /** Routes as one batch for ip: each line is a whole command ("route replace ..."). */
+  async _ipBatch(lines) {
+    if (lines.length) await this.exec('ip', ['-4', '-force', '-batch', '-'], lines.join('\n') + '\n');
+  }
+
+  /** The connections with this source address go on in this interface's tunnel, whatever the main routes say. */
+  async _stick(ifname, address, allowed) {
+    if (this.platform === 'darwin') {
+      // (macOS: routes scoped to the old utun; a connection whose address is that utun's is sent by them)
+      const ifn = this._ifname(ifname);
+      for (const c of allowed.filter((x) => x !== '::/0'))
+        await this.exec('route', ['-q', '-n', 'add', '-inet', '-ifscope', ifn, c, '-interface', ifn]).catch(() => {});
+      return;
+    }
+    // (Linux: its connections carry its mark, and its table has its routes since it was set up)
+    void address;
+    void allowed;
+  }
+
+  /** What _stick set up for this interface, taken away again. */
+  async _unstick(ifname, address, allowed = null) {
+    if (this.platform === 'darwin') {
+      if (!allowed) return;
+      let ifn;
+      try {
+        ifn = this._ifname(ifname);
+      } catch (_) {
+        return; // (the utun is gone, and its routes with it)
+      }
+      for (const c of allowed.filter((x) => x !== '::/0'))
+        await this.exec('route', ['-q', '-n', 'delete', '-inet', '-ifscope', ifn, c, '-interface', ifn]).catch(() => {});
+      return;
+    }
+    void address;
+    await this.exec('ip', ['-4', 'route', 'flush', 'table', String(TURN_TABLE[ifname])]).catch(() => {});
+  }
+
+  /** The main routes (new connections) into this interface, and those it does not have out of them. */
+  async _routesTo(ifname, next, was) {
+    const v4 = (l) => (l || []).filter((c) => c !== '::/0');
+    const keep = new Set(v4(next));
+    if (this.platform === 'darwin') {
+      const ifn = this._ifname(ifname);
+      for (const c of v4(next))
+        await this.exec('route', ['-q', '-n', 'change', '-inet', c, '-interface', ifn]).catch(() =>
+          this.exec('route', ['-q', '-n', 'add', '-inet', c, '-interface', ifn]),
+        );
+      for (const c of v4(was).filter((x) => !keep.has(x)))
+        await this.exec('route', ['-q', '-n', 'delete', '-inet', c]).catch(() => {});
+      return;
+    }
+    await this._ipBatch([
+      ...v4(next).map((c) => `route replace ${c} dev ${ifname}`),
+      ...v4(was)
+        .filter((c) => !keep.has(c))
+        .map((c) => `route del ${c}`),
+    ]);
+  }
+
+  /** The interface's WireGuard handshake time in seconds, or 0 while it has none. */
+  async _shook(ifname) {
+    let ifn = ifname;
+    try {
+      ifn = this._ifname(ifname);
+    } catch (_) {
+      return 0;
+    }
+    const hs = String(await this.exec('wg', ['show', ifn, 'latest-handshakes']).catch(() => ''))
+      .trim()
+      .split(/\s+/);
+    return typeof hs[1] === 'string' && /^\d{1,12}$/.test(hs[1]) ? +hs[1] : 0;
+  }
+
+  /** The interface that is not in use now: made if it is not there (umbra0 is made by wg-quick at "up"). */
+  async _spare(to, cmd = null) {
+    if (this.platform === 'darwin') {
+      // (a utun is made by wg-quick, which notes its name; one made before is set up anew by _take)
+      try {
+        this._ifname(to);
+        return false;
+      } catch (_) {
+        /* not there yet */
+      }
+      const file = path.join(this.confDir, to + '.conf');
+      fs.writeFileSync(
+        file,
+        [
+          '[Interface]',
+          `PrivateKey = ${cmd.privateKey}`,
+          `Address = ${cmd.address}/32`,
+          'Table = off',
+          '',
+          '[Peer]',
+          `PublicKey = ${cmd.peer.publicKey}`,
+          `PresharedKey = ${cmd.peer.psk}`,
+          `Endpoint = ${cmd.peer.endpoint}`,
+          `AllowedIPs = ${allowedOf(cmd.peer).join(', ')}`,
+          'PersistentKeepalive = 25',
+          '',
+        ].join('\n'),
+        { mode: 0o600 },
+      );
+      await this.exec('wg-quick', ['up', file]);
+      return true;
+    }
+    let there = true;
+    await this.exec('ip', ['link', 'show', 'dev', to]).catch(() => (there = false));
+    if (!there) await this.exec('ip', ['link', 'add', 'dev', to, 'type', 'wireguard']);
+    if (to === 'umbra1') this.spareMade = true;
+    let mtu = '';
+    try {
+      mtu = fs.readFileSync(`/sys/class/net/${this.cur}/mtu`, 'utf8').trim();
+    } catch (_) {
+      /* the size the system chooses */
+    }
+    await this.exec('ip', ['link', 'set', 'dev', to, ...(/^\d{3,5}$/.test(mtu) ? ['mtu', mtu] : []), 'up']);
+    await this._loose(to);
+  }
+
+  /**
+   * The tunnel before goes: its connections are done, or its place is needed. Only where it is the
+   * one that was asked for (match), so that a word that comes late never takes the one in use.
+   */
+  async _dropOld(match = null) {
+    const o = this.old;
+    if (!o) return false;
+    if (match && (match.address !== o.address || match.publicKey !== o.peer.publicKey)) return false;
+    this.old = null;
+    await this._unstick(o.ifname, o.address, o.allowed);
+    let dev = o.ifname;
+    try {
+      dev = this._ifname(o.ifname);
+    } catch (_) {
+      /* gone */
+    }
+    await this.exec('wg', ['set', dev, 'peer', o.peer.publicKey, 'remove']).catch(() => {});
+    if (o.address && this.platform === 'darwin') await this.exec('ifconfig', [dev, 'inet', o.address, '-alias']).catch(() => {});
+    else if (o.address)
+      await this.exec('ip', ['-4', 'address', 'del', `${o.address}/32`, 'dev', o.ifname]).catch(() => {});
+    if (this.guard.on)
+      await this._guardApply({
+        dns: this.guard.dns,
+        endpoint: this._eps(this.state.peer ? this.state.peer.endpoint : null),
+        address: this._addrs(),
+      }).catch(() => {});
+    return true;
+  }
+
+  /**
+   * Move new connections to the next tunnel, on the other interface, and keep this one for the
+   * connections it has. The firewall lets both through all along, and every route points into one
+   * of the two: nothing can leave around them at any moment.
+   */
+  async _take(cmd) {
+    this.turned = true; // (_turnsDown has something to take away)
+    this._remember();
+    const next = allowedOf(cmd.peer);
+    const from = this.cur;
+    const to = IFACES.find((n) => n !== from);
+    const o = this.old;
+    const back = o && o.peer.publicKey === cmd.peer.publicKey && o.address === cmd.address;
+    if (o && !back) await this._dropOld();
+    const made = !back && (await this._spare(to, cmd));
+    const dev = this._ifname(to);
+    if (!back && !made) {
+      await this.exec('wg', ['set', dev, 'private-key', '/dev/stdin'], cmd.privateKey + '\n');
+      await this.exec(
+        'wg',
+        [
+          'set',
+          dev,
+          'peer',
+          cmd.peer.publicKey,
+          'preshared-key',
+          '/dev/stdin',
+          'endpoint',
+          cmd.peer.endpoint,
+          'allowed-ips',
+          next.join(','),
+          'persistent-keepalive',
+          '25',
+        ],
+        cmd.peer.psk + '\n',
+      );
+      if (this.platform === 'darwin') {
+        const had = this.slotAddr && this.slotAddr[to];
+        await this.exec('ifconfig', [dev, 'inet', `${cmd.address}/32`, cmd.address, 'alias']);
+        if (had && had !== cmd.address) await this.exec('ifconfig', [dev, 'inet', had, '-alias']).catch(() => {});
+      } else await this.exec('ip', ['-4', 'address', 'replace', `${cmd.address}/32`, 'dev', to]);
+    }
+    this.slotAddr = { ...(this.slotAddr || {}), [to]: cmd.address };
+    // the firewall first: both addresses, both interfaces (the names are always in it)
+    let guardError = null;
+    if (this.guard.on)
+      try {
+        await this._guardApply({
+          dns: cmd.dns || null,
+          endpoint: [cmd.peer.endpoint, this.state.peer && this.state.peer.endpoint].filter(Boolean),
+          address: [cmd.address, this.state.address].filter(Boolean),
+          names: [to, from],
+        });
+      } catch (e) {
+        guardError = e.message;
+      }
+    // (persistent-keepalive sends at once: the handshake is under way. New connections wait for it
+    // here, not in the tunnel, while the ones that are open go on in the one before)
+    const began = Date.now();
+    let shook = await this._shook(to);
+    while (!shook && Date.now() - began < SHAKE_MS) {
+      await new Promise((r) => setTimeout(r, 25));
+      shook = await this._shook(to);
+    }
+    // open connections stay where they are, then new ones go to the next tunnel
+    const was = { ifname: from, peer: this.state.peer, address: this.state.address, allowed: this.allowed };
+    if (this.platform === 'linux') {
+      // (its table before the main routes change: a connection that begins in it is routed by it at once)
+      await this._fill(to, next);
+    } else {
+      if (was.peer && was.address) await this._stick(from, was.address, was.allowed || next);
+      await this._unstick(to, back ? cmd.address : null, back ? o.allowed : null);
+    }
+    await this._routesTo(to, next, this.allowed);
+    this.cur = to;
+    this.old = was.peer && was.address ? was : null;
+    this.allowed = next;
+    this.state.peer = { publicKey: cmd.peer.publicKey, endpoint: cmd.peer.endpoint };
+    this.state.address = cmd.address;
+    if (this.iface)
+      Object.assign(this.iface, { address: cmd.address, privateKey: cmd.privateKey, dnsPort: cmd.dnsPort || null });
+    // DNS that the system keeps per interface goes with the new one
+    if (cmd.dns && this.state.dnsBy === 'resolved') {
+      await this.exec('resolvectl', ['dns', to, cmd.dns]).catch(() => {});
+      await this.exec('resolvectl', ['domain', to, '~.']).catch(() => {});
+      await this.exec('resolvectl', ['revert', from]).catch(() => {});
+    }
+    if (this.iface && cmd.dns) this.iface.dns = cmd.dns;
+    return {
+      ok: true,
+      turned: true,
+      shook: !!shook,
+      shakeMs: Date.now() - began,
+      guard: { ...this._guardInfo(), error: guardError },
+      ownDns: this._ownDns(),
+    };
+  }
+
+  /** Whatever two tunnels taking turns left: the second interface, its rules and tables. */
+  async _turnsDown() {
+    if (!this._turns()) return;
+    const o = this.old;
+    this.old = null;
+    this.slotAddr = null;
+    if (this.platform === 'darwin') {
+      if (o) await this._unstick(o.ifname, o.address, o.allowed);
+      const file = path.join(this.confDir, 'umbra1.conf');
+      if (fs.existsSync(file)) await this.exec('wg-quick', ['down', file]).catch(() => {});
+      fs.rmSync(file, { force: true });
+      this.cur = IFACE;
+      this.turned = false;
+      return;
+    }
+    void o;
+    await this.exec('nft', ['delete', 'table', 'inet', TURNS_NFT]).catch(() => {});
+    for (const n of IFACES) await this._unstick(n, null);
+    // (rules left by a helper that was killed: every one at these priorities is ours)
+    for (const prio of [TURN_PRIO, TURN_PRIO + 1])
+      for (let i = 0; i < 4; i++)
+        if (!(await this.exec('ip', ['-4', 'rule', 'del', 'priority', String(prio)]).then(() => true, () => false)))
+          break;
+    if (this.spareMade !== false) await this.exec('ip', ['link', 'del', 'dev', 'umbra1']).catch(() => {});
+    this.spareMade = false;
+    this.cur = IFACE;
+    this.turned = false;
+  }
+
   async _ifaceDown() {
     this._dnsStop();
+    if (this.turned) await this._turnsDown().catch(() => {});
     try {
       await this.exec('wg-quick', ['down', path.join(this.confDir, IFACE + '.conf')]);
     } finally {
@@ -1002,6 +1436,8 @@ class VpnHelper {
           peer: this.state.peer && { publicKey: this.state.peer.publicKey, endpoint: this.state.peer.endpoint },
           owner: this.owner,
           guard: this._guardInfo(),
+          turns: this._turns(),
+          old: this.old ? { address: this.old.address } : null,
         };
       case 'stats': {
         // Counts only, for the app's VPN page: when the tunnel last heard from the webhost,
@@ -1082,6 +1518,7 @@ class VpnHelper {
             guardError = e.message;
           }
         this.state.dnsBy = await this._dns(cmd);
+        await this._marksUp();
         this._remember();
         return {
           ok: true,
@@ -1159,13 +1596,42 @@ class VpnHelper {
           try {
             await this._guardApply({
               dns: (this.iface && this.iface.dns) || null,
-              endpoint: cmd.peer.endpoint,
-              address: this.state.address,
+              endpoint: this._eps(cmd.peer.endpoint),
+              address: this._addrs(),
             });
           } catch (e) {
             guardError = e.message;
           }
         return { ok: true, guard: { ...this._guardInfo(), error: guardError }, ownDns: this._ownDns() };
+      }
+      case 'take': {
+        // the next tunnel beside the one in use (Linux); elsewhere, and for a tunnel that does
+        // not ride inside Umbra's link, what "set-peer" does
+        if (!this.state.up) throw new Error('interface is down');
+        this._checkPeer(cmd.peer);
+        if (!okKey(cmd.privateKey) || !okIp(cmd.address) || (cmd.dns && !okIp(cmd.dns)) || !okPort(cmd.dnsPort))
+          throw new Error('invalid interface settings');
+        const back = this.old && this.old.peer.publicKey === cmd.peer.publicKey && this.old.address === cmd.address;
+        if (
+          !this._turns() ||
+          // (macOS keeps connections by their address: two tunnels with one address cannot be told apart there)
+          (this.platform === 'darwin' && !back && cmd.address === this.state.address) ||
+          // (no tunnel in use, as after one that went dead: the next one takes its place, and the one
+          // before, if there is one, goes on for its connections)
+          (!this.state.peer && !back) ||
+          allowedOf(cmd.peer).includes('0.0.0.0/0') ||
+          (this.allowed || []).includes('0.0.0.0/0')
+        )
+          return this.handle({ ...cmd, op: 'set-peer' });
+        this._takeNodes(cmd);
+        if (cmd.dns !== undefined && this.iface) this.iface.dnsPort = cmd.dnsPort || null;
+        return this._take(cmd);
+      }
+      case 'drop': {
+        // the tunnel before is done with (its connections have ended): only the one named
+        if (!okIp(cmd.address) || !okKey(cmd.publicKey)) throw new Error('invalid tunnel');
+        const dropped = await this._dropOld({ address: cmd.address, publicKey: cmd.publicKey });
+        return { ok: true, dropped, guard: this._guardInfo() };
       }
       case 'clear-peer': {
         // kill switch: interface and routes stay, so traffic is blocked until the next tunnel
@@ -1174,7 +1640,11 @@ class VpnHelper {
         this.state.peer = null;
         // (no tunnel to send DNS into: it is refused at once, like everything else)
         if (this.guard.on)
-          await this._guardApply({ dns: null, address: this.state.up ? this.state.address : null }).catch(() => {});
+          await this._guardApply({
+            dns: null,
+            endpoint: this._eps(null),
+            address: this.state.up ? this._addrs() : null,
+          }).catch(() => {});
         return { ok: true, guard: this._guardInfo() };
       }
       case 'down': {
@@ -1301,6 +1771,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  turnsScript,
   VpnHelper,
   guardScript,
   pfScript,

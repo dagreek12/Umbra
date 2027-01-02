@@ -59,6 +59,14 @@ async function readLinux(name, root = '/sys/class/net') {
   }
 }
 
+/** The figures of two interfaces together (either may be missing): named after the first that is there. */
+function sum(a, b) {
+  if (!a || !b) return a || b;
+  const out = { ...a };
+  for (const f of FIELDS) out[f] = a[f] + b[f];
+  return out;
+}
+
 /**
  * macOS: the line netstat prints for the interface itself ("<Link#n>"), read by the names in
  * its heading. The address column is empty for a tunnel, so the figures are taken from the
@@ -294,7 +302,12 @@ class TunnelMeter extends EventEmitter {
         return;
       }
       await this._helper(at);
-      const cur = this.ifname ? await this.read(this.ifname) : null;
+      // (Linux: two tunnels may take turns, on umbra0 and umbra1: what both carried)
+      const cur = !this.ifname
+        ? null
+        : this.platform === 'linux' && this.ifname === IFACE
+          ? sum(await this.read(IFACE), await this.read('umbra1'))
+          : await this.read(this.ifname);
       this._take(cur, this.now());
     } finally {
       this.busy = false;

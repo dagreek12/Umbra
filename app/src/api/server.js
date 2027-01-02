@@ -75,7 +75,11 @@ function sixFour(ip) {
   );
 }
 
-function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
+/**
+ * unlimited (1.16.0, --api-unlimited): no limit on requests per visitor, for an API that only the
+ * operator's own tools or website reach (on 127.0.0.1, or behind a proxy that limits by itself).
+ */
+function startApi(engine, { port = 8080, host = '0.0.0.0', unlimited = false } = {}) {
   const hits = new Map();
   const cache = new Map(); // path + query -> { at, code, body }, for the block at `cacheHeight`
   let cacheHeight = -1;
@@ -96,7 +100,7 @@ function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
     // them clear everyone's count).
     if (ip.includes(':') && !ip.startsWith('::ffff:')) ip = sixFour(ip);
     if (hits.size > 100_000 && !hits.has(ip)) hits.clear(); // (a flood from many addresses: start counting again)
-    hits.set(ip, (hits.get(ip) || 0) + 1);
+    if (!unlimited) hits.set(ip, (hits.get(ip) || 0) + 1);
     const takesGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
     // entry: a cached answer, which keeps its gzipped copy once one is made
     const sendText = (code, text, entry = null) => {
@@ -121,7 +125,7 @@ function startApi(engine, { port = 8080, host = '0.0.0.0' } = {}) {
       res.end(text);
     };
     const send = (code, body) => sendText(code, JSON.stringify(body));
-    if (hits.get(ip) > LIMIT_PER_MIN) return send(429, { error: 'too many requests' });
+    if (!unlimited && hits.get(ip) > LIMIT_PER_MIN) return send(429, { error: 'too many requests' });
     if (req.method === 'OPTIONS') {
       res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET' });
       return res.end();

@@ -86,8 +86,11 @@ async function waitFor(fn, ms, what) {
     };
     await Promise.all([h.run(upCmd), h.run({ op: 'down' })]);
     // (on Linux the firewall goes on before the interface comes up, and off after it is down;
-    // before a loaded table is taken away, the helper reads what it has counted: nft -j)
-    assert.deepEqual(slow, [
+    // before a loaded table is taken away, the helper reads what it has counted: nft -j. The marks
+    // for two tunnels taking turns come after the interface, and go before it: each its own step)
+    const marks = slow.slice(6, slow.indexOf('wg-quick down start'));
+    assert.ok(marks.length && marks.every((l, i) => (i % 2 ? / end$/ : / start$/).test(l)), marks.join(','));
+    assert.deepEqual([...slow.slice(0, 6), ...slow.slice(6 + marks.length)].filter((l) => !/^(ip|sysctl|nft delete) /.test(l)), [
       'nft --version start',
       'nft --version end',
       'nft -f start',
@@ -556,9 +559,16 @@ async function waitFor(fn, ms, what) {
       });
       return { h, run, st, confDir };
     };
-    const loaded = (run) => run.filter((r) => r.cmd === 'nft' && r.args[0] === '-f').map((r) => r.input);
+    // (the firewall's scripts; not the marks of two tunnels taking turns, which are a table of their own)
+    const loaded = (run) =>
+      run.filter((r) => r.cmd === 'nft' && r.args[0] === '-f' && !/umbra_turns/.test(r.input || '')).map((r) => r.input);
     // (what the helper did, without its looks at the firewall's counters: nft -j, before a table is replaced)
-    const acts = (run) => run.filter((r) => !(r.cmd === 'nft' && r.args[0] === '-j'));
+    // (nor the marks of two tunnels taking turns: their table, rules and routes, set up once a tunnel is up)
+    const mark = (r) =>
+      r.cmd === 'sysctl' ||
+      (r.cmd === 'ip' && (r.args.includes('rule') || r.args.includes('-batch') || r.args.includes('flush'))) ||
+      (r.cmd === 'nft' && (/umbra_turns/.test(r.input || '') || r.args.includes('umbra_turns')));
+    const acts = (run) => run.filter((r) => !(r.cmd === 'nft' && r.args[0] === '-j') && !mark(r));
     const last = (run) => loaded(run)[loaded(run).length - 1];
     const GONE = 'table inet umbra_guard\ndelete table inet umbra_guard\n';
 
@@ -574,15 +584,15 @@ async function waitFor(fn, ms, what) {
       plain.includes('ip daddr . tcp sport @umbra_inbound accept') && plain.includes('{ 198.51.100.8 . 7447 }'),
     );
     assert.ok(
-      plain.includes('meta nfproto ipv4 oifname "umbra0" accept'),
+      plain.includes('meta nfproto ipv4 oifname { "umbra0", "umbra1" } accept'),
       'IPv4 into the tunnel; IPv6 has no rule for it',
     );
-    assert.ok(!/oifname "umbra0" accept\n(?!.*nfproto)/.test(plain.replace('meta nfproto ipv4 oifname', 'x')));
+    assert.ok(!/oifname \{ "umbra0", "umbra1" \} accept\n(?!.*nfproto)/.test(plain.replace('meta nfproto ipv4 oifname', 'x')));
     assert.ok(plain.includes('ip daddr @local_nets meta l4proto { tcp, udp } th dport != { 53, 853 } accept'));
     assert.ok(!plain.includes('dnat'), 'no tunnel: DNS is refused, not sent anywhere');
     assert.match(
       plain,
-      /chain guard_post \{\n\s+type filter hook postrouting priority filter; policy accept;\n\s+meta nfproto ipv4 oifname "umbra0" jump guard_count_out\n\s+jump guard_permit\n\s+counter name kept\n\s+drop\n/,
+      /chain guard_post \{\n\s+type filter hook postrouting priority filter; policy accept;\n\s+meta nfproto ipv4 oifname \{ "umbra0", "umbra1" \} jump guard_count_out\n\s+jump guard_permit\n\s+counter name kept\n\s+drop\n/,
     );
     assert.match(
       plain,
@@ -603,20 +613,20 @@ async function waitFor(fn, ms, what) {
     }
     assert.match(
       plain,
-      /chain guard_seen \{\n\s+type filter hook prerouting priority filter; policy accept;\n\s+meta nfproto ipv4 iifname "umbra0" jump guard_count_in\n\s+\}/,
+      /chain guard_seen \{\n\s+type filter hook prerouting priority filter; policy accept;\n\s+meta nfproto ipv4 iifname \{ "umbra0", "umbra1" \} jump guard_count_in\n\s+\}/,
     );
     const withDns = guardScript({ dns: '10.77.0.1', endpoint: '127.0.0.1:40000' });
     assert.ok(
-      withDns.includes('oifname != { "lo", "umbra0" } meta l4proto { tcp, udp } th dport 53 dnat ip to 10.77.0.1'),
+      withDns.includes('oifname != { "lo", "umbra0", "umbra1" } meta l4proto { tcp, udp } th dport 53 dnat ip to 10.77.0.1'),
     );
     assert.ok(withDns.includes('fib daddr type != local meta l4proto { tcp, udp } th dport 53 dnat ip to 10.77.0.1'));
     assert.ok(withDns.includes('ct status dnat ip daddr 10.77.0.1 meta l4proto { tcp, udp } th dport 53 accept'));
-    assert.ok(withDns.includes('oifname "umbra0" masquerade') && !withDns.includes('udp dport 40000'));
+    assert.ok(withDns.includes('oifname { "umbra0", "umbra1" } masquerade') && !withDns.includes('udp dport 40000'));
     assert.ok(guardScript({ endpoint: '203.0.113.5:51820' }).includes('ip daddr 203.0.113.5 udp dport 51820 accept'));
     // the tunnel's own address is reached through the tunnel or from this computer, never from the local network
     assert.match(
       guardScript({ address: '10.77.3.4' }),
-      /chain guard_in \{\n\s+type filter hook prerouting priority raw; policy accept;\n\s+iifname != \{ "lo", "umbra0" \} ip daddr 10\.77\.3\.4 fib saddr type != local drop\n/,
+      /chain guard_in \{\n\s+type filter hook prerouting priority raw; policy accept;\n\s+iifname != \{ "lo", "umbra0", "umbra1" \} ip daddr 10\.77\.3\.4 fib saddr type != local drop\n/,
     );
     assert.ok(!plain.includes('guard_in'), 'no interface: no address to guard');
     for (const bad of [
@@ -741,7 +751,7 @@ async function waitFor(fn, ms, what) {
       const order = acts(run).map((x) => x.line.replace(/ \/.*$/, ''));
       assert.deepEqual(order, ['nft -f', 'wg-quick up'], 'the firewall first, then the interface');
       assert.ok(last(run).includes('dnat ip to 1.1.1.1') && last(run).includes('203.0.113.9 . 7447'));
-      assert.ok(last(run).includes('iifname != { "lo", "umbra0" } ip daddr 10.77.3.4 fib saddr type != local drop'));
+      assert.ok(last(run).includes('iifname != { "lo", "umbra0", "umbra1" } ip daddr 10.77.3.4 fib saddr type != local drop'));
       assert.equal(r.dnsBy, 'firewall');
       assert.ok(r.guard.on && r.guard.dns === '1.1.1.1' && r.guard.error === null);
       // the list of nodes changes: only the two sets, in one step
@@ -839,7 +849,8 @@ async function waitFor(fn, ms, what) {
       await h.run(upCmd());
       await h.run({ op: 'clear-peer' });
       await h.run({ op: 'down', disarm: true });
-      assert.ok(!run.some((x) => x.cmd === 'nft'), JSON.stringify(o));
+      // (no firewall; the marks of two tunnels taking turns are a table of their own, not a firewall)
+      assert.ok(!run.some((x) => x.cmd === 'nft' && !mark(x)), JSON.stringify(o));
       assert.equal((await h.run({ op: 'status' })).guard.available, false);
       await assert.rejects(h.run({ op: 'guard', on: true }), /cannot be used here/);
     }
@@ -861,7 +872,7 @@ async function waitFor(fn, ms, what) {
       st.out = (cmd, args) => (cmd === 'wg' && args[0] === 'show' ? `${other}\t1766606400\n` : '');
       await h.run({ op: 'set-peer', peer: upCmd().peer });
       const s = await h.run({ op: 'stats' });
-      assert.deepEqual(s, { version: 6, up: true, ifname: 'utun7', handshake: 1766606400, counts: null });
+      assert.deepEqual(s, { version: 7, up: true, ifname: 'utun7', handshake: 1766606400, counts: null });
       assert.ok(run.some((x) => x.line === 'wg show utun7 latest-handshakes'));
       assert.ok(!run.some((x) => x.cmd === 'wg' && x.args[0] === 'show' && /dump|private|preshared/.test(x.line)));
       // the next webhost's address and the next tunnel's key, on the utun (ifconfig, not ip)
@@ -1019,14 +1030,14 @@ async function waitFor(fn, ms, what) {
       st.out = () => 'not json';
       s = await h.run({ op: 'stats' });
       assert.equal(s.counts, null, 'a figure with a part missing is not given');
-      assert.ok(s.up && s.version === 6);
+      assert.ok(s.up && s.version === 7);
       await h.run({ op: 'down', disarm: true });
       assert.ok(run.some((x) => x.line === 'nft -j list counters table inet umbra_guard'));
     }
     {
       const { h, run } = mk();
       await h.run(upCmd({ guard: false }));
-      assert.ok(h.state.up && !run.some((x) => x.cmd === 'nft' && x.args[0] === '-f'), 'the app asked for no firewall');
+      assert.ok(h.state.up && !run.some((x) => x.cmd === 'nft' && x.args[0] === '-f' && !mark(x)), 'the app asked for no firewall');
     }
     // nothing the app sends reaches the rules unchecked
     {
@@ -1074,6 +1085,7 @@ async function waitFor(fn, ms, what) {
         armed: true,
         guard: true,
         up: true,
+        turned: true, // (the marks of two tunnels taking turns are set up: a helper after this one takes them away)
         nodes: ['198.51.100.7:443'],
         inbound: [],
       });
@@ -1081,8 +1093,11 @@ async function waitFor(fn, ms, what) {
       fs.mkdirSync(next.confDir, { recursive: true });
       fs.writeFileSync(path.join(next.confDir, 'umbra0.conf'), 'left behind');
       await next.h.adopt();
-      assert.ok(next.run[0].line.startsWith('wg-quick down') && !fs.existsSync(path.join(next.confDir, 'umbra0.conf')));
-      assert.equal(next.run[1].line, 'nft list table inet umbra_guard');
+      // (then what two tunnels taking turns had set up goes: the marks, their rules and tables, umbra1)
+      const after = next.run.filter((x) => !mark(x) && !(x.cmd === 'ip' && x.args[0] === 'link'));
+      assert.ok(after[0].line.startsWith('wg-quick down') && !fs.existsSync(path.join(next.confDir, 'umbra0.conf')));
+      assert.ok(next.run.some((x) => x.line === 'nft delete table inet umbra_turns'));
+      assert.equal(after[1].line, 'nft list table inet umbra_guard');
       assert.equal(loaded(next.run).length, 0, 'the rules are left exactly as they are');
       const st = await next.h.run({ op: 'status' });
       assert.ok(st.guard.on && st.guard.armed && st.guard.adopted && st.owner === 'aabbccdd00112233' && !st.up);
@@ -1108,6 +1123,245 @@ async function waitFor(fn, ms, what) {
     ok(
       'the firewall: only the tunnel, the local network (never its DNS) and Umbra nodes by address and port may leave; it is loaded before the interface comes up, stays between tunnels and through a restart of the helper with the kill switch, goes with the tunnel without it; DNS is sent into the tunnel; nothing unchecked reaches the rules; without nft the tunnel works as before and says so',
     );
+  }
+
+  // Two tunnels taking turns (Linux, helper version 7): the next tunnel comes up on the other
+  // interface and shakes hands while the one in use goes on; then open connections stay where they
+  // are (a rule by their source address) and new ones go to the next one. At no step is there a
+  // route that leads nowhere, or a firewall that leaves out either tunnel.
+  {
+    const { guardScript } = require('./vpn-helper');
+    const K = (ch) => ch.repeat(42) + 'A=';
+    const run = [];
+    const links = new Set(['umbra0']);
+    const asked = {};
+    const h = new VpnHelper({
+      confDir: fs.mkdtempSync(path.join(tmp, 'turns-')),
+      platform: 'linux',
+      has: () => false,
+      exec: async (cmd, args, input) => {
+        if (cmd === 'nft' && args[0] === '-f') input = fs.readFileSync(args[1], 'utf8');
+        run.push({ cmd, args, input, line: [cmd, ...args].join(' ') });
+        if (cmd === 'ip' && args[0] === 'link' && args[1] === 'show' && !links.has(args[3])) throw new Error('no device');
+        if (cmd === 'ip' && args[0] === 'link' && args[1] === 'add') links.add(args[3]);
+        if (cmd === 'ip' && args[0] === 'link' && args[1] === 'del') links.delete(args[3]);
+        if (cmd === 'wg' && args[0] === 'show') {
+          asked[args[1]] = (asked[args[1]] || 0) + 1;
+          return asked[args[1]] > 3 ? `${K('P')}\t1766606400\n` : `${K('P')}\t0\n`;
+        }
+        return '';
+      },
+    });
+    const tun = (ch, address, port, allowed = ['0.0.0.0/1', '128.0.0.0/2', '192.0.0.0/3']) => ({
+      privateKey: K(ch),
+      address,
+      dns: '10.77.0.1',
+      peer: { publicKey: K(ch.toLowerCase()), psk: K('S'), endpoint: `127.0.0.1:${port}`, allowed },
+    });
+    const at = (f) => run.findIndex(f);
+    await h.run({ op: 'guard', on: true });
+    const A = tun('B', '10.0.0.2', 40001);
+    run.length = 0;
+    await h.run({ op: 'up', ...A, killSwitch: true });
+    assert.equal((await h.run({ op: 'status' })).turns, true);
+    // from the first tunnel on, each connection that begins in a tunnel carries its mark, and goes by its table
+    const marks = run.find((r) => r.cmd === 'nft' && /table inet umbra_turns \{/.test(r.input || ''));
+    assert.ok(marks && /ct state new oifname "umbra0" ct mark & 0xffff == 0 ct mark set ct mark \| 0x5180/.test(marks.input), 'marked');
+    assert.ok(/ct mark & 0xffff == 0x5181 meta mark set 0x5181/.test(marks.input));
+    for (const l of ['ip -4 rule add priority 5180 fwmark 0x5180/0xffff lookup 51828', 'ip -4 rule add priority 5181 fwmark 0x5181/0xffff lookup 51829'])
+      assert.ok(run.some((r) => r.line === l), l);
+    assert.ok(run.some((r) => r.cmd === 'ip' && /route replace 192\.0\.0\.0\/3 dev umbra0 table 51828/.test(r.input || '')), 'its table');
+    // the next one: made, shaken hands with, then the move
+    run.length = 0;
+    const B = tun('C', '10.0.0.9', 40002, ['0.0.0.0/1', '128.0.0.0/2', '224.0.0.0/3']);
+    const r1 = await h.run({ op: 'take', ...B });
+    assert.ok(r1.turned && r1.shook, JSON.stringify(r1));
+    const made = at((r) => r.line === 'ip link add dev umbra1 type wireguard');
+    const peerSet = at((r) => r.line.startsWith(`wg set umbra1 peer ${B.peer.publicKey}`));
+    const addr = at((r) => r.line === 'ip -4 address replace 10.0.0.9/32 dev umbra1');
+    const fw = at((r) => r.cmd === 'nft' && r.args[0] === '-f');
+    const shake = run.filter((r) => r.line === 'wg show umbra1 latest-handshakes').length;
+    const filled = at((r) => r.cmd === 'ip' && r.args.includes('-batch') && /table 51829/.test(r.input));
+    const moved = at((r) => r.cmd === 'ip' && r.args.includes('-batch') && /dev umbra1\n/.test(r.input) && !/table/.test(r.input));
+    assert.ok(made >= 0 && made < peerSet && peerSet < addr && addr < fw, run.map((r) => r.line).join('\n'));
+    assert.ok(shake >= 4, 'it waited for the handshake');
+    assert.ok(fw < filled && filled < moved, 'its table is there before the main routes lead to it');
+    assert.ok(!run.some((r) => /flush table 51828/.test(r.line)), 'the old one keeps its table: its connections go by it');
+    assert.ok(run.some((r) => r.line === 'sysctl -qw net.ipv4.conf.umbra1.rp_filter=2'));
+    const main = run[moved].input;
+    assert.ok(/route replace 224\.0\.0\.0\/3 dev umbra1/.test(main) && /route del 192\.0\.0\.0\/3/.test(main));
+    assert.ok(/ip daddr \{ 10\.0\.0\.9, 10\.0\.0\.2 \}/.test(run[fw].input), 'both tunnels in the firewall');
+    assert.ok(/oifname \{ "umbra0", "umbra1" \} accept/.test(run[fw].input));
+    let st = await h.run({ op: 'status' });
+    assert.deepEqual(st.old, { address: '10.0.0.2' });
+    assert.equal(st.address, '10.0.0.9');
+    assert.equal((await h.run({ op: 'stats' })).ifname, 'umbra1');
+    // a word about another tunnel never takes the one that is kept, nor the one in use
+    run.length = 0;
+    assert.equal((await h.run({ op: 'drop', address: '10.0.0.9', publicKey: B.peer.publicKey })).dropped, false);
+    assert.equal((await h.run({ op: 'drop', address: '10.0.0.2', publicKey: B.peer.publicKey })).dropped, false);
+    assert.equal(run.length, 0);
+    assert.equal((await h.run({ op: 'drop', address: '10.0.0.2', publicKey: A.peer.publicKey })).dropped, true);
+    for (const l of [
+      'ip -4 route flush table 51828',
+      `wg set umbra0 peer ${A.peer.publicKey} remove`,
+      'ip -4 address del 10.0.0.2/32 dev umbra0',
+    ])
+      assert.ok(run.some((r) => r.line === l), l);
+    assert.equal((await h.run({ op: 'status' })).old, null);
+    // the next turn goes back to umbra0, which is there already
+    run.length = 0;
+    const C = tun('D', '10.0.0.17', 40003);
+    await h.run({ op: 'take', ...C });
+    assert.ok(!run.some((r) => r.line.startsWith('ip link add')));
+    assert.ok(run.some((r) => r.line.startsWith(`wg set umbra0 peer ${C.peer.publicKey}`)));
+    assert.ok(run.some((r) => r.cmd === 'ip' && /table 51828/.test(r.input || '')), 'its table filled again');
+    assert.equal((await h.run({ op: 'stats' })).ifname, 'umbra0');
+    // the next one turns out no good and the one before is taken back: nothing is set up again, and
+    // the one that failed is what is kept now (and dropped by name)
+    const D = tun('E', '10.0.0.33', 40004);
+    await h.run({ op: 'take', ...D });
+    run.length = 0;
+    const back = await h.run({ op: 'take', ...C });
+    assert.ok(back.turned && !run.some((r) => r.cmd === 'wg' && r.args[0] === 'set'), run.map((r) => r.line).join('\n'));
+    st = await h.run({ op: 'status' });
+    assert.ok(st.address === '10.0.0.17' && st.old.address === '10.0.0.33');
+    assert.equal((await h.run({ op: 'drop', address: '10.0.0.33', publicKey: D.peer.publicKey })).dropped, true);
+    // the tunnel in use goes dead while one before is kept: the next takes its place on the same
+    // interface, and the one before goes on
+    await h.run({ op: 'take', ...tun('F', '10.0.0.41', 40005) });
+    await h.run({ op: 'clear-peer' });
+    run.length = 0;
+    await h.run({ op: 'take', ...tun('G', '10.0.0.49', 40006) });
+    assert.ok(!run.some((r) => /link add|table 5182/.test(r.line + (r.input || ''))), 'no turn: the one in use is set up anew');
+    st = await h.run({ op: 'status' });
+    assert.ok(st.address === '10.0.0.49' && st.old.address === '10.0.0.17', JSON.stringify(st));
+    // two webhosts that give this computer the same address: connections go by their mark, not their address
+    await h.run({ op: 'drop', address: '10.0.0.17', publicKey: K('D'.toLowerCase()) });
+    const same = await h.run({ op: 'take', ...tun('H', '10.0.0.49', 40007) });
+    assert.ok(same.turned, 'a turn with one address on both');
+    st = await h.run({ op: 'status' });
+    assert.ok(st.address === '10.0.0.49' && st.old && st.old.address === '10.0.0.49', JSON.stringify(st));
+    // off: the second interface and every rule of it go
+    run.length = 0;
+    await h.run({ op: 'down', disarm: true });
+    assert.ok(run.some((r) => r.line === 'ip link del dev umbra1') && !links.has('umbra1'));
+    assert.ok(run.some((r) => r.line.startsWith('ip -4 rule del priority 5180')));
+    assert.ok(run.some((r) => r.line.startsWith('wg-quick down')));
+    // macOS: a second utun made by wg-quick, the old routes scoped to the old utun, pf lets both through
+    {
+      const mrun = [];
+      const macDir = fs.mkdtempSync(path.join(tmp, 'turns-mac-'));
+      const m = new VpnHelper({
+        confDir: macDir,
+        nameDir: macDir,
+        platform: 'darwin',
+        has: () => false,
+        firewall: true,
+        dnsFile: path.join(macDir, 'dns.json'),
+        exec: async (cmd, args) => {
+          const input = cmd === 'pfctl' && args[2] === '-f' ? fs.readFileSync(args[3], 'utf8') : undefined;
+          mrun.push({ line: [cmd, ...args].join(' '), input });
+          if (cmd === 'wg-quick' && args[0] === 'up' && args[1].endsWith('umbra1.conf'))
+            fs.writeFileSync(path.join(macDir, 'umbra1.name'), 'utun9\n');
+          if (cmd === 'wg-quick' && args[0] === 'up' && args[1].endsWith('umbra0.conf'))
+            fs.writeFileSync(path.join(macDir, 'umbra0.name'), 'utun7\n');
+          if (cmd === 'pfctl' && args[0] === '-E') return 'Token : 123';
+          if (cmd === 'pfctl' && args.length === 1 && args[0] === '-sr') return 'anchor "com.apple/*" all';
+          if (cmd === 'pfctl' && args.includes('-sr')) return 'block return out quick all';
+          if (cmd === 'pfctl' && args[0] === '-si') return 'Status: Enabled';
+          if (cmd === 'wg' && args[0] === 'show') return `${K('P')}\t1766606400\n`;
+          return '';
+        },
+      });
+      await m.run({ op: 'guard', on: true });
+      await m.run({ op: 'up', ...A });
+      assert.equal((await m.run({ op: 'status' })).turns, true);
+      mrun.length = 0;
+      const r = await m.run({ op: 'take', ...B });
+      assert.ok(r.turned && r.shook, JSON.stringify(r));
+      const L = mrun.map((x) => x.line);
+      const made = L.findIndex((l) => l.startsWith('wg-quick up') && l.endsWith('umbra1.conf'));
+      const scoped = L.findIndex((l) => l === 'route -q -n add -inet -ifscope utun7 192.0.0.0/3 -interface utun7');
+      const moved = L.findIndex((l) => l === 'route -q -n change -inet 224.0.0.0/3 -interface utun9');
+      const pf = mrun.findIndex((x) => x.input && /pass out quick on utun9/.test(x.input) && /pass out quick on utun7/.test(x.input));
+      assert.ok(made >= 0 && made < pf && pf < scoped && scoped < moved, L.join('\n'));
+      assert.ok(L.includes('route -q -n delete -inet 192.0.0.0/3'), 'what the next one leaves outside goes from the main routes');
+      const conf = fs.existsSync(path.join(macDir, 'umbra1.conf')) ? fs.readFileSync(path.join(macDir, 'umbra1.conf'), 'utf8') : '';
+      assert.ok(conf.includes('Table = off') && conf.includes('Address = 10.0.0.9/32'));
+      mrun.length = 0;
+      assert.equal((await m.run({ op: 'drop', address: A.address, publicKey: A.peer.publicKey })).dropped, true);
+      const D = mrun.map((x) => x.line);
+      assert.ok(D.includes('route -q -n delete -inet -ifscope utun7 192.0.0.0/3 -interface utun7'));
+      assert.ok(D.includes(`wg set utun7 peer ${A.peer.publicKey} remove`) && D.includes('ifconfig utun7 inet 10.0.0.2 -alias'));
+      mrun.length = 0;
+      await m.run({ op: 'down', disarm: true });
+      assert.ok(mrun.some((x) => x.line.startsWith('wg-quick down') && x.line.endsWith('umbra1.conf')));
+    }
+    // pf with two tunnels: both utuns let out, what reaches their addresses on anything else dropped
+    {
+      const { pfScript } = require('./vpn-helper');
+      const two = pfScript({ ifname: ['utun7', 'utun9'], address: ['10.0.0.9', '10.0.0.2'] });
+      assert.ok(two.includes('pass out quick on utun7 inet all no state') && two.includes('pass out quick on utun9 inet all no state'));
+      assert.ok(two.includes('pass in quick on utun9 inet from any to { 10.0.0.9, 10.0.0.2 } no state'));
+      assert.ok(two.includes('block drop in quick inet from any to { 10.0.0.9, 10.0.0.2 }'));
+      assert.ok(pfScript({ ifname: 'utun7', address: '10.0.0.9' }).includes('block drop in quick on ! utun7 inet from any to 10.0.0.9'));
+      assert.throws(() => pfScript({ ifname: ['utun7', 'eth0'] }), /invalid/);
+    }
+    // the firewall with two tunnels: both addresses, both endpoints where they are not on this computer
+    const g2 = guardScript({ address: ['10.0.0.9', '10.0.0.2'], endpoint: ['203.0.113.5:51820', '203.0.113.6:51820'] });
+    assert.ok(g2.includes('ip daddr { 10.0.0.9, 10.0.0.2 } fib saddr type != local drop'));
+    assert.ok(g2.includes('ip daddr 203.0.113.5 udp dport 51820 accept') && g2.includes('ip daddr 203.0.113.6 udp dport 51820 accept'));
+    assert.throws(() => guardScript({ address: ['10.0.0.1', '10.0.0.2', '10.0.0.3'] }), /invalid/);
+    assert.throws(() => guardScript({ endpoint: ['203.0.113.5:51820', 'x'] }), /invalid/);
+    ok(
+      'two tunnels taking turns: the next one is set up and shakes hands beside the one in use, the firewall lets both through, open connections stay in theirs (Linux: by a mark of the tunnel they began in, also with one address on both; macOS: routes scoped to the old utun) and new ones move; a late or wrong word drops nothing; going back sets nothing up again; off takes it all away',
+    );
+  }
+
+  // ... and the app's side of it: "take" where the helper keeps two tunnels, "drop" by name once the
+  // mesh is done with the one before, "set-peer" with an older helper
+  {
+    for (const turns of [true, false]) {
+      const ops = [];
+      let up = false;
+      const helper = {
+        handle: async (c) => {
+          ops.push(c);
+          if (c.op === 'status') return { version: turns ? 7 : 6, up, turns, guard: { available: false } };
+          if (c.op === 'up') up = true;
+          if (c.op === 'down') up = false;
+          return { ok: true, ...(c.op === 'take' ? { turned: true, shook: true, shakeMs: 40 } : {}), ...(c.op === 'drop' ? { dropped: true } : {}) };
+        },
+      };
+      const v = new VpnController({ helper, local: () => false, firewall: false });
+      await v.enable({});
+      assert.equal(v.turns(), turns);
+      const use = (n) => ({
+        label: 'peer-' + n,
+        host: '203.0.113.' + n,
+        wgInfo: { pub: wgLib.genKeypair().publicKey, port: 51820, ip: '10.77.0.' + n, dns: '10.77.0.1' },
+        psk: wgLib.genKeypair().privateKey,
+        relayEndpoint: '127.0.0.1:4000' + n,
+        keys: wgLib.genKeypair(),
+      });
+      const a = use(1);
+      const b = use(2);
+      await v.onTunnel(a);
+      await v.onTunnel(b);
+      assert.equal(v.status.state, 'connected');
+      const moved = ops.filter((c) => ['up', 'take', 'set-peer'].includes(c.op)).map((c) => c.op);
+      assert.deepEqual(moved, ['up', turns ? 'take' : 'set-peer']);
+      const took = ops.find((c) => c.op === 'take' || c.op === 'set-peer');
+      assert.ok(took.address === '10.77.0.2' && took.privateKey === b.keys.privateKey && took.peer.publicKey === b.wgInfo.pub);
+      assert.equal(await v.dropOld(a), turns);
+      const drop = ops.find((c) => c.op === 'drop');
+      if (turns) assert.deepEqual(drop, { op: 'drop', address: '10.77.0.1', publicKey: a.wgInfo.pub });
+      else assert.ok(!drop, 'an older helper is never asked');
+      await v.disable();
+      assert.equal(v.turns(), false, 'off: nothing to keep');
+    }
+    ok('the app asks the helper to take the next tunnel beside the one before, and to drop that one by name; an older helper is asked as before');
   }
 
   // The VPN page's figures (vpn/meter.js): how much goes through the tunnel and at what rate,
@@ -1155,7 +1409,8 @@ async function waitFor(fn, ms, what) {
       platform: 'linux',
       read: async (name) => {
         read.push(name);
-        return counters ? { name, mtu: 1420, ...counters } : null;
+        // (umbra1: there only while two tunnels take turns, which is not the case here)
+        return counters && name === 'umbra0' ? { name, mtu: 1420, ...counters } : null;
       },
     });
     const step = async (ms = 1000) => {
@@ -1190,7 +1445,7 @@ async function waitFor(fn, ms, what) {
     });
     assert.equal(s.helper, 'old', 'a helper from before 1.9.0: no counts by kind, the rest works');
     assert.deepEqual(asked, ['stats']);
-    assert.deepEqual(read, ['umbra0']);
+    assert.deepEqual(read, ['umbra0', 'umbra1'], 'both interfaces that two tunnels may take turns on');
 
     // the first tunnel: what the interface has carried since it came up belongs to this session
     vpn.routing = true;

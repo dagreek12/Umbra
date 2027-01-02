@@ -2,7 +2,7 @@
  * Umbra VPN helper for Windows - the only part of Umbra that runs with administrator rights.
  *
  * It does on Windows what scripts/vpn-helper.js does on Linux and macOS, with the same commands
- * and answers: up, set-peer, clear-peer, down, status, stats, guard, nodes. It is a Windows
+ * and answers: up, set-peer, take, drop, clear-peer, down, status, stats, guard, nodes. It is a Windows
  * service. The app talks to it over a named pipe that only the user who installed it can open.
  * Every field is checked against strict patterns, and no command line is ever built from
  * anything that has not passed them.
@@ -329,14 +329,14 @@ namespace Umbra
          * got around the tunnel that way, also before 1.14.5; this does not leave it to that.) So every packet
          * is looked at again as it leaves, by the interface it leaves by.
          */
-        public static void Load(IEnumerable<string> nodes, IEnumerable<string> inbound, string endpoint, ulong luid)
+        public static void Load(IEnumerable<string> nodes, IEnumerable<string> inbound, string endpoint, IEnumerable<ulong> luids)
         {
             var r = new Rules();
             Guid[] v4 = { ConnectV4, AcceptV4, OutV4 }, v6 = { ConnectV6, AcceptV6, OutV6 };
             Guid[] go = { ConnectV4, OutV4 }, come = { AcceptV4, OutV4 };
             // the higher number is looked at first; the first rule that fits decides
             foreach (Guid l in v4.Concat(v6)) r.Add(l, 15, PERMIT, Loop());
-            if (luid != 0)
+            foreach (ulong luid in luids)
                 foreach (Guid l in v4) r.Add(l, 14, PERMIT, Eq(Interface, U64, luid));
             foreach (string n in nodes.Distinct())
             {
@@ -434,9 +434,19 @@ namespace Umbra
     /* ------------------------------------------------------------------ the helper */
     class Helper
     {
-        public const int VERSION = 6; // of the commands: the same numbers as scripts/vpn-helper.js (5: "dnsPort", which no app sends on Windows: see src/vpn/dns.js); 6: the firewall looks at every packet
-        const string IFACE = "umbra0";
-        const string TUNNEL_SERVICE = "WireGuardTunnel$" + IFACE;
+        public const int VERSION = 7; // of the commands: the same numbers as scripts/vpn-helper.js (5: "dnsPort", which no app sends on Windows: see src/vpn/dns.js); 6: the firewall looks at every packet; 7: "take" and "drop", two tunnels taking turns
+        /*
+         * Two tunnels taking turns (version 7): the next webhost's tunnel comes up as a second WireGuard tunnel
+         * (umbra1, or umbra0 again) while the one in use goes on. Once it has shaken hands, the one in use gets a
+         * higher interface metric: new connections take the new one, and those that were open keep the one they
+         * began in, as Windows sends a packet only out of the interface that has its source address (the "strong
+         * host" model, the default). The firewall lets both through all along.
+         */
+        const string IFACE = "umbra0", SPARE = "umbra1";
+        string cur = IFACE; // the interface new connections go into
+        string oldIf, oldAddress, oldKey; // the tunnel before, kept for the connections it has
+        Peer oldPeer;
+        List<string> oldRouted = new List<string>();
         readonly string dir, wireguard, wg;
         readonly object gate = new object();
 
@@ -457,7 +467,7 @@ namespace Umbra
             wireguard = Path.Combine(wgDir, "wireguard.exe");
             wg = Path.Combine(wgDir, "wg.exe");
         }
-        string Conf { get { return Path.Combine(dir, IFACE + ".conf"); } }
+        string ConfOf(string name) { return Path.Combine(dir, name + ".conf"); }
         string StateFile { get { return Path.Combine(dir, "state.json"); } }
 
         string Run(string exe, params string[] args)
@@ -492,9 +502,9 @@ namespace Umbra
         }
 
         /* ---------- the tunnel's interface ---------- */
-        static ServiceController Tunnel()
+        static ServiceController Tunnel(string name)
         {
-            return ServiceController.GetServices().FirstOrDefault(s => s.ServiceName == TUNNEL_SERVICE);
+            return ServiceController.GetServices().FirstOrDefault(s => s.ServiceName == "WireGuardTunnel$" + name);
         }
         static void Until(Func<bool> done, int ms, string what)
         {
@@ -504,7 +514,8 @@ namespace Umbra
                 Thread.Sleep(100);
             }
         }
-        string WgConf(bool whole)
+        string WgConf(bool whole) { return WgConf(whole, privateKey, address, dns, peer); }
+        static string WgConf(bool whole, string privateKey, string address, string dns, Peer peer)
         {
             var l = new List<string> { "[Interface]", "PrivateKey = " + privateKey };
             if (whole)
@@ -528,52 +539,155 @@ namespace Umbra
         void InterfaceUp()
         {
             InterfaceGone();
-            File.WriteAllText(Conf, WgConf(true), new UTF8Encoding(false));
-            Run(wireguard, "/installtunnelservice", Conf);
+            cur = IFACE;
+            InterfaceUp(IFACE, WgConf(true));
+        }
+        void InterfaceUp(string name, string conf)
+        {
+            File.WriteAllText(ConfOf(name), conf, new UTF8Encoding(false));
+            Run(wireguard, "/installtunnelservice", ConfOf(name));
             Until(delegate
             {
-                var s = Tunnel();
+                var s = Tunnel(name);
                 if (s == null) return false;
                 if (s.Status == ServiceControllerStatus.Stopped) throw new Exception("WireGuard could not bring the tunnel up (its log says why)");
-                return s.Status == ServiceControllerStatus.Running && Routes.Luid(IFACE) != 0;
+                return s.Status == ServiceControllerStatus.Running && Routes.Luid(name) != 0;
             }, 20000, "the tunnel did not come up in time");
             // (questions go to the DNS server of the interface with the lowest metric first)
-            Netsh("interface", "ipv4", "set", "interface", "interface=" + IFACE, "metric=1");
+            Netsh("interface", "ipv4", "set", "interface", "interface=" + name, "metric=1");
         }
         void InterfaceGone()
         {
             routed.Clear();
-            if (Tunnel() != null)
+            oldRouted.Clear();
+            oldIf = oldAddress = oldKey = null;
+            oldPeer = null;
+            foreach (string name in new[] { IFACE, SPARE })
             {
-                Run(wireguard, "/uninstalltunnelservice", IFACE);
-                Until(() => Tunnel() == null, 20000, "the tunnel did not go down in time");
+                if (Tunnel(name) != null)
+                {
+                    Run(wireguard, "/uninstalltunnelservice", name);
+                    Until(() => Tunnel(name) == null, 20000, "the tunnel did not go down in time");
+                }
+                if (File.Exists(ConfOf(name))) File.Delete(ConfOf(name));
             }
-            if (File.Exists(Conf)) File.Delete(Conf);
+            cur = IFACE;
         }
         /** Give WireGuard the peer (or none) and key as they are now; what is the same stays as it is. */
-        void Sync()
+        void Sync() { Sync(cur, WgConf(false)); }
+        void Sync(string name, string conf)
         {
             string file = Path.Combine(dir, "sync.conf");
-            File.WriteAllText(file, WgConf(false), new UTF8Encoding(false));
-            try { Run(wg, "syncconf", IFACE, file); }
+            File.WriteAllText(file, conf, new UTF8Encoding(false));
+            try { Run(wg, "syncconf", name, file); }
             finally { File.Delete(file); }
         }
         /** New routes first, then the old ones go: no gap in which traffic could leave outside the tunnel. */
-        void Route(List<string> next)
+        void Route(List<string> next) { routed = Route(cur, next, routed); }
+        static List<string> Route(string name, List<string> next, List<string> had)
         {
-            ulong luid = Routes.Luid(IFACE);
+            ulong luid = Routes.Luid(name);
             if (luid == 0) throw new Exception("cannot find the tunnel interface");
             foreach (string c in next) Routes.Add(luid, c);
-            foreach (string c in routed.Except(next)) Routes.Remove(luid, c);
-            routed = next.ToList();
+            foreach (string c in had.Except(next)) Routes.Remove(luid, c);
+            return next.ToList();
+        }
+        /** The interface's last handshake, in seconds since 1970, or 0 while it has none. */
+        long Shook(string name)
+        {
+            try
+            {
+                string[] hs = Run(wg, "show", name, "latest-handshakes").Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                long t;
+                return hs.Length > 1 && long.TryParse(hs[1], out t) ? t : 0;
+            }
+            catch (Exception) { return 0; }
+        }
+
+        /* ---------- two tunnels taking turns ---------- */
+        /** The next tunnel beside the one in use; new connections move to it once it has shaken hands. */
+        void Take(Dictionary<string, object> c, Dictionary<string, object> ok)
+        {
+            if (!up) throw new Refused("interface is down");
+            string key = Peer.Text(c, "privateKey"), ip = Peer.Text(c, "address"), d = Peer.Text(c, "dns");
+            if (!Check.IsKey(key) || !Check.IsIp(ip) || (d != null && !Check.IsIp(d))) throw new Refused("invalid interface settings");
+            Peer p = Peer.From(c.ContainsKey("peer") ? c["peer"] : null);
+            bool back = oldPeer != null && oldPeer.PublicKey == p.PublicKey && oldAddress == ip;
+            // (no tunnel in use, as after one that went dead: the next one takes its place, and the one before goes on)
+            if (peer == null && !back) { SetPeer(c); return; }
+            TakeNodes(c);
+            if (oldIf != null && !back) DropOld();
+            string to = cur == IFACE ? SPARE : IFACE;
+            if (!back)
+            {
+                string conf = WgConf(true, key, ip, d, p);
+                if (Tunnel(to) == null) InterfaceUp(to, conf);
+                else
+                {
+                    Sync(to, WgConf(false, key, ip, d, p));
+                    Netsh("interface", "ipv4", "set", "address", "name=" + to, "source=static", "address=" + ip, "mask=255.255.255.255");
+                    if (d != null) Netsh("interface", "ipv4", "set", "dnsservers", "name=" + to, "source=static", "address=" + d, "register=none", "validate=no");
+                    Netsh("interface", "ipv4", "set", "interface", "interface=" + to, "metric=1");
+                }
+            }
+            else Netsh("interface", "ipv4", "set", "interface", "interface=" + to, "metric=1");
+            List<string> toRouted = Route(to, p.Allowed, back ? oldRouted : new List<string>());
+            // the firewall with both, before anything moves
+            guardEndpoint = p.Endpoint;
+            guardDns = d;
+            if (guardOn) GuardApply(true, to);
+            var began = DateTime.UtcNow;
+            long shook = Shook(to);
+            while (shook == 0 && (DateTime.UtcNow - began).TotalMilliseconds < 2500)
+            {
+                Thread.Sleep(25);
+                shook = Shook(to);
+            }
+            // new connections to the next one: the one in use only for what began in it
+            Netsh("interface", "ipv4", "set", "interface", "interface=" + cur, "metric=50");
+            oldIf = cur; oldAddress = address; oldKey = privateKey; oldPeer = peer; oldRouted = routed;
+            cur = to; address = ip; privateKey = key; peer = p; dns = d; routed = toRouted;
+            ok["turned"] = true;
+            ok["shook"] = shook != 0;
+            ok["shakeMs"] = (long)(DateTime.UtcNow - began).TotalMilliseconds;
+        }
+        /** The tunnel before goes: its connections are done, or its place is needed. */
+        bool DropOld()
+        {
+            if (oldIf == null) return false;
+            string name = oldIf;
+            try
+            {
+                ulong luid = Routes.Luid(name);
+                if (luid != 0) foreach (string r in oldRouted) Routes.Remove(luid, r);
+                Sync(name, WgConf(false, oldKey, oldAddress, null, null));
+                // (its address goes too: Windows refuses to give one address to two interfaces, and the next webhost may hand it out again)
+                Netsh("interface", "ipv4", "delete", "address", "name=" + name, "address=" + oldAddress);
+            }
+            catch (Exception) { /* the interface went meanwhile */ }
+            oldIf = oldAddress = oldKey = null;
+            oldPeer = null;
+            oldRouted = new List<string>();
+            if (guardOn) GuardApply();
+            return true;
         }
 
         /* ---------- the firewall ---------- */
         void GuardApply() { GuardApply(true); }
         /** tunnel false: nothing into the tunnel either, for as long as its interface is being changed. */
-        void GuardApply(bool tunnel)
+        void GuardApply(bool tunnel) { GuardApply(tunnel, null); }
+        /** also: an interface to let through beside the one in use and the one before (the next one, while it comes up). */
+        void GuardApply(bool tunnel, string also)
         {
-            Wfp.Load(nodes, inbound, guardEndpoint, up && tunnel ? Routes.Luid(IFACE) : 0);
+            var luids = new List<ulong>();
+            if (up && tunnel)
+                foreach (string name in new[] { cur, oldIf, also })
+                    if (name != null)
+                    {
+                        ulong l = Routes.Luid(name);
+                        if (l != 0 && !luids.Contains(l)) luids.Add(l);
+                    }
+            Wfp.Load(nodes, inbound, guardEndpoint, luids);
             guardOn = true;
             guardAdopted = false;
             guardError = null;
@@ -714,17 +828,27 @@ namespace Umbra
                     ok["dnsBy"] = up && dns != null ? "interface" : null;
                     ok["owner"] = owner;
                     ok["wireguard"] = File.Exists(wireguard) && File.Exists(wg);
+                    ok["turns"] = true;
+                    ok["old"] = oldAddress == null ? null : new Dictionary<string, object> { { "address", oldAddress } };
                     break;
                 case "stats":
                     ok["version"] = VERSION;
                     ok["up"] = up;
-                    ok["ifname"] = up ? IFACE : null;
+                    ok["ifname"] = up ? cur : null;
                     ok["handshake"] = null;
                     ok["counts"] = null; // (WFP does not count for us)
                     if (up) Stats(ok);
                     return ok;
                 case "up": Up(c); break;
                 case "set-peer": SetPeer(c); break;
+                case "take": Take(c, ok); break;
+                case "drop":
+                    {
+                        string a = Peer.Text(c, "address"), k = Peer.Text(c, "publicKey");
+                        if (!Check.IsIp(a) || !Check.IsKey(k)) throw new Refused("invalid tunnel");
+                        ok["dropped"] = oldPeer != null && oldAddress == a && oldPeer.PublicKey == k && DropOld();
+                        break;
+                    }
                 case "clear-peer":
                     peer = null;
                     if (up) Sync();
@@ -772,10 +896,9 @@ namespace Umbra
             try
             {
                 // (one line per peer: its public key, then the time in seconds; only the time is kept)
-                string[] hs = Run(wg, "show", IFACE, "latest-handshakes").Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                long t;
-                if (hs.Length > 1 && long.TryParse(hs[1], out t)) ok["handshake"] = t;
-                var n = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(x => x.Name == IFACE);
+                long t = Shook(cur);
+                if (t != 0) ok["handshake"] = t;
+                var n = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(x => x.Name == cur);
                 if (n == null) return;
                 IPInterfaceStatistics s = n.GetIPStatistics();
                 int mtu = 0;
@@ -783,7 +906,7 @@ namespace Umbra
                 catch (NetworkInformationException) { }
                 ok["iface"] = new Dictionary<string, object>
                 {
-                    { "name", IFACE }, { "mtu", mtu }, { "rxBytes", s.BytesReceived }, { "txBytes", s.BytesSent },
+                    { "name", cur }, { "mtu", mtu }, { "rxBytes", s.BytesReceived }, { "txBytes", s.BytesSent },
                     { "rxPackets", s.UnicastPacketsReceived }, { "txPackets", s.UnicastPacketsSent },
                     { "rxDropped", s.IncomingPacketsDiscarded }, { "txDropped", s.OutgoingPacketsDiscarded },
                     { "rxErrors", s.IncomingPacketsWithErrors }, { "txErrors", s.OutgoingPacketsWithErrors },
@@ -848,14 +971,14 @@ namespace Umbra
                 Sync();
                 if (ip != null && ip != address)
                 {
-                    Netsh("interface", "ipv4", "set", "address", "name=" + IFACE, "source=static", "address=" + ip, "mask=255.255.255.255");
+                    Netsh("interface", "ipv4", "set", "address", "name=" + cur, "source=static", "address=" + ip, "mask=255.255.255.255");
                     address = ip;
                     Route(routed); // (a route can go with the address it was made under)
                 }
             }
             if (d != null && d != dns)
             {
-                Netsh("interface", "ipv4", "set", "dnsservers", "name=" + IFACE, "source=static", "address=" + d, "register=none", "validate=no");
+                Netsh("interface", "ipv4", "set", "dnsservers", "name=" + cur, "source=static", "address=" + d, "register=none", "validate=no");
                 dns = d;
             }
             peer = p;
