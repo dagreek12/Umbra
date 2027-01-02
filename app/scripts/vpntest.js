@@ -1283,7 +1283,7 @@ async function waitFor(fn, ms, what) {
       const L = mrun.map((x) => x.line);
       const made = L.findIndex((l) => l.startsWith('wg-quick up') && l.endsWith('umbra1.conf'));
       const scoped = L.findIndex((l) => l === 'route -q -n add -inet -ifscope utun7 192.0.0.0/3 -interface utun7');
-      const moved = L.findIndex((l) => l === 'route -q -n change -inet 224.0.0.0/3 -interface utun9');
+      const moved = L.findIndex((l) => l === 'route -q -n add -inet 224.0.0.0/3 -interface utun9');
       const pf = mrun.findIndex((x) => x.input && /pass out quick on utun9/.test(x.input) && /pass out quick on utun7/.test(x.input));
       assert.ok(made >= 0 && made < pf && pf < scoped && scoped < moved, L.join('\n'));
       assert.ok(L.includes('route -q -n delete -inet 192.0.0.0/3'), 'what the next one leaves outside goes from the main routes');
