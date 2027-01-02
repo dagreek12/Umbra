@@ -1202,10 +1202,7 @@ class VpnHelper {
     const keep = new Set(v4(next));
     if (this.platform === 'darwin') {
       const ifn = this._ifname(ifname);
-      for (const c of v4(next))
-        await this.exec('route', ['-q', '-n', 'change', '-inet', c, '-interface', ifn]).catch(() =>
-          this.exec('route', ['-q', '-n', 'add', '-inet', c, '-interface', ifn]),
-        );
+      for (const c of v4(next)) await this._macMove(c, ifn);
       for (const c of v4(was).filter((x) => !keep.has(x)))
         await this.exec('route', ['-q', '-n', 'delete', '-inet', c]).catch(() => {});
       return;
@@ -1216,6 +1213,31 @@ class VpnHelper {
         .filter((c) => !keep.has(c))
         .map((c) => `route del ${c}`),
     ]);
+  }
+
+  /**
+   * (macOS) A route into this utun, from wherever it led. "route change" keeps a route on the interface it
+   * was on, so one that is there already moves by way of its two halves: they go into the utun first (more
+   * specific, they win at once), then the route itself is put there anew, then the halves go. At no moment
+   * does the prefix lack a route into a tunnel. (A single address has no halves: it is put there anew.)
+   */
+  async _macMove(cidr, ifn) {
+    const add = (c) => this.exec('route', ['-q', '-n', 'add', '-inet', c, '-interface', ifn]);
+    const del = (c) => this.exec('route', ['-q', '-n', 'delete', '-inet', c]).catch(() => {});
+    if (await add(cidr).then(() => true, () => false)) return; // (none was there)
+    const [ip, len] = cidr.split('/');
+    const n = len === undefined ? 32 : +len;
+    if (n >= 32) {
+      await del(cidr);
+      return add(cidr);
+    }
+    const num = ip.split('.').reduce((x, o) => x * 256 + +o, 0);
+    const dot = (v) => [24, 16, 8, 0].map((sh) => Math.floor(v / 2 ** sh) % 256).join('.');
+    const halves = [`${dot(num)}/${n + 1}`, `${dot(num + 2 ** (31 - n))}/${n + 1}`];
+    for (const h of halves) await this._macMove(h, ifn); // (a half that is there already moves the same way)
+    await del(cidr);
+    await add(cidr);
+    for (const h of halves) await del(h);
   }
 
   /** The interface's WireGuard handshake time in seconds, or 0 while it has none. */
