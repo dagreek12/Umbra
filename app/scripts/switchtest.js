@@ -323,6 +323,37 @@ function world(kinds, { standIn = true } = {}) {
       'two tunnels taking turns: the one before is kept while its connections are busy, closed once they are quiet or its webhost\'s time is nearly up, and let go of by name; two at most; the decoy lingers like it; an older helper closes it at once',
     );
   }
+  {
+    // circuits (1.17.0): three tunnels at once, each at its own webhost (one hop: none shared), each
+    // told to the VPN with its circuit; one that goes dead leaves the others; fewer wanted: the rest close
+    const w = world(['good', 'good', 'good', 'good', 'good', 'good']);
+    const took = [];
+    const up = new Set();
+    Object.assign(w.vpn, {
+      circuits: 3,
+      onTunnel: async (use, lane) => (took.push(lane), up.add(lane), (w.vpn.status = { state: 'connected' })),
+      laneUp: (i) => up.has(i),
+      onTunnelClosed: (lane) => up.delete(lane),
+    });
+    w.mesh.start();
+    await waitFor(() => w.mesh.lanes.length === 3 && w.mesh.lanes.every((L) => L.tunnel && L.tunnel.ok && L.tunnel.vpn), 10_000, 'three circuits');
+    const at = w.mesh.lanes.map((L) => L.tunnel.hostAddr);
+    assert.equal(new Set(at).size, 3, 'each at a webhost of its own: ' + at.join(' '));
+    assert.deepEqual([...new Set(took)].sort(), [0, 1, 2]);
+    assert.ok(w.mesh.lanes.every((L) => L.tunnel.lane === L));
+    // one goes dead: the others go on, and it gets another
+    const L1 = w.mesh.lanes[1];
+    const dead = L1.tunnel;
+    w.mesh._dead(dead, 'a test');
+    assert.ok(w.mesh.lanes[0].tunnel.ok && w.mesh.lanes[2].tunnel.ok, 'the others go on');
+    await waitFor(() => L1.tunnel && L1.tunnel !== dead && L1.tunnel.ok, 10_000, 'a new tunnel for that circuit');
+    // one circuit wanted again: the other two close
+    w.vpn.circuits = 1;
+    await waitFor(() => w.mesh.lanes.length === 1, 5000, 'one circuit');
+    assert.ok(w.mesh.tunnel && w.mesh.tunnel.ok);
+    w.stop();
+    ok('circuits: three tunnels at once, each at a webhost of its own and told to the VPN with its circuit; one that goes dead leaves the others and gets another; fewer wanted, the rest close');
+  }
   console.log(`\nAll ${n} checks of switching and decoys passed.`);
   process.exit(0);
 })().catch((e) => {

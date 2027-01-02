@@ -584,15 +584,15 @@ async function waitFor(fn, ms, what) {
       plain.includes('ip daddr . tcp sport @umbra_inbound accept') && plain.includes('{ 198.51.100.8 . 7447 }'),
     );
     assert.ok(
-      plain.includes('meta nfproto ipv4 oifname { "umbra0", "umbra1" } accept'),
+      plain.includes('meta nfproto ipv4 oifname { "umbra0", "umbra1", "umbra2", "umbra3", "umbra4", "umbra5" } accept'),
       'IPv4 into the tunnel; IPv6 has no rule for it',
     );
-    assert.ok(!/oifname \{ "umbra0", "umbra1" \} accept\n(?!.*nfproto)/.test(plain.replace('meta nfproto ipv4 oifname', 'x')));
+    assert.ok(!/oifname \{ "umbra0", "umbra1", "umbra2", "umbra3", "umbra4", "umbra5" \} accept\n(?!.*nfproto)/.test(plain.replace('meta nfproto ipv4 oifname', 'x')));
     assert.ok(plain.includes('ip daddr @local_nets meta l4proto { tcp, udp } th dport != { 53, 853 } accept'));
     assert.ok(!plain.includes('dnat'), 'no tunnel: DNS is refused, not sent anywhere');
     assert.match(
       plain,
-      /chain guard_post \{\n\s+type filter hook postrouting priority filter; policy accept;\n\s+meta nfproto ipv4 oifname \{ "umbra0", "umbra1" \} jump guard_count_out\n\s+jump guard_permit\n\s+counter name kept\n\s+drop\n/,
+      /chain guard_post \{\n\s+type filter hook postrouting priority filter; policy accept;\n\s+meta nfproto ipv4 oifname \{ "umbra0", "umbra1", "umbra2", "umbra3", "umbra4", "umbra5" \} jump guard_count_out\n\s+jump guard_permit\n\s+counter name kept\n\s+drop\n/,
     );
     assert.match(
       plain,
@@ -613,20 +613,20 @@ async function waitFor(fn, ms, what) {
     }
     assert.match(
       plain,
-      /chain guard_seen \{\n\s+type filter hook prerouting priority filter; policy accept;\n\s+meta nfproto ipv4 iifname \{ "umbra0", "umbra1" \} jump guard_count_in\n\s+\}/,
+      /chain guard_seen \{\n\s+type filter hook prerouting priority filter; policy accept;\n\s+meta nfproto ipv4 iifname \{ "umbra0", "umbra1", "umbra2", "umbra3", "umbra4", "umbra5" \} jump guard_count_in\n\s+\}/,
     );
     const withDns = guardScript({ dns: '10.77.0.1', endpoint: '127.0.0.1:40000' });
     assert.ok(
-      withDns.includes('oifname != { "lo", "umbra0", "umbra1" } meta l4proto { tcp, udp } th dport 53 dnat ip to 10.77.0.1'),
+      withDns.includes('oifname != { "lo", "umbra0", "umbra1", "umbra2", "umbra3", "umbra4", "umbra5" } meta l4proto { tcp, udp } th dport 53 dnat ip to 10.77.0.1'),
     );
     assert.ok(withDns.includes('fib daddr type != local meta l4proto { tcp, udp } th dport 53 dnat ip to 10.77.0.1'));
     assert.ok(withDns.includes('ct status dnat ip daddr 10.77.0.1 meta l4proto { tcp, udp } th dport 53 accept'));
-    assert.ok(withDns.includes('oifname { "umbra0", "umbra1" } masquerade') && !withDns.includes('udp dport 40000'));
+    assert.ok(withDns.includes('oifname { "umbra0", "umbra1", "umbra2", "umbra3", "umbra4", "umbra5" } masquerade') && !withDns.includes('udp dport 40000'));
     assert.ok(guardScript({ endpoint: '203.0.113.5:51820' }).includes('ip daddr 203.0.113.5 udp dport 51820 accept'));
     // the tunnel's own address is reached through the tunnel or from this computer, never from the local network
     assert.match(
       guardScript({ address: '10.77.3.4' }),
-      /chain guard_in \{\n\s+type filter hook prerouting priority raw; policy accept;\n\s+iifname != \{ "lo", "umbra0", "umbra1" \} ip daddr 10\.77\.3\.4 fib saddr type != local drop\n/,
+      /chain guard_in \{\n\s+type filter hook prerouting priority raw; policy accept;\n\s+iifname != \{ "lo", "umbra0", "umbra1", "umbra2", "umbra3", "umbra4", "umbra5" \} ip daddr 10\.77\.3\.4 fib saddr type != local drop\n/,
     );
     assert.ok(!plain.includes('guard_in'), 'no interface: no address to guard');
     for (const bad of [
@@ -751,7 +751,7 @@ async function waitFor(fn, ms, what) {
       const order = acts(run).map((x) => x.line.replace(/ \/.*$/, ''));
       assert.deepEqual(order, ['nft -f', 'wg-quick up'], 'the firewall first, then the interface');
       assert.ok(last(run).includes('dnat ip to 1.1.1.1') && last(run).includes('203.0.113.9 . 7447'));
-      assert.ok(last(run).includes('iifname != { "lo", "umbra0", "umbra1" } ip daddr 10.77.3.4 fib saddr type != local drop'));
+      assert.ok(last(run).includes('iifname != { "lo", "umbra0", "umbra1", "umbra2", "umbra3", "umbra4", "umbra5" } ip daddr 10.77.3.4 fib saddr type != local drop'));
       assert.equal(r.dnsBy, 'firewall');
       assert.ok(r.guard.on && r.guard.dns === '1.1.1.1' && r.guard.error === null);
       // the list of nodes changes: only the two sets, in one step
@@ -1191,7 +1191,7 @@ async function waitFor(fn, ms, what) {
     const main = run[moved].input;
     assert.ok(/route replace 224\.0\.0\.0\/3 dev umbra1/.test(main) && /route del 192\.0\.0\.0\/3/.test(main));
     assert.ok(/ip daddr \{ 10\.0\.0\.9, 10\.0\.0\.2 \}/.test(run[fw].input), 'both tunnels in the firewall');
-    assert.ok(/oifname \{ "umbra0", "umbra1" \} accept/.test(run[fw].input));
+    assert.ok(/oifname \{ "umbra0", "umbra1", "umbra2", "umbra3", "umbra4", "umbra5" \} accept/.test(run[fw].input));
     let st = await h.run({ op: 'status' });
     assert.deepEqual(st.old, { address: '10.0.0.2' });
     assert.equal(st.address, '10.0.0.9');
@@ -1312,7 +1312,7 @@ async function waitFor(fn, ms, what) {
     const g2 = guardScript({ address: ['10.0.0.9', '10.0.0.2'], endpoint: ['203.0.113.5:51820', '203.0.113.6:51820'] });
     assert.ok(g2.includes('ip daddr { 10.0.0.9, 10.0.0.2 } fib saddr type != local drop'));
     assert.ok(g2.includes('ip daddr 203.0.113.5 udp dport 51820 accept') && g2.includes('ip daddr 203.0.113.6 udp dport 51820 accept'));
-    assert.throws(() => guardScript({ address: ['10.0.0.1', '10.0.0.2', '10.0.0.3'] }), /invalid/);
+    assert.throws(() => guardScript({ address: Array.from({ length: 7 }, (_, i) => '10.0.0.' + (i + 1)) }), /invalid/);
     assert.throws(() => guardScript({ endpoint: ['203.0.113.5:51820', 'x'] }), /invalid/);
     ok(
       'two tunnels taking turns: the next one is set up and shakes hands beside the one in use, the firewall lets both through, open connections stay in theirs (Linux: by a mark of the tunnel they began in, also with one address on both; macOS: routes scoped to the old utun) and new ones move; a late or wrong word drops nothing; going back sets nothing up again; off takes it all away',
@@ -1362,6 +1362,91 @@ async function waitFor(fn, ms, what) {
       assert.equal(v.turns(), false, 'off: nothing to keep');
     }
     ok('the app asks the helper to take the next tunnel beside the one before, and to drop that one by name; an older helper is asked as before');
+  }
+
+  // Circuits (1.17.0): the controller's split of the internet, and the Linux helper's circuits after the first
+  {
+    const v = new VpnController({ helper: { handle: async () => ({}) }, circuits: 3, local: () => false });
+    Object.assign(v, { enabled: true, helperCircuits: 3 });
+    const all = wgLib.allowedExcludingAll(['203.0.113.5', '198.51.100.7']).filter((c) => c !== '::/0');
+    const shares = [0, 1, 2].map((i) => v._share(all, i));
+    // every address of "all" in exactly one share: by /8, with what is smaller than a /8 as it is
+    const toN = (ip) => ip.split('.').reduce((a, o) => a * 256 + +o, 0);
+    const inside = (c, ip) => {
+      const [a, b] = c.split('/');
+      const m = b === '0' ? 0 : (0xffffffff << (32 - b)) >>> 0;
+      return ((toN(ip) & m) >>> 0) === ((toN(a) & m) >>> 0);
+    };
+    for (const ip of ['8.8.8.8', '1.1.1.1', '151.101.1.1', '203.0.113.9', '198.51.100.8', '100.64.0.1', '45.1.2.3']) {
+      const had = all.some((c) => inside(c, ip));
+      const n = shares.filter((sh) => sh.some((c) => inside(c, ip))).length;
+      assert.equal(n, had ? 1 : 0, ip);
+    }
+    assert.ok(shares.every((sh) => sh.length > 40 && sh.length <= 400), shares.map((x) => x.length).join(' '));
+    assert.ok(!shares.some((sh) => sh.some((c) => inside(c, '203.0.113.5'))), 'what is kept outside is in none');
+    // (another time the VPN turns on: another split)
+    const v2 = new VpnController({ helper: { handle: async () => ({}) }, circuits: 3, local: () => false });
+    Object.assign(v2, { enabled: true, helperCircuits: 3 });
+    assert.notDeepEqual(v2._share(all, 0), shares[0]);
+    // the helper: the others' shares lead nowhere at "up"; a circuit's tunnel on its own interfaces,
+    // its share into it; another address kept outside, in every share; down takes all of it away
+    const run = [];
+    const links = new Set(['umbra0']);
+    const K = (ch) => ch.repeat(42) + 'A=';
+    const h = new VpnHelper({
+      confDir: fs.mkdtempSync(path.join(tmp, 'circ-')),
+      platform: 'linux',
+      has: () => false,
+      exec: async (cmd, args, input) => {
+        if (cmd === 'nft' && args[0] === '-f') input = fs.readFileSync(args[1], 'utf8');
+        run.push({ cmd, args, input, line: [cmd, ...args].join(' ') });
+        if (cmd === 'ip' && args[0] === 'link' && args[1] === 'show' && !links.has(args[3])) throw new Error('no device');
+        if (cmd === 'ip' && args[0] === 'link' && args[1] === 'add') links.add(args[3]);
+        if (cmd === 'ip' && args[0] === 'link' && args[1] === 'del') links.delete(args[3]);
+        if (cmd === 'wg' && args[0] === 'show') return `${K('P')}\t1766606400\n`;
+        return '';
+      },
+    });
+    const peer = (ch, port, allowed) => ({ publicKey: K(ch.toLowerCase()), psk: K('S'), endpoint: `127.0.0.1:${port}`, allowed });
+    await h.run({
+      op: 'up',
+      privateKey: K('B'),
+      address: '10.0.0.2',
+      peer: peer('B', 40001, shares[0]),
+      hold: { 1: shares[1], 2: shares[2] },
+    });
+    const st = await h.run({ op: 'status' });
+    assert.equal(st.circuits, 3);
+    const held = run.filter((r) => r.cmd === 'ip' && /route replace blackhole/.test(r.input || ''));
+    assert.equal(held.length, 2, 'both other shares lead nowhere');
+    assert.ok(held[0].input.includes(`route replace blackhole ${shares[1][0]}`));
+    run.length = 0;
+    const r1 = await h.run({ op: 'take', circuit: 1, privateKey: K('C'), address: '10.0.0.9', peer: peer('C', 40002, shares[1]) });
+    assert.ok(r1.ok && r1.shook && !r1.turned, JSON.stringify(r1));
+    assert.ok(run.some((r) => r.line === 'ip link add dev umbra2 type wireguard'));
+    assert.ok(run.some((r) => r.line.startsWith(`wg set umbra2 peer ${K('c')}`)));
+    assert.ok(run.some((r) => r.cmd === 'ip' && (r.input || '').includes(`route replace ${shares[1][0]} dev umbra2`) && !/table/.test(r.input)));
+    assert.ok(run.some((r) => r.cmd === 'ip' && /dev umbra2 table 51830/.test(r.input || '')), 'its table');
+    // its next tunnel: on umbra3, the one before kept for its connections, and dropped by name
+    run.length = 0;
+    const r2 = await h.run({ op: 'take', circuit: 1, privateKey: K('D'), address: '10.0.0.17', peer: peer('D', 40003, shares[1]) });
+    assert.ok(r2.turned && run.some((r) => r.line === 'ip link add dev umbra3 type wireguard'));
+    assert.equal((await h.run({ op: 'drop', circuit: 1, address: '10.0.0.9', publicKey: K('c') })).dropped, true);
+    // another address kept outside: the held share is cut around it, and nothing of it left in the share
+    const cut = wgLib.allowedExcludingAll(['203.0.113.5', '198.51.100.7', '45.1.2.3']).filter((c) => c !== '::/0');
+    run.length = 0;
+    await h.run({ op: 'reroute', circuit: 2, allowed: v._share(cut, 2) });
+    const rr = run.find((r) => r.cmd === 'ip' && r.args.includes('-batch'));
+    assert.ok(rr && /route replace blackhole/.test(rr.input), 'still led nowhere');
+    // a circuit's tunnel gone: its share leads into its interface without a peer
+    run.length = 0;
+    await h.run({ op: 'clear-peer', circuit: 1 });
+    assert.ok(run.some((r) => r.line === `wg set umbra3 peer ${K('d')} remove`));
+    await assert.rejects(h.run({ op: 'clear-peer', circuit: 9 }), /invalid circuit/);
+    run.length = 0;
+    await h.run({ op: 'down', disarm: true });
+    for (const n of ['umbra2', 'umbra3']) assert.ok(!links.has(n), n + ' is gone');
+    ok('circuits: each /8 to one circuit by a key drawn anew, what is kept outside in none; the helper leads the others\' shares nowhere until each has its tunnel, gives each circuit its own two interfaces and table, cuts a share around another address, and takes it all away at the end');
   }
 
   // The VPN page's figures (vpn/meter.js): how much goes through the tunnel and at what rate,
@@ -1673,6 +1758,8 @@ async function waitFor(fn, ms, what) {
     // the page gets these figures and no others: nothing about what this computer talked to
     assert.deepEqual(Object.keys(s).sort(), [
       'at',
+      'circuits', // (how many tunnels at once, and how many are up: 1.17.0)
+      'circuitsUp',
       'enabled',
       'helper',
       'history',

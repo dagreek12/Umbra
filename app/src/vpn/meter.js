@@ -428,6 +428,9 @@ class TunnelMeter extends EventEmitter {
       at,
       enabled: !!info.enabled,
       state: info.enabled || info.state === 'error' ? info.state : 'off',
+      // (circuits, 1.17.0: how many tunnels at once, and how many have one now)
+      circuits: Number.isInteger(info.circuits) ? info.circuits : 1,
+      circuitsUp: Number.isInteger(info.circuitsUp) ? info.circuitsUp : connected ? 1 : 0,
       leaves: leavesBy(info, this.vpn.routing),
       killSwitch: !!info.killSwitch,
       tunnel: connected

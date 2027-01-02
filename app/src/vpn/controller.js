@@ -145,6 +145,7 @@ class VpnController extends EventEmitter {
     holdMs = HOLD_MS,
     names = null,
     platform = process.platform,
+    circuits = 1,
   } = {}) {
     super();
     this.helper = helper;
@@ -175,6 +176,10 @@ class VpnController extends EventEmitter {
     this.keys = wg.genKeypair(); // the tunnel's WireGuard key: a new one for each tunnel (onTunnel)
     this.helperVersion = null; // what the helper said it is
     this.helperTurns = false; // the helper keeps two tunnels side by side ("take", Linux, version 7)
+    this.helperCircuits = 1; // how many circuits the helper can run at once (Linux with nftables: 3; 1.17.0)
+    this.wantCircuits = Number.isInteger(circuits) ? Math.max(1, Math.min(circuits, 5)) : 1; // how many tunnels at once (network.json "vpnCircuits")
+    this.lanes = []; // per circuit after the first: { up, label, allowed } (the first is this object's own state)
+    this.shareKey = nodeCrypto.randomBytes(32); // which circuit each block of addresses goes through: drawn anew each time the VPN turns on
     // two webhosts to a tunnel (network/net-mesh.js, "Two hops"): the entry sees this computer,
     // the exit sees the traffic
     this.twoHop = false;
@@ -330,6 +335,7 @@ class VpnController extends EventEmitter {
       const st = await this.helper.handle({ op: 'status' });
       this.helperVersion = st.version || 1;
       this.helperTurns = !!st.turns;
+      this.helperCircuits = Number.isInteger(st.circuits) && st.circuits > 0 ? st.circuits : 1;
       if (st.guard) this._note(st);
       // (a helper from before the firewall: it works as it always did, and can be installed again for the rest)
       else this.fw = { available: false, on: false, reason: 'old-helper', dnsBy: null };
@@ -388,7 +394,7 @@ class VpnController extends EventEmitter {
     this.enabled = false; // (at once: no tunnel that opens now is taken)
     return this._turn(() => this._disable());
   }
-  async _enable({ killSwitch = false, twoHop = false, threeHop = false, pad = false, hosts = [] } = {}) {
+  async _enable({ killSwitch = false, twoHop = false, threeHop = false, pad = false, circuits = this.wantCircuits, hosts = [] } = {}) {
     if (!this.platformSupported()) throw new Error('The system-wide VPN works on Windows, macOS and Linux');
     if (this.tidying) await this.tidying.catch(() => {});
     const p = await this.probe();
@@ -400,6 +406,9 @@ class VpnController extends EventEmitter {
     this.enabled = true;
     this.killSwitch = !!killSwitch;
     this.twoHop = !!twoHop;
+    this.wantCircuits = Number.isInteger(circuits) ? Math.max(1, Math.min(circuits, 5)) : 1;
+    this.lanes = [];
+    this.shareKey = nodeCrypto.randomBytes(32);
     this.threeHop = !!twoHop && !!threeHop;
     this.pad = pad === 'off' ? 'off' : !!pad; // (light padding unless 'off'; true: stronger)
     this.why = null;
@@ -472,13 +481,72 @@ class VpnController extends EventEmitter {
    * webhosts to the tunnel these are the exit's, and about.entry has the entry's.
    * keys: the WireGuard key pair this tunnel was opened with.
    */
-  async onTunnel(t) {
+  async onTunnel(t, lane = 0) {
     this.taking++;
     try {
-      await this._onTunnel(t);
+      if (lane > 0) await this._onLane(t, lane);
+      else await this._onTunnel(t);
     } finally {
       this.taking--;
     }
+  }
+  /**
+   * A tunnel for a circuit after the first: on its own interfaces, with its share of the addresses.
+   * Its webhost is outside every circuit, as the first's is; where it was not yet, every circuit's
+   * routes are cut around it first. Its failure is its own: the other circuits go on.
+   */
+  async _onLane({ label, host, wgInfo, psk, relayEndpoint, keep = [], keys = null }, lane) {
+    if (!this.enabled) return;
+    const L = (this.lanes[lane] = this.lanes[lane] || { up: false });
+    try {
+      if (!relayEndpoint) throw new Error('that webhost does not carry the VPN inside its link');
+      if (!this.routing || !this.peer || !this.excluded) throw new Error('the first circuit is not up yet');
+      const ip = known(host) || (await resolve4(host));
+      await this._learn(keep, keep.length, 1500);
+      await this.changing;
+      if (!this.enabled) return;
+      const all = [...this.excluded];
+      for (const x of [ip, ...keep.map((h) => known(h))]) if (x && !all.includes(x) && !this.local(x)) all.push(x);
+      const exclude = all.slice(0, wg.MAX_EXCLUDED);
+      if (exclude.length > this.excluded.length) await this._recut(exclude);
+      const allowed = this._share(wg.allowedExcludingAll(exclude), lane);
+      const pair = keys || this.keys;
+      const begun = Date.now();
+      const said = await this._send({
+        op: 'take',
+        circuit: lane,
+        peer: { publicKey: wgInfo.pub, psk, endpoint: relayEndpoint, allowed },
+        privateKey: pair.privateKey,
+        address: wgInfo.ip,
+      });
+      Object.assign(L, { up: true, label, allowed });
+      this._say(
+        `Circuit ${lane + 1}: WireGuard is set up to ${label} (${Date.now() - begun} ms${said && said.turned ? ', beside the tunnel before' : ''})`,
+      );
+      this._set({ circuitsUp: this._upCount() });
+    } catch (e) {
+      L.up = false;
+      this._say(`Circuit ${lane + 1}: no tunnel through ${label}: ${e.message}`);
+      this._set({ circuitsUp: this._upCount() });
+    }
+  }
+  _upCount() {
+    let n = this.status.state === 'connected' ? 1 : 0;
+    for (let i = 1; i < this.circuits; i++) if (this.lanes[i] && this.lanes[i].up) n++;
+    return n;
+  }
+  /** Another address to keep outside every tunnel: each circuit's routes cut around it, in one step each. */
+  async _recut(exclude) {
+    const full = wg.allowedExcludingAll(exclude);
+    this.emit('routes', exclude);
+    if (this.peer) {
+      const peer = { ...this.peer, allowed: this._share(full, 0) };
+      await this._send({ op: 'set-peer', peer });
+      this.peer = peer;
+    }
+    for (let i = 1; i < this.circuits; i++)
+      await this._send({ op: 'reroute', circuit: i, allowed: this._share(full, i) });
+    this.excluded = exclude;
   }
   async _onTunnel({ label, host, wgInfo, psk, relayEndpoint, keep = [], about = {}, keys = null }) {
     if (!this.enabled) return;
@@ -504,7 +572,8 @@ class VpnController extends EventEmitter {
       if (!this.enabled) return;
       // (addresses this computer is attached to directly are outside as they are, and take no room)
       const exclude = all.filter((x) => !this.local(x)).slice(0, wg.MAX_EXCLUDED);
-      const peer = { publicKey: wgInfo.pub, psk, endpoint: relayEndpoint, allowed: wg.allowedExcludingAll(exclude) };
+      // (its share only, where there are circuits: the others' lead nowhere until they are up)
+      const peer = { publicKey: wgInfo.pub, psk, endpoint: relayEndpoint, allowed: this._share(wg.allowedExcludingAll(exclude), 0) };
       // From here until the helper has answered, only what is outside both before and after
       // counts as outside. Links to anything else are closed first ('routes' listeners).
       const before = this.routing ? this.excluded : null;
@@ -562,6 +631,7 @@ class VpnController extends EventEmitter {
           killSwitch: this.killSwitch,
           ...(this.owner ? { owner: this.owner } : {}),
           ...(this.firewall ? {} : { guard: false }),
+          ...(this.circuits > 1 ? { hold: this._holds(wg.allowedExcludingAll(exclude)) } : {}),
         });
       this.ownDns = !!own && (this.platform === 'win32' || !!(said && said.ownDns));
       if (own && !this.ownDns) this.dnsWhy = 'the helper could not send DNS to this app';
@@ -577,6 +647,8 @@ class VpnController extends EventEmitter {
       );
       this._set({
         state: 'connected',
+        circuits: this.circuits,
+        circuitsUp: 1 + this.lanes.filter((x, i) => i > 0 && x && x.up).length,
         via: label,
         since: Date.now(),
         error: null,
@@ -629,6 +701,47 @@ class VpnController extends EventEmitter {
   }
 
   /**
+   * Circuits (1.17.0): how many tunnels the VPN runs at once (network/net-mesh.js "lanes"), as many as
+   * were asked for where the helper can (Linux with nftables), else one.
+   */
+  get circuits() {
+    return this.enabled ? Math.min(this.wantCircuits, this.helperCircuits) : this.wantCircuits;
+  }
+  /** Whether a circuit has its tunnel. */
+  laneUp(i) {
+    if (!i) return this.status.state === 'connected';
+    return !!(this.lanes[i] && this.lanes[i].up);
+  }
+  /**
+   * A circuit's share of the internet: the allowed ranges cut at /8 (what is smaller stays as it is),
+   * and each /8 to one circuit by a keyed hash, the key drawn anew each time the VPN turns on. A
+   * destination keeps its circuit, and no exit sees more than about its share of where this computer goes.
+   */
+  _share(allowed, i, n = this.circuits) {
+    if (n <= 1) return allowed;
+    const lane = (octet) => nodeCrypto.createHmac('sha256', this.shareKey).update(String(octet)).digest().readUInt32BE(0) % n;
+    const out = [];
+    for (const c of allowed) {
+      if (c === '::/0') {
+        if (i === 0) out.push(c);
+        continue;
+      }
+      const [ip, bits] = c.split('/');
+      const first = +ip.split('.')[0];
+      if (+bits >= 8) {
+        if (lane(first) === i) out.push(c);
+      } else for (let o = first; o < first + 2 ** (8 - bits); o++) if (lane(o) === i) out.push(`${o}.0.0.0/8`);
+    }
+    return out.length ? out : ['0.0.0.0/32'];
+  }
+  /** The shares of every circuit but the first, by circuit: led nowhere until each has its tunnel. */
+  _holds(allowed) {
+    const h = {};
+    for (let i = 1; i < this.circuits; i++) h[i] = this._share(allowed, i);
+    return h;
+  }
+
+  /**
    * Whether a tunnel that has been taken over can be kept for the connections it has: the helper
    * keeps two side by side (network/net-mesh.js then ends it when they are done, with dropOld).
    */
@@ -637,12 +750,19 @@ class VpnController extends EventEmitter {
   }
 
   /** The tunnel before is done with: its connections have ended, or it has. Only that one goes. */
-  dropOld(use) {
+  dropOld(use, lane = 0) {
     if (!this.helperTurns || !use || !use.wgInfo || !wg.isIPv4(use.wgInfo.ip) || !wg.isKey(use.wgInfo.pub))
       return Promise.resolve(false);
     const run = async () => {
       if (!this.routing) return false;
-      const r = this._note(await this.helper.handle({ op: 'drop', address: use.wgInfo.ip, publicKey: use.wgInfo.pub }));
+      const r = this._note(
+        await this.helper.handle({
+          op: 'drop',
+          address: use.wgInfo.ip,
+          publicKey: use.wgInfo.pub,
+          ...(lane > 0 ? { circuit: lane } : {}),
+        }),
+      );
       if (r && r.dropped) this._say(`The tunnel through ${use.label} is closed: the connections in it are done`);
       return !!(r && r.dropped);
     };
@@ -651,7 +771,22 @@ class VpnController extends EventEmitter {
     return p;
   }
 
-  async onTunnelClosed() {
+  async onTunnelClosed(lane = 0) {
+    if (lane > 0) {
+      // (a circuit after the first: its share leads nowhere until its next tunnel; the others go on)
+      const L = this.lanes[lane];
+      if (!this.enabled || !L || !L.up) return;
+      L.up = false;
+      try {
+        await this.changing;
+        if (this.routing) await this.helper.handle({ op: 'clear-peer', circuit: lane });
+        this._say(`Circuit ${lane + 1}: no tunnel; its share waits for the next one`);
+      } catch (_) {
+        /* (the helper may be gone with the VPN) */
+      }
+      this._set({ circuitsUp: this._upCount() });
+      return;
+    }
     if (!this.enabled || this.taking) return;
     try {
       await this.changing;

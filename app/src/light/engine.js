@@ -220,6 +220,8 @@ class LightEngine extends EventEmitter {
         owner: ownerOf((this.opts.ownerDir || this.dir) + (this.opts.vpnTidy ? ':' + this.opts.vpnTidy : '')),
         names: this._localNames(this.net),
         firewall: this.net.vpnFirewall !== false, // (network.json "vpnFirewall": false leaves the helper's firewall out)
+        // (network.json "vpnCircuits": how many tunnels at once, 3 on the main network; 1.17.0)
+        circuits: Number.isInteger(this.net.vpnCircuits) ? this.net.vpnCircuits : 1,
       });
     this.vpn.on('step', (text, bad) => this._log(bad ? 'error' : 'vpn', text, { fine: true }));
     this.vpn.on('status', (s) => {

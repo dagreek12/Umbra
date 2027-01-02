@@ -139,6 +139,15 @@ const vpnPage = (() => {
   }
 
   /* ---------- connected to ---------- */
+  /** Circuits (1.17.0): the first one's country is shown; this says how many there are. */
+  function circuitsNote(s) {
+    const n = s.circuits || 1;
+    if (n <= 1) return '';
+    const up = Math.min(s.circuitsUp || 0, n);
+    return up >= n
+      ? ` One of ${n} circuits: each site goes through one of them, at other webhosts.`
+      : ` One of ${n} circuits, ${up} up: what belongs to the others waits until they are.`;
+  }
   function connection(s) {
     const t = s.tunnel;
     const two = t && t.entry;
@@ -162,10 +171,10 @@ const vpnPage = (() => {
       '#vp-place-note',
       t
         ? name
-          ? two
-            ? 'As the second webhost declares. The first one sees you, not this traffic.'
-            : 'The country its operator declares. Umbra does not look it up.'
-          : 'Its operator declares none, and Umbra does not look one up.'
+          ? (two
+              ? 'As the second webhost declares. The first one sees you, not this traffic.'
+              : 'The country its operator declares. Umbra does not look it up.') + circuitsNote(s)
+          : 'Its operator declares none, and Umbra does not look one up.' + circuitsNote(s)
         : look === 'connecting'
           ? $('#vpn-kill').checked
             ? "Until a tunnel opens only Umbra's own links leave this computer."
