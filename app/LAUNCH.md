@@ -319,6 +319,14 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Three circuits on every system (1.18.0, helper version 8)
+
+- **macOS:** circuit c takes turns on two utuns of its own (wg-quick, `umbra<2c>.conf`/`umbra<2c+1>.conf`, Table=off). Its share's routes lead into the one in use; the one before keeps its open connections by routes scoped to it (`route -ifscope`), as the first circuit's do. A next tunnel with the same address takes the peer in place (macOS keeps connections by address). Until a circuit has a tunnel its share is held by blackhole routes; the blackhole goes just before the route into the tunnel comes, and in between what starts goes by the first circuit's tunnel, never around the VPN. pf lets every circuit's utuns through.
+- **Windows:** circuit c takes turns on WireGuard tunnels `umbra<2c>` and `umbra<2c+1>`, the one before behind metric 50 (strong host model), as the first circuit does. Until it has a tunnel its share leads into its first interface with no peer (address 169.254.251.c), where everything goes nowhere. WFP permits every circuit's interfaces that have a peer. `reroute`, `drop` and `clear-peer` take a circuit number.
+- **Linux:** unchanged (marks, since 1.17.0); the helper reports version 8.
+- The app asks for helper 8 on every system: "Update VPN helper" shows on the VPN page for an older one (which still works, with one circuit), and "Find the problem" suggests it.
+- Tests: `vpntest` (the macOS helper's circuits), `pftest` (a real Mac: circuit 1's utuns, its share, pf, the hold), `winvpntest` (a real Windows: circuit 1's two tunnels, metric, reroute, hold).
+
 ### VPN page and padding (1.17.1)
 
 - The green "Two hops" switch at the top is now a 1 · 2 · 3 hops control; the "three webhosts" setting lower down is gone.

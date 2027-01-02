@@ -434,7 +434,7 @@ namespace Umbra
     /* ------------------------------------------------------------------ the helper */
     class Helper
     {
-        public const int VERSION = 7; // of the commands: the same numbers as scripts/vpn-helper.js (5: "dnsPort", which no app sends on Windows: see src/vpn/dns.js); 6: the firewall looks at every packet; 7: "take" and "drop", two tunnels taking turns
+        public const int VERSION = 8; // of the commands: the same numbers as scripts/vpn-helper.js (5: "dnsPort", which no app sends on Windows: see src/vpn/dns.js); 6: the firewall looks at every packet; 7: "take" and "drop", two tunnels taking turns; 8: three circuits
         /*
          * Two tunnels taking turns (version 7): the next webhost's tunnel comes up as a second WireGuard tunnel
          * (umbra1, or umbra0 again) while the one in use goes on. Once it has shaken hands, the one in use gets a
@@ -443,6 +443,20 @@ namespace Umbra
          * host" model, the default). The firewall lets both through all along.
          */
         const string IFACE = "umbra0", SPARE = "umbra1";
+        /*
+         * Circuits (version 8): circuit c takes turns on umbra<2c> and umbra<2c+1> as the first does on umbra0 and umbra1.
+         * Each has its own share of the internet's addresses (the app splits them): its routes lead into its tunnel. Until
+         * it has one, they lead into its interface with no peer, where everything goes nowhere (as a blackhole route would).
+         */
+        const int CIRCUITS = 3;
+        static readonly string[] NAMES = Enumerable.Range(0, 2 * CIRCUITS).Select(i => "umbra" + i).ToArray();
+        class Lane
+        {
+            public string Cur, OldIf, Address, OldAddress, Key, OldKey;
+            public Peer Peer, OldPeer;
+            public List<string> Routed = new List<string>(), OldRouted = new List<string>();
+        }
+        readonly Dictionary<int, Lane> extra = new Dictionary<int, Lane>();
         string cur = IFACE; // the interface new connections go into
         string oldIf, oldAddress, oldKey; // the tunnel before, kept for the connections it has
         Peer oldPeer;
@@ -562,7 +576,8 @@ namespace Umbra
             oldRouted.Clear();
             oldIf = oldAddress = oldKey = null;
             oldPeer = null;
-            foreach (string name in new[] { IFACE, SPARE })
+            extra.Clear();
+            foreach (string name in NAMES)
             {
                 if (Tunnel(name) != null)
                 {
@@ -672,6 +687,104 @@ namespace Umbra
             return true;
         }
 
+        /* ---------- circuits after the first ---------- */
+        static int Circuit(Dictionary<string, object> c)
+        {
+            object v;
+            if (!c.TryGetValue("circuit", out v) || v == null) return 0;
+            if (!(v is int) || (int)v < 0 || (int)v >= CIRCUITS) throw new Refused("invalid circuit");
+            return (int)v;
+        }
+        static List<string> Cidrs(object o)
+        {
+            var list = o as System.Collections.IList;
+            if (list == null || list.Count > 400) throw new Refused("invalid hold");
+            var l = new List<string>();
+            foreach (object x in list)
+            {
+                if ((x as string) == "::/0") continue;
+                if (!Check.IsCidr(x as string) || (string)x == "0.0.0.0/0") throw new Refused("invalid hold");
+                l.Add((string)x);
+            }
+            return l;
+        }
+        /** A circuit's share, held where nothing leaves: its first interface with no peer, and an address of no network. */
+        void Hold(int n, List<string> share)
+        {
+            string name = "umbra" + (2 * n);
+            var lane = new Lane { Cur = name, Key = privateKey, Address = "169.254.251." + n };
+            if (Tunnel(name) == null) InterfaceUp(name, WgConf(true, privateKey, lane.Address, null, null));
+            Netsh("interface", "ipv4", "set", "interface", "interface=" + name, "metric=5");
+            lane.Routed = Route(name, share, new List<string>());
+            extra[n] = lane;
+        }
+        /** The next tunnel of circuit n: beside the one in use, as for the first circuit. */
+        void TakeExtra(int n, Dictionary<string, object> c, Dictionary<string, object> ok)
+        {
+            string key = Peer.Text(c, "privateKey"), ip = Peer.Text(c, "address");
+            if (!Check.IsKey(key) || !Check.IsIp(ip)) throw new Refused("invalid interface settings");
+            Peer p = Peer.From(c.ContainsKey("peer") ? c["peer"] : null);
+            TakeNodes(c);
+            Lane lane;
+            if (!extra.TryGetValue(n, out lane)) extra[n] = lane = new Lane { Cur = "umbra" + (2 * n) };
+            bool back = lane.OldPeer != null && lane.OldPeer.PublicKey == p.PublicKey && lane.OldAddress == ip;
+            if (lane.OldIf != null && !back) DropExtra(n);
+            string a = "umbra" + (2 * n), b = "umbra" + (2 * n + 1);
+            string to = back ? lane.OldIf : lane.Peer == null ? lane.Cur : (lane.Cur == a ? b : a);
+            if (!back)
+            {
+                if (Tunnel(to) == null) InterfaceUp(to, WgConf(true, key, ip, null, p));
+                else
+                {
+                    Sync(to, WgConf(false, key, ip, null, p));
+                    Netsh("interface", "ipv4", "set", "address", "name=" + to, "source=static", "address=" + ip, "mask=255.255.255.255");
+                }
+            }
+            Netsh("interface", "ipv4", "set", "interface", "interface=" + to, "metric=5");
+            List<string> had = to == lane.Cur ? lane.Routed : back ? lane.OldRouted : new List<string>();
+            List<string> toRouted = Route(to, p.Allowed, had);
+            if (guardOn) GuardApply(true, to);
+            var began = DateTime.UtcNow;
+            long shook = Shook(to);
+            while (shook == 0 && (DateTime.UtcNow - began).TotalMilliseconds < 2500)
+            {
+                Thread.Sleep(25);
+                shook = Shook(to);
+            }
+            bool turned = to != lane.Cur && lane.Peer != null;
+            if (turned)
+            {
+                // new connections to the next one: the one in use only for what began in it
+                Netsh("interface", "ipv4", "set", "interface", "interface=" + lane.Cur, "metric=50");
+                lane.OldIf = lane.Cur; lane.OldAddress = lane.Address; lane.OldKey = lane.Key; lane.OldPeer = lane.Peer; lane.OldRouted = lane.Routed;
+            }
+            else if (back) { lane.OldIf = null; lane.OldPeer = null; lane.OldAddress = lane.OldKey = null; lane.OldRouted = new List<string>(); }
+            lane.Cur = to; lane.Address = ip; lane.Key = key; lane.Peer = p; lane.Routed = toRouted;
+            if (guardOn) GuardApply();
+            ok["turned"] = turned;
+            ok["shook"] = shook != 0;
+            ok["shakeMs"] = (long)(DateTime.UtcNow - began).TotalMilliseconds;
+        }
+        bool DropExtra(int n)
+        {
+            Lane lane;
+            if (!extra.TryGetValue(n, out lane) || lane.OldIf == null) return false;
+            string name = lane.OldIf;
+            try
+            {
+                ulong luid = Routes.Luid(name);
+                if (luid != 0) foreach (string r in lane.OldRouted) Routes.Remove(luid, r);
+                Sync(name, WgConf(false, lane.OldKey, lane.OldAddress, null, null));
+                Netsh("interface", "ipv4", "delete", "address", "name=" + name, "address=" + lane.OldAddress);
+            }
+            catch (Exception) { /* the interface went meanwhile */ }
+            lane.OldIf = lane.OldAddress = lane.OldKey = null;
+            lane.OldPeer = null;
+            lane.OldRouted = new List<string>();
+            if (guardOn) GuardApply();
+            return true;
+        }
+
         /* ---------- the firewall ---------- */
         void GuardApply() { GuardApply(true); }
         /** tunnel false: nothing into the tunnel either, for as long as its interface is being changed. */
@@ -681,7 +794,7 @@ namespace Umbra
         {
             var luids = new List<ulong>();
             if (up && tunnel)
-                foreach (string name in new[] { cur, oldIf, also })
+                foreach (string name in new[] { cur, oldIf, also }.Concat(extra.Values.SelectMany(x => new[] { x.Peer != null ? x.Cur : null, x.OldIf })))
                     if (name != null)
                     {
                         ulong l = Routes.Luid(name);
@@ -829,6 +942,7 @@ namespace Umbra
                     ok["owner"] = owner;
                     ok["wireguard"] = File.Exists(wireguard) && File.Exists(wg);
                     ok["turns"] = true;
+                    ok["circuits"] = CIRCUITS;
                     ok["old"] = oldAddress == null ? null : new Dictionary<string, object> { { "address", oldAddress } };
                     break;
                 case "stats":
@@ -841,16 +955,56 @@ namespace Umbra
                     return ok;
                 case "up": Up(c); break;
                 case "set-peer": SetPeer(c); break;
-                case "take": Take(c, ok); break;
-                case "reroute": throw new Refused("more circuits than one need the Linux helper"); // ("status" says circuits: 1)
+                case "take":
+                    {
+                        int n = Circuit(c);
+                        if (n == 0) Take(c, ok);
+                        else
+                        {
+                            if (!up) throw new Refused("interface is down");
+                            TakeExtra(n, c, ok);
+                        }
+                        break;
+                    }
+                case "reroute":
+                    {
+                        // a circuit's share anew (another address to keep outside): what it no longer has goes out of it
+                        int n = Circuit(c);
+                        object al;
+                        if (n == 0 || !c.TryGetValue("allowed", out al)) throw new Refused("invalid reroute");
+                        List<string> share = Cidrs(al);
+                        Lane lane;
+                        if (extra.TryGetValue(n, out lane) && Tunnel(lane.Cur) != null) lane.Routed = Route(lane.Cur, share, lane.Routed);
+                        break;
+                    }
                 case "drop":
                     {
                         string a = Peer.Text(c, "address"), k = Peer.Text(c, "publicKey");
                         if (!Check.IsIp(a) || !Check.IsKey(k)) throw new Refused("invalid tunnel");
-                        ok["dropped"] = oldPeer != null && oldAddress == a && oldPeer.PublicKey == k && DropOld();
+                        int n = Circuit(c);
+                        Lane lane;
+                        ok["dropped"] = n == 0
+                            ? oldPeer != null && oldAddress == a && oldPeer.PublicKey == k && DropOld()
+                            : extra.TryGetValue(n, out lane) && lane.OldPeer != null && lane.OldAddress == a && lane.OldPeer.PublicKey == k && DropExtra(n);
                         break;
                     }
                 case "clear-peer":
+                    {
+                        int n = Circuit(c);
+                        if (n > 0)
+                        {
+                            // (its share leads into its interface with no peer: it goes nowhere)
+                            Lane lane;
+                            if (extra.TryGetValue(n, out lane) && lane.Peer != null)
+                            {
+                                lane.Peer = null;
+                                try { Sync(lane.Cur, WgConf(false, lane.Key, lane.Address, null, null)); }
+                                catch (Exception) { }
+                                if (guardOn) GuardApply();
+                            }
+                            break;
+                        }
+                    }
                     peer = null;
                     if (up) Sync();
                     guardEndpoint = null;
@@ -945,6 +1099,16 @@ namespace Umbra
                 // (Windows has a number for the interface only now: until here the rules let nothing into it)
                 if (guardOn) GuardApply();
                 Route(p.Allowed);
+                // (the shares of the circuits that are not up yet, by circuit: nowhere, until they are)
+                object h;
+                var hold = c.TryGetValue("hold", out h) ? h as Dictionary<string, object> : null;
+                if (hold != null)
+                    foreach (var kv in hold)
+                    {
+                        int n;
+                        if (!int.TryParse(kv.Key, out n) || n < 1 || n >= CIRCUITS) throw new Refused("invalid hold");
+                        Hold(n, Cidrs(kv.Value));
+                    }
             }
             catch (Exception)
             {

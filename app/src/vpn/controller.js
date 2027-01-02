@@ -176,7 +176,7 @@ class VpnController extends EventEmitter {
     this.keys = wg.genKeypair(); // the tunnel's WireGuard key: a new one for each tunnel (onTunnel)
     this.helperVersion = null; // what the helper said it is
     this.helperTurns = false; // the helper keeps two tunnels side by side ("take", Linux, version 7)
-    this.helperCircuits = 1; // how many circuits the helper can run at once (Linux with nftables: 3; 1.17.0)
+    this.helperCircuits = 1; // how many circuits the helper can run at once (3 from helper version 8; Linux with nftables from 7)
     this.wantCircuits = Number.isInteger(circuits) ? Math.max(1, Math.min(circuits, 5)) : 1; // how many tunnels at once (network.json "vpnCircuits")
     this.lanes = []; // per circuit after the first: { up, label, allowed } (the first is this object's own state)
     this.shareKey = nodeCrypto.randomBytes(32); // which circuit each block of addresses goes through: drawn anew each time the VPN turns on
@@ -550,8 +550,7 @@ class VpnController extends EventEmitter {
   /** Why fewer circuits run than the network asks for, in a few words, or null. */
   _circuitsWhy() {
     if (this.wantCircuits <= 1 || this.circuits >= this.wantCircuits || !this.enabled) return null;
-    if (this.platform !== 'linux') return 'Three circuits run on Linux for now; here the VPN runs one.';
-    return 'Install the VPN helper again (VPN page) for three circuits: this one runs one.';
+    return 'The VPN helper on this computer runs one circuit: press "Update VPN helper" (VPN page, VPN off) for three.';
   }
   _upCount() {
     let n = this.status.state === 'connected' ? 1 : 0;

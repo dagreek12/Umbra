@@ -252,11 +252,68 @@ async function tryAll(host, port, during) {
       assert.equal(via && via[1], ifn, 'the routes still lead into the tunnel');
       assert.equal(await tcp(A, 443, 3000), 'silent');
       assert.equal(await tcp(B, 443), 'open');
+      // three circuits (helper 8): circuit 1 on utuns of its own, with its own share of the internet
+      {
+        const C = '9.9.9.9';
+        const share = ['9.0.0.0/8'];
+        const via = (ip) => (/interface: (\S+)/.exec(sh('route', ['-n', 'get', ip])) || [])[1];
+        assert.equal((await h.run({ op: 'status' })).circuits, 3);
+        // (for the report: every route command the helper runs here, with what came of it, and the routes of 9/8)
+        const exec = h.exec;
+        h.exec = async (cmd, args, input) => {
+          if (cmd !== 'route') return exec(cmd, args, input);
+          try {
+            const out = await exec(cmd, args, input);
+            seen.push(`${cmd} ${args.join(' ')} -> ok`);
+            return out;
+          } catch (e) {
+            seen.push(`${cmd} ${args.join(' ')} -> ${String(e.message).trim().split('\n')[0]}`);
+            throw e;
+          }
+        };
+        const nine = () => seen.push(sh('/bin/sh', ['-c', "netstat -rnf inet | grep -E '^9[ ./]' || true"]));
+        const t1 = await h.run({ op: 'take', circuit: 1, privateKey: wg.genKeypair().privateKey, address: '10.78.0.2', peer: { ...peer(), allowed: share } });
+        const u2 = h._ifname('umbra2');
+        assert.ok(t1.ok && !t1.turned && u2 !== ifn, JSON.stringify(t1));
+        nine();
+        assert.equal(via(C), u2, 'its share goes into its own utun');
+        assert.equal(via(A), ifn, 'the rest into the first circuit');
+        assert.equal(await tcp(C, 443, 3000), 'silent', 'the firewall lets it into its tunnel, and nowhere else');
+        const old = peer();
+        const t2 = await h.run({ op: 'take', circuit: 1, privateKey: wg.genKeypair().privateKey, address: '10.78.0.3', peer: { ...old, allowed: share } });
+        const u3 = h._ifname('umbra3');
+        assert.ok(t2.turned && u3 !== u2, JSON.stringify(t2));
+        nine();
+        assert.equal(via(C), u3, 'its next tunnel');
+        assert.equal(await tcp(C, 443, 3000), 'silent');
+        const first = sh('wg', ['show', u2, 'peers']).trim();
+        assert.equal((await h.run({ op: 'drop', circuit: 1, address: '10.78.0.2', publicKey: first })).dropped, true);
+        await h.run({ op: 'clear-peer', circuit: 1 });
+        assert.notEqual(await tcp(C, 443, 3000), 'open', 'its tunnel gone: nothing of its share gets out');
+        assert.equal(await tcp(B, 443), 'open');
+        h.exec = exec;
+        ok(`three circuits: circuit 1 takes turns on ${u2} and ${u3} with its own share; the kill switch lets each into its tunnel and nothing around it`);
+      }
       r = await h.run({ op: 'down' });
       assert.ok(r.guard.on && (await tcp(A, 443)) === 'refused');
       ok(
         `with a tunnel (${ifn}): traffic goes into it and nowhere else, also between tunnels; the next webhost's address and key are taken; the kill switch outlives the interface (${went} bytes sent)`,
       );
+      // turned on anew with the share of circuit 1 held: it leads nowhere until that circuit has a tunnel
+      r = await h.run({
+        op: 'up',
+        privateKey: me.privateKey,
+        address: '10.77.0.2',
+        peer: peer(),
+        killSwitch: true,
+        hold: { 1: ['9.0.0.0/8'] },
+      });
+      const held = sh('route', ['-n', 'get', '9.9.9.9']);
+      assert.match(held, /BLACKHOLE/, held);
+      assert.notEqual(await tcp('9.9.9.9', 443, 3000), 'open');
+      r = await h.run({ op: 'down' });
+      assert.doesNotMatch(sh('route', ['-n', 'get', '9.9.9.9']).replace(/\n/g, ' '), /BLACKHOLE/, 'and the hold goes with the VPN');
+      ok('a circuit not up yet: its share leads nowhere (a blackhole route), and that goes when the VPN does');
     } else console.log('  (wireguard-tools is not installed: the part with a tunnel is left out)');
   } finally {
     await h.run({ op: 'down', disarm: true }).catch((e) => console.error('down:', e.message));

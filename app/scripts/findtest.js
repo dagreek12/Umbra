@@ -106,7 +106,7 @@ async function waitFor(f, ms, what) {
       helper: {
         handle: async (c) =>
           c.op === 'status'
-            ? { version: 7, up: false, guard: { available: false }, wireguard: true }
+            ? { version: 8, up: false, guard: { available: false }, wireguard: true }
             : { ok: true, guard: { available: false } },
       },
     });

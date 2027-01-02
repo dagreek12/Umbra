@@ -213,7 +213,7 @@ async function webhost(i) {
     assert.match(install(), /helper installed/, 'a service from before is repaired');
     assert.match(install(), /helper installed/, 'and installing it once more is no trouble');
     const st = await waitFor(() => h({ op: 'status' }), 20_000, 'the helper to answer');
-    assert.deepEqual([st.version, st.up, st.guard.on, st.guard.available, st.wireguard], [7, false, false, true, true]);
+    assert.deepEqual([st.version, st.up, st.guard.on, st.guard.available, st.wireguard], [8, false, false, true, true]);
     // only administrators may read its folder: the key of the tunnel passes through it
     const acl = ps('-Command', `(Get-Acl "$env:ProgramFiles\\Umbra VPN").Access.IdentityReference.Value -join ','`);
     assert.ok(!/Users|Everyone/i.test(acl), acl);
@@ -401,6 +401,38 @@ async function webhost(i) {
       assert.equal((await h({ op: 'drop', address: w.address, publicKey: w.peer.publicKey })).dropped, true);
       console.log(`    (the next tunnel shook hands ${t.shakeMs} and ${t2.shakeMs} ms after it was set up)`);
       ok('two tunnels taking turns: the next one comes up as a second interface and shakes hands before new connections move to it; the one before keeps its routes behind a higher metric until it is dropped by name');
+    }
+
+    // three circuits (version 8): circuit 1 on umbra2 and umbra3, with its own share; held nowhere until it has a tunnel
+    {
+      const metric = (n) =>
+        +ps('-Command', `(Get-NetIPInterface -InterfaceAlias ${n} -AddressFamily IPv4).InterfaceMetric`).trim();
+      assert.equal((await h({ op: 'status' })).circuits, 3);
+      const [c1, c2] = [await webhost(3), await webhost(4)];
+      const share = ['8.8.8.0/24'];
+      const t = await h({ op: 'take', circuit: 1, privateKey: c1.client.privateKey, address: c1.address, peer: { ...c1.peer, allowed: share } });
+      assert.ok(t.shook && !t.turned, JSON.stringify(t));
+      assert.equal(routeTo('8.8.8.8'), 'umbra2', 'its share goes into its own tunnel');
+      assert.notEqual(routeTo('1.0.0.1'), 'umbra2', 'and nothing else does');
+      const t2 = await h({ op: 'take', circuit: 1, privateKey: c2.client.privateKey, address: c2.address, peer: { ...c2.peer, allowed: share } });
+      assert.ok(t2.turned && t2.shook, JSON.stringify(t2));
+      assert.equal(routeTo('8.8.8.8'), 'umbra3', 'its next tunnel');
+      assert.ok(metric('umbra2') > metric('umbra3'), 'the one before behind a higher metric');
+      assert.equal((await h({ op: 'drop', circuit: 1, address: c2.address, publicKey: c2.peer.publicKey })).dropped, false);
+      assert.equal((await h({ op: 'drop', circuit: 1, address: c1.address, publicKey: c1.peer.publicKey })).dropped, true);
+      await h({ op: 'reroute', circuit: 1, allowed: ['9.9.9.0/24'] });
+      assert.equal(routeTo('9.9.9.9'), 'umbra3', 'a share anew');
+      assert.notEqual(routeTo('8.8.8.8'), 'umbra3', 'what it no longer has goes out of it');
+      await h({ op: 'clear-peer', circuit: 1 });
+      await assert.rejects(h({ op: 'take', circuit: 7, privateKey: c1.client.privateKey, address: c1.address, peer: c1.peer }), /invalid circuit/);
+      // the VPN turned on anew, with the share of circuit 1 held: it leads into umbra2 with no peer, and nothing gets out
+      await h({ ...up, peer: { ...good.peer, allowed }, killSwitch: true, nodes: [`${node}:443`], hold: { 1: share } });
+      assert.equal(routeTo('8.8.8.8'), 'umbra2', 'held in its interface');
+      assert.notEqual(await tcp('8.8.8.8', 443, 4000), 'open', 'where nothing leaves');
+      await h({ ...up, peer: { ...good.peer, allowed }, killSwitch: true, nodes: [`${node}:443`] });
+      assert.ok(!Object.keys(os.networkInterfaces()).includes('umbra2'), 'gone when the VPN is set up anew');
+      await waitFor(async () => (await h({ op: 'stats' })).handshake > 0, 30_000, 'the first circuit again');
+      ok('three circuits: a circuit takes turns on its own two interfaces with its own share, cut anew on request, held nowhere until it has a tunnel');
     }
 
     // the app answers DNS itself, on port 53 of 127.0.0.1 (src/vpn/dns.js)
