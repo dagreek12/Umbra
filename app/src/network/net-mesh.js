@@ -1947,6 +1947,7 @@ class NetMesh extends EventEmitter {
       return;
     }
     if (t && t.like) {
+      if (isDummy(pkt)) return void this._padIn(peer, buf); // (the webhost's padding is not the page)
       t.heard = true;
       t.since = 0;
       this._coverIn(peer, buf.length);
@@ -1990,6 +1991,7 @@ class NetMesh extends EventEmitter {
       return void s.pipe.got(pkt);
     }
     if (s && s.like && s.peerId === peer.id) {
+      if (isDummy(pkt)) return void this._padIn(peer, buf); // (the wallet's padding asks for nothing)
       this._coverIn(peer, buf.length);
       if (s.site) s.site.asked(pkt.length);
       return;
