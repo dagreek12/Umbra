@@ -319,6 +319,22 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### Three circuits (1.17.0)
+
+- **The VPN runs three tunnels at once** on the main network (`"vpnCircuits": 3` in the customer
+  edition's network.json; other networks keep one). The internet's addresses are split between
+  them by /8, with a key drawn anew each time the VPN turns on: a destination always goes through
+  the same circuit, and no exit sees more than about a third of where this computer goes. Each
+  circuit has its own webhosts (two or three hops as set): no exit or middle is another circuit's
+  entry, exit or middle, and with one hop no two circuits share a webhost. Each changes webhost on
+  its own, without cuts.
+- **A circuit without a tunnel holds its share back**: its addresses lead nowhere (blackhole
+  routes) until it has one, with or without the kill switch; the other circuits go on. The VPN page
+  says how many are up.
+- **Sessions that stand in for the VPN** run as many while it is off.
+- Three circuits need the Linux helper of this release with nftables. On Windows and macOS, and
+  with an older helper, the VPN runs one circuit as before.
+
 ### Two tunnels taking turns, three hops, light padding, an exit per website (1.16.0)
 
 - **The VPN changes webhost without cutting anything.** The next tunnel comes up beside the one in

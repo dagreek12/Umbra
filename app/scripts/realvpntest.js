@@ -418,6 +418,53 @@ async function main() {
       `two tunnels taking turns: the next one shook hands before the move (${took.shakeMs} ms of ${tookMs} ms), a download across the change went on in the tunnel it began in (no pause over ${st.gap} ms), a new connection went through the next one, ${beat.sent} UDP packets every 20 ms lost none, and off leaves nothing behind`,
     );
   }
+  // Circuits (1.17.0): three tunnels at once, the internet split between them. The web server's
+  // share leads nowhere until its circuit has a tunnel; then the page comes through that circuit.
+  {
+    const { VpnController } = require('../src/vpn/controller');
+    const dir = fs.mkdtempSync(path.join(tmp, 'c'));
+    const srv = await start('umr-srv', null, 'server', dir);
+    const pc = await start('umr-pc', null, 'customer');
+    const v = new VpnController({ helper: { handle: async () => ({}) }, circuits: 3, local: () => false });
+    Object.assign(v, { enabled: true, helperCircuits: 3 });
+    const full = wg.allowedExcludingAll(['192.0.2.1']).filter((c) => c !== '::/0');
+    // (a split that puts the web server's /8 in a circuit after the first: drawn until it does)
+    let shares;
+    let lane;
+    for (;;) {
+      shares = [0, 1, 2].map((i) => v._share(full, i));
+      lane = shares.findIndex((sh) => sh.includes('198.0.0.0/8'));
+      if (lane > 0) break;
+      v.shareKey = require('crypto').randomBytes(32);
+    }
+    const join = async (sid, allowed) => {
+      const keys = wg.genKeypair();
+      const psk = wg.genKeypair().privateKey;
+      const w = await srv.ask({ op: 'add', sid, pub: keys.publicKey, psk });
+      return { privateKey: keys.privateKey, address: w.ip, peer: { publicKey: w.pub, psk, endpoint: `192.0.2.1:${w.port}`, allowed } };
+    };
+    const a = await join('7'.repeat(32), shares[0]);
+    const hold = {};
+    for (let i = 1; i < 3; i++) hold[i] = shares[i];
+    await pc.ask({ op: 'up', ...a, killSwitch: false, hold });
+    assert.equal((await pc.ask({ op: 'status' })).circuits, 3);
+    await assert.rejects(pc.ask({ op: 'fetch' }), 'its circuit has no tunnel yet: nowhere');
+    const b = await join('8'.repeat(32), shares[lane]);
+    const took = await pc.ask({ op: 'take', circuit: lane, ...b });
+    assert.ok(took.ok && took.shook, JSON.stringify(took));
+    assert.equal((await pc.ask({ op: 'fetch' })).replace('::ffff:', ''), '198.51.100.1');
+    const l = await pc.ask({ op: 'look' });
+    void l;
+    // its tunnel gone: nowhere again, and the first circuit still up
+    await pc.ask({ op: 'clear-peer', circuit: lane });
+    await assert.rejects(pc.ask({ op: 'fetch' }), 'its circuit lost its tunnel: nowhere');
+    await pc.ask({ op: 'down', disarm: true });
+    assert.equal(spawnSync('ip', ['-n', 'umr-pc', 'link', 'show', 'umbra' + 2 * lane]).status, 1, 'its interface is gone');
+    pc.kill();
+    await srv.ask({ op: 'stop' });
+    srv.kill();
+    ok(`circuits: the web server's share (circuit ${lane + 1} of 3) led nowhere until its circuit had a tunnel, then the page came through it; without it, nowhere again; off leaves nothing`);
+  }
   clean();
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`\nAll ${n} checks with real WireGuard passed.`);

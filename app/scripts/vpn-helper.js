@@ -5,8 +5,8 @@
  *
  * The desktop app is NOT root, but switching the computer's traffic into a
  * WireGuard tunnel needs root. This small daemon runs as root, listens on a local
- * socket that only the installing user's group can open, and accepts exactly ten
- * commands: up, set-peer, take, drop, clear-peer, down, status, stats, guard, nodes. Every field is
+ * socket that only the installing user's group can open, and accepts exactly eleven
+ * commands: up, set-peer, take, drop, reroute, clear-peer, down, status, stats, guard, nodes. Every field is
  * validated against strict patterns, and the WireGuard config and the firewall rules are
  * written by the helper itself; commands run with execFile (no shell), so nothing the
  * app sends can become a shell command.
@@ -70,9 +70,12 @@ const IFACE = 'umbra0';
  * began in, by their source address (a rule of their own, and the old routes in a table of their
  * own), until the app says they are done ("drop"). Both names are in the firewall at all times.
  */
-const IFACES = [IFACE, 'umbra1'];
+// (circuits, 1.17.0: circuit c takes turns on umbra<2c> and umbra<2c+1>; circuit 0 is umbra0 and umbra1)
+const CIRCUITS = 3;
+const IFACES = Array.from({ length: 2 * CIRCUITS }, (_, i) => 'umbra' + i);
 const IF_SET = `{ ${IFACES.map((n) => `"${n}"`).join(', ')} }`;
-const TURN_TABLE = { umbra0: 51828, umbra1: 51829 };
+const TURN_TABLE = Object.fromEntries(IFACES.map((n, i) => [n, 51828 + i]));
+const slotsOf = (c) => ['umbra' + 2 * c, 'umbra' + (2 * c + 1)];
 const TURN_PRIO = 5180;
 /*
  * Linux: each connection that begins in a tunnel is marked with that tunnel (conntrack, by the
@@ -81,7 +84,7 @@ const TURN_PRIO = 5180;
  * address in their tunnels.) Connections that begin outside the tunnels, to the local network or to
  * Umbra's own nodes, are not marked and go by the main routes as before.
  */
-const TURN_MARK = { umbra0: 0x5180, umbra1: 0x5181 };
+const TURN_MARK = Object.fromEntries(IFACES.map((n, i) => [n, 0x5180 + i]));
 const TURNS_NFT = 'umbra_turns';
 function turnsScript() {
   const hex = (n) => '0x' + n.toString(16);
@@ -128,6 +131,12 @@ const okOwner = (s) => s === undefined || s === null || (typeof s === 'string' &
 
 /** The port of the app's own DNS server on 127.0.0.1, or nothing. */
 const okPort = (p) => p === undefined || p === null || (Number.isInteger(p) && p > 1023 && p < 65536);
+/** Which circuit (0 unless said): 0 .. CIRCUITS - 1. */
+function okCircuit(c) {
+  if (c === undefined || c === null) return 0;
+  if (!Number.isInteger(c) || c < 0 || c >= CIRCUITS) throw new Error('invalid circuit');
+  return c;
+}
 
 /** both: what the command printed as an error or a notice too (pfctl says some things only there). */
 function realExec(cmd, args, input, both = false) {
@@ -177,11 +186,12 @@ function guardScript({ dns = null, dnsPort = null, nodes = [], inbound = [], end
   if (dns !== null && !okIp(dns)) throw new Error('invalid DNS server');
   if (!okPort(dnsPort)) throw new Error('invalid DNS port');
   const addrs = address === null ? [] : Array.isArray(address) ? [...new Set(address)] : [address];
-  if (!addrs.every(okIp) || addrs.length > 2 || (address !== null && !addrs.length))
+  if (!addrs.every(okIp) || addrs.length > IFACES.length || (address !== null && !addrs.length))
     throw new Error('invalid tunnel address');
   if (!okNodes(nodes) || !okNodes(inbound)) throw new Error('invalid node list');
   const eps = endpoint === null ? [] : Array.isArray(endpoint) ? [...new Set(endpoint)] : [endpoint];
-  if (!eps.every(okEp) || eps.length > 2 || (endpoint !== null && !eps.length)) throw new Error('invalid endpoint');
+  if (!eps.every(okEp) || eps.length > IFACES.length || (endpoint !== null && !eps.length))
+    throw new Error('invalid endpoint');
   const pair = (e) => e.replace(/:(\d+)$/, ' . $1');
   const set = (name, list) => [
     `  set ${name} {`,
@@ -413,6 +423,7 @@ class VpnHelper {
     this.carried = {};
     this.cur = IFACE; // (Linux) the interface new connections go into: umbra0 or umbra1
     this.turned = false; // (Linux) "take" has set up a second interface or its rules
+    this.extra = new Map(); // (Linux) circuit 1, 2 ... -> {cur, old, peer, address, allowed}: the circuits after the first
     this.spareMade = false; // (Linux) umbra1 was made (by this helper, or by one that was killed: not known, so null at adopt)
     this.marks = null; // (Linux) connections are marked with their tunnel: true, false (it could not be done), null (not yet)
     this.old = null; // (Linux) the tunnel before, kept for the connections it has: {ifname, peer, address, allowed}
@@ -1068,14 +1079,18 @@ class VpnHelper {
 
   /** This computer's addresses in its tunnels: the one in use, and the one before while it is kept. */
   _addrs() {
-    const a = [this.state.address, this.old && this.old.address].filter(Boolean);
-    return a.length ? [...new Set(a)] : null;
+    const a = [this.state.address, this.old && this.old.address];
+    for (const e of this.extra.values()) a.push(e.address, e.old && e.old.address);
+    const b = [...new Set(a.filter(Boolean))];
+    return b.length ? b : null;
   }
 
   /** The WireGuard endpoints the firewall lets through: this one, and that of the tunnel before while it is kept. */
   _eps(ep) {
-    const a = [ep, this.old && this.old.peer.endpoint].filter(Boolean);
-    return a.length > 1 ? [...new Set(a)] : a[0] || null;
+    const a = [ep, this.old && this.old.peer.endpoint];
+    for (const e of this.extra.values()) a.push(e.peer && e.peer.endpoint, e.old && e.old.peer.endpoint);
+    const b = [...new Set(a.filter(Boolean))];
+    return b.length > 1 ? b : b[0] || null;
   }
 
   /** Whether "take" can keep two tunnels side by side here (else it does what "set-peer" does). */
@@ -1110,13 +1125,13 @@ class VpnHelper {
       this.turned = true;
       this._remember();
       for (const n of IFACES) {
-        await this.exec('ip', ['-4', 'rule', 'del', 'priority', String(TURN_PRIO + (TURN_MARK[n] & 1))]).catch(() => {});
+        await this.exec('ip', ['-4', 'rule', 'del', 'priority', String(TURN_PRIO + IFACES.indexOf(n))]).catch(() => {});
         await this.exec('ip', [
           '-4',
           'rule',
           'add',
           'priority',
-          String(TURN_PRIO + (TURN_MARK[n] & 1)),
+          String(TURN_PRIO + IFACES.indexOf(n)),
           'fwmark',
           `0x${TURN_MARK[n].toString(16)}/0xffff`,
           'lookup',
@@ -1383,6 +1398,109 @@ class VpnHelper {
     };
   }
 
+  /**
+   * A circuit after the first (Linux, 1.17.0): its own two interfaces, taking turns as the first's do.
+   * Its addresses' routes lead into it from the moment it has a tunnel; until then they lead nowhere
+   * (blackhole routes, set at "up"), so that nothing of its share of the internet goes around it.
+   */
+  async _takeExtra(c, cmd) {
+    this.turned = true;
+    this._remember();
+    const [a, b] = slotsOf(c);
+    const e = this.extra.get(c) || { cur: a, old: null, peer: null, address: null, allowed: [] };
+    this.extra.set(c, e);
+    const next = allowedOf(cmd.peer);
+    const back = e.old && e.old.peer.publicKey === cmd.peer.publicKey && e.old.address === cmd.address;
+    if (e.old && !back) await this._dropExtra(c);
+    const from = e.cur;
+    const to = back ? e.old.ifname : e.peer ? (from === a ? b : a) : from;
+    if (!back) {
+      let there = true;
+      await this.exec('ip', ['link', 'show', 'dev', to]).catch(() => (there = false));
+      if (!there) await this.exec('ip', ['link', 'add', 'dev', to, 'type', 'wireguard']);
+      await this.exec('ip', ['link', 'set', 'dev', to, 'up']);
+      await this._loose(to);
+      if (to === from && e.peer) await this.exec('wg', ['set', to, 'peer', e.peer.publicKey, 'remove']).catch(() => {});
+      await this.exec('wg', ['set', to, 'private-key', '/dev/stdin'], cmd.privateKey + '\n');
+      await this.exec(
+        'wg',
+        [
+          'set',
+          to,
+          'peer',
+          cmd.peer.publicKey,
+          'preshared-key',
+          '/dev/stdin',
+          'endpoint',
+          cmd.peer.endpoint,
+          'allowed-ips',
+          next.join(','),
+          'persistent-keepalive',
+          '25',
+        ],
+        cmd.peer.psk + '\n',
+      );
+      const had = to === from ? e.address : null;
+      await this.exec('ip', ['-4', 'address', 'replace', `${cmd.address}/32`, 'dev', to]);
+      if (had && had !== cmd.address) await this.exec('ip', ['-4', 'address', 'del', `${had}/32`, 'dev', to]).catch(() => {});
+    }
+    const was = to !== from && e.peer ? { ifname: from, peer: e.peer, address: e.address, allowed: e.allowed } : null;
+    // the firewall first, with every circuit's
+    let guardError = null;
+    const prev = { peer: e.peer, address: e.address };
+    Object.assign(e, { peer: { publicKey: cmd.peer.publicKey, endpoint: cmd.peer.endpoint }, address: cmd.address });
+    if (was) e.old = was;
+    if (this.guard.on)
+      try {
+        await this._guardApply({
+          dns: this.guard.dns,
+          endpoint: this._eps(this.state.peer ? this.state.peer.endpoint : null),
+          address: this._addrs(),
+        });
+      } catch (err) {
+        guardError = err.message;
+      }
+    void prev;
+    const began = Date.now();
+    let shook = await this._shook(to);
+    while (!shook && Date.now() - began < SHAKE_MS) {
+      await new Promise((r) => setTimeout(r, 25));
+      shook = await this._shook(to);
+    }
+    if (this.marks) await this._fill(to, next);
+    // its share of the main routes into it (from where they led nowhere, or into its tunnel before)
+    const keep = new Set(next.filter((x) => x !== '::/0'));
+    await this._ipBatch([
+      ...[...keep].map((x) => `route replace ${x} dev ${to}`),
+      ...(e.allowed || []).filter((x) => x !== '::/0' && !keep.has(x)).map((x) => `route del ${x}`),
+    ]);
+    e.cur = to;
+    e.allowed = next;
+    if (!was && back) e.old = null;
+    return { ok: true, turned: !!was, shook: !!shook, shakeMs: Date.now() - began, guard: { ...this._guardInfo(), error: guardError } };
+  }
+  async _dropExtra(c, match = null) {
+    const e = this.extra.get(c);
+    const o = e && e.old;
+    if (!o) return false;
+    if (match && (match.address !== o.address || match.publicKey !== o.peer.publicKey)) return false;
+    e.old = null;
+    await this._unstick(o.ifname, o.address, o.allowed);
+    await this.exec('wg', ['set', o.ifname, 'peer', o.peer.publicKey, 'remove']).catch(() => {});
+    if (o.address) await this.exec('ip', ['-4', 'address', 'del', `${o.address}/32`, 'dev', o.ifname]).catch(() => {});
+    if (this.guard.on)
+      await this._guardApply({
+        dns: this.guard.dns,
+        endpoint: this._eps(this.state.peer ? this.state.peer.endpoint : null),
+        address: this._addrs(),
+      }).catch(() => {});
+    return true;
+  }
+  /** The share of a circuit that is not up yet, or that another circuit has let go of: leads nowhere. */
+  async _hold(list) {
+    await this._ipBatch(list.filter((x) => x !== '::/0').map((x) => `route replace blackhole ${x}`));
+  }
+
   /** Whatever two tunnels taking turns left: the second interface, its rules and tables. */
   async _turnsDown() {
     if (!this._turns()) return;
@@ -1402,7 +1520,12 @@ class VpnHelper {
     await this.exec('nft', ['delete', 'table', 'inet', TURNS_NFT]).catch(() => {});
     for (const n of IFACES) await this._unstick(n, null);
     // (rules left by a helper that was killed: every one at these priorities is ours)
-    for (const prio of [TURN_PRIO, TURN_PRIO + 1])
+    for (const n of IFACES.slice(2)) {
+      if (this.spareMade === false && !this.extra.size) break;
+      await this.exec('ip', ['link', 'del', 'dev', n]).catch(() => {});
+    }
+    this.extra.clear();
+    for (const prio of IFACES.map((_, i) => TURN_PRIO + i))
       for (let i = 0; i < 4; i++)
         if (!(await this.exec('ip', ['-4', 'rule', 'del', 'priority', String(prio)]).then(() => true, () => false)))
           break;
@@ -1437,6 +1560,7 @@ class VpnHelper {
           owner: this.owner,
           guard: this._guardInfo(),
           turns: this._turns(),
+          circuits: this.platform === 'linux' && this.marks ? CIRCUITS : 1,
           old: this.old ? { address: this.old.address } : null,
         };
       case 'stats': {
@@ -1519,6 +1643,16 @@ class VpnHelper {
           }
         this.state.dnsBy = await this._dns(cmd);
         await this._marksUp();
+        // (the shares of the circuits that are not up yet, by circuit: nowhere, until they are)
+        if (cmd.hold && typeof cmd.hold === 'object' && this.platform === 'linux') {
+          for (const [k, list] of Object.entries(cmd.hold)) {
+            const c = okCircuit(+k);
+            if (!c || !okAllowed(list)) throw new Error('invalid hold');
+            await this._hold(list);
+            this.extra.set(c, { cur: slotsOf(c)[0], old: null, peer: null, address: null, allowed: list });
+          }
+          if (this.extra.size) this.turned = true;
+        }
         this._remember();
         return {
           ok: true,
@@ -1611,6 +1745,13 @@ class VpnHelper {
         this._checkPeer(cmd.peer);
         if (!okKey(cmd.privateKey) || !okIp(cmd.address) || (cmd.dns && !okIp(cmd.dns)) || !okPort(cmd.dnsPort))
           throw new Error('invalid interface settings');
+        const circuit = okCircuit(cmd.circuit);
+        if (circuit > 0) {
+          // (another circuit: only where connections can be marked with their tunnel)
+          if (this.platform !== 'linux' || !this.marks) throw new Error('more circuits need Linux and nftables');
+          this._takeNodes(cmd);
+          return this._takeExtra(circuit, cmd);
+        }
         const back = this.old && this.old.peer.publicKey === cmd.peer.publicKey && this.old.address === cmd.address;
         if (
           !this._turns() ||
@@ -1627,14 +1768,42 @@ class VpnHelper {
         if (cmd.dns !== undefined && this.iface) this.iface.dnsPort = cmd.dnsPort || null;
         return this._take(cmd);
       }
+      case 'reroute': {
+        // a circuit's share anew (another address to keep outside): what it no longer has goes out of it
+        const c = okCircuit(cmd.circuit);
+        if (!c || !okAllowed(cmd.allowed) || this.platform !== 'linux') throw new Error('invalid reroute');
+        const e = this.extra.get(c);
+        if (!e) return { ok: true };
+        const keep = new Set(cmd.allowed.filter((x) => x !== '::/0'));
+        await this._ipBatch([
+          ...[...keep].map((x) => (e.peer ? `route replace ${x} dev ${e.cur}` : `route replace blackhole ${x}`)),
+          ...(e.allowed || []).filter((x) => x !== '::/0' && !keep.has(x)).map((x) => `route del ${x}`),
+        ]);
+        if (e.peer && this.marks) await this._fill(e.cur, cmd.allowed);
+        e.allowed = cmd.allowed;
+        return { ok: true };
+      }
       case 'drop': {
         // the tunnel before is done with (its connections have ended): only the one named
         if (!okIp(cmd.address) || !okKey(cmd.publicKey)) throw new Error('invalid tunnel');
-        const dropped = await this._dropOld({ address: cmd.address, publicKey: cmd.publicKey });
+        const c = okCircuit(cmd.circuit);
+        const dropped =
+          c > 0
+            ? await this._dropExtra(c, { address: cmd.address, publicKey: cmd.publicKey })
+            : await this._dropOld({ address: cmd.address, publicKey: cmd.publicKey });
         return { ok: true, dropped, guard: this._guardInfo() };
       }
       case 'clear-peer': {
         // kill switch: interface and routes stay, so traffic is blocked until the next tunnel
+        const c = okCircuit(cmd.circuit);
+        if (c > 0) {
+          // (another circuit's share leads into its interface without a peer: it goes nowhere)
+          const e = this.extra.get(c);
+          if (e && e.peer) await this.exec('wg', ['set', e.cur, 'peer', e.peer.publicKey, 'remove']).catch(() => {});
+          if (e) e.peer = null;
+          if (e) e.address = e.address || null;
+          return { ok: true, guard: this._guardInfo() };
+        }
         if (this.state.up && this.state.peer)
           await this.exec('wg', ['set', this._ifname(), 'peer', this.state.peer.publicKey, 'remove']);
         this.state.peer = null;

@@ -272,7 +272,7 @@ function testChain({ params = {}, count = 4, noSignal = {}, stakes = null, priva
     const body = js.slice(js.indexOf('  async handle(cmd) {'), js.indexOf('\nfunction serve('));
     const ops = [...body.matchAll(/^ {6}case '([a-z-]+)'/gm)].map((m) => m[1]).sort();
     const theirs = [...cs.matchAll(/^ {16}case "([a-z-]+)":/gm)].map((m) => m[1]).sort();
-    assert.ok(ops.length === 10);
+    assert.ok(ops.length === 11);
     assert.deepEqual(theirs, ops, 'it knows the same commands');
     const H = require('./vpn-helper');
     assert.equal(+/const int VERSION = (\d+);/.exec(cs)[1], H.VERSION);

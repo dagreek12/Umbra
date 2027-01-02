@@ -10,5 +10,6 @@
     "seed5.umbraproject.net:7447",
     "seed6.umbraproject.net:7447"
   ],
-  "listen": false
+  "listen": false,
+  "vpnCircuits": 3
 }

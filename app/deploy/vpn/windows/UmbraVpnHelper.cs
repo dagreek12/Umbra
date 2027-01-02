@@ -2,7 +2,7 @@
  * Umbra VPN helper for Windows - the only part of Umbra that runs with administrator rights.
  *
  * It does on Windows what scripts/vpn-helper.js does on Linux and macOS, with the same commands
- * and answers: up, set-peer, take, drop, clear-peer, down, status, stats, guard, nodes. It is a Windows
+ * and answers: up, set-peer, take, drop, reroute, clear-peer, down, status, stats, guard, nodes. It is a Windows
  * service. The app talks to it over a named pipe that only the user who installed it can open.
  * Every field is checked against strict patterns, and no command line is ever built from
  * anything that has not passed them.
@@ -842,6 +842,7 @@ namespace Umbra
                 case "up": Up(c); break;
                 case "set-peer": SetPeer(c); break;
                 case "take": Take(c, ok); break;
+                case "reroute": throw new Refused("more circuits than one need the Linux helper"); // ("status" says circuits: 1)
                 case "drop":
                     {
                         string a = Peer.Text(c, "address"), k = Peer.Text(c, "publicKey");
