@@ -839,22 +839,23 @@ function renderVpn(v) {
                 ? `No firewall next to the tunnel: ${why}.`
                 : '';
   const tooOld = !missing && !old && v.helperVersion && v.helperVersion < 4;
-  const gap = !missing && !tooOld && v.platform !== 'darwin' && v.helperVersion && v.helperVersion < 6;
+  const gap = !missing && !tooOld && v.helperVersion && v.helperVersion < 8;
   if (tooOld)
     fwText =
       'The VPN helper on this computer is from before 1.11.0. With the kill switch on, only the first tunnel after turning the VPN on may carry traffic. Update it below.';
   if (gap)
     fwText =
-      v.platform === 'win32'
-        ? 'A newer VPN helper is available: its firewall also checks every packet as it leaves, not only the start of a connection. Update it below.'
-        : 'The VPN helper on this computer cannot move the tunnel to another webhost. Update it below.';
+      v.platform === 'win32' && v.helperVersion < 6
+        ? 'A newer VPN helper is available: its firewall also checks every packet as it leaves, and it runs three circuits at once. Update it below.'
+        : 'A newer VPN helper is available: it runs three circuits at once, so no exit sees every website you open. Update it below.';
   fwLine.textContent = fwText;
   fwLine.hidden = !fwText;
   // (S.vpnHelperOld: the helper cannot count yet what the VPN page shows, see vpn-page.js)
   // (helperVersion under 4: it cannot change webhosts with the kill switch on)
   // (under 5: it cannot send DNS to this app's own server; Windows needs no help with that)
   // (6: Windows, its firewall looks at every packet; Linux, an older one cannot take the next webhost's key)
-  const needs = v.platform === 'darwin' ? 5 : 6;
+  // (8: three circuits on every system; an older one still works, with one circuit)
+  const needs = 8;
   const stale = old || !!S.vpnHelperOld || (!missing && v.helperVersion && v.helperVersion < needs);
   inst.hidden = !missing && !stale;
   // (repairs: a missing helper has its button above; WireGuard's own is for Windows, where it can be missing too)

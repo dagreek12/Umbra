@@ -872,7 +872,7 @@ async function waitFor(fn, ms, what) {
       st.out = (cmd, args) => (cmd === 'wg' && args[0] === 'show' ? `${other}\t1766606400\n` : '');
       await h.run({ op: 'set-peer', peer: upCmd().peer });
       const s = await h.run({ op: 'stats' });
-      assert.deepEqual(s, { version: 7, up: true, ifname: 'utun7', handshake: 1766606400, counts: null });
+      assert.deepEqual(s, { version: 8, up: true, ifname: 'utun7', handshake: 1766606400, counts: null });
       assert.ok(run.some((x) => x.line === 'wg show utun7 latest-handshakes'));
       assert.ok(!run.some((x) => x.cmd === 'wg' && x.args[0] === 'show' && /dump|private|preshared/.test(x.line)));
       // the next webhost's address and the next tunnel's key, on the utun (ifconfig, not ip)
@@ -1030,7 +1030,7 @@ async function waitFor(fn, ms, what) {
       st.out = () => 'not json';
       s = await h.run({ op: 'stats' });
       assert.equal(s.counts, null, 'a figure with a part missing is not given');
-      assert.ok(s.up && s.version === 7);
+      assert.ok(s.up && s.version === 8);
       await h.run({ op: 'down', disarm: true });
       assert.ok(run.some((x) => x.line === 'nft -j list counters table inet umbra_guard'));
     }
@@ -1447,6 +1447,71 @@ async function waitFor(fn, ms, what) {
     await h.run({ op: 'down', disarm: true });
     for (const n of ['umbra2', 'umbra3']) assert.ok(!links.has(n), n + ' is gone');
     ok('circuits: each /8 to one circuit by a key drawn anew, what is kept outside in none; the helper leads the others\' shares nowhere until each has its tunnel, gives each circuit its own two interfaces and table, cuts a share around another address, and takes it all away at the end');
+  }
+  // Circuits on macOS (helper 8): each circuit's tunnels are utuns made by wg-quick, its share held by blackhole routes
+  {
+    const K = (ch) => ch.repeat(42) + 'A=';
+    const names = fs.mkdtempSync(path.join(tmp, 'macnames-'));
+    const conf = fs.mkdtempSync(path.join(tmp, 'macconf-'));
+    let next = 7;
+    const run = [];
+    const h = new VpnHelper({
+      confDir: conf,
+      nameDir: names,
+      platform: 'darwin',
+      firewall: false,
+      has: () => false,
+      exec: async (cmd, args) => {
+        run.push({ cmd, args, line: [cmd, ...args].join(' ') });
+        if (cmd === 'wg-quick' && args[0] === 'up') fs.writeFileSync(path.join(names, path.basename(args[1], '.conf') + '.name'), `utun${next++}\n`);
+        if (cmd === 'wg-quick' && args[0] === 'down') fs.rmSync(path.join(names, path.basename(args[1], '.conf') + '.name'), { force: true });
+        if (cmd === 'wg' && args[0] === 'show') return `${K('P')}\t1766606400\n`;
+        return '';
+      },
+    });
+    const all = wgLib.allowedExcludingAll(['203.0.113.5']).filter((c) => c !== '::/0');
+    const v = new VpnController({ helper: { handle: async () => ({}) }, circuits: 3, local: () => false });
+    Object.assign(v, { enabled: true, helperCircuits: 3 });
+    const sh = [0, 1, 2].map((i) => v._share(all, i));
+    const peer = (ch, port, allowed) => ({ publicKey: K(ch.toLowerCase()), psk: K('S'), endpoint: `127.0.0.1:${port}`, allowed });
+    await h.run({ op: 'up', privateKey: K('B'), address: '10.0.0.2', peer: peer('B', 40001, sh[0]), hold: { 1: sh[1], 2: sh[2] } });
+    assert.equal((await h.run({ op: 'status' })).circuits, 3, 'three circuits on macOS too');
+    assert.ok(run.some((r) => r.line === `route -q -n add -inet ${sh[1][0]} 127.0.0.1 -blackhole`), 'the others\' shares lead nowhere');
+    assert.ok(run.some((r) => r.line === `route -q -n add -inet ${sh[2][0]} 127.0.0.1 -blackhole`));
+    run.length = 0;
+    const r1 = await h.run({ op: 'take', circuit: 1, privateKey: K('C'), address: '10.0.0.9', peer: peer('C', 40002, sh[1]) });
+    assert.ok(r1.ok && !r1.turned, JSON.stringify(r1));
+    assert.ok(run.some((r) => r.line === `wg-quick up ${path.join(conf, 'umbra2.conf')}`), 'its own utun');
+    const del = run.findIndex((r) => r.line === `route -q -n delete -inet ${sh[1][0]}`);
+    const into = run.findIndex((r) => /^route -q -n (change|add) -inet /.test(r.line) && r.args.includes(sh[1][0]) && r.args.includes('utun8'));
+    assert.ok(del >= 0 && into > del, 'the blackhole goes, then the route into its tunnel');
+    // the next tunnel of circuit 1: another utun, the one before kept for its connections by scoped routes
+    run.length = 0;
+    const r2 = await h.run({ op: 'take', circuit: 1, privateKey: K('D'), address: '10.0.0.17', peer: peer('D', 40003, sh[1]) });
+    assert.ok(r2.turned && run.some((r) => r.line === `wg-quick up ${path.join(conf, 'umbra3.conf')}`), JSON.stringify(r2));
+    assert.ok(run.some((r) => r.line === `route -q -n add -inet -ifscope utun8 ${sh[1][0]} -interface utun8`), 'open connections stay');
+    assert.ok(run.some((r) => r.args.includes(sh[1][0]) && r.args.includes('utun9') && /change|add/.test(r.args[2])), 'new ones go to the next');
+    run.length = 0;
+    assert.equal((await h.run({ op: 'drop', circuit: 1, address: '10.0.0.9', publicKey: K('c') })).dropped, true);
+    assert.ok(run.some((r) => r.line === `wg set utun8 peer ${K('c')} remove`));
+    assert.ok(run.some((r) => r.line === 'ifconfig utun8 inet 10.0.0.9 -alias'));
+    // the same address again: macOS could not tell the two apart, so the one in use takes the next peer in place
+    run.length = 0;
+    const r3 = await h.run({ op: 'take', circuit: 1, privateKey: K('E'), address: '10.0.0.17', peer: peer('E', 40004, sh[1]) });
+    assert.ok(!r3.turned && run.some((r) => r.line === `wg set utun9 peer ${K('d')} remove`), JSON.stringify(r3));
+    // a held share cut around another address; a circuit's tunnel gone; everything away at the end
+    const cut = wgLib.allowedExcludingAll(['203.0.113.5', '198.51.100.7']).filter((c) => c !== '::/0');
+    run.length = 0;
+    await h.run({ op: 'reroute', circuit: 2, allowed: v._share(cut, 2) });
+    assert.ok(run.some((r) => r.args.includes('-blackhole')), 'still led nowhere');
+    run.length = 0;
+    await h.run({ op: 'clear-peer', circuit: 1 });
+    assert.ok(run.some((r) => r.line === `wg set utun9 peer ${K('e')} remove`));
+    run.length = 0;
+    await h.run({ op: 'down', disarm: true });
+    for (const n of ['umbra2', 'umbra3']) assert.ok(run.some((r) => r.line === `wg-quick down ${path.join(conf, n + '.conf')}`), n);
+    assert.ok(run.some((r) => r.line === `route -q -n delete -inet ${v._share(cut, 2)[0]}`), 'the held share\'s blackholes go');
+    ok('circuits on macOS: the others\' shares held by blackhole routes until each has its utun; a circuit takes turns on two utuns, the one before kept for its connections; the same address again takes the peer in place; all of it goes at the end');
   }
 
   // The VPN page's figures (vpn/meter.js): how much goes through the tunnel and at what rate,
