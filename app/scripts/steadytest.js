@@ -249,7 +249,12 @@ function alone() {
     // at most 25 ticks of 20 ms (half a second of cells) and then goes on from now (steady.js)
     for (const x of [...idle, ...busy])
       assert.ok(x > want * 0.94 && x < want * 1.06 + (0.5 * want) / 3, `${x} cells a second, not ${want}`);
-    assert.ok(back > sent * 0.95, `${back} of ${sent} came back`);
+    // (where some did not: whether a line dropped them as too much for a second of cells, or they were still queued)
+    const lines = () =>
+      [['wallet', tun.line], ['webhost', (host.mesh.hosting.get(tun.sid) || {}).line]]
+        .map(([k, l]) => (l ? `${k}: ${l.dropped} dropped, ${l.queue.length} queued, ${l.sent} cells sent` : `${k}: no line`))
+        .join('; ');
+    assert.ok(back > sent * 0.95, `${back} of ${sent} came back (${lines()})`);
     ok(
       `${twoHop ? 'two webhosts' : 'one webhost'}: ${idle.map((x) => x.toFixed(0))} cells a second out and in while idle, ${busy.map((x) => x.toFixed(0))} while ${(bytes / 3.8 / 1e3).toFixed(0)} KB a second come back`,
     );
