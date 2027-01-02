@@ -458,6 +458,31 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 .vp-chip:has(input:disabled) { cursor: default; }
 .vp-chip:has(input:disabled):not(:has(input:checked)) { color: var(--muted); }
 .vp-chip .if-on { display: none; }
+/* hops: one of 1, 2, 3 (1.17.0) */
+.vp-hops { cursor: default; gap: 10px; padding-right: 6px; }
+.vp-hops:has(input[value="2"]:checked) i, .vp-hops:has(input[value="3"]:checked) i { background: var(--ok); }
+.vp-hopseg { display: inline-flex; box-shadow: inset 0 0 0 1px var(--hair-2); }
+.vp-hopseg label { position: relative; display: block; cursor: pointer; margin: 0; padding: 0; }
+.vp-hopseg input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; opacity: 0; appearance: none; cursor: inherit; }
+.vp-hopseg b { display: block; min-width: 30px; padding: 6px 0; text-align: center; font-family: var(--code); font-weight: 400; color: var(--muted); }
+.vp-hopseg label:hover b { color: var(--text); }
+.vp-hopseg input:checked + b { background: var(--gold-deep); color: var(--gold); box-shadow: inset 0 0 0 1px var(--gold); }
+.vp-hopseg input:focus-visible + b { outline: 2px solid var(--gold); outline-offset: 2px; }
+.vp-hopseg input:disabled + b { cursor: default; }
+.vp-hopseg label:has(input:disabled) { cursor: default; }
+.vp-hopseg input:disabled:not(:checked) + b { opacity: 0.45; }
+/* circuits: one line each, with the countries of its webhosts */
+.vp-circuits { margin-top: 14px; }
+.vp-circ-head { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); }
+.vp-circ-head b { font-family: var(--code); font-weight: 400; color: var(--text); }
+.vp-circuits ol { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
+.vp-circuits li { display: grid; grid-template-columns: 22px 10px 1fr auto; align-items: center; gap: 8px; font-size: 13px; padding: 7px 10px; box-shadow: inset 0 0 0 1px var(--hair-2); }
+.vp-circuits li .n { font-family: var(--code); color: var(--muted); }
+.vp-circuits li i { width: 8px; height: 8px; background: var(--hair-2); }
+.vp-circuits li.up i { background: var(--ok); }
+.vp-circuits li .cc { font-family: var(--code); color: var(--text); letter-spacing: 0.02em; }
+.vp-circuits li .st { color: var(--muted); font-size: 12px; }
+.vp-circuits li.up .st { color: var(--gold); }
 .vp-chip:has(input:checked) .if-on { display: inline; }
 .vp-chip:has(input:checked) .if-off { display: none; }
 /* The VPN itself: an eclipse. Off, a sliver of light beside the disc; connecting, the sliver goes
@@ -580,6 +605,9 @@ textarea { font: 13px/1.45 var(--code); resize: vertical; }
 /* the path, as three boxes */
 .vp-path { display: flex; align-items: center; }
 .vp-hop { flex: none; padding: 9px 12px; box-shadow: inset 0 0 0 1px var(--hair-2); font-size: 13px; line-height: 1.3; min-width: 0; }
+/* (three or four boxes: narrower, so the path stays on one line) */
+.vp-path.three .vp-hop { padding: 8px 9px; font-size: 12px; }
+.vp-path.three .vp-wire { min-width: 8px; }
 .vp-hop span { display: block; color: var(--muted); }
 .vp-hop b { font-family: var(--code); font-weight: 400; color: var(--text); }
 .vp-hop.live { background: var(--gold-deep); box-shadow: inset 0 0 0 1px var(--gold); }

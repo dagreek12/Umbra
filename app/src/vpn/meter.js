@@ -431,6 +431,11 @@ class TunnelMeter extends EventEmitter {
       // (circuits, 1.17.0: how many tunnels at once, and how many have one now)
       circuits: Number.isInteger(info.circuits) ? info.circuits : 1,
       circuitsUp: Number.isInteger(info.circuitsUp) ? info.circuitsUp : connected ? 1 : 0,
+      circuitsWanted: Number.isInteger(info.circuitsWanted) ? info.circuitsWanted : 1,
+      circuitList: Array.isArray(info.circuitList)
+        ? info.circuitList.map((c) => ({ up: !!c.up, path: (c.path || []).map((x) => String(x).slice(0, 2)) }))
+        : [],
+      circuitsWhy: typeof info.circuitsWhy === 'string' ? info.circuitsWhy : null,
       leaves: leavesBy(info, this.vpn.routing),
       killSwitch: !!info.killSwitch,
       tunnel: connected
@@ -441,6 +446,7 @@ class TunnelMeter extends EventEmitter {
             ip: info.webhostIp || null,
             hostAddr: info.webhostAddr || null,
             ...(info.entry ? { entry: info.entry } : {}), // (two hops: ip and host above are the entry's, country and hostAddr the exit's)
+            ...(info.middle ? { middle: info.middle } : {}), // (three hops: the one between, and its country)
             since: info.since || null,
             expires: info.expires || null,
             handshake: this.handshake,

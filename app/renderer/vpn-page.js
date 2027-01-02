@@ -141,6 +141,7 @@ const vpnPage = (() => {
   /* ---------- connected to ---------- */
   /** Circuits (1.17.0): the first one's country is shown; this says how many there are. */
   function circuitsNote(s) {
+    if (s) return ''; // (the circuits have a panel of their own below the path)
     const n = s.circuits || 1;
     if (n <= 1) return '';
     const up = Math.min(s.circuitsUp || 0, n);
@@ -148,9 +149,46 @@ const vpnPage = (() => {
       ? ` One of ${n} circuits: each site goes through one of them, at other webhosts.`
       : ` One of ${n} circuits, ${up} up: what belongs to the others waits until they are.`;
   }
+  /** The circuits, one line each: on or waiting, and the country codes of its webhosts in order. */
+  function circuits(s) {
+    const list = s.circuitList || [];
+    const want = s.circuitsWanted || 1;
+    const box = $('#vp-circuits');
+    box.hidden = !s.enabled || (want <= 1 && list.length <= 1);
+    if (box.hidden) return;
+    const up = list.filter((c) => c.up).length;
+    set('#vp-circ-count', `${up} of ${list.length} up`);
+    const ol = $('#vp-circ-list');
+    ol.replaceChildren(
+      ...list.map((c, i) => {
+        const li = document.createElement('li');
+        li.className = c.up ? 'up' : '';
+        const n = document.createElement('span');
+        n.className = 'n';
+        n.textContent = String(i + 1);
+        const dot = document.createElement('i');
+        const cc = document.createElement('span');
+        cc.className = 'cc';
+        cc.textContent = c.up ? c.path.map((x) => x || '··').join(' → ') : '–';
+        const st = document.createElement('span');
+        st.className = 'st';
+        st.textContent = c.up ? (c.path.length === 3 ? 'three hops' : c.path.length === 2 ? 'two hops' : 'one hop') : 'waiting: its sites are held';
+        li.append(n, dot, cc, st);
+        return li;
+      }),
+    );
+    set(
+      '#vp-circ-note',
+      s.circuitsWhy ||
+        (list.length > 1
+          ? 'Each site always goes through the same circuit, so it sees one address; no exit sees more than its share.'
+          : ''),
+    );
+  }
   function connection(s) {
     const t = s.tunnel;
     const two = t && t.entry;
+    const mid = t && t.middle; // (three hops: the webhost between)
     const place = $('#vp-place');
     const name = t ? country(t.country) : null;
     place.className = 'vp-place' + (t && name ? '' : s.leaves === 'direct' && s.enabled ? ' bad' : ' none');
@@ -172,7 +210,9 @@ const vpnPage = (() => {
       t
         ? name
           ? (two
-              ? 'As the second webhost declares. The first one sees you, not this traffic.'
+              ? mid
+              ? 'As the exit declares. The entry sees you, the middle neither you nor this traffic.'
+              : 'As the second webhost declares. The first one sees you, not this traffic.'
               : 'The country its operator declares. Umbra does not look it up.') + circuitsNote(s)
           : 'Its operator declares none, and Umbra does not look one up.' + circuitsNote(s)
         : look === 'connecting'
@@ -188,16 +228,23 @@ const vpnPage = (() => {
     const ifn = (s.iface && s.iface.name) || 'umbra0';
     set('#vp-hop-if', ifn);
     set('#vp-if-name', ifn);
-    set(
-      '#vp-hop-cc',
-      t ? (two ? `${two.country || 'first'} → ${t.country || 'second'}` : t.country || 'webhost') : '–',
-    );
+    // one box for each webhost on the way, with the country code it states (1.17.0)
+    const cc = (c) => c || '··';
+    set('#vp-hop-host-l', two ? 'Entry' : 'Webhost');
+    set('#vp-hop-cc', t ? cc(two ? two.country : t.country) : '–');
+    set('#vp-hop-mid-cc', mid ? cc(mid.country) : '–');
+    set('#vp-hop-exit-cc', two ? cc(t.country) : '–');
+    for (const id of ['#vp-hop-mid', '#vp-wire-m']) $(id).hidden = !mid;
+    for (const id of ['#vp-hop-exit', '#vp-wire-x']) $(id).hidden = !two;
+    for (const id of ['#vp-hop-mid', '#vp-hop-exit']) $(id).classList.toggle('live', !!t);
+    for (const id of ['#vp-wire-m', '#vp-wire-x']) $(id).className = 'vp-wire' + (t ? ' live' : '');
+    $('#vp-path').classList.toggle('three', !!mid);
     set(
       '#vp-hop-as',
       two
         ? two.exitIp
           ? `as ${two.exitIp}`
-          : "as the second webhost's address"
+          : "as the exit's address"
         : t
           ? t.ip
             ? `as ${t.ip}`
@@ -213,7 +260,7 @@ const vpnPage = (() => {
     set(
       '#vp-host',
       two
-        ? `${short(two.address, 12)}${where ? ' at ' + where : ''}, then ${short(t.hostAddr, 12)}`
+        ? `${short(two.address, 12)}${where ? ' at ' + where : ''}${mid ? ', then ' + short(mid.address, 12) : ''}, then ${short(t.hostAddr, 12)}`
         : t
           ? `${t.hostAddr ? short(t.hostAddr, 12) + ' ' : ''}${where ? 'at ' + where : t.via || ''}`.trim() || '–'
           : '–',
@@ -226,7 +273,7 @@ const vpnPage = (() => {
       '#vp-sites',
       t
         ? two
-          ? "The second webhost's address, not yours"
+          ? "The exit's address, not yours"
           : "The webhost's address, not yours"
         : s.leaves === 'nowhere'
           ? 'Nothing'
@@ -234,7 +281,13 @@ const vpnPage = (() => {
     );
     set(
       '#vp-tunnel',
-      t ? (two ? 'WireGuard to the second, through the first' : 'WireGuard, inside the link to the webhost') : '–',
+      t
+        ? two
+          ? mid
+            ? 'WireGuard to the exit, through the entry and the middle'
+            : 'WireGuard to the exit, through the entry'
+          : 'WireGuard, inside the link to the webhost'
+        : '–',
     );
     set('#vp-key', t ? 'ML-KEM-768, agreed for this tunnel only' : '–');
     set('#vp-opened', t && t.since ? time(t.since) : '–');
@@ -287,7 +340,7 @@ const vpnPage = (() => {
   function traffic(s) {
     set('#vp-down', mbit(s.rate.down));
     set('#vp-up', mbit(s.rate.up));
-    set('#vp-peak', mbit(Math.max(s.rate.peakDown, s.rate.peakUp)));
+    set('#vp-peak', mbit(Math.max(s.rate.peakDown || 0, s.rate.peakUp || 0)));
     // the minute of speed: 60 readings across 640 units, the newest at the right edge
     const h = s.history.slice(-60);
     const top = niceTop(Math.max(1, ...h.map((x) => Math.max(x.down, x.up))));
@@ -451,6 +504,7 @@ const vpnPage = (() => {
     }
     trail(s);
     connection(s);
+    circuits(s);
     traffic(s);
     kept(s);
   }

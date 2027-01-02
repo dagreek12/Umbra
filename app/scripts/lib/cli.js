@@ -11,6 +11,7 @@ const SWITCHES = new Set([
   'two-hop',
   'kill-switch',
   'no-pad',
+  'light-pad',
   'api-unlimited',
   'three-hop',
   'pad',

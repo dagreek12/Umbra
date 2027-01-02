@@ -319,6 +319,13 @@ Version 0.4.0:
 - **Batch payments** (`multi_transfer`): one transaction and one signature pay 2 to 500 recipients, with a fee of at least 0.001 UMB per 4 recipients. Each recipient counts towards `maxTxsPerBlock`.
 - **Old blocks without transaction signatures** are accepted when their commit verifies (see below).
 
+### VPN page and padding (1.17.1)
+
+- The green "Two hops" switch at the top is now a 1 · 2 · 3 hops control; the "three webhosts" setting lower down is gone.
+- The path shows every hop with the country code its operator states: Entry, Middle and Exit for three hops (`··` where none is stated).
+- A Circuits panel lists each circuit: up or waiting, its webhosts' countries in order, and how many hops. Where fewer run than the network asks for (Windows and macOS run one for now, or an old helper on Linux) it says so and why.
+- Strong padding is on by default, in the app, in settings kept for "always on" (`strongPad`) and in the wallet (`vpn on --light-pad` for light only, `--no-pad` for none). A choice made before 1.17.1 was only the old default, so it is not carried over.
+
 ### Three circuits (1.17.0)
 
 - **The VPN runs three tunnels at once** on the main network (`"vpnCircuits": 3` in the customer
@@ -355,7 +362,7 @@ Version 0.4.0:
   who you are and where your traffic leaves; WireGuard still runs to the exit. The entry and the
   middle need 1.16.0; the exit does not. A two-hop request now looks the same to the entry.
 - **Light padding by default**, a quarter of the strong setting, also for the decoy and stand-in
-  sessions. "Strong padding" on the VPN page (`--pad`), none with `--no-pad`.
+  sessions. "Strong padding" on the VPN page, on by default since 1.17.1 (`--light-pad` for light only), none with `--no-pad`.
 - **An exit per website** in Browser profiles on their own route: up to six exits, one site always
   through the same one while the profile is open. A profile that keeps one address still uses one.
 - **Firefox profiles** turn off location, pings, beacons, battery and gamepads; strict ones also

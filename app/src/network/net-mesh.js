@@ -1886,6 +1886,8 @@ class NetMesh extends EventEmitter {
                   exitIp: hostOf(tun.exit.endpoint), // (where it is a name it is not looked up: that would tell a DNS server)
                 }
               : null,
+            // (three hops: the one between; its country as it states it, where it does)
+            middle: tun.middle ? { address: tun.middle.address, country: this.countryOf(tun.middle.address) || null } : null,
           },
         };
         if (this.tunnel !== tun && this.next !== tun) return void tun.relay.close(); // (over meanwhile)

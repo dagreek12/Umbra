@@ -137,7 +137,7 @@ const mkHelper = () => {
     await e.setup('a-passphrase-123');
     assert.ok(vpn.guarded, 'links are asked for one by one from the first on');
     const how = a.handOver();
-    assert.deepEqual(how, { killSwitch: true, twoHop: true, threeHop: false, pad: false });
+    assert.deepEqual(how, { killSwitch: true, twoHop: true, threeHop: false, pad: true }); // (strong padding unless chosen off: 1.17.1)
     await e.vpnEnable(how);
     assert.ok(vpn.enabled && vpn.killSwitch && helper.on);
     assert.deepEqual(helper.open, [], 'nothing could get out at any step');

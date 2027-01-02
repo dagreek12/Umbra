@@ -495,7 +495,7 @@ class VpnController extends EventEmitter {
    * Its webhost is outside every circuit, as the first's is; where it was not yet, every circuit's
    * routes are cut around it first. Its failure is its own: the other circuits go on.
    */
-  async _onLane({ label, host, wgInfo, psk, relayEndpoint, keep = [], keys = null }, lane) {
+  async _onLane({ label, host, wgInfo, psk, relayEndpoint, keep = [], keys = null, about = {} }, lane) {
     if (!this.enabled) return;
     const L = (this.lanes[lane] = this.lanes[lane] || { up: false });
     try {
@@ -519,7 +519,7 @@ class VpnController extends EventEmitter {
         privateKey: pair.privateKey,
         address: wgInfo.ip,
       });
-      Object.assign(L, { up: true, label, allowed });
+      Object.assign(L, { up: true, label, allowed, path: pathOf(about) });
       this._say(
         `Circuit ${lane + 1}: WireGuard is set up to ${label} (${Date.now() - begun} ms${said && said.turned ? ', beside the tunnel before' : ''})`,
       );
@@ -529,6 +529,29 @@ class VpnController extends EventEmitter {
       this._say(`Circuit ${lane + 1}: no tunnel through ${label}: ${e.message}`);
       this._set({ circuitsUp: this._upCount() });
     }
+  }
+  /** Every circuit for the VPN page: whether it has a tunnel, and the countries of its webhosts in order. */
+  _circuitList() {
+    const n = this.circuits;
+    const first = this.status.state === 'connected';
+    const s = this.status;
+    const list = [
+      {
+        up: first,
+        path: first ? pathOf({ country: s.country, entry: s.entry, middle: s.middle }) : [],
+      },
+    ];
+    for (let i = 1; i < n; i++) {
+      const L = this.lanes[i];
+      list.push({ up: !!(L && L.up), path: L && L.up ? L.path || [] : [] });
+    }
+    return list;
+  }
+  /** Why fewer circuits run than the network asks for, in a few words, or null. */
+  _circuitsWhy() {
+    if (this.wantCircuits <= 1 || this.circuits >= this.wantCircuits || !this.enabled) return null;
+    if (this.platform !== 'linux') return 'Three circuits run on Linux for now; here the VPN runs one.';
+    return 'Install the VPN helper again (VPN page) for three circuits: this one runs one.';
   }
   _upCount() {
     let n = this.status.state === 'connected' ? 1 : 0;
@@ -668,6 +691,13 @@ class VpnController extends EventEmitter {
               exitIp: wg.isIPv4(about.entry.exitIp) ? about.entry.exitIp : null,
             }
           : null,
+        middle:
+          about.middle && typeof about.middle.address === 'string'
+            ? {
+                address: about.middle.address,
+                country: /^[A-Z]{2}$/.test(about.middle.country || '') ? about.middle.country : null,
+              }
+            : null,
       });
     } catch (e) {
       await this._failed(e);
@@ -876,8 +906,22 @@ class VpnController extends EventEmitter {
       firewall: { available: this.fw.available, on: this.fw.on, reason: this.fw.reason, armed: this.armed },
       dnsBy: this.fw.dnsBy,
       ...this.status,
+      circuits: this.circuits,
+      circuitsWanted: this.wantCircuits,
+      circuitList: this._circuitList(),
+      circuitsWhy: this._circuitsWhy(),
     };
   }
+}
+
+/** The countries of a tunnel's webhosts in order (entry, middle, exit), as each states it ('' where none). */
+function pathOf(about = {}) {
+  const cc = (c) => (typeof c === 'string' && /^[A-Z]{2}$/.test(c) ? c : '');
+  const out = [];
+  if (about.entry) out.push(cc(about.entry.country));
+  if (about.middle) out.push(cc(about.middle.country));
+  out.push(cc(about.country));
+  return out;
 }
 
 module.exports = { VpnController, SocketHelper, DEFAULT_SOCK, ownerOf };
