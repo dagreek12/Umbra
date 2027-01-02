@@ -1758,8 +1758,11 @@ async function waitFor(fn, ms, what) {
     // the page gets these figures and no others: nothing about what this computer talked to
     assert.deepEqual(Object.keys(s).sort(), [
       'at',
-      'circuits', // (how many tunnels at once, and how many are up: 1.17.0)
+      'circuitList', // (how many tunnels at once, how many are up, and each one's countries: 1.17.0)
+      'circuits',
       'circuitsUp',
+      'circuitsWanted',
+      'circuitsWhy',
       'enabled',
       'helper',
       'history',

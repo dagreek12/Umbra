@@ -24,9 +24,10 @@ const sleep = (ms) =>
   new Promise((r) => {
     setTimeout(r, ms);
   });
+let why = () => ''; // (what the wallet was doing, shown when a wait runs out)
 async function waitFor(f, ms, what) {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(30)) if (f()) return;
-  throw new Error(`timed out waiting for ${what}`);
+  throw new Error(`timed out waiting for ${what}${why()}`);
 }
 
 (async () => {
@@ -85,6 +86,22 @@ async function waitFor(f, ms, what) {
   });
   await lw.init();
   await lw.setup(PASS);
+  let lastLoop = 0;
+  const loop = lw._loop.bind(lw);
+  lw._loop = () => {
+    lastLoop = Date.now();
+    return loop();
+  };
+  why = () => {
+    const peers = [...lw.p2p.peers.values()];
+    return (
+      `\n  wallet: ${peers.length} connections (${peers.filter((p) => p.ready).length} ready, ` +
+      `${peers.filter((p) => p.caps && p.caps.has('quiet1')).length} quiet1), following ${lw._leader ? 'one' : 'none'}` +
+      `${lw._leader && !peers.includes(lw._leader) ? ' no longer connected' : ''}; resting ${lw._resting()}, ` +
+      `idle ${idle}, height ${lw.lc.height}, account at ${lw.accountHeight}, payments waiting ${lw.pendingTx.size}, ` +
+      `last look ${lastLoop ? Date.now() - lastLoop + ' ms ago' : 'never'}, running ${!!lw.running}, timer ${!!lw.timer}`
+    );
+  };
   const pushed = [];
   lw.p2p.on('gossip', (k, b, p) => k === 'block' && pushed.push({ from: p.id, h: b.height }));
   const top = () => Math.max(...nodes.map((e) => e.chain.height));

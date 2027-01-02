@@ -396,12 +396,17 @@
                 <input type="checkbox" id="vpn-kill" checked><i aria-hidden="true"></i>
                 <span>Kill switch<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
               </label>
-              <label class="vp-chip" title="Go through two webhosts: the first sees you but not your traffic, the second sees the traffic but not you. Slower. Choose this before turning the VPN on.">
-                <input type="checkbox" id="vpn-two" checked><i aria-hidden="true"></i>
-                <span>Two hops<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
-              </label>
+              <div class="vp-chip vp-hops" role="radiogroup" aria-label="Webhosts on the way" title="How many webhosts your traffic goes through. One: the quickest, and that webhost sees both you and your traffic. Two: the first sees you, the second your traffic. Three: no webhost sees both, and none knows the other end. Choose this before turning the VPN on.">
+                <i aria-hidden="true"></i><span>Hops</span>
+                <span class="vp-hopseg">
+                  <label><input type="radio" name="vpn-hops" value="1"><b>1</b></label>
+                  <label><input type="radio" name="vpn-hops" value="2" checked><b>2</b></label>
+                  <label><input type="radio" name="vpn-hops" value="3"><b>3</b></label>
+                </span>
+                <input type="checkbox" id="vpn-two" checked hidden><input type="checkbox" id="vpn-three" hidden>
+              </div>
               <label class="vp-chip" title="Light padding is always on: dummy packets around the start of each burst of traffic, so that its pattern says less about the site you open. This makes it stronger, and uses more data. Choose this before turning the VPN on.">
-                <input type="checkbox" id="vpn-pad"><i aria-hidden="true"></i>
+                <input type="checkbox" id="vpn-pad" checked><i aria-hidden="true"></i>
                 <span>Strong padding<span class="if-on" aria-hidden="true"> on</span><span class="if-off" aria-hidden="true"> off</span></span>
               </label>
               </div>
@@ -425,9 +430,18 @@
               <div class="vp-path" id="vp-path" aria-hidden="true">
                 <div class="vp-hop"><span>This computer</span><b id="vp-hop-if">umbra0</b></div>
                 <div class="vp-wire" id="vp-wire-1"></div>
-                <div class="vp-hop" id="vp-hop-host"><span>Webhost</span><b id="vp-hop-cc">–</b></div>
+                <div class="vp-hop" id="vp-hop-host"><span id="vp-hop-host-l">Webhost</span><b id="vp-hop-cc">–</b></div>
+                <div class="vp-wire" id="vp-wire-m" hidden></div>
+                <div class="vp-hop" id="vp-hop-mid" hidden><span>Middle</span><b id="vp-hop-mid-cc">–</b></div>
+                <div class="vp-wire" id="vp-wire-x" hidden></div>
+                <div class="vp-hop" id="vp-hop-exit" hidden><span>Exit</span><b id="vp-hop-exit-cc">–</b></div>
                 <div class="vp-wire" id="vp-wire-2"></div>
                 <div class="vp-hop"><span>Internet</span><b id="vp-hop-as">–</b></div>
+              </div>
+              <div class="vp-circuits" id="vp-circuits" hidden>
+                <div class="vp-circ-head"><span>Circuits</span><b id="vp-circ-count">–</b></div>
+                <ol id="vp-circ-list"></ol>
+                <p class="vp-note" id="vp-circ-note"></p>
               </div>
               <div class="vp-left">
                 <div class="vp-left-row"><span id="vp-left-label">No tunnel is open</span><b id="vp-left"></b></div>
@@ -537,11 +551,6 @@
               <label for="vpn-cc">Country websites see</label>
               <select id="vpn-cc"></select>
               <p class="vp-note" id="vpn-cc-note"></p>
-            </div>
-            <div class="vp-opt">
-              <span class="vp-label">Three hops</span>
-              <label class="lock-check"><input type="checkbox" id="vpn-three"><span>Go through three webhosts instead of two</span></label>
-              <p class="vp-note">With two hops turned on: no webhost then knows both who you are and which webhost your traffic leaves from. Slower, and it needs webhosts on Umbra 1.16.0 or later. Choose this before turning the VPN on.</p>
             </div>
             <div class="vp-opt" id="vpn-stay-opt" hidden>
               <span class="vp-label">Stay signed in</span>

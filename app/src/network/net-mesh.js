@@ -1886,6 +1886,8 @@ class NetMesh extends EventEmitter {
                   exitIp: hostOf(tun.exit.endpoint), // (where it is a name it is not looked up: that would tell a DNS server)
                 }
               : null,
+            // (three hops: the one between; its country as it states it, where it does)
+            middle: tun.middle ? { address: tun.middle.address, country: this.countryOf(tun.middle.address) || null } : null,
           },
         };
         if (this.tunnel !== tun && this.next !== tun) return void tun.relay.close(); // (over meanwhile)
@@ -1945,6 +1947,7 @@ class NetMesh extends EventEmitter {
       return;
     }
     if (t && t.like) {
+      if (isDummy(pkt)) return void this._padIn(peer, buf); // (the webhost's padding is not the page)
       t.heard = true;
       t.since = 0;
       this._coverIn(peer, buf.length);
@@ -1988,6 +1991,7 @@ class NetMesh extends EventEmitter {
       return void s.pipe.got(pkt);
     }
     if (s && s.like && s.peerId === peer.id) {
+      if (isDummy(pkt)) return void this._padIn(peer, buf); // (the wallet's padding asks for nothing)
       this._coverIn(peer, buf.length);
       if (s.site) s.site.asked(pkt.length);
       return;

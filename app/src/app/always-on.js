@@ -57,12 +57,14 @@ class AlwaysOn {
    */
   constructor({ file, helper, owner, login, hosts, waitMs = 4000 }) {
     Object.assign(this, { file, helper, owner, login, hosts, waitMs });
-    this.set = { hold: false, twoHop: true, threeHop: false, pad: false, addresses: {} };
+    this.set = { hold: false, twoHop: true, threeHop: false, pad: true, addresses: {} };
     this.holding = false; // everything is held now, and the wallet is not unlocked yet
     this.why = null; // why nothing could be held
     try {
       const j = JSON.parse(fs.readFileSync(file, 'utf8'));
-      for (const k of ['hold', 'pad', 'threeHop']) this.set[k] = j[k] === true;
+      for (const k of ['hold', 'threeHop']) this.set[k] = j[k] === true;
+      // (strong padding is on unless chosen off; a "pad" saved before 1.17.1 was only the old default)
+      this.set.pad = j.strongPad !== false;
       // ("twoHop": false was there for everybody who never chose, before two became the usual)
       this.set.twoHop = j.oneHop !== true;
       for (const [h, ip] of Object.entries(j.addresses || {}).slice(0, HOSTS_MAX))
@@ -73,7 +75,7 @@ class AlwaysOn {
   }
   _save() {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    fs.writeFileSync(this.file, JSON.stringify({ ...this.set, oneHop: !this.set.twoHop }), { mode: 0o600 });
+    fs.writeFileSync(this.file, JSON.stringify({ ...this.set, oneHop: !this.set.twoHop, strongPad: this.set.pad }), { mode: 0o600 });
   }
   view() {
     let login = false;

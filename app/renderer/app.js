@@ -19,6 +19,22 @@ const esc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+/** Hops (1.17.0): the 1 · 2 · 3 control at the top stands for the two boxes the VPN is turned on with. */
+function hopsShow() {
+  const n = !$('#vpn-two').checked ? 1 : $('#vpn-three').checked ? 3 : 2;
+  for (const r of document.querySelectorAll('input[name=vpn-hops]')) {
+    r.checked = +r.value === n;
+    r.disabled = $('#vpn-two').disabled;
+  }
+}
+document.addEventListener('change', (e) => {
+  if (!e.target || e.target.name !== 'vpn-hops') return;
+  const n = +e.target.value;
+  $('#vpn-two').checked = n >= 2;
+  $('#vpn-three').checked = n === 3;
+  S.vpnHops = true;
+});
+
 async function api(method, args) {
   const r = await window.umbra.invoke(method, args);
   if (!r.ok) throw new Error(r.error);
@@ -745,6 +761,7 @@ function renderVpn(v) {
   if (v.available === false) {
     on.disabled = true;
     $('#vpn-kill').disabled = $('#vpn-two').disabled = true;
+    hopsShow();
     inst.hidden = true;
     hint.hidden = false;
     st.textContent = 'Available on a live network';
@@ -755,6 +772,7 @@ function renderVpn(v) {
   if (v.supported === false) {
     on.disabled = true;
     $('#vpn-kill').disabled = $('#vpn-two').disabled = $('#vpn-pad').disabled = true;
+    hopsShow();
     hint.hidden = false;
     st.textContent = 'Not available on this operating system yet';
     hint.textContent = 'The system-wide VPN works on Windows, macOS and Linux. Chance tunnels still run.';
@@ -768,6 +786,7 @@ function renderVpn(v) {
   if (v.enabled) $('#vpn-pad').checked = !!v.pad;
   if (v.enabled) $('#vpn-three').checked = !!v.threeHop;
   $('#vpn-three').disabled = !!v.enabled || !!turning;
+  hopsShow();
   renderVpnMore(v);
   on.checked = turning ? turning === 'on' : !!v.enabled;
   // from the press until the first tunnel stands: "Connecting…", which another press ends

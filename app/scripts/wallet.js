@@ -45,7 +45,7 @@
  *   add-site <url>                 add a decoy site (webhosts only)
  *   faucet                         ask the test network faucet for test UMB
  *   peers                          list connected nodes
- *   vpn on [--kill-switch] [--one-hop|--three-hop] [--steady 1|2|5] [--pad|--no-pad] [--allow-ads] [--check] [--via <entrance>]
+ *   vpn on [--kill-switch] [--one-hop|--three-hop] [--steady 1|2|5] [--light-pad|--no-pad] [--allow-ads] [--check] [--via <entrance>]
  *                                  route this computer's traffic through webhost tunnels until
  *                                  Ctrl+C. Umbra's own links, and payments that show your
  *                                  address, stay outside them. Works through Apache2 webhosts:
@@ -58,8 +58,8 @@
  *                                  --steady 1 (or 2, 5) sends as much all the time, whatever you do:
  *                                  Mbit/s each way, and the VPN is no faster than that
  *                                  --three-hop: through three webhosts (slower)
- *                                  light padding against traffic patterns is on; --pad makes it
- *                                  stronger (more data), --no-pad switches it off
+ *                                  strong padding against traffic patterns is on; --light-pad
+ *                                  uses less data, --no-pad switches it off
  *                                  known ad servers and trackers are not looked up;
  *                                  --allow-ads lets them through
  *                                  --kill-switch blocks the internet whenever no tunnel is up:
@@ -544,7 +544,7 @@ async function waitFor(fn, ms, what) {
     'register-webhost':
       'register-webhost <host:port | wss://domain/secret> [--vpn-port <1-65535>]   (at most 100 characters)',
     'add-site': 'add-site <https://…>',
-    vpn: 'vpn on [--kill-switch] [--one-hop|--three-hop] [--steady 1|2|5] [--pad|--no-pad] [--allow-ads] [--check] [--via wss://domain/secret]  |  vpn check',
+    vpn: 'vpn on [--kill-switch] [--one-hop|--three-hop] [--steady 1|2|5] [--light-pad|--no-pad] [--allow-ads] [--check] [--via wss://domain/secret]  |  vpn check',
     shield: 'shield <amount> [--to <uz1… private address>] [--note <text>] | shield <amount> --parts [--over <hours>]',
     'send-private': 'send-private <uz1… private address> <amount> [--note <text>]',
     unshield: 'unshield <amount> [--parts [--over <hours>]] [--to <umb1… address> | --fresh]',
@@ -1174,13 +1174,13 @@ async function waitFor(fn, ms, what) {
       case 'vpn': {
         if (a._[1] !== 'on')
           die(
-            'usage: wallet.js vpn on [--kill-switch] [--one-hop|--three-hop] [--steady 1|2|5] [--pad|--no-pad] [--allow-ads] [--check] [--via wss://domain/secret]   (stops when you press Ctrl+C)\n       wallet.js vpn check',
+            'usage: wallet.js vpn on [--kill-switch] [--one-hop|--three-hop] [--steady 1|2|5] [--light-pad|--no-pad] [--allow-ads] [--check] [--via wss://domain/secret]   (stops when you press Ctrl+C)\n       wallet.js vpn check',
           );
         const root = path.resolve(__dirname, '..');
         try {
           if (a['allow-ads'] && engine.vpn && engine.vpn.names) engine.vpn.names.setBlock(false);
           if (engine.setVpnSteady) engine.setVpnSteady({ mbit: a.steady === undefined ? 0 : +a.steady });
-          await engine.vpnEnable({ killSwitch: !!a['kill-switch'], twoHop: !a['one-hop'], threeHop: !!a['three-hop'], pad: a['no-pad'] ? 'off' : !!a.pad });
+          await engine.vpnEnable({ killSwitch: !!a['kill-switch'], twoHop: !a['one-hop'], threeHop: !!a['three-hop'], pad: a['no-pad'] ? 'off' : !a['light-pad'] });
         } catch (e) {
           die(
             e.message === 'helper-missing'
